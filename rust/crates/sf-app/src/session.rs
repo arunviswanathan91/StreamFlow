@@ -34,7 +34,7 @@ pub fn short_name(channel: &str) -> String {
 /// The scale a channel is shown on by default: scatter/time linear, fluorescence logicle.
 pub fn default_scale(channel: &str, range: f64) -> ScaleSpec {
     let up = channel.to_ascii_uppercase();
-    if up.contains("FSC") || up.contains("SSC") || up.contains("TIME") || up.contains("WIDTH") || up.ends_with("-W") || up.ends_with("-H") && up.starts_with("FSC") {
+    if up.starts_with("MAP-") || up.contains("FSC") || up.contains("SSC") || up.contains("TIME") || up.contains("WIDTH") || up.ends_with("-W") || up.ends_with("-H") && up.starts_with("FSC") {
         ScaleSpec::Identity
     } else {
         ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 }
@@ -95,6 +95,13 @@ pub struct Session {
     /// Messages for the status bar / log (load problems, evaluation warnings...).
     pub log: Vec<String>,
     fmo: BTreeMap<String, Fmo>,
+    /// Marker names typed by the user, by channel (`BV711-A` -> `CD45`). An empty name hides the file's own label.
+    markers: BTreeMap<String, String>,
+    /// How the pooled map attached to the samples (`Map-1` / `Map-2`) was made, in words, for the methods text.
+    pub map_info: Option<String>,
+    /// The markers the map was made from and their arcsinh cofactor (0 = none): what a map population is learned on.
+    pub map_features: Vec<String>,
+    pub map_cofactor: f64,
     /// Sample groups (besides the built-in All Samples) and the gates they own.
     pub groups: Vec<Group>,
     pub applied: Vec<Applied>,
@@ -112,7 +119,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -621,6 +628,32 @@ impl Session {
         true
     }
 
+    /// Set the events of the index-set population `name` under `parent`, as one undoable step. An existing one is
+    /// updated IN PLACE, so the gates drawn below it stay; otherwise it is added.
+    pub fn set_index_population(&mut self, sample: usize, parent: NodeId, name: &str, rows: Vec<u32>) -> Result<NodeId, String> {
+        if !self.states[sample].tree.is_alive(parent) {
+            return Err("that population no longer exists".into());
+        }
+        let t = &self.states[sample].tree;
+        let old = t.children(parent).map_err(|e| e.to_string())?.iter().copied().find(|&k| t.name(k).ok() == Some(name));
+        self.snapshot(sample);
+        let gate = sf_gating::Gate::indexed(rows);
+        let r = match old {
+            Some(k) => self.states[sample].tree.reset_gate(k, gate).map(|_| k),
+            None => self.states[sample].tree.add_gate(parent, name, gate),
+        };
+        match r {
+            Ok(n) => {
+                self.touch(sample);
+                Ok(n)
+            }
+            Err(e) => {
+                self.discard_snapshot(sample);
+                Err(e.to_string())
+            }
+        }
+    }
+
     /// Add several index-set populations under `parent` as ONE undoable step; same-named siblings are replaced
     /// (never stacked).
     pub fn add_index_populations(&mut self, sample: usize, parent: NodeId, groups: Vec<(String, Vec<u32>)>) -> Result<Vec<NodeId>, String> {
@@ -675,6 +708,49 @@ impl Session {
         Ok(ids)
     }
 
+    /// The populations made together with `node` by one quadrant gate (itself included): the quadrant sectors under
+    /// the same parent that share its axes, scales and crosshair.
+    pub fn quadrant_set(&self, sample: usize, node: NodeId) -> Vec<NodeId> {
+        let t = &self.states[sample].tree;
+        let Some(g) = self.gate_of(sample, node).filter(|g| matches!(g.kind, GateKind::Quadrant(_)) && g.xs.len() == 1) else { return vec![] };
+        let Some(parent) = t.parent(node).ok().flatten() else { return vec![] };
+        t.children(parent)
+            .map(|c| c.to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&k| matches!(t.kind(k), Ok(NodeKind::Gate(h)) if matches!(h.kind, GateKind::Quadrant(_)) && h.xs.len() == 1 && h.x_chan == g.x_chan && h.y_chan == g.y_chan && h.x_scale == g.x_scale && h.y_scale == g.y_scale && h.xs[0] == g.xs[0] && h.ys[0] == g.ys[0]))
+            .collect()
+    }
+
+    /// Move a quadrant gate's crosshair to `(cx, cy)` (display space). The four populations it made move together,
+    /// as ONE undoable step, and keep their names and everything gated below them. Returns how many moved.
+    pub fn move_quadrants(&mut self, sample: usize, node: NodeId, cx: f64, cy: f64) -> Result<usize, String> {
+        if !(cx.is_finite() && cy.is_finite()) {
+            return Err("The crosshair must stay on the plot".into());
+        }
+        let set = self.quadrant_set(sample, node);
+        if set.is_empty() {
+            return Err("That population is not part of a quadrant gate".into());
+        }
+        self.snapshot(sample);
+        for &k in &set {
+            let Some(mut g) = self.gate_of(sample, k) else { continue };
+            g.xs[0] = cx;
+            g.ys[0] = cy;
+            if let Err(e) = self.states[sample].tree.set_gate(k, g) {
+                // all or none: put the tree back
+                self.undo(sample);
+                self.states[sample].redo.clear();
+                return Err(e.to_string());
+            }
+        }
+        self.touch(sample);
+        for &k in &set {
+            self.propagate_if_synced(sample, k);
+        }
+        Ok(set.len())
+    }
+
     // ---- compensation ---------------------------------------------------------------------------
 
     /// Apply a spillover matrix to one sample. Gates and windows that use `Comp-` channels follow.
@@ -689,6 +765,53 @@ impl Session {
         self.samples[sample].set_unmixed(names, data, range)?;
         self.touch(sample);
         Ok(())
+    }
+
+    /// Turn every geometric gate drawn on channels starting with `prefix` into the fixed set of events it holds
+    /// now (one undoable step per sample; names, children and places in the tree are kept). Used before a map's
+    /// coordinates are replaced: a rectangle drawn on the old map would otherwise silently select other cells on
+    /// the new one. Group ownership of such gates ends, since their shape no longer means anything.
+    pub fn freeze_gates_on(&mut self, sample: usize, prefix: &str) -> Result<usize, String> {
+        let on_map = |g: &sf_gating::Gate| !matches!(g.kind, GateKind::Indexed(_)) && (g.x_chan.starts_with(prefix) || g.y_chan.as_deref().map_or(false, |y| y.starts_with(prefix)));
+        let mut nodes: Vec<NodeId> = Vec::new();
+        {
+            let t = &self.states[sample].tree;
+            let mut stack = vec![GateTree::ROOT];
+            while let Some(n) = stack.pop() {
+                if let Ok(kids) = t.children(n) {
+                    stack.extend(kids.iter().copied());
+                }
+                if matches!(t.kind(n), Ok(NodeKind::Gate(g)) if on_map(g)) {
+                    nodes.push(n);
+                }
+            }
+        }
+        if nodes.is_empty() {
+            return Ok(0);
+        }
+        let frozen: Vec<(NodeId, Vec<u32>)> = {
+            let ev = self.evaluation(sample)?;
+            nodes.iter().map(|&n| (n, ev.masks.get(n).and_then(|m| m.as_ref()).map(|m| m.indices().into_iter().map(|r| r as u32).collect()).unwrap_or_default())).collect()
+        };
+        self.snapshot(sample);
+        for (n, rows) in frozen {
+            self.states[sample].tree.reset_gate(n, sf_gating::Gate::indexed(rows)).map_err(|e| e.to_string())?;
+        }
+        self.applied.retain(|a| !on_map(&a.gate));
+        self.touch(sample);
+        Ok(nodes.len())
+    }
+
+    /// Attach a pooled map's coordinates to a sample as `Map-1` / `Map-2` (see [`LoadedSample::set_map`]).
+    pub fn set_map(&mut self, sample: usize, x: Vec<f32>, y: Vec<f32>, range: f64) -> Result<(), String> {
+        self.samples[sample].set_map(x, y, range)?;
+        self.touch(sample);
+        Ok(())
+    }
+
+    pub fn clear_map(&mut self, sample: usize) {
+        self.samples[sample].clear_map();
+        self.touch(sample);
     }
 
     pub fn clear_unmixed(&mut self, sample: usize) {
@@ -719,6 +842,49 @@ impl Session {
     }
 
     // ---- FMO reference levels --------------------------------------------------------------------
+
+    /// The marker on a channel: the name the user gave it, else the label the FCS files carry (`$PnS`).
+    /// Compensated channels share the name of the detector they come from.
+    pub fn marker(&self, channel: &str) -> Option<String> {
+        let base = channel.strip_prefix(crate::sample::COMP_PREFIX).unwrap_or(channel);
+        for key in [channel, base] {
+            if let Some(m) = self.markers.get(key) {
+                return Some(m.trim().to_string()).filter(|m| !m.is_empty());
+            }
+        }
+        for key in [channel, base] {
+            for s in &self.samples {
+                if let Some(i) = s.channels.iter().position(|c| c == key) {
+                    let l = s.labels.get(i).map(|l| l.trim()).unwrap_or("");
+                    if !l.is_empty() && !l.eq_ignore_ascii_case(key) {
+                        return Some(l.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// What the user typed for a channel, if anything (see [`Session::marker`] for what is shown).
+    pub fn marker_override(&self, channel: &str) -> Option<&str> {
+        self.markers.get(channel).map(|s| s.as_str())
+    }
+
+    /// Name a channel's marker for the whole session. `None` goes back to the label in the FCS files.
+    pub fn set_marker(&mut self, channel: &str, name: Option<&str>) {
+        match name {
+            Some(n) => self.markers.insert(channel.to_string(), n.trim().to_string()),
+            None => self.markers.remove(channel),
+        };
+    }
+
+    /// A channel as it is shown on axes and in menus: `BV711-A :: CD45`, or just the channel.
+    pub fn channel_label(&self, channel: &str) -> String {
+        match self.marker(channel) {
+            Some(m) => format!("{channel} :: {m}"),
+            None => channel.to_string(),
+        }
+    }
 
     pub fn fmo(&self, channel: &str) -> Option<&Fmo> {
         self.fmo.get(channel)
@@ -796,7 +962,20 @@ impl Session {
         for (ch, f) in &self.fmo {
             fmo = fmo.with(ch, Json::obj().with("level", Json::num(f.level)).with("source", Json::Str(f.source.clone())).with("n", Json::num(f.n as f64)).with("percentile", Json::num(f.percentile)));
         }
-        Json::obj().with("format", Json::Str("streamflow-rust-1".into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("groups", self.groups_to_json())
+        // the pooled map: each sample's pooled events and their positions, so map gates reopen exactly
+        let mut maps = Json::obj();
+        for s in &self.samples {
+            let (Some(cx), Some(cy)) = (s.channel_index("Map-1"), s.channel_index("Map-2")) else { continue };
+            let d = s.channels.len();
+            let rows: Vec<usize> = (0..s.n_events).filter(|&r| s.events[r * d + cx].is_finite() && s.events[r * d + cy].is_finite()).collect();
+            let col = |c: usize| Json::Arr(rows.iter().map(|&r| Json::num(s.events[r * d + c] as f64)).collect());
+            maps = maps.with(&s.name, Json::obj().with("rows", Json::Arr(rows.iter().map(|&r| Json::num(r as f64)).collect())).with("x", col(cx)).with("y", col(cy)).with("range", Json::num(s.ranges[cx])));
+        }
+        let mut markers = Json::obj();
+        for (ch, m) in &self.markers {
+            markers = markers.with(ch, Json::Str(m.clone()));
+        }
+        Json::obj().with("format", Json::Str("streamflow-rust-1".into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
     }
 
     /// Replace the gating trees of the currently loaded samples with those in a saved workspace (matched by
@@ -820,8 +999,44 @@ impl Session {
                 }
             }
         }
+        // the pooled map goes back on first, so the gates drawn on Map-1 / Map-2 find their channels
+        self.map_info = doc.get("map_info").and_then(Json::as_str).map(str::to_string);
+        self.map_features = doc.get("map_features").and_then(Json::as_arr).map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        self.map_cofactor = doc.get("map_cofactor").and_then(Json::as_f64).unwrap_or(150.0);
+        for i in 0..self.samples.len() {
+            self.samples[i].clear_map();
+        }
+        if let Some(Json::Obj(maps)) = doc.get("maps") {
+            for (name, m) in maps {
+                let Some(i) = self.samples.iter().position(|s| &s.name == name) else { continue };
+                let nums = |k: &str| -> Vec<f64> { m.get(k).and_then(Json::as_arr).map(|a| a.iter().filter_map(Json::as_f64).collect()).unwrap_or_default() };
+                let (rows, x, y) = (nums("rows"), nums("x"), nums("y"));
+                let ne = self.samples[i].n_events;
+                if rows.len() != x.len() || rows.len() != y.len() || rows.iter().any(|&r| r < 0.0 || r as usize >= ne) {
+                    notes.push(format!("{name}: the saved map does not fit this file and was ignored; gates on Map-1 / Map-2 will be empty"));
+                    continue;
+                }
+                let (mut cx, mut cy) = (vec![f32::NAN; ne], vec![f32::NAN; ne]);
+                for (k, &r) in rows.iter().enumerate() {
+                    cx[r as usize] = x[k] as f32;
+                    cy[r as usize] = y[k] as f32;
+                }
+                let range = m.get("range").and_then(Json::as_f64).unwrap_or(1.0);
+                if let Err(e) = self.set_map(i, cx, cy, range) {
+                    notes.push(format!("{name}: could not restore the saved map: {e}"));
+                }
+            }
+        }
         let (mut loaded, mut warnings) = workspace_from_json(gates, "All Events").map_err(|e| e.to_string())?;
         warnings.extend(notes);
+        self.markers.clear();
+        if let Some(Json::Obj(markers)) = doc.get("markers") {
+            for (ch, m) in markers {
+                if let Some(m) = m.as_str() {
+                    self.markers.insert(ch.clone(), m.to_string());
+                }
+            }
+        }
         self.fmo.clear();
         if let Some(Json::Obj(fmo)) = doc.get("fmo") {
             for (ch, f) in fmo {

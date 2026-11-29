@@ -17,9 +17,6 @@ CLAUDE.local.md
 .github/copilot-instructions.md
 claude-code-java-main/
 
-# LGPL-3.0 reference checkout (carries its own .git) — read-only reference, never commit
-honeychrome/
-
 plans/
 PLAN.md
 PLANS.md
@@ -35,7 +32,6 @@ SCRATCH.md
 .env.*
 !.env.example
 *.pem
-!engine/win-ca-bundle.pem
 *.key
 *.p12
 *.pfx
@@ -108,12 +104,9 @@ test-assets/
 test-data/
 *.fcs
 
-# Proprietary FlowJo install used only for reverse-engineering comparison — never commit (contains a cloud key)
-flowjo REA/
-flowjo*/
-
 # Markdown / instructional documents are kept local, not in the repo
 *.md
+!/README.md
 *.mdc
 AGENTS.md
 GEMINI.md

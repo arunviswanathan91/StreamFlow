@@ -132,6 +132,10 @@ pub fn build_input(session: &mut Session, req: &EmbedRequest) -> Result<EmbedInp
             if let Some(m) = crate::qc_clean::summary(&steps) {
                 notes.push(format!("{name}: {m}"));
             }
+            let heavy = crate::qc_clean::heavy_steps(&steps, session.sample(si).n_events);
+            if !heavy.is_empty() {
+                notes.push(format!("{name}: CHECK THIS: {} removed more than half of the file; untick that clean-up step if it is wrong for this sample", heavy.join(" and ")));
+            }
         }
         if eligible.is_empty() {
             notes.push(format!("{name}: the population is empty, skipped"));
@@ -168,6 +172,106 @@ pub fn run_embedding(input: &EmbedInput) -> Result<Vec<f64>, String> {
         Method::Umap { n_neighbors, min_dist } => umap(&input.feats, n, d, &UmapParams { n_neighbors: *n_neighbors, min_dist: *min_dist, seed: input.request.seed, ..Default::default() }),
         Method::Tsne { perplexity } => tsne(&input.feats, n, d, &TsneParams { perplexity: *perplexity, seed: input.request.seed, ..Default::default() }).map(|r| r.y),
     }
+}
+
+// ---- the map as channels ------------------------------------------------------------------------------
+
+/// Name of the population that holds the events of a pooled map in each sample.
+pub const MAP_POPULATION: &str = "Map events";
+
+/// What [`attach_map`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapAttached {
+    pub samples: usize,
+    pub events: usize,
+    /// `(sample, population)` of the first sample's map events, to open a plot on.
+    pub first: Option<(usize, NodeId)>,
+    /// Gates drawn on an EARLIER map that were turned into fixed event sets because the positions changed.
+    pub frozen: usize,
+}
+
+/// Make a pooled map part of the gating system: every pooled sample gets the channels `Map-1` / `Map-2` (its
+/// events' positions; NaN for events that were not pooled) and a population "Map events" holding exactly the
+/// pooled events, under the population the map was made from. A plot of that population on the two map channels
+/// IS the map, so every gate tool, group, comparison and export works on it. Attaching again replaces the earlier
+/// map and its event list; gates drawn under "Map events" stay.
+pub fn attach_map(session: &mut Session, emb: &Embedding) -> Result<MapAttached, String> {
+    let input = &emb.input;
+    let n = input.n();
+    if emb.xy.len() != 2 * n {
+        return Err("the map does not match its events".into());
+    }
+    let range = emb.xy.iter().fold(1.0_f64, |a, v| a.max(v.abs()));
+    // the new positions of every pooled sample
+    let mut plan: Vec<(usize, NodeId, Vec<(usize, u32)>, Vec<f32>, Vec<f32>)> = Vec::new();
+    for &si in &input.request.samples {
+        let rows: Vec<(usize, u32)> = input.rows.iter().enumerate().filter(|(_, r)| r.0 == si).map(|(i, r)| (i, r.1)).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let Some(parent) = restrict_node(session, si, &input.request.restrict) else { continue };
+        let ne = session.sample(si).n_events;
+        let (mut x, mut y) = (vec![f32::NAN; ne], vec![f32::NAN; ne]);
+        for &(i, r) in &rows {
+            x[r as usize] = emb.xy[2 * i] as f32;
+            y[r as usize] = emb.xy[2 * i + 1] as f32;
+        }
+        plan.push((si, parent, rows, x, y));
+    }
+    // Is this the map the samples already carry? If any position differs (another seed, other markers, a map of
+    // another population), gates drawn on the old map must not move onto the new one: freeze them first.
+    let same = |s: &crate::sample::LoadedSample, x: &[f32], y: &[f32]| match (s.channel_index("Map-1"), s.channel_index("Map-2")) {
+        (Some(cx), Some(cy)) => {
+            let d = s.channels.len();
+            (0..s.n_events).all(|r| s.events[r * d + cx].to_bits() == x[r].to_bits() && s.events[r * d + cy].to_bits() == y[r].to_bits())
+        }
+        _ => true, // no map yet: nothing to protect
+    };
+    let unchanged = plan.iter().all(|(si, _, _, x, y)| same(session.sample(*si), x, y)) && (0..session.samples().len()).all(|s| !session.sample(s).has_map() || plan.iter().any(|p| p.0 == s));
+    let mut frozen = 0;
+    if !unchanged {
+        for s in 0..session.samples().len() {
+            if session.sample(s).has_map() {
+                frozen += session.freeze_gates_on(s, crate::sample::MAP_PREFIX)?;
+                if !plan.iter().any(|p| p.0 == s) {
+                    session.clear_map(s); // this sample is not part of the new map
+                }
+            }
+        }
+    }
+    let (mut done, mut first) = (0, None);
+    for (si, _, rows, x, y) in plan {
+        // the population may have moved in the tree arena while gates were frozen: look it up again
+        let Some(parent) = restrict_node(session, si, &input.request.restrict) else { continue };
+        session.set_map(si, x, y, range)?;
+        let node = session.set_index_population(si, parent, MAP_POPULATION, rows.iter().map(|r| r.1).collect())?;
+        if first.is_none() {
+            first = Some((si, node));
+        }
+        done += 1;
+    }
+    if done == 0 {
+        return Err("none of the pooled samples is loaded any more".into());
+    }
+    let r = &input.request;
+    session.map_features = r.features.clone();
+    session.map_cofactor = match r.transform {
+        FeatureTransform::None => 0.0,
+        FeatureTransform::Arcsinh(c) => c,
+    };
+    session.map_info = Some(format!(
+        "{} of {n} events pooled from {done} sample(s) ({} per sample{}), on {} ({}), seed {}",
+        r.method.label(),
+        r.per_sample,
+        if r.restrict.is_empty() { String::new() } else { format!(", within {}", r.restrict.join(" > ")) },
+        r.features.join(", "),
+        match r.transform {
+            FeatureTransform::None => "no transform".to_string(),
+            FeatureTransform::Arcsinh(c) => format!("arcsinh, cofactor {c}"),
+        },
+        r.seed
+    ));
+    Ok(MapAttached { samples: done, events: n, first, frozen })
 }
 
 // ---- clustering -------------------------------------------------------------------------------------
@@ -221,6 +325,53 @@ pub struct ClusterResult {
     /// What actually ran. There is no silent fallback, so this always equals `requested`.
     pub actual: ClusterMethod,
     pub model: Option<ClusterModel>,
+    /// How separate the clusters are in the space they were found in: the mean silhouette of an even subsample
+    /// (-1..1). Near 0 the events form one continuous cloud and the "clusters" are only a way of cutting it up.
+    pub separation: f64,
+}
+
+/// Mean silhouette of an even subsample of at most `max` clustered events (`x` is `n x d`).
+pub fn separation(x: &[f64], d: usize, labels: &[Option<usize>], k: usize, max: usize) -> f64 {
+    let idx: Vec<usize> = (0..labels.len()).filter(|&i| labels[i].is_some()).collect();
+    if idx.len() < 3 || k < 2 {
+        return 0.0;
+    }
+    let step = (idx.len() / max.max(1)).max(1);
+    let pick: Vec<usize> = idx.into_iter().step_by(step).collect();
+    let dist = |a: usize, b: usize| (0..d).map(|j| (x[a * d + j] - x[b * d + j]).powi(2)).sum::<f64>().sqrt();
+    let (mut total, mut used) = (0.0, 0usize);
+    for &i in &pick {
+        let own = labels[i].unwrap();
+        let (mut sum, mut cnt) = (vec![0.0f64; k], vec![0usize; k]);
+        for &j in &pick {
+            if j != i {
+                let l = labels[j].unwrap();
+                sum[l] += dist(i, j);
+                cnt[l] += 1;
+            }
+        }
+        if cnt[own] == 0 {
+            continue; // alone in its cluster within the subsample: no silhouette
+        }
+        let a = sum[own] / cnt[own] as f64;
+        let b = (0..k).filter(|&c| c != own && cnt[c] > 0).map(|c| sum[c] / cnt[c] as f64).fold(f64::INFINITY, f64::min);
+        if b.is_finite() && a.max(b) > 0.0 {
+            total += (b - a) / a.max(b);
+            used += 1;
+        }
+    }
+    if used == 0 { 0.0 } else { total / used as f64 }
+}
+
+/// What a separation value means, in words.
+pub fn separation_verdict(s: f64) -> &'static str {
+    if s < 0.15 {
+        "weak: the events form one continuous cloud, and any method asked for k clusters will still cut it into k pieces"
+    } else if s < 0.35 {
+        "moderate: some real structure, with overlapping clusters"
+    } else {
+        "clear: the clusters are distinct groups"
+    }
 }
 
 pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult, String> {
@@ -251,7 +402,56 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
     let (okf, okl): (Vec<usize>, Vec<usize>) = labels.iter().enumerate().filter_map(|(i, l)| l.map(|l| (i, l))).unzip();
     let flat: Vec<f64> = okf.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].to_vec()).collect();
     let medians = discovery::cluster_medians(&flat, okf.len(), d, &okl, k);
-    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model })
+    let separation = separation(&x, d, &labels, k, 1500);
+    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation })
+}
+
+// ---- clusters between groups ------------------------------------------------------------------------
+
+/// One cluster's share of each sample's pooled events, by group, with a test between the groups.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupRow {
+    pub cluster: usize,
+    /// For each group: the percentage in every one of its pooled samples.
+    pub percents: Vec<Vec<f64>>,
+    /// Two-sided p (Mann-Whitney for two groups, Kruskal-Wallis for more), and the same multiplied by the number
+    /// of clusters tested (Bonferroni, capped at 1). `None` when a group has fewer than two samples.
+    pub p: Option<f64>,
+    pub p_adjusted: Option<f64>,
+}
+
+/// Compare how common each cluster is between the sample groups. A sample's value is the percentage of ITS pooled
+/// events that fell in the cluster, so every sample counts once whatever its size. Groups without a pooled sample
+/// are left out. Returns the group names and one row per cluster.
+pub fn clusters_by_group(session: &Session, input: &EmbedInput, res: &ClusterResult) -> (Vec<String>, Vec<GroupRow>) {
+    let k = res.n_clusters;
+    // per sample: pooled events, and how many in each cluster
+    let mut total: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut inside: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    for (i, &(s, _)) in input.rows.iter().enumerate() {
+        *total.entry(s).or_default() += 1.0;
+        if let Some(c) = res.labels[i] {
+            inside.entry(s).or_insert_with(|| vec![0.0; k])[c] += 1.0;
+        }
+    }
+    let groups: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name).into_iter().filter(|s| total.contains_key(s)).collect::<Vec<_>>())).filter(|(_, m)| !m.is_empty()).collect();
+    let names: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
+    let testable = groups.len() >= 2 && groups.iter().all(|g| g.1.len() >= 2);
+    let rows = (0..k)
+        .map(|c| {
+            let percents: Vec<Vec<f64>> = groups.iter().map(|(_, m)| m.iter().map(|s| 100.0 * inside.get(s).map_or(0.0, |v| v[c]) / total[s]).collect()).collect();
+            let p = if !testable {
+                None
+            } else if groups.len() == 2 {
+                sf_core::htest::mann_whitney_u(&percents[0], &percents[1]).ok().map(|t| t.p)
+            } else {
+                let refs: Vec<&[f64]> = percents.iter().map(|v| v.as_slice()).collect();
+                sf_core::htest::kruskal_wallis(&refs).ok().map(|t| t.p)
+            };
+            GroupRow { cluster: c, percents, p, p_adjusted: p.map(|p| (p * k as f64).min(1.0)) }
+        })
+        .collect();
+    (names, rows)
 }
 
 // ---- naming and rules -------------------------------------------------------------------------------

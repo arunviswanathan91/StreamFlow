@@ -2123,3 +2123,765 @@ fn the_compensation_wizard_fits_the_screen_on_both_pages_maximised_or_not() {
         }
     }
 }
+
+/// Type into whatever holds the keyboard: select everything, then the text.
+fn type_over(app: &mut App, ctx: &egui::Context, text: &str) {
+    pointer(app, ctx, vec![key(egui::Key::A, true, false)]);
+    pointer(app, ctx, vec![egui::Event::Text(text.to_string())]);
+}
+
+#[test]
+fn renaming_a_population_commits_on_enter_and_on_clicking_away_and_escape_cancels() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    let g = app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 1e5, y0: 0.0, y1: 5e4 }, "Population 1").unwrap();
+    settle(&mut app, &ctx);
+
+    // Enter keeps the new name and closes the box
+    app.start_rename(0, g);
+    settle(&mut app, &ctx);
+    assert!(app.ws.rename.is_some() && app.ws.rename_focused, "the box is open and holds the keyboard");
+    type_over(&mut app, &ctx, "Live");
+    assert_eq!(app.ws.rename.as_ref().unwrap().2, "Live", "typing reaches the box");
+    pointer(&mut app, &ctx, vec![key(egui::Key::Enter, false, false)]);
+    settle(&mut app, &ctx);
+    assert!(app.ws.rename.is_none(), "Enter closes the box");
+    assert_eq!(app.session.tree(0).name(g).unwrap(), "Live");
+    assert!(app.status.contains("Renamed"), "{}", app.status);
+
+    // Escape drops what was typed
+    app.start_rename(0, g);
+    settle(&mut app, &ctx);
+    type_over(&mut app, &ctx, "Dead");
+    pointer(&mut app, &ctx, vec![key(egui::Key::Escape, false, false)]);
+    settle(&mut app, &ctx);
+    assert!(app.ws.rename.is_none());
+    assert_eq!(app.session.tree(0).name(g).unwrap(), "Live");
+
+    // clicking somewhere else keeps it
+    app.start_rename(0, g);
+    settle(&mut app, &ctx);
+    type_over(&mut app, &ctx, "Lymphocytes");
+    let away = Pos2::new(1400.0, 860.0);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(away)]);
+    pointer(&mut app, &ctx, vec![button(away, true)]);
+    pointer(&mut app, &ctx, vec![button(away, false)]);
+    settle(&mut app, &ctx);
+    assert!(app.ws.rename.is_none(), "the box closes when the keyboard leaves it");
+    assert_eq!(app.session.tree(0).name(g).unwrap(), "Lymphocytes");
+    // the rename is one undo step
+    assert!(app.session.undo(0));
+    assert_eq!(app.session.tree(0).name(g).unwrap(), "Live");
+}
+
+#[test]
+fn a_gates_name_on_the_plot_takes_the_right_click_and_a_double_click_opens_the_gate() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    let g = app.session.commit_shape(w, &Shape::Rect { x0: 4e4, x1: 1e5, y0: 2e4, y1: 5e4 }, "Population 1").unwrap();
+    settle(&mut app, &ctx);
+    let (node, rect) = *app.ws.graphs[&w].label_rects.last().expect("the gate's name was drawn");
+    assert_eq!(node, g);
+    let at = rect.center();
+    assert_eq!(app.gate_label_at(w, at), Some(g));
+    // the name sits outside the outline, so the gate itself is not under this point
+    let secondary = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    pointer(&mut app, &ctx, vec![secondary(true)]);
+    pointer(&mut app, &ctx, vec![secondary(false)]);
+    settle(&mut app, &ctx);
+    assert_eq!(app.ws.graphs[&w].menu.map(|m| m.1), Some(Some(g)), "the menu is the gate's menu (with Rename), not the plot's");
+    pointer(&mut app, &ctx, vec![key(egui::Key::Escape, false, false)]);
+    settle(&mut app, &ctx);
+
+    for _ in 0..2 {
+        pointer(&mut app, &ctx, vec![button(at, true)]);
+        pointer(&mut app, &ctx, vec![button(at, false)]);
+    }
+    settle(&mut app, &ctx);
+    assert!(app.ws.rename.is_none(), "double-clicking the name does not rename");
+    assert!(app.session.windows.iter().any(|x| x.sample == 0 && x.node == g), "it opens the population, like double-clicking the gate itself");
+}
+
+#[test]
+fn channel_markers_label_axes_and_exports_and_are_saved_with_the_workspace() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    assert_eq!(app.session.channel_label("CD3-A"), "CD3-A", "no marker: just the channel");
+    app.session.set_marker("CD3-A", Some(" CD45 "));
+    assert_eq!(app.session.marker("CD3-A").as_deref(), Some("CD45"));
+    assert_eq!(app.session.channel_label("CD3-A"), "CD3-A :: CD45");
+    assert_eq!(app.session.channel_label("Comp-CD3-A"), "Comp-CD3-A :: CD45", "a compensated channel shares its detector's marker");
+    // the exported figure's axis title carries it
+    let (w, _) = ready_tab(&mut app, &ctx);
+    app.session.window_mut(w).unwrap().x_chan = "CD3-A".into();
+    settle(&mut app, &ctx);
+    let fig = app.window_figure(w, 300.0, 300.0).unwrap();
+    assert!(crate::figure::to_svg(&fig).contains("CD3-A :: CD45"));
+    // the window with the table opens and draws
+    app.ws.markers_open = true;
+    settle(&mut app, &ctx);
+    // saved and restored; an emptied name hides the label, a reset brings the file's back
+    let doc = app.session.to_workspace_json();
+    let mut other = app_with_sample();
+    other.session.apply_workspace_json(&doc).unwrap();
+    assert_eq!(other.session.channel_label("CD3-A"), "CD3-A :: CD45");
+    other.session.set_marker("CD3-A", Some(""));
+    assert_eq!(other.session.channel_label("CD3-A"), "CD3-A");
+    other.session.set_marker("CD3-A", None);
+    assert!(other.session.marker_override("CD3-A").is_none());
+}
+
+#[test]
+fn a_histogram_keeps_the_y_axis_column_so_the_plot_does_not_move() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, plot_2d) = ready_tab(&mut app, &ctx);
+    app.session.window_mut(w).unwrap().kind = crate::density::PlotKind::Histogram;
+    app.ws.graphs.get_mut(&w).unwrap().refit = true;
+    settle(&mut app, &ctx);
+    let plot_h = app.ws.graphs[&w].plot_rect.unwrap();
+    assert_eq!(plot_h.left(), plot_2d.left(), "the Y axis column (now saying Histogram) is still there");
+    assert_eq!(app.ws.graphs[&w].last_2d, Some(crate::density::PlotKind::Pseudocolor), "the plot type to go back to is remembered");
+}
+
+#[test]
+fn characters_the_export_font_lacks_are_replaced_like_the_pdf_does() {
+    assert_eq!(crate::figure::ascii_fallback('▸'), Some('>'));
+    assert_eq!(crate::figure::ascii_fallback('→'), Some('>'));
+    assert_eq!(crate::figure::ascii_fallback('A'), None);
+    assert_eq!(crate::figure::ascii_fallback('é'), None, "a character WinAnsi has is kept");
+}
+
+#[test]
+fn a_thirty_colour_matrix_fits_the_window_and_small_cells_stay_readable() {
+    use super::comp_wizard_view::{matrix_cell, matrix_table, matrix_value};
+    // 6 colours: comfortable but capped (cells used to grow to 120 x 44 and push the table off the page)
+    let (w6, h6, _) = matrix_cell(6, 1400.0, 120.0, 1.0);
+    assert!(w6 <= 72.0 && h6 <= 40.0, "{w6} x {h6}");
+    // 30 colours in a 1400-wide page: every column is in view without scrolling, and the text is still legible
+    let (w30, h30, f30) = matrix_cell(30, 1400.0, 120.0, 1.0);
+    assert!(120.0 + 30.0 * w30 <= 1400.0, "30 columns of {w30} fit");
+    assert!(w30 >= 36.0 && f30 >= 8.0 && 30.0 * h30 <= 700.0, "{w30} x {h30}, font {f30}");
+    // the user's own factor shrinks or grows them
+    assert!(matrix_cell(30, 1400.0, 120.0, 0.5).0 < w30 && matrix_cell(30, 1400.0, 120.0, 2.0).0 > w30);
+    // values lose the leading zero before they would overflow a narrow cell, and vanish only when unreadable
+    assert_eq!(matrix_value(0.19, 60.0), "0.19");
+    assert_eq!(matrix_value(0.19, 30.0), ".19");
+    assert_eq!(matrix_value(1.0, 30.0), "1");
+    assert_eq!(matrix_value(0.0, 60.0), "");
+    assert_eq!(matrix_value(0.31, 18.0), "");
+
+    // drawn for real, small and large: the whole matrix is laid out without a panic and takes the room computed
+    let ctx = egui::Context::default();
+    for k in [1usize, 6, 30] {
+        let det: Vec<String> = (0..k).map(|i| format!("Alexa Fluor {}-A", 400 + 10 * i)).collect();
+        let m: Vec<f64> = (0..k * k).map(|i| if i / k == i % k { 1.0 } else { 0.01 * ((i % 7) as f64) }).collect();
+        let input = egui::RawInput { screen_rect: Some(screen()), ..Default::default() };
+        let mut used = egui::Vec2::ZERO;
+        let _ = ctx.run(input, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                let before = ui.cursor().min;
+                matrix_table(ui, "t_matrix", &det, &m, 1.0, [60, 150, 90], "help");
+                used = ui.cursor().min - before;
+            });
+        });
+        assert!(used.y > 30.0, "{k} detectors drew something ({used:?})");
+    }
+}
+
+#[test]
+fn a_quadrant_crosshair_is_dragged_as_one_gate_and_one_undo_step() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, plot) = ready_tab(&mut app, &ctx);
+    let range = app.ws.graphs[&w].range.unwrap();
+    let map = Mapper { rect: plot, range };
+    let c0 = ((range.x0 + range.x1) / 2.0, (range.y0 + range.y1) / 2.0);
+    let ids = app.session.commit_quadrants(w, c0.0, c0.1).unwrap();
+    settle(&mut app, &ctx);
+    let before: Vec<usize> = ids.iter().map(|&n| app.session.count(0, n)).collect();
+    let total: usize = before.iter().sum();
+    assert_eq!(app.session.quadrant_set(0, ids[2]).len(), 4, "the four sectors are recognised as one gate");
+
+    // grab the centre and drag right and up: both lines follow, all four populations change, the total does not
+    let from = map.to_screen(c0);
+    let to = Pos2::new(from.x + 0.15 * plot.width(), from.y - 0.10 * plot.height());
+    drag(&mut app, &ctx, from, to);
+    let g: Vec<Gate> = ids.iter().map(|&n| gate_of(&app, n)).collect();
+    assert!(g.iter().all(|q| q.xs[0] == g[0].xs[0] && q.ys[0] == g[0].ys[0]), "the sectors still share one crosshair");
+    assert!(g[0].xs[0] > c0.0 && g[0].ys[0] > c0.1, "moved right and up: {:?}", (g[0].xs[0], g[0].ys[0]));
+    let after: Vec<usize> = ids.iter().map(|&n| app.session.count(0, n)).collect();
+    assert_ne!(after, before);
+    assert_eq!(after.iter().sum::<usize>(), total, "still a partition of the parent");
+    assert!(app.status.contains("Moved the quadrant"), "{}", app.status);
+
+    // a point on the vertical line, away from the centre, moves only that line
+    let c1 = (g[0].xs[0], g[0].ys[0]);
+    let on_line = Pos2::new(map.to_screen(c1).x, plot.top() + 0.1 * plot.height());
+    drag(&mut app, &ctx, on_line, Pos2::new(on_line.x - 0.05 * plot.width(), on_line.y + 30.0));
+    let g2 = gate_of(&app, ids[0]);
+    assert!(g2.xs[0] < c1.0 && g2.ys[0] == c1.1, "only x changed: {:?} -> {:?}", c1, (g2.xs[0], g2.ys[0]));
+
+    // each drag is one undo step for the whole gate
+    assert!(app.session.undo(0));
+    assert_eq!((gate_of(&app, ids[3]).xs[0], gate_of(&app, ids[3]).ys[0]), c1);
+    assert!(app.session.undo(0));
+    assert!(ids.iter().all(|&n| (gate_of(&app, n).xs[0], gate_of(&app, n).ys[0]) == c0));
+}
+
+#[test]
+fn cluster_separation_tells_real_groups_from_a_cloud_cut_into_pieces() {
+    use crate::embed::{separation, separation_verdict};
+    let mut rng = Rng::new(21);
+    let mut normal = move || {
+        let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    };
+    let (n, d, k) = (1200usize, 4usize, 4usize);
+    // four well-separated groups, labelled by group
+    let mut x = Vec::new();
+    let mut lab = Vec::new();
+    for i in 0..n {
+        let g = i % k;
+        for j in 0..d {
+            x.push(if j == g { 6.0 } else { 0.0 } + 0.5 * normal());
+        }
+        lab.push(Some(g));
+    }
+    let good = separation(&x, d, &lab, k, 600);
+    assert!(good > 0.6, "{good}");
+    assert!(separation_verdict(good).starts_with("clear"));
+    // one structureless cloud, cut into four by k-means: the cut is real, the groups are not
+    let cloud: Vec<f64> = (0..n * d).map(|_| normal()).collect();
+    let km = sf_core::kmeans::kmeans(&cloud, n, d, k, 3, 50, 1).unwrap();
+    let cut: Vec<Option<usize>> = km.labels.iter().map(|&l| Some(l)).collect();
+    let weak = separation(&cloud, d, &cut, k, 600);
+    assert!(weak < 0.2, "{weak}");
+    assert!(separation_verdict(0.05).starts_with("weak"));
+    assert_eq!(separation(&cloud, d, &[None; 0], k, 600), 0.0);
+}
+
+#[test]
+fn the_analysis_log_records_every_finished_action_and_writes_a_methods_text() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    assert!(app.journal.is_empty(), "the start-up hint is not an action");
+    let g = app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 1e5, y0: 0.0, y1: 5e4 }, "Lymphocytes").unwrap();
+    app.session.set_marker("CD3-A", Some("CD3"));
+    // a progress message is not logged; the result is, once, with a time
+    app.status = "Clustering…".into();
+    settle(&mut app, &ctx);
+    assert!(app.journal.is_empty());
+    app.run_apoptosis();
+    let said = app.status.clone();
+    settle(&mut app, &ctx);
+    assert_eq!(app.journal.len(), 1, "{:?}", app.journal);
+    assert_eq!(app.journal[0].1, said);
+    assert_eq!(app.journal[0].0.len(), 8, "HH:MM:SS");
+    app.start_rename(0, g);
+    settle(&mut app, &ctx);
+    type_over(&mut app, &ctx, "Live");
+    pointer(&mut app, &ctx, vec![key(egui::Key::Enter, false, false)]);
+    settle(&mut app, &ctx);
+    assert!(app.journal.iter().any(|(_, m)| m.contains("Renamed 'Lymphocytes' to 'Live'")), "{:?}", app.journal);
+
+    let m = app.methods_text();
+    for want in ["StreamFLOW", "1 FCS file(s), 3000 events", "Compensation: none", "CD3-A :: CD3", "Live: rectangle gate on FSC-A", "vs SSC-A", "Steps performed", "Renamed"] {
+        assert!(m.contains(want), "missing {want:?} in:\n{m}");
+    }
+    // the screen itself draws
+    app.module = Module::AnalysisLog;
+    settle(&mut app, &ctx);
+}
+
+#[test]
+fn analysis_results_become_ordinary_gates_on_every_sample_with_a_live_table() {
+    use super::analysis_view::Kind;
+    let ctx = egui::Context::default();
+    let mut app = two_sample_app();
+    let n = app.session.samples().len();
+    assert!(n >= 2);
+    app.ana.sample = 0;
+    app.ana.annexin_channel = "CD3-A".into();
+    app.ana.pi_channel = "CD4-A".into();
+    app.run_apoptosis();
+    assert!(app.ana.apop.is_some(), "{}", app.status);
+    assert!(app.ana_gate_table(Kind::Apoptosis).iter().all(|(_, r)| r.iter().all(|v| v.is_none())), "no gates yet");
+
+    // one press: a quadrant gate named for the four states, in EVERY sample
+    let msg = app.ana_make_gates(Kind::Apoptosis).unwrap();
+    assert!(msg.starts_with("Made 4 gate(s)"), "{msg}");
+    for i in 0..n {
+        for name in ["Live", "Early apoptotic", "Late apoptotic", "Necrotic"] {
+            assert!(app.session.tree(i).find(&[name]).is_some(), "sample {i} has {name}");
+        }
+    }
+    let table = app.ana_gate_table(Kind::Apoptosis);
+    for (i, row) in &table {
+        let sum: f64 = row.iter().map(|v| v.unwrap()).sum();
+        assert!((sum - 100.0).abs() < 1e-6, "sample {i}: the four states partition the population ({sum})");
+    }
+    // the gate's own counts in the analysed sample agree with the analysis
+    let q = app.ana.apop.as_ref().unwrap().1.quadrants;
+    let row0 = &table[0].1;
+    for (got, want) in row0.iter().zip([q.live, q.early, q.late, q.necrotic]) {
+        assert!((got.unwrap() - want).abs() < 0.5, "{got:?} vs {want}");
+    }
+
+    // it is an ordinary gate: moving the crosshair in one sample moves it in all (synchronised) and the table follows
+    app.session.all_synced = true;
+    let live = app.session.tree(0).find(&["Live"]).unwrap();
+    let g = match app.session.tree(0).kind(live).unwrap() {
+        NodeKind::Gate(g) => g.clone(),
+        k => panic!("{k:?}"),
+    };
+    app.session.move_quadrants(0, live, g.xs[0] + 1.0, g.ys[0] + 1.0).unwrap();
+    let moved = app.ana_gate_table(Kind::Apoptosis);
+    assert!(moved[0].1[0].unwrap() > table[0].1[0].unwrap(), "more events are below both lines now");
+    let other = app.session.gate_of(1, app.session.tree(1).find(&["Live"]).unwrap()).unwrap();
+    assert_eq!((other.xs[0], other.ys[0]), (g.xs[0] + 1.0, g.ys[0] + 1.0), "the other sample's crosshair followed");
+    assert!(moved[1].1[0].unwrap() >= table[1].1[0].unwrap());
+
+    // running again updates the same gates instead of stacking new ones
+    let msg = app.ana_make_gates(Kind::Apoptosis).unwrap();
+    assert!(msg.starts_with("Updated 4 gate(s)"), "{msg}");
+    assert_eq!(app.session.tree(0).children(GateTree::ROOT).unwrap().len(), 4);
+    assert!((app.ana_gate_table(Kind::Apoptosis)[0].1[0].unwrap() - table[0].1[0].unwrap()).abs() < 1e-9, "back at the analysis' thresholds");
+
+    // the row's Open shows that sample on the gate's axes in the Workstation, and the screen draws
+    app.ana_open_gates(Kind::Apoptosis, 1).unwrap();
+    let w = app.session.windows.iter().find(|w| w.sample == 1).unwrap();
+    assert_eq!((w.x_chan.as_str(), w.y_chan.as_str()), ("CD3-A", "CD4-A"));
+    app.module = Module::Apoptosis;
+    settle(&mut app, &ctx);
+
+    // cell cycle: three interval gates at the fitted boundaries, on a histogram of the DNA channel
+    let mut rng = Rng::new(4);
+    let mut normal = move || {
+        let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    };
+    let dna: Vec<f64> = (0..20_000).map(|i| match i % 20 { 0..=11 => 50_000.0 + 2_500.0 * normal(), 12..=14 => 50_000.0 + 50_000.0 * (i % 97) as f64 / 97.0, _ => 100_000.0 + 5_000.0 * normal() }).collect();
+    let fit = sf_core::analysis::cell_cycle(&dna, sf_core::analysis::CycleModel::DeanJettFox, &Default::default()).unwrap();
+    app.ana.cycle_channel = "FSC-A".into();
+    app.ana.cycle = Some(("t".into(), fit));
+    let msg = app.ana_make_gates(Kind::Cycle).unwrap();
+    assert!(msg.starts_with("Made 3 gate(s)"), "{msg}");
+    for i in 0..n {
+        assert!(["G0/G1", "S", "G2/M"].iter().all(|name| app.session.tree(i).find(&[name]).is_some()), "sample {i}");
+    }
+    let b = app.ana.cycle.as_ref().unwrap().1.boundaries;
+    let s_gate = app.session.gate_of(0, app.session.tree(0).find(&["S"]).unwrap()).unwrap();
+    assert!(matches!(s_gate.kind, GateKind::Interval) && s_gate.xs == vec![b[1], b[2]]);
+    assert!(app.ana_make_gates(Kind::Cycle).unwrap().starts_with("Updated 3"));
+    assert!(app.ana_make_gates(Kind::Prolif).is_err());
+    app.module = Module::CellCycle;
+    settle(&mut app, &ctx);
+}
+
+#[test]
+fn a_pooled_map_becomes_an_ordinary_plot_that_every_gate_tool_works_on() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 500;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the embedding", |a| a.disc.emb.is_some());
+
+    app.disc_open_map();
+    assert!(app.status.starts_with("The map is now a plot"), "{}", app.status);
+    assert_eq!(app.module, Module::Workstation);
+    // both pooled samples carry the map as two channels and a population of exactly the pooled events
+    for i in 0..2 {
+        let s = app.session.sample(i);
+        assert!(s.has_map() && s.channel_index("Map-1").is_some() && s.channel_index("Map-2").is_some(), "sample {i}");
+        let node = app.session.tree(i).find(&[embed::MAP_POPULATION]).unwrap();
+        assert_eq!(app.session.count(i, node), 500, "sample {i}: the pooled events");
+    }
+    let (w, plot) = {
+        let Tab::Graph(w) = app.ws.tab else { panic!("the map is shown in a graph tab") };
+        settle(&mut app, &ctx);
+        (w, app.ws.graphs[&w].plot_rect.expect("drawn"))
+    };
+    let win = app.session.window(w).unwrap().clone();
+    assert_eq!((win.x_chan.as_str(), win.y_chan.as_str(), win.x_scale.clone()), ("Map-1", "Map-2", ScaleSpec::Identity), "linear map axes");
+    assert_eq!(app.ws.graphs[&w].shown, 500, "every pooled event of this sample is on the plot");
+
+    // an ordinary rectangle gate, drawn with the pointer on the left half of the map
+    app.session.window_mut(w).unwrap().tool = Tool::Rectangle;
+    settle(&mut app, &ctx);
+    drag(&mut app, &ctx, Pos2::new(plot.left() + 2.0, plot.top() + 2.0), Pos2::new(plot.center().x, plot.bottom() - 2.0));
+    let parent = app.session.tree(0).find(&[embed::MAP_POPULATION]).unwrap();
+    let kids = app.session.tree(0).children(parent).unwrap().to_vec();
+    assert_eq!(kids.len(), 1, "one gate under the map population");
+    let (gate, name) = (gate_of(&app, kids[0]), app.session.tree(0).name(kids[0]).unwrap().to_string());
+    assert!(matches!(gate.kind, GateKind::Rectangle) && gate.x_chan == "Map-1");
+    let inside = app.session.count(0, kids[0]);
+    assert!(inside > 50 && inside < 450, "part of the 500 map events: {inside}");
+    // it went to the other sample too (the draw target is All Samples), under that sample's own map events
+    let other = app.session.tree(1).find(&[embed::MAP_POPULATION, name.as_str()]).expect("the gate exists in the second sample");
+    assert!(app.session.count(1, other) > 0 && app.session.count(1, other) < 500);
+    // it moves like any gate, and Ctrl+Z works
+    app.session.window_mut(w).unwrap().tool = Tool::Pointer;
+    settle(&mut app, &ctx);
+    let map = Mapper { rect: plot, range: app.ws.graphs[&w].range.unwrap() };
+    let centre = map.to_screen(((gate.xs[0] + gate.xs[1]) / 2.0, (gate.ys[0] + gate.ys[1]) / 2.0));
+    drag(&mut app, &ctx, centre, Pos2::new(centre.x + 0.2 * plot.width(), centre.y));
+    assert_ne!(gate_of(&app, kids[0]).xs, gate.xs, "the gate was dragged");
+    assert!(app.session.undo(0));
+    assert_eq!(gate_of(&app, kids[0]).xs, gate.xs);
+
+    // events that were not pooled have no map position: a map gate on ALL events holds only map events
+    let root = app.open_tab(0, GateTree::ROOT).unwrap();
+    {
+        let wr = app.session.window_mut(root).unwrap();
+        (wr.x_chan, wr.y_chan, wr.x_scale, wr.y_scale) = ("Map-1".into(), "Map-2".into(), ScaleSpec::Identity, ScaleSpec::Identity);
+    }
+    let all = app.session.commit_shape(root, &Shape::Rect { x0: -1e9, x1: 1e9, y0: -1e9, y1: 1e9 }, "everywhere on the map").unwrap();
+    assert_eq!(app.session.count(0, all), 500, "1500 events in the file, 500 on the map");
+
+    // running the map again replaces the positions and keeps the gates drawn on it
+    app.disc_open_map();
+    let parent2 = app.session.tree(0).find(&[embed::MAP_POPULATION]).unwrap();
+    assert_eq!(parent2, parent);
+    assert_eq!(app.session.tree(0).children(parent2).unwrap().len(), 1, "the gate is still there");
+    settle(&mut app, &ctx);
+}
+
+#[test]
+fn the_map_splits_by_group_and_by_sample_with_equal_numbers_and_exports() {
+    use crate::map_split::{split_panels, SplitBy};
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 500;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the embedding", |a| a.disc.emb.is_some());
+    let input = app.disc.emb.as_ref().unwrap().input.clone();
+
+    // by sample: one panel each, the same number of events, every event its own sample's
+    let by_sample = split_panels(&app.session, &input, SplitBy::Sample);
+    assert_eq!(by_sample.iter().map(|p| (p.title.as_str(), p.events.len(), p.available)).collect::<Vec<_>>(), vec![("a", 500, 500), ("b", 500, 500)]);
+    assert!(by_sample[1].events.iter().all(|&i| input.rows[i].0 == 1));
+    // no groups yet: nothing to split by, and the screen says so instead of drawing an empty page
+    assert!(split_panels(&app.session, &input, SplitBy::Group).is_empty());
+    app.disc.split = SplitBy::Group;
+    settle(&mut app, &ctx);
+    assert!(app.split_map_figure(64).is_none());
+
+    // two groups of different size: both panels are thinned to the smaller, evenly
+    app.session.create_group("Control", &[0]).unwrap();
+    app.session.create_group("Both", &[0, 1]).unwrap();
+    let by_group = split_panels(&app.session, &input, SplitBy::Group);
+    assert_eq!(by_group.iter().map(|p| (p.title.as_str(), p.events.len(), p.available)).collect::<Vec<_>>(), vec![("Control", 500, 500), ("Both", 500, 1000)]);
+    let from_b = by_group[1].events.iter().filter(|&&i| input.rows[i].0 == 1).count();
+    assert!((from_b as i64 - 250).abs() <= 2, "the larger group is thinned across all of its samples: {from_b} of 500 from b");
+    // a pooled sample in no group gets its own panel
+    app.session.delete_group("Both", crate::session::GroupDelete::ToSamples).unwrap();
+    let p = split_panels(&app.session, &input, SplitBy::Group);
+    assert_eq!(p.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), vec!["Control", "Not in a group"]);
+
+    // the screen draws the panels, coloured by density and by sample
+    for color in [discover_view::ColorBy::Density, discover_view::ColorBy::Sample] {
+        app.disc.color = color;
+        settle(&mut app, &ctx);
+    }
+    // export: a figure with one image per panel, written as PDF, SVG and PNG
+    let fig = app.split_map_figure(96).expect("a figure");
+    assert_eq!(fig.items.iter().filter(|i| matches!(i, crate::figure::Item::Image { .. })).count(), 3, "two panels and their difference");
+    let svg = crate::figure::to_svg(&fig);
+    assert!(svg.contains("Control minus Not in a group"), "the difference panel says what is subtracted from what");
+    assert!(svg.contains("Control (500 events)") && svg.contains("split by group"), "panel names and what was done are on the figure");
+    let dir = std::env::temp_dir();
+    for ext in ["pdf", "svg", "png"] {
+        let path = dir.join(format!("sf_split_map_{}.{ext}", std::process::id()));
+        let msg = app.save_split_map(&path).unwrap();
+        assert!(msg.starts_with("Saved"));
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 500, "{ext}: {} bytes", bytes.len());
+        if ext == "pdf" {
+            crate::figure::validate_pdf(&bytes).unwrap();
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    // back to one map: the gating canvas returns
+    app.disc.split = SplitBy::Off;
+    settle(&mut app, &ctx);
+    assert!(app.disc.plot_rect.is_some());
+}
+
+#[test]
+fn what_is_this_population_names_it_from_the_markers_that_set_it_apart() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    // marker_app: events i % 4 == 0 are CD3+ CD4+, == 2 are CD3+ CD4+ FoxP3+, == 1 CD3+ CD8+, == 3 negative for all
+    app.session.set_marker("FoxP3-A", Some("FoxP3"));
+    let rows: Vec<u32> = (0..1500u32).filter(|i| i % 4 == 2).collect();
+    let treg = app.session.add_index_populations(0, GateTree::ROOT, vec![("Region 1".to_string(), rows)]).unwrap()[0];
+    app.describe_population(0, treg);
+    let (_, _, d, name) = app.dlg.describe.clone().expect("the comparison opened");
+    assert_eq!((d.n_in, d.n_out), (375, 1125));
+    let call = |ch: &str| d.markers.iter().find(|m| m.channel == ch).unwrap().call();
+    assert_eq!((call("FoxP3-A"), call("CD4-A"), call("CD8-A")), ("+", "", ""), "FoxP3 is what only this population has; CD4 is shared with another, CD8 is low in most of the rest too");
+    assert_eq!(d.markers[0].channel, "FoxP3-A", "the most distinguishing marker is listed first");
+    assert!(d.markers[0].auc > 0.99);
+    assert_eq!(name, "FoxP3+", "named with the marker name the user gave the channel");
+    settle(&mut app, &ctx);
+    // the suggested name can be taken as it is
+    app.session.rename(0, treg, &name).unwrap();
+    assert!(app.session.tree(0).find(&["FoxP3+"]).is_some());
+
+    // a random slice of the events is not a population: nothing sets it apart, and it is said so
+    let slice: Vec<u32> = (0..1500u32).filter(|i| i % 7 == 0).collect();
+    let nothing = app.session.add_index_populations(0, GateTree::ROOT, vec![("Slice".to_string(), slice)]).unwrap()[0];
+    app.describe_population(0, nothing);
+    let (_, _, d2, name2) = app.dlg.describe.clone().unwrap();
+    assert!(name2.is_empty() && d2.markers.iter().all(|m| m.call().is_empty() && (m.auc - 0.5).abs() < 0.1), "{d2:?}");
+    settle(&mut app, &ctx);
+    // All Events has nothing to be compared with
+    app.dlg.describe = None;
+    app.describe_population(0, GateTree::ROOT);
+    assert!(app.dlg.describe.is_none() && app.status.contains("Cannot describe"), "{}", app.status);
+}
+
+#[test]
+fn a_map_and_the_gates_drawn_on_it_survive_saving_and_reopening_the_workspace() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 400;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the embedding", |a| a.disc.emb.is_some());
+    app.disc_open_map();
+    let Tab::Graph(w) = app.ws.tab else { panic!() };
+    settle(&mut app, &ctx);
+    let r = app.ws.graphs[&w].range.unwrap();
+    let gate = app.session.commit_shape(w, &Shape::Rect { x0: r.x0, x1: (r.x0 + r.x1) / 2.0, y0: r.y0, y1: r.y1 }, "Left half").unwrap();
+    let counts: Vec<usize> = (0..2).map(|i| app.session.tree(i).find(&[embed::MAP_POPULATION, "Left half"]).map_or(0, |n| app.session.count(i, n))).collect();
+    assert!(counts[0] > 0 && counts[0] == app.session.count(0, gate) && counts[1] > 0, "{counts:?}");
+    assert!(app.session.map_info.as_ref().unwrap().contains("800 events pooled from 2 sample(s)"), "{:?}", app.session.map_info);
+
+    // the saved text round-trips through the file format, into a session that only has the FCS files
+    let text = app.session.to_workspace_json().write();
+    let doc = sf_core::json::Json::parse(&text).unwrap();
+    let mut other = marker_app();
+    assert!(!other.session.sample(0).has_map());
+    let warnings = other.session.apply_workspace_json(&doc).unwrap();
+    assert!(warnings.iter().all(|w| !w.contains("map")), "{warnings:?}");
+    for i in 0..2 {
+        assert!(other.session.sample(i).has_map(), "sample {i} has its map back");
+        let pooled = other.session.tree(i).find(&[embed::MAP_POPULATION]).unwrap();
+        assert_eq!(other.session.count(i, pooled), 400);
+        let left = other.session.tree(i).find(&[embed::MAP_POPULATION, "Left half"]).unwrap();
+        assert_eq!(other.session.count(i, left), counts[i], "sample {i}: the map gate holds the same events as before saving");
+    }
+    assert_eq!(other.session.map_info, app.session.map_info);
+    assert!(other.methods_text().contains("Map (channels Map-1 / Map-2"));
+
+    // a saved map that does not fit the file is refused with a reason, not applied blindly
+    let bad = text.replacen("\"rows\":[", "\"rows\":[999999,", 1);
+    let mut third = marker_app();
+    let w3 = third.session.apply_workspace_json(&sf_core::json::Json::parse(&bad).unwrap()).unwrap();
+    assert!(w3.iter().any(|w| w.contains("saved map does not fit")), "{w3:?}");
+}
+
+#[test]
+fn a_map_population_is_carried_to_every_event_by_a_classifier_and_by_a_readable_gating_path() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 500;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the embedding", |a| a.disc.emb.is_some());
+    app.disc_open_map();
+    assert_eq!(app.session.map_features.len(), 4, "the map remembers its markers");
+    // a population "found on the map": the pooled Treg events (every 4th event from 2 is CD3+ CD4+ FoxP3+)
+    let input = app.disc.emb.as_ref().unwrap().input.clone();
+    let mut node0 = 0;
+    for i in 0..2 {
+        let map = app.session.tree(i).find(&[embed::MAP_POPULATION]).unwrap();
+        let rows: Vec<u32> = input.rows.iter().filter(|r| r.0 == i && r.1 % 4 == 2).map(|r| r.1).collect();
+        assert!(rows.len() > 80 && rows.len() < 170, "about a quarter of the 500 pooled events: {}", rows.len());
+        let n = app.session.add_index_populations(i, map, vec![("Treg".to_string(), rows)]).unwrap()[0];
+        if i == 0 {
+            node0 = n;
+        }
+    }
+    // only a population under the map can be carried over
+    app.carry_open(0, GateTree::ROOT);
+    assert!(app.dlg.carry.is_none() && app.status.contains("gated on the map"), "{}", app.status);
+
+    app.carry_open(0, node0);
+    let dlg = app.dlg.carry.clone().expect("learned");
+    assert_eq!(dlg.training.samples, 2, "both samples' pooled events are used");
+    assert_eq!(dlg.training.n_in + dlg.training.n_out, 1000);
+    settle(&mut app, &ctx);
+
+    // the gating path is short, readable, and starts with the marker only this population has
+    assert!(!dlg.path.is_empty() && dlg.path.len() <= 4);
+    assert_eq!((dlg.path[0].channel.as_str(), dlg.path[0].above), ("FoxP3-A", true), "{:?}", dlg.path);
+    let last = dlg.path.last().unwrap().quality;
+    assert!(last.recall > 0.95 && last.precision > 0.95, "{last:?}");
+    assert!(dlg.path[0].threshold > 100.0 && dlg.path[0].threshold < 900.0, "between the negative (~40) and positive (~940) FoxP3 levels: {}", dlg.path[0].threshold);
+
+    // classifier: every event of both files is placed; checked against the truth of ALL events, pooled or not
+    app.carry_with_classifier();
+    assert!(app.status.contains("'Treg (all events)' added to 2 sample(s)") && !app.status.contains("weak"), "{}", app.status);
+    for i in 0..2 {
+        let n = app.session.tree(i).find(&["Treg (all events)"]).expect("next to the map events, under All Events");
+        let rows = app.session.evaluation(i).unwrap().masks.get(n).and_then(|m| m.as_ref()).unwrap().indices();
+        let right = rows.iter().filter(|&&r| r % 4 == 2).count();
+        assert!(right >= 365 && rows.len() - right <= 10, "sample {i}: {right} of the 375 Treg found, {} wrong", rows.len() - right);
+    }
+
+    // gating path: ordinary nested gates on every sample, ending in "Treg (gated)"
+    app.carry_with_gates();
+    assert!(app.status.starts_with("Drew"), "{}", app.status);
+    for i in 0..2 {
+        let t = app.session.tree(i);
+        let leaf = (0..2000).filter(|&k| t.is_alive(k)).find(|&k| t.name(k).ok() == Some("Treg (gated)")).expect("the last gate of the path");
+        let g = app.session.gate_of(i, leaf).unwrap();
+        assert!(matches!(g.kind, GateKind::Interval), "an ordinary gate");
+        assert_eq!(t.path(leaf).unwrap()[0], if dlg.path.len() > 1 { "FoxP3+" } else { "Treg (gated)" }, "the path hangs under All Events");
+        let c = app.session.count(i, leaf);
+        assert!((c as i64 - 375).abs() <= 20, "sample {i}: {c} events, 375 are Treg");
+    }
+    // the methods text states the map's markers, and the window draws with its result
+    settle(&mut app, &ctx);
+    assert!(app.dlg.carry.as_ref().unwrap().result.as_ref().unwrap().starts_with("Drew"));
+}
+
+#[test]
+fn embedding_inside_a_map_population_keeps_the_old_maps_gates_as_fixed_event_sets() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 600;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the embedding", |a| a.disc.emb.is_some());
+    app.disc_open_map();
+    let Tab::Graph(w) = app.ws.tab else { panic!() };
+    settle(&mut app, &ctx);
+    let r = app.ws.graphs[&w].range.unwrap();
+    let left = app.session.commit_shape(w, &Shape::Rect { x0: r.x0, x1: (r.x0 + r.x1) / 2.0, y0: r.y0, y1: r.y1 }, "Left half").unwrap();
+    let rows_of = |app: &mut App, i: usize| -> Vec<usize> {
+        let n = app.session.tree(i).find(&[embed::MAP_POPULATION, "Left half"]).unwrap();
+        app.session.evaluation(i).unwrap().masks.get(n).and_then(|m| m.as_ref()).unwrap().indices()
+    };
+    let before: Vec<Vec<usize>> = (0..2).map(|i| rows_of(&mut app, i)).collect();
+    assert!(before[0].len() > 100 && before[1].len() > 100, "{} / {}", before[0].len(), before[1].len());
+    assert!(matches!(gate_of(&app, left).kind, GateKind::Rectangle));
+
+    // "Embed again inside this population": Dim. Reduction is restricted to it, on the samples that have it
+    app.embed_inside(0, left);
+    assert_eq!(app.module, Module::DimReduction);
+    assert_eq!(app.disc.restrict, vec![embed::MAP_POPULATION.to_string(), "Left half".to_string()]);
+    assert_eq!(app.disc.sel, vec![true, true]);
+    app.disc.per_sample = 100;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the inner embedding", |a| a.disc.emb.as_ref().map_or(false, |e| e.input.n() == 200));
+    app.disc_open_map();
+    assert!(app.status.contains("2 gate(s) drawn on the earlier map were kept as fixed sets of events"), "{}", app.status);
+
+    // the old gate holds exactly the events it held, although Map-1 / Map-2 now mean the new map
+    for i in 0..2 {
+        assert_eq!(rows_of(&mut app, i), before[i], "sample {i}");
+        let n = app.session.tree(i).find(&[embed::MAP_POPULATION, "Left half"]).unwrap();
+        assert!(matches!(app.session.gate_of(i, n).unwrap().kind, GateKind::Indexed(_)), "no longer a shape on the map");
+        // the new map lives inside it
+        let inner = app.session.tree(i).find(&[embed::MAP_POPULATION, "Left half", embed::MAP_POPULATION]).expect("the new map's events");
+        assert_eq!(app.session.count(i, inner), 100);
+        let s = app.session.sample(i);
+        let (c, d) = (s.channel_index("Map-1").unwrap(), s.channels.len());
+        assert_eq!((0..s.n_events).filter(|&r| s.events[r * d + c].is_finite()).count(), 100, "only the new map's events have a position");
+    }
+    // one undo step per sample brings the shape back
+    assert!(app.session.can_undo(0));
+    // opening the same map again changes nothing and freezes nothing
+    app.disc_open_map();
+    assert!(!app.status.contains("kept as fixed sets"), "{}", app.status);
+}
+
+#[test]
+fn cluster_frequencies_are_compared_between_groups_per_sample_and_the_map_difference_shows_where() {
+    use crate::map_split::{difference_rgb, split_panels, SplitBy};
+    let ctx = egui::Context::default();
+    // four samples of two cell types (all markers high / all low); the "treated" pair has many more of the high type
+    let mut app = App::new();
+    for (k, (name, high_pct)) in [("c1.fcs", 20usize), ("c2.fcs", 25), ("t1.fcs", 60), ("t2.fcs", 65)].iter().enumerate() {
+        let mut rng = Rng::new(70 + k as u64);
+        let mut ev = Vec::new();
+        for i in 0..1000 {
+            let centre = if i % 100 < *high_pct { 5.0 } else { 0.0 };
+            for _ in 0..4 {
+                let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+                let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+                ev.push(((centre + 0.5 * z) * 150.0 * 1.2 + 40.0) as f32);
+            }
+        }
+        app.session.add_sample(LoadedSample::synthetic(name, &["CD3-A", "CD4-A", "CD8-A", "FoxP3-A"], vec![1e5; 4], ev));
+    }
+    app.set_module(Module::Clustering);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 1000;
+    app.disc.cluster_method = embed::ClusterMethod::KMeans;
+    app.disc.k = 2;
+    app.disc_run_clustering();
+    wait_for(&mut app, &ctx, "the clustering", |a| a.disc.clus.is_some());
+    let (input, res) = (app.disc.input.clone().unwrap(), app.disc.clus.clone().unwrap());
+    assert!(res.separation > 0.5, "two real groups: {}", res.separation);
+
+    // without groups there is nothing to compare, and the window says so
+    assert!(embed::clusters_by_group(&app.session, &input, &res).0.is_empty());
+    app.disc.by_group_open = true;
+    settle(&mut app, &ctx);
+
+    app.session.create_group("Control", &[0, 1]).unwrap();
+    app.session.create_group("Treated", &[2, 3]).unwrap();
+    let (groups, rows) = embed::clusters_by_group(&app.session, &input, &res);
+    assert_eq!(groups, vec!["Control", "Treated"]);
+    assert_eq!(rows.len(), 2);
+    // the cluster of the "high" cells: 20 % and 25 % of the control samples, 60 % and 65 % of the treated ones
+    let high = rows.iter().find(|r| r.percents[1][0] > 50.0).expect("one cluster is the high cells");
+    let close = |got: &[f64], want: [f64; 2]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1.0);
+    assert!(close(&high.percents[0], [20.0, 25.0]) && close(&high.percents[1], [60.0, 65.0]), "{:?}", high.percents);
+    // every sample counts once: with two against two the smallest possible two-sided p is 1/3, and it is reported as that
+    assert!((high.p.unwrap() - 1.0 / 3.0).abs() < 1e-9, "{:?}", high.p);
+    assert!((high.p_adjusted.unwrap() - 2.0 / 3.0).abs() < 1e-9, "multiplied by the two clusters tested");
+    // the two clusters' shares add up to everything in each sample
+    for g in 0..2 {
+        for s in 0..2 {
+            assert!((rows[0].percents[g][s] + rows[1].percents[g][s] - 100.0).abs() < 1e-9);
+        }
+    }
+    let text = app.clusters_by_group_text().unwrap();
+    assert!(text.lines().count() == 3 && text.contains("Control mean %") && text.contains("0.33333"), "{text}");
+    settle(&mut app, &ctx);
+    // a group with a single sample cannot be tested, and no p is invented
+    app.session.create_group("Solo", &[0]).unwrap();
+    let (g3, r3) = embed::clusters_by_group(&app.session, &input, &res);
+    assert_eq!(g3.len(), 3);
+    assert!(r3.iter().all(|r| r.p.is_none() && r.p_adjusted.is_none()));
+
+    // the difference of two panels: blue where the first has fewer events, red where it has more, white where alike
+    let xy: Vec<f64> = input.rows.iter().enumerate().flat_map(|(i, _)| if res.labels[i] == Some(high.cluster) { [8.0, 8.0] } else { [2.0, 2.0] }).collect();
+    let panels = split_panels(&app.session, &input, SplitBy::Group);
+    let (ctl, trt) = (panels.iter().position(|p| p.title == "Control").unwrap(), panels.iter().position(|p| p.title == "Treated").unwrap());
+    let range = crate::density::Range { x0: 0.0, x1: 10.0, y0: 0.0, y1: 10.0 };
+    let img = difference_rgb(&xy, &panels[ctl].events, &panels[trt].events, range, 40, 40);
+    let at = |x: usize, y: usize| [img[(y * 40 + x) * 3], img[(y * 40 + x) * 3 + 1], img[(y * 40 + x) * 3 + 2]];
+    let (high_px, low_px) = (at(32, 7), at(8, 31)); // (8, 8) and (2, 2) in data space; row 0 is the top
+    assert!(high_px[2] == 255 && high_px[0] < 120, "Control has FEWER high cells than Treated: blue, got {high_px:?}");
+    assert!(low_px[0] == 255 && low_px[2] < 120, "and more low cells: red, got {low_px:?}");
+    assert_eq!(at(20, 20), [255, 255, 255], "nothing where neither has events");
+    assert!(difference_rgb(&xy, &panels[ctl].events, &panels[ctl].events, range, 40, 40).iter().all(|&b| b == 255), "a panel minus itself is blank");
+}

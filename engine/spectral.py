@@ -1,7 +1,6 @@
 """Spectral unmixing maths for StreamFLOW. Pure NumPy/SciPy/scikit-learn - no engine state.
 
-Clean-room from published methods only (StreamFLOW is Apache-2.0; nothing here is adapted from
-the LGPL Honeychrome checkout):
+Clean-room from published methods only:
 
   * Ordinary / weighted least squares unmixing - Novo, Gregori & Rajwa, Cytometry A 2013:
         X = E . Wt,   W = (M Omega^-1 M^T)^-1 M Omega^-1

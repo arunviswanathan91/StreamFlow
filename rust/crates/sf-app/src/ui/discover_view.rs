@@ -61,6 +61,9 @@ pub struct State {
     pub clean: crate::qc_clean::CleanSpec,
     pub cluster_method: ClusterMethod,
     pub k: usize,
+    /// Give every marker the same weight (z-score) before clustering. Off = cluster on the transformed values,
+    /// the same distances the map is drawn from.
+    pub zscore: bool,
     pub name_method: NameMethod,
     pub thresholds: BTreeMap<String, f64>,
     pub rules: Vec<RuleUi>,
@@ -75,6 +78,14 @@ pub struct State {
     range: Option<Range>,
     tex: Option<TextureHandle>,
     tex_key: u64,
+    /// The map shown as one panel per group or per sample.
+    pub split: crate::map_split::SplitBy,
+    split_tex: Vec<TextureHandle>,
+    split_key: u64,
+    /// The two panels of the split view whose difference is drawn (A minus B).
+    pub diff: (usize, usize),
+    /// The table of cluster frequencies by group is open.
+    pub by_group_open: bool,
     pub plot_rect: Option<Rect>,
     pub tool: Tool,
     pub drawing: Drawing,
@@ -99,6 +110,7 @@ impl Default for State {
             clean: Default::default(),
             cluster_method: ClusterMethod::FlowSom,
             k: 8,
+            zscore: false,
             name_method: NameMethod::ZScore,
             thresholds: BTreeMap::new(),
             rules: vec![],
@@ -113,6 +125,11 @@ impl Default for State {
             range: None,
             tex: None,
             tex_key: 0,
+            split: crate::map_split::SplitBy::Off,
+            split_tex: Vec::new(),
+            split_key: 0,
+            diff: (0, 1),
+            by_group_open: false,
             plot_rect: None,
             tool: Tool::Pointer,
             drawing: Drawing::default(),
@@ -187,7 +204,7 @@ impl App {
                 self.disc.cluster_job = None;
                 match r {
                     Ok(c) => {
-                        self.status = format!("{} found {} clusters.", c.actual.label(), c.n_clusters);
+                        self.status = format!("{} made {} clusters. Separation {:.2} ({}).", c.actual.label(), c.n_clusters, c.separation, embed::separation_verdict(c.separation));
                         self.disc.picked = vec![false; c.n_clusters];
                         self.disc.clus = Some(c);
                         self.disc_rename();
@@ -277,7 +294,7 @@ impl App {
             return;
         }
         let input = self.disc.input.clone().unwrap();
-        let req = ClusterRequest { method: self.disc.cluster_method, k: self.disc.k, scale: Scale::ZScore, seed: self.disc.seed };
+        let req = ClusterRequest { method: self.disc.cluster_method, k: self.disc.k, scale: if self.disc.zscore { Scale::ZScore } else { Scale::None }, seed: self.disc.seed };
         let label = req.method.label().to_string();
         self.disc.cluster_job = Some(jobs::spawn(label, move || embed::cluster(&input, &req)));
         self.status = "Clustering…".into();
@@ -338,7 +355,7 @@ impl App {
         {
             let c = &mut self.disc.clean;
             ui.checkbox(&mut c.margins, "Margin / saturated events").on_hover_text("Events pinned at the top of a channel's range, or at zero on scatter");
-            ui.checkbox(&mut c.debris, "Debris (keep the main FSC/SSC population)");
+            ui.checkbox(&mut c.debris, "Debris (low-FSC events below the cells)").on_hover_text("Removes the separate low forward-scatter population, if the sample has one. Every cell type above it is kept.");
             ui.checkbox(&mut c.doublets, "Doublets (FSC-A vs FSC-H)").on_hover_text("Drops events whose area is too large for their height");
             ui.checkbox(&mut c.flow_rate, "Flow-rate anomalies (Time)").on_hover_text("Removes time slices whose event rate is far from the median: clogs, bubbles, restarts");
             let mut dead_on = c.dead.is_some();
@@ -433,6 +450,7 @@ impl App {
                 ui.add(egui::DragValue::new(&mut self.disc.k).range(2..=100));
             }
         });
+        ui.checkbox(&mut self.disc.zscore, "Equal weight per marker (z-score)").on_hover_text("Off (recommended): cluster on the transformed marker values, the same distances the map uses. On: every marker is rescaled to the same spread first, which also magnifies markers that are only noise.");
         let has_input = self.disc.input.is_some();
         if ui.add_enabled(!self.disc.is_busy(), egui::Button::new(if has_input { "Cluster the pooled events" } else { "Pool + cluster" }).min_size(egui::vec2(240.0, 28.0))).clicked() {
             self.disc_run_clustering();
@@ -452,6 +470,9 @@ impl App {
             let total: usize = counts.iter().sum::<usize>().max(1);
             let actual = self.disc.clus.as_ref().unwrap().actual;
             theme::caption(ui, format!("{} · named by marker medians · unclustered events are not listed", actual.label()));
+            let sep = self.disc.clus.as_ref().unwrap().separation;
+            ui.label(RichText::new(format!("Separation {sep:.2} — {}", embed::separation_verdict(sep))).size(11.0).color(if sep < 0.15 { theme::WARN } else if sep < 0.35 { theme::TEXT } else { theme::GOOD }))
+                .on_hover_text("Mean silhouette of a subsample, in the space the clusters were found in. k-means and FlowSOM always return the number of clusters asked for, whether or not the data has that many groups; this says how real they are. Colour the map by Sample to see whether a cluster is just one tube.");
             egui::ScrollArea::vertical().id_salt("clus_list").max_height(230.0).show(ui, |ui| {
                 for c in 0..n_clusters {
                     ui.horizontal(|ui| {
@@ -480,6 +501,9 @@ impl App {
                 }
             });
             let can_full = self.disc.clus.as_ref().unwrap().model.is_some();
+            if ui.button("Compare clusters between groups…").on_hover_text("How common each cluster is in every sample, by sample group, with a test between the groups").clicked() {
+                self.disc.by_group_open = true;
+            }
             if ui.add(egui::Button::new("Approve selected → populations (pooled events)").min_size(egui::vec2(260.0, 26.0))).clicked() {
                 self.disc_approve_clusters(Scope::Embedded);
             }
@@ -575,6 +599,268 @@ impl App {
         }
     }
 
+    /// The colour of every pooled event for the current "colour by", or `None` for density.
+    fn split_colours(&self, emb: &Embedding) -> Option<Vec<[u8; 3]>> {
+        (self.disc.color != ColorBy::Density).then(|| self.point_colours(emb).iter().map(|c| [c.r(), c.g(), c.b()]).collect())
+    }
+
+    /// The cluster-by-group table as tab-separated text (what "Copy" puts on the clipboard).
+    pub fn clusters_by_group_text(&self) -> Option<String> {
+        let (input, res) = (self.disc.input.as_ref()?, self.disc.clus.as_ref()?);
+        let (groups, rows) = embed::clusters_by_group(&self.session, input, res);
+        let mut t = format!("cluster\t{}\tp\tp x clusters\n", groups.iter().map(|g| format!("{g} mean %\t{g} SD\t{g} n")).collect::<Vec<_>>().join("\t"));
+        for r in &rows {
+            let name = self.disc.names.get(r.cluster).cloned().unwrap_or_else(|| format!("Cluster {}", r.cluster + 1));
+            let cells: Vec<String> = r.percents.iter().map(|v| format!("{:.3}\t{:.3}\t{}", stats::mean(v), if v.len() > 1 { stats::sd(v) } else { 0.0 }, v.len())).collect();
+            t += &format!("{name}\t{}\t{}\t{}\n", cells.join("\t"), r.p.map_or(String::new(), |p| format!("{p:.5}")), r.p_adjusted.map_or(String::new(), |p| format!("{p:.5}")));
+        }
+        Some(t)
+    }
+
+    /// Window: each cluster's share of every sample, by group, with a test.
+    pub(super) fn clusters_by_group_window(&mut self, ctx: &egui::Context) {
+        if !self.disc.by_group_open {
+            return;
+        }
+        let (Some(input), Some(res)) = (self.disc.input.clone(), self.disc.clus.clone()) else {
+            self.disc.by_group_open = false;
+            return;
+        };
+        let (groups, rows) = embed::clusters_by_group(&self.session, &input, &res);
+        let mut open = true;
+        let mut copy = false;
+        egui::Window::new("Clusters between groups").open(&mut open).collapsible(false).resizable(true).default_width(620.0).show(ctx, |ui| {
+            if groups.len() < 2 {
+                ui.label(RichText::new("This needs at least two sample groups that contain pooled samples.").color(theme::WARN));
+                theme::caption(ui, "Make groups (for example Control and Treated) in Workstation ▸ Populations ▸ Groups.");
+                if ui.button("Open the group manager").clicked() {
+                    self.open_group_manager(crate::session::ALL_SAMPLES);
+                }
+                return;
+            }
+            theme::caption(ui, "Each sample's value is the percentage of its own pooled events in the cluster, so every sample counts once. Mean ± SD per group; n = samples.");
+            let tested = rows.iter().any(|r| r.p.is_some());
+            if !tested {
+                ui.label(RichText::new("No test is given: every group needs at least two samples.").color(theme::WARN));
+            }
+            egui::ScrollArea::both().max_height(420.0).show(ui, |ui| {
+                egui::Grid::new("clus_by_group").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Cluster").size(11.0).color(theme::MUTED));
+                    for g in &groups {
+                        ui.label(RichText::new(format!("{g} %")).size(11.0).color(theme::MUTED));
+                    }
+                    ui.label(RichText::new("p").size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new("p × clusters").size(11.0).color(theme::MUTED));
+                    ui.end_row();
+                    for r in &rows {
+                        ui.label(self.disc.names.get(r.cluster).cloned().unwrap_or_else(|| format!("Cluster {}", r.cluster + 1)));
+                        for v in &r.percents {
+                            ui.label(RichText::new(format!("{:.1} ± {:.1}  (n {})", stats::mean(v), if v.len() > 1 { stats::sd(v) } else { 0.0 }, v.len())).monospace());
+                        }
+                        let fmt = |p: Option<f64>| p.map_or("—".to_string(), |p| if p < 0.001 { "< 0.001".into() } else { format!("{p:.3}") });
+                        ui.label(RichText::new(fmt(r.p)).monospace());
+                        ui.label(RichText::new(fmt(r.p_adjusted)).monospace().color(if r.p_adjusted.map_or(false, |p| p < 0.05) { theme::GOOD } else { theme::TEXT }));
+                        ui.end_row();
+                    }
+                });
+            });
+            theme::caption(ui, format!("p: two-sided {} on the per-sample percentages. p × clusters: the same multiplied by the {} clusters tested (Bonferroni), which is the one to read when looking across the whole table. With few samples per group even a real difference cannot reach a small p.", if groups.len() == 2 { "Mann-Whitney" } else { "Kruskal-Wallis" }, rows.len()));
+            if ui.button("Copy table").clicked() {
+                copy = true;
+            }
+        });
+        if copy {
+            if let Some(t) = self.clusters_by_group_text() {
+                ctx.copy_text(t);
+                self.status = "Cluster-by-group table copied.".into();
+            }
+        }
+        self.disc.by_group_open = open;
+    }
+
+    /// The two different panels to subtract, if the split has at least two.
+    fn diff_pair(&self, n: usize) -> Option<(usize, usize)> {
+        let (a, b) = self.disc.diff;
+        (n >= 2 && a < n && b < n && a != b).then_some((a, b))
+    }
+
+    /// The split map as a figure (for export and tests): `None` when there is nothing to split.
+    pub fn split_map_figure(&self, px: usize) -> Option<crate::figure::Figure> {
+        use crate::map_split::{panel_rgb, split_figure, split_panels};
+        let emb = self.disc.emb.as_ref()?;
+        let range = self.disc.range?;
+        let panels = split_panels(&self.session, &emb.input, self.disc.split);
+        if panels.is_empty() {
+            return None;
+        }
+        let cols = self.split_colours(emb);
+        let mut panels = panels;
+        let mut images: Vec<Vec<u8>> = panels.iter().map(|p| panel_rgb(&emb.xy, &p.events, cols.as_deref(), range, px, px)).collect();
+        if let Some((a, b)) = self.diff_pair(panels.len()) {
+            images.push(crate::map_split::difference_rgb(&emb.xy, &panels[a].events, &panels[b].events, range, px, px));
+            panels.push(crate::map_split::MapPanel { title: format!("{} minus {} (red: more in {}, blue: more in {})", panels[a].title, panels[b].title, panels[a].title, panels[b].title), events: vec![], available: 0 });
+        }
+        let title = format!("{} · {}", emb.input.request.method.label(), self.disc.split.label().to_lowercase());
+        let note = format!("{} events in every panel (thinned evenly to the smallest), shared axes · colour: {}", panels[0].events.len(), self.color_label());
+        Some(split_figure(&title, &note, &panels, &images, px, (panels.len() as f32).sqrt().ceil() as usize))
+    }
+
+    /// Save the split map as PDF, SVG or PNG (by the extension chosen).
+    pub fn save_split_map(&self, path: &std::path::Path) -> Result<String, String> {
+        let fig = self.split_map_figure(480).ok_or("there is nothing to split yet")?;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let bytes = match ext.as_str() {
+            "svg" => crate::figure::to_svg(&fig).into_bytes(),
+            "png" => crate::raster::to_png(&crate::raster::rasterize(&fig, 300.0, false)?, 300.0)?,
+            _ => crate::figure::to_pdf(&[fig], "StreamFLOW split map"),
+        };
+        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(format!("Saved {}", path.display()))
+    }
+
+    /// One panel per group or per sample, on the same axes, with the same number of events in each.
+    fn split_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, emb: &Embedding, range: Range) {
+        use crate::map_split::{panel_rgb, split_panels, SplitBy};
+        let panels = split_panels(&self.session, &emb.input, self.disc.split);
+        if panels.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(if self.disc.split == SplitBy::Group { "There are no sample groups yet." } else { "No pooled events to show." }).color(theme::MUTED).size(15.0));
+                if self.disc.split == SplitBy::Group {
+                    theme::caption(ui, "Make groups (for example Control and Treated) and put the samples in them: Workstation ▸ Populations ▸ Groups.");
+                    if ui.button("Open the group manager").clicked() {
+                        self.open_group_manager(crate::session::ALL_SAMPLES);
+                    }
+                }
+            });
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            theme::caption(ui, format!("{} events in every panel, thinned evenly to the smallest, on shared axes: a denser region in one panel is a real difference, not a bigger file. Gating is done on the single map.", panels[0].events.len()));
+            if ui.button("Export…").on_hover_text("Save this comparison as PDF, SVG or PNG").clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).add_filter("SVG", &["svg"]).add_filter("PNG", &["png"]).set_file_name("split_map.pdf").save_file() {
+                    self.status = match self.save_split_map(&p) {
+                        Ok(m) => m,
+                        Err(e) => format!("Could not save: {e}"),
+                    };
+                }
+            }
+        });
+        const PX: usize = 320;
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (self.disc.split, self.disc.diff, format!("{:?}", self.disc.color), emb.input.n(), self.disc.clus.as_ref().map(|c| c.n_clusters), range.x0.to_bits(), range.x1.to_bits(), range.y0.to_bits(), range.y1.to_bits()).hash(&mut h);
+            for p in &panels {
+                (&p.title, p.events.len(), p.available).hash(&mut h);
+            }
+            if let ColorBy::Rule(_) = self.disc.color {
+                format!("{:?}", self.disc.thresholds).hash(&mut h);
+            }
+            h.finish()
+        };
+        // which two panels are subtracted
+        if panels.len() >= 2 {
+            if self.disc.diff.0 >= panels.len() || self.disc.diff.1 >= panels.len() || self.disc.diff.0 == self.disc.diff.1 {
+                self.disc.diff = (0, 1);
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Difference").size(11.0).strong().color(theme::MUTED));
+                for (which, id) in [(0usize, "diff_a"), (1, "diff_b")] {
+                    let cur = if which == 0 { self.disc.diff.0 } else { self.disc.diff.1 };
+                    let mut next = cur;
+                    egui::ComboBox::from_id_salt(id).width(150.0).selected_text(panels[cur].title.clone()).show_ui(ui, |ui| {
+                        for (k, p) in panels.iter().enumerate() {
+                            ui.selectable_value(&mut next, k, p.title.as_str());
+                        }
+                    });
+                    if which == 0 {
+                        self.disc.diff.0 = next;
+                        ui.label("minus");
+                    } else {
+                        self.disc.diff.1 = next;
+                    }
+                }
+            });
+        }
+        let pair = self.diff_pair(panels.len());
+        let mut panels = panels;
+        if self.disc.split_key != key || self.disc.split_tex.len() != panels.len() + usize::from(pair.is_some()) {
+            let cols = self.split_colours(emb);
+            self.disc.split_tex = panels
+                .iter()
+                .enumerate()
+                .map(|(k, p)| {
+                    let rgb = panel_rgb(&emb.xy, &p.events, cols.as_deref(), range, PX, PX);
+                    ctx.load_texture(format!("split_map_{k}"), egui::ColorImage::from_rgb([PX, PX], &rgb), TextureOptions::NEAREST)
+                })
+                .collect();
+            if let Some((a, b)) = pair {
+                let rgb = crate::map_split::difference_rgb(&emb.xy, &panels[a].events, &panels[b].events, range, PX, PX);
+                self.disc.split_tex.push(ctx.load_texture("split_map_diff", egui::ColorImage::from_rgb([PX, PX], &rgb), TextureOptions::LINEAR));
+            }
+            self.disc.split_key = key;
+        }
+        if let Some((a, b)) = pair {
+            panels.push(crate::map_split::MapPanel { title: format!("{} minus {}  ·  red: more in {}, blue: more in {}", panels[a].title, panels[b].title, panels[a].title, panels[b].title), events: vec![], available: 0 });
+        }
+        let n = panels.len();
+        let per_row = ((n as f32).sqrt().ceil() as usize).max(1);
+        let side = ((ui.available_width() - 12.0 * (per_row as f32 + 1.0)) / per_row as f32).clamp(140.0, 460.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for row in 0..n.div_ceil(per_row) {
+                ui.horizontal(|ui| {
+                    for k in row * per_row..((row + 1) * per_row).min(n) {
+                        ui.vertical(|ui| {
+                            let p = &panels[k];
+                            ui.label(RichText::new(if p.events.is_empty() { p.title.clone() } else { format!("{}  ·  {} of {} events", p.title, p.events.len(), p.available) }).size(12.0).strong());
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
+                            ui.painter().image(self.disc.split_tex[k].id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                            ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0_f32, Color32::from_gray(150)));
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        });
+    }
+
+    /// Hand the current map to the gating system and show it as an ordinary plot in the Workstation.
+    pub fn disc_open_map(&mut self) {
+        let Some(emb) = self.disc.emb.clone() else {
+            self.status = "Run the embedding first.".into();
+            return;
+        };
+        let done = match embed::attach_map(&mut self.session, &emb) {
+            Ok(d) => d,
+            Err(e) => {
+                self.status = format!("Could not open the map for gating: {e}");
+                return;
+            }
+        };
+        let Some((si, node)) = done.first else { return };
+        match self.open_tab(si, node) {
+            Ok(id) => {
+                if let Some(w) = self.session.window_mut(id) {
+                    w.x_chan = format!("{}1", crate::sample::MAP_PREFIX);
+                    w.y_chan = format!("{}2", crate::sample::MAP_PREFIX);
+                    w.x_scale = sf_core::scale::ScaleSpec::Identity;
+                    w.y_scale = sf_core::scale::ScaleSpec::Identity;
+                    w.kind = crate::density::PlotKind::Pseudocolor;
+                    w.tool = Tool::Pointer;
+                    w.drawing.cancel();
+                }
+                if let Some(g) = self.ws.graphs.get_mut(&id) {
+                    g.refit = true;
+                }
+                self.module = super::Module::Workstation;
+                self.status = format!("The map is now a plot: {} events of {} sample(s) under '{}', on the channels Map-1 / Map-2. Gates drawn here are ordinary gates and go to every sample of the draw target.{}", done.events, done.samples, embed::MAP_POPULATION, if done.frozen > 0 { format!(" {} gate(s) drawn on the earlier map were kept as fixed sets of events, because positions on a new map mean something else.", done.frozen) } else { String::new() });
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
     pub fn disc_approve_clusters(&mut self, scope: Scope) {
         let (Some(input), Some(res)) = (self.disc.input.clone(), self.disc.clus.clone()) else { return };
         let which = self.disc.picked.clone();
@@ -606,6 +892,7 @@ impl App {
             return;
         }
         self.disc_sync();
+        self.clusters_by_group_window(ctx);
         if self.disc.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
@@ -622,15 +909,21 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| self.embedding_canvas(ui, ctx));
     }
 
-    fn colour_picker(&mut self, ui: &mut egui::Ui) {
+    /// What the map is coloured by, in words.
+    fn color_label(&self) -> String {
         let feats: Vec<String> = self.disc.input.as_ref().map(|i| i.request.features.clone()).unwrap_or_default();
-        let label = match self.disc.color {
+        match self.disc.color {
             ColorBy::Density => "Density".to_string(),
             ColorBy::Marker(j) => feats.get(j).map_or("Marker".into(), |f| short_name(f)),
             ColorBy::Cluster => "Cluster".into(),
             ColorBy::Sample => "Sample".into(),
             ColorBy::Rule(i) => self.disc.rules.get(i).map_or("Rule".into(), |r| format!("Rule: {}", r.name)),
-        };
+        }
+    }
+
+    fn colour_picker(&mut self, ui: &mut egui::Ui) {
+        let feats: Vec<String> = self.disc.input.as_ref().map(|i| i.request.features.clone()).unwrap_or_default();
+        let label = self.color_label();
         let mut next = self.disc.color;
         egui::ComboBox::from_id_salt("disc_color").width(240.0).selected_text(label).show_ui(ui, |ui| {
             ui.selectable_value(&mut next, ColorBy::Density, "Density");
@@ -690,6 +983,14 @@ impl App {
                 }
             }
             theme::caption(ui, "Draw a region to turn the events inside it into a population.");
+            egui::ComboBox::from_id_salt("map_split").width(130.0).selected_text(self.disc.split.label()).show_ui(ui, |ui| {
+                for s in crate::map_split::SplitBy::ALL {
+                    ui.selectable_value(&mut self.disc.split, s, s.label());
+                }
+            });
+            if self.disc.emb.is_some() && ui.button("Gate this map in the Workstation ▸").on_hover_text("Adds the map to every pooled sample as the channels Map-1 / Map-2 and opens it as an ordinary plot: all gate tools, move and resize, rename, undo, groups, compare and export work on it.").clicked() {
+                self.disc_open_map();
+            }
             if let Some(l) = self.disc.job_label() {
                 ui.add(egui::Spinner::new());
                 ui.label(RichText::new(l).color(theme::WARN));
@@ -716,6 +1017,10 @@ impl App {
             self.disc.range = Some(Range { x0: x0 - px, x1: x1 + px, y0: y0 - py, y1: y1 + py });
         }
         let range = self.disc.range.unwrap();
+        if self.disc.split != crate::map_split::SplitBy::Off {
+            self.split_view(ui, ctx, &emb, range);
+            return;
+        }
         let avail = ui.available_rect_before_wrap();
         let plot = Rect::from_min_max(Pos2::new(avail.left() + 8.0, avail.top() + 8.0), Pos2::new(avail.right() - 8.0, avail.bottom() - 8.0));
         if plot.width() < 100.0 || plot.height() < 100.0 {
@@ -896,6 +1201,7 @@ impl App {
             return;
         }
         self.disc_sync();
+        self.clusters_by_group_window(ctx);
         if self.disc.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }

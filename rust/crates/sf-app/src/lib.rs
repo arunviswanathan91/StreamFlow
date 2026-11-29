@@ -2,11 +2,13 @@
 //! plus the egui front end in `ui`.
 
 pub mod axis;
+pub mod carry;
 pub mod comp_auto;
 pub mod comp_wizard;
 pub mod qc_clean;
 pub mod cross_sample;
 pub mod density;
+pub mod describe;
 pub mod drawing;
 pub mod embed;
 pub mod figure;
@@ -18,6 +20,7 @@ pub mod jobs;
 pub mod layout;
 pub mod layout_doc;
 pub mod layout_render;
+pub mod map_split;
 pub mod office;
 pub mod sample;
 pub mod session;
