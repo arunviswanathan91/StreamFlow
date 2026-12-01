@@ -8,18 +8,23 @@ mod comp_wizard_view;
 mod compare_view;
 mod cross_view;
 mod discover_view;
+mod map_compare_view;
+mod positivity_view;
 mod layout_editor;
 mod gate_menu;
 mod group_export;
 mod plot_export;
 mod plot_style_ui;
 mod layout_view;
+mod longitudinal_view;
+mod scatter3d_view;
 mod export_view;
 mod graph;
 mod modules;
 mod spectral_view;
 mod stats_view;
 mod theme;
+mod workspace_file;
 mod workstation;
 
 #[cfg(test)]
@@ -128,6 +133,8 @@ pub struct App {
     pub(crate) dlg: gate_menu::Dialogs,
     pub(crate) gx: group_export::State,
     pub disc: discover_view::State,
+    pub long: longitudinal_view::State,
+    pub s3d: scatter3d_view::State,
     pub ana: analysis_view::State,
     pub cmp: compare_view::State,
     pub xs: cross_view::State,
@@ -141,6 +148,8 @@ pub struct App {
     pub journal: Vec<(String, String)>,
     journal_last: String,
     themed: bool,
+    /// The workspace file, unsaved changes and recovery copies.
+    pub file: workspace_file::FileState,
     shot: Option<Shot>,
     capture: Option<Capture>,
 }
@@ -177,6 +186,8 @@ impl App {
             dlg: gate_menu::Dialogs::default(),
             gx: group_export::State::default(),
             disc: discover_view::State::default(),
+            long: Default::default(),
+            s3d: Default::default(),
             ana: analysis_view::State::default(),
             cmp: compare_view::State::default(),
             xs: cross_view::State::default(),
@@ -188,6 +199,7 @@ impl App {
             journal: Vec::new(),
             journal_last: "Open FCS files from the File menu (Ctrl+O).".into(),
             themed: false,
+            file: Default::default(),
             shot: None,
             capture: None,
         }
@@ -233,6 +245,38 @@ impl App {
         self.run_busy(format!("Loading {} file(s)…", files.len()), move |app| app.load_files(&files));
     }
 
+    /// Every .fcs file in a folder (and its sub-folders when `recursive`), sorted by path. Iterative, so a deep
+    /// folder tree is no problem.
+    pub fn fcs_in_folder(dir: &std::path::Path, recursive: bool) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if recursive {
+                        stack.push(p);
+                    }
+                } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("fcs")) {
+                    out.push(p);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub(crate) fn open_folder(&mut self, recursive: bool) {
+        let Some(dir) = rfd::FileDialog::new().set_title(if recursive { "Load every FCS file in a folder and its sub-folders" } else { "Load every FCS file in a folder" }).pick_folder() else { return };
+        let files = App::fcs_in_folder(&dir, recursive);
+        if files.is_empty() {
+            self.status = format!("No .fcs file in {}{}.", dir.display(), if recursive { " or its sub-folders" } else { "" });
+            return;
+        }
+        self.run_busy(format!("Loading {} file(s)…", files.len()), move |app| app.load_files(&files));
+    }
+
     pub fn load_files(&mut self, files: &[std::path::PathBuf]) {
         let (mut ok, mut failed) = (0, Vec::new());
         for f in files {
@@ -246,6 +290,13 @@ impl App {
 
     /// Everything a workspace file holds: samples, gates, compensation, FMO levels and the layout.
     pub fn workspace_document(&mut self) -> Json {
+        let journal = Json::Arr(self.journal.iter().map(|(t, m)| Json::Arr(vec![Json::Str(t.clone()), Json::Str(m.clone())])).collect());
+        self.workspace_content().with("journal", journal)
+    }
+
+    /// The workspace without its analysis log: what "unsaved changes" compares (saving is itself logged, so the log
+    /// would make every saved workspace look changed).
+    pub(crate) fn workspace_content(&mut self) -> Json {
         for w in self.session.windows.iter().map(|w| w.id).collect::<Vec<_>>() {
             self.session.remember_view(w);
         }
@@ -254,6 +305,30 @@ impl App {
             doc = doc.with("layout", self.lay.ed.doc.to_json());
         }
         doc
+    }
+
+    /// Load the FCS files a workspace lists that are not loaded yet: from the saved path, or, when the folder has
+    /// moved, from beside the workspace file (`base`). Returns a note for every file that could not be found or read.
+    pub fn load_workspace_samples(&mut self, j: &Json, base: Option<&std::path::Path>) -> Vec<String> {
+        let mut notes = Vec::new();
+        let Some(list) = j.get("samples").and_then(Json::as_arr) else { return notes };
+        for s in list {
+            let Some(name) = s.get("name").and_then(|n| n.as_str()) else { continue };
+            if self.session.samples().iter().any(|l| l.name == name) {
+                continue;
+            }
+            let saved = s.get("file").and_then(|f| f.as_str()).map(std::path::PathBuf::from);
+            let beside = saved.as_ref().and_then(|p| p.file_name()).or(Some(std::ffi::OsStr::new(name))).and_then(|f| base.map(|b| b.join(f)));
+            match saved.iter().chain(beside.iter()).find(|p| p.is_file()) {
+                Some(p) => {
+                    if let Err(e) = self.session.load_fcs(p) {
+                        notes.push(format!("{name}: could not be read ({e})"));
+                    }
+                }
+                None => notes.push(format!("{name}: file not found{} — load it and open the workspace again to restore its gates", saved.map_or(String::new(), |p| format!(" at {}", p.display())))),
+            }
+        }
+        notes
     }
 
     /// Restore a workspace document; returns the notes (things that could not be restored exactly).
@@ -266,33 +341,17 @@ impl App {
                 Err(e) => notes.push(format!("the saved layout could not be read and was ignored: {e}")),
             }
         }
-        Ok(notes)
-    }
-
-    pub(crate) fn save_workspace(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("StreamFLOW workspace", &["sfw"]).set_file_name("experiment.sfw").save_file() else { return };
-        for w in self.session.windows.iter().map(|w| w.id).collect::<Vec<_>>() {
-            self.session.remember_view(w);
+        // the analysis log of the saved workspace (the methods text is built from it)
+        if let Some(entries) = j.get("journal").and_then(Json::as_arr) {
+            self.journal = entries
+                .iter()
+                .filter_map(|e| {
+                    let a = e.as_arr()?;
+                    Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))
+                })
+                .collect();
         }
-        let doc = self.workspace_document();
-        self.status = match std::fs::write(&path, doc.write()) {
-            Ok(()) => format!("Saved {}", path.display()),
-            Err(e) => format!("Could not save {}: {e}", path.display()),
-        };
-    }
-
-    pub(crate) fn open_workspace(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("StreamFLOW workspace", &["sfw"]).pick_file() else { return };
-        let result = std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| Json::parse(&t).map_err(|e| e.to_string()))
-            .and_then(|j| self.apply_workspace_document(&j));
-        self.ws.reset();
-        self.status = match result {
-            Ok(w) if w.is_empty() => format!("Opened {}", path.display()),
-            Ok(w) => format!("Opened {} with {} note(s): {}", path.display(), w.len(), w.join(" | ")),
-            Err(e) => format!("Could not open {}: {e}", path.display()),
-        };
+        Ok(notes)
     }
 
     // ---- frame ----------------------------------------------------------------------------------
@@ -325,6 +384,8 @@ impl App {
             Module::Export => self.export_module(ui),
             Module::Layout => self.layout_screen(ui, ctx),
             Module::AnalysisLog => self.analysis_log(ui),
+            Module::Longitudinal => self.longitudinal_screen(ui),
+            Module::Scatter3d => self.scatter3d_screen(ui),
             other => modules::placeholder(ui, other),
         });
         self.plot_export_window(ctx);
@@ -332,6 +393,12 @@ impl App {
         self.group_export_window(ctx);
         self.comp_wizard_window(ctx);
         self.activity(ctx);
+        self.workspace_file_frame(ctx);
+        // a plot asked to be copied or saved (analysis screens)
+        let req: Option<CaptureRequest> = ctx.data_mut(|d| d.remove_temp(egui::Id::new(PLOT_CAPTURE)));
+        if let Some((rect, dest)) = req.and_then(|r| r.lock().ok().and_then(|mut g| g.take())) {
+            self.begin_capture(rect, dest);
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -344,6 +411,9 @@ impl App {
         }
         if ctrl(ctx, egui::Key::O) {
             self.open_fcs();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S)) {
+            self.save_workspace_as();
         }
         if ctrl(ctx, egui::Key::S) {
             self.save_workspace();
@@ -363,19 +433,36 @@ impl App {
                         ui.close_menu();
                         self.open_fcs();
                     }
+                    if ui.button("Load folder…").on_hover_text("Every .fcs file in one folder").clicked() {
+                        ui.close_menu();
+                        self.open_folder(false);
+                    }
+                    if ui.button("Load folder with sub-folders…").on_hover_text("Every .fcs file in a folder and all folders inside it (a plate or run folder)").clicked() {
+                        ui.close_menu();
+                        self.open_folder(true);
+                    }
                     ui.separator();
+                    if ui.button("New workspace").clicked() {
+                        ui.close_menu();
+                        self.request(workspace_file::Pending::New, ctx);
+                    }
                     if ui.button("Open workspace…").clicked() {
                         ui.close_menu();
-                        self.open_workspace();
+                        self.request(workspace_file::Pending::Open, ctx);
                     }
                     if ui.button("Import FlowJo workspace…").clicked() {
                         ui.close_menu();
                         self.import_flowjo();
                     }
-                    if ui.button("Save workspace…   Ctrl+S").clicked() {
+                    if ui.button("Save workspace              Ctrl+S").clicked() {
                         ui.close_menu();
                         self.save_workspace();
                     }
+                    if ui.button("Save workspace as…   Ctrl+Shift+S").clicked() {
+                        ui.close_menu();
+                        self.save_workspace_as();
+                    }
+                    ui.checkbox(&mut self.file.autosave, format!("Recovery copy every {} min", workspace_file::AUTOSAVE_MINUTES)).on_hover_text("While there are unsaved changes, a copy is written beside the workspace file (name.autosave.sfw), or to %APPDATA%\\StreamFLOW for a workspace never saved. Your workspace file itself is only written when you save.");
                     if ui.button("Export group…").on_hover_text("Events, statistics and layout pages of a group of samples").clicked() {
                         ui.close_menu();
                         self.gx.group = self.ws.cur_group.clone().unwrap_or_else(|| crate::session::ALL_SAMPLES.to_string());
@@ -383,7 +470,8 @@ impl App {
                     }
                     ui.separator();
                     if ui.button("Quit").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ui.close_menu();
+                        self.request(workspace_file::Pending::Close, ctx);
                     }
                 });
                 ui.menu_button("View", |ui| {
@@ -661,9 +749,12 @@ impl App {
 /// Where a captured region goes.
 pub(crate) enum CaptureDest {
     File(std::path::PathBuf),
-    #[allow(dead_code)]
     Clipboard,
 }
+
+/// egui temp-data key where a plot's "Copy image" / "Save PNG…" leaves its request for the app (see `plot_area`).
+pub(crate) const PLOT_CAPTURE: &str = "streamflow_plot_capture";
+type CaptureRequest = std::sync::Arc<std::sync::Mutex<Option<(egui::Rect, CaptureDest)>>>;
 
 struct Capture {
     rect: egui::Rect,
@@ -700,6 +791,8 @@ impl eframe::App for App {
                 if let Err(e) = write_png(&path, &img) {
                     eprintln!("screenshot failed: {e}");
                 }
+                // a command-line screenshot run ends without asking about unsaved changes
+                self.file.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }

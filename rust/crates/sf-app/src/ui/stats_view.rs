@@ -1,14 +1,23 @@
-//! Statistics module: choose samples, a channel and statistics; get a table (copy or save as CSV).
+//! Statistics module: choose samples, channels and statistics; get a table (copy or save as CSV).
 
 use super::{theme, App};
-use crate::stats_table::{compute, pop_label, to_csv, Metric, Table};
+use crate::stats_table::{compute_channels, pop_label, to_csv, Extras, Metric, Table};
 use eframe::egui::{self, RichText};
+use std::collections::BTreeSet;
 
 pub struct State {
     pub(super) selected: Vec<bool>,
+    /// The first channel of the table (other modules read it as "the" statistics channel).
     pub(super) channel: String,
+    /// Further channels: each channel statistic is given for every one of them too.
+    pub more_channels: BTreeSet<String>,
     pub(super) metrics: Vec<(Metric, bool)>,
     pub(super) percentile: f64,
+    /// Correlation: the second channel. "% of": the population, by path.
+    pub vs: String,
+    pub of: Option<Vec<String>>,
+    /// Populations left out of the table (by path label).
+    pub hidden: BTreeSet<String>,
     pub(super) table: Option<Table>,
 }
 
@@ -17,8 +26,12 @@ impl Default for State {
         State {
             selected: Vec::new(),
             channel: String::new(),
-            metrics: Metric::COMMON.iter().map(|&m| (m, matches!(m, Metric::Count | Metric::PctParent | Metric::Median | Metric::Mean))).collect(),
+            more_channels: BTreeSet::new(),
+            metrics: Metric::COMMON.iter().chain(Metric::MORE.iter()).map(|&m| (m, matches!(m, Metric::Count | Metric::PctParent | Metric::Median | Metric::Mean))).collect(),
             percentile: 90.0,
+            vs: String::new(),
+            of: None,
+            hidden: BTreeSet::new(),
             table: None,
         }
     }
@@ -38,12 +51,24 @@ impl App {
         if self.stats.channel.is_empty() {
             self.stats.channel = self.session.samples()[samples[0]].channels.first().cloned().unwrap_or_default();
         }
-        let ch = self.stats.channel.clone();
-        let t = compute(&mut self.session, &samples, &metrics, Some(&ch));
-        let rows = t.rows.len();
-        self.status = format!("{rows} rows computed.");
-        self.stats.table = Some(t);
-        rows
+        let mut channels = vec![self.stats.channel.clone()];
+        channels.extend(self.stats.more_channels.iter().filter(|c| **c != self.stats.channel).cloned());
+        let extras = Extras { vs: (!self.stats.vs.is_empty()).then(|| self.stats.vs.clone()), of: self.stats.of.clone() };
+        match compute_channels(&mut self.session, &samples, &metrics, &channels, &extras) {
+            Ok(mut t) => {
+                if !self.stats.hidden.is_empty() {
+                    t.rows.retain(|r| !self.stats.hidden.contains(&pop_label(&r.population)));
+                }
+                let rows = t.rows.len();
+                self.status = format!("{rows} rows computed.");
+                self.stats.table = Some(t);
+                rows
+            }
+            Err(e) => {
+                self.status = e;
+                0
+            }
+        }
     }
 
     pub(super) fn statistics(&mut self, ui: &mut egui::Ui) {
@@ -77,15 +102,80 @@ impl App {
                 if self.stats.channel.is_empty() || !channels.contains(&self.stats.channel) {
                     self.stats.channel = channels.first().cloned().unwrap_or_default();
                 }
-                egui::ComboBox::from_id_salt("stats_chan").width(220.0).selected_text(self.stats.channel.clone()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("stats_chan").width(220.0).selected_text(self.session.channel_label(&self.stats.channel)).show_ui(ui, |ui| {
                     for c in &channels {
-                        ui.selectable_value(&mut self.stats.channel, c.clone(), c);
+                        ui.selectable_value(&mut self.stats.channel, c.clone(), self.session.channel_label(c));
                     }
+                });
+                let n_more = self.stats.more_channels.len();
+                egui::CollapsingHeader::new(if n_more > 0 { format!("More channels ({n_more})") } else { "More channels".to_string() }).id_salt("stats_more").show(ui, |ui| {
+                    theme::caption(ui, "Every channel statistic is also given for each channel ticked here, in one table.");
+                    egui::ScrollArea::vertical().id_salt("stats_more_list").max_height(160.0).show(ui, |ui| {
+                        for c in channels.iter().filter(|c| **c != self.stats.channel) {
+                            let mut on = self.stats.more_channels.contains(c);
+                            if ui.checkbox(&mut on, self.session.channel_label(c)).changed() {
+                                if on {
+                                    self.stats.more_channels.insert(c.clone());
+                                } else {
+                                    self.stats.more_channels.remove(c);
+                                }
+                            }
+                        }
+                    });
                 });
                 theme::section(ui, "Statistics");
                 for (m, on) in self.stats.metrics.iter_mut() {
-                    ui.checkbox(on, m.label());
+                    ui.checkbox(on, m.label()).on_hover_text(match m {
+                        Metric::RobustSd => "rSD = (P84.13 − P15.87) / 2: an SD that ignores outliers (FlowJo's definition)",
+                        Metric::PctGrandparent => "Count as a percentage of the parent's parent",
+                        Metric::PctOf => "Count as a percentage of the population chosen below",
+                        Metric::Correlation => "Pearson r between the channel and the second channel chosen below",
+                        _ => "",
+                    });
                 }
+                let on = |m: Metric| self.stats.metrics.iter().any(|(x, o)| *x == m && *o);
+                if on(Metric::Correlation) {
+                    ui.horizontal(|ui| {
+                        ui.label("Correlation with");
+                        let shown = if self.stats.vs.is_empty() { "choose…".to_string() } else { self.session.channel_label(&self.stats.vs) };
+                        egui::ComboBox::from_id_salt("stats_vs").width(140.0).selected_text(shown).show_ui(ui, |ui| {
+                            for c in &channels {
+                                ui.selectable_value(&mut self.stats.vs, c.clone(), self.session.channel_label(c));
+                            }
+                        });
+                    });
+                }
+                let first = (0..n).find(|&i| self.stats.selected[i]).unwrap_or(0);
+                let tree = self.session.tree(first).clone();
+                let paths: Vec<Vec<String>> = tree.self_and_descendants(sf_gating::GateTree::ROOT).unwrap_or_default().into_iter().filter_map(|k| tree.path(k).ok()).collect();
+                if on(Metric::PctOf) {
+                    ui.horizontal(|ui| {
+                        ui.label("% of");
+                        let shown = self.stats.of.as_ref().map_or("choose…".to_string(), |p| pop_label(p));
+                        egui::ComboBox::from_id_salt("stats_of").width(170.0).selected_text(shown).show_ui(ui, |ui| {
+                            for p in &paths {
+                                ui.selectable_value(&mut self.stats.of, Some(p.clone()), pop_label(p));
+                            }
+                        });
+                    });
+                }
+                let n_hidden = self.stats.hidden.len();
+                egui::CollapsingHeader::new(if n_hidden > 0 { format!("Populations ({n_hidden} left out)") } else { "Populations".to_string() }).id_salt("stats_pops").show(ui, |ui| {
+                    theme::caption(ui, "Untick a population to leave it out of the table (by name, in every sample).");
+                    egui::ScrollArea::vertical().id_salt("stats_pop_list").max_height(160.0).show(ui, |ui| {
+                        for p in &paths {
+                            let label = pop_label(p);
+                            let mut keep = !self.stats.hidden.contains(&label);
+                            if ui.checkbox(&mut keep, &label).changed() {
+                                if keep {
+                                    self.stats.hidden.remove(&label);
+                                } else {
+                                    self.stats.hidden.insert(label);
+                                }
+                            }
+                        }
+                    });
+                });
                 ui.horizontal(|ui| {
                     let has = self.stats.metrics.iter().any(|(m, _)| matches!(m, Metric::Percentile(_)));
                     let mut add = has;
@@ -145,8 +235,8 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_sized([w_s, row_h], egui::Label::new(RichText::new("Sample").strong()));
                     ui.add_sized([w_p, row_h], egui::Label::new(RichText::new("Population").strong()));
-                    for m in &t.metrics {
-                        ui.add_sized([w_m, row_h], egui::Label::new(RichText::new(m.label()).strong()));
+                    for h in &t.headers {
+                        ui.add_sized([w_m, row_h], egui::Label::new(RichText::new(h).strong()).truncate()).on_hover_text(h);
                     }
                 });
                 theme::rule(ui);
@@ -160,7 +250,8 @@ impl App {
                                 let text = match (v, m) {
                                     (None, _) => "—".to_string(),
                                     (Some(v), Metric::Count) => format!("{v:.0}"),
-                                    (Some(v), Metric::PctParent | Metric::PctTotal | Metric::Cv | Metric::RobustCv) => format!("{v:.2}"),
+                                    (Some(v), Metric::PctParent | Metric::PctTotal | Metric::PctGrandparent | Metric::PctOf | Metric::Cv | Metric::RobustCv) => format!("{v:.2}"),
+                                    (Some(v), Metric::Correlation) => format!("{v:.3}"),
                                     (Some(v), _) => format!("{v:.1}"),
                                 };
                                 ui.add_sized([w_m, row_h], egui::Label::new(RichText::new(text).monospace().size(12.0)));

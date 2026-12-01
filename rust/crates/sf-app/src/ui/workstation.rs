@@ -39,6 +39,10 @@ pub struct State {
     pub cur_group: Option<String>,
     /// The gate copied with "Copy gate" (and the name it had).
     pub gate_clip: Option<(sf_gating::Gate, String)>,
+    /// "Apply gate to a group" also applies every gate below it (the old app did; on by default).
+    pub apply_children: bool,
+    /// The gates below the copied gate (path below it, gate), pasted with it.
+    pub gate_clip_below: Vec<(Vec<String>, sf_gating::Gate)>,
     /// Colour chosen for a gate's outline on plots; absent = the window's gate colour.
     pub gate_colors: HashMap<(usize, NodeId), [u8; 3]>,
     /// Statistics shown under a gate's name on plots.
@@ -66,6 +70,8 @@ impl Default for State {
             fmo_pct: 95.0,
             cur_group: None,
             gate_clip: None,
+            apply_children: true,
+            gate_clip_below: Vec::new(),
             gate_colors: HashMap::new(),
             gate_stats: HashMap::new(),
             stat_cache: HashMap::new(),

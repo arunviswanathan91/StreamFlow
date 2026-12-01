@@ -1,8 +1,11 @@
 //! FCS 2.0 / 3.0 / 3.1 reader (list mode only).
 //!
-//! Events are returned **raw**: no `$PnE` log decoding and no `$PnG` gain, matching the engine's
-//! `source="raw"`. Integer data are masked to the parameter's `$PnR` range when that range is a
-//! power of two, as the specification requires. Errors carry a real message; nothing falls back
+//! Events are returned as stored, with one exception: the `Time` parameter is multiplied by `$TIMESTEP`, so
+//! it is in seconds. FlowJo does this (in a real workspace its Time axis range equals stored Time x
+//! `$TIMESTEP` for all 39 samples) and so does FlowKit; without it Time gates imported from FlowJo are off by
+//! the factor 1 / `$TIMESTEP`, typically 100. There is no `$PnE` log decoding and no `$PnG` gain (FlowKit
+//! applies both; no file seen so far needs them). Integer data are masked to the parameter's `$PnR` range
+//! (the next power of two), as the specification requires. Errors carry a real message; nothing falls back
 //! silently.
 
 use std::collections::HashMap;
@@ -138,10 +141,12 @@ impl Fcs {
             Some(o) => return bad(format!("unsupported $BYTEORD '{o}'")),
         };
 
-        if d1 < d0 || d1 >= b.len() {
+        // a file with no events has no DATA segment: its offsets (commonly 0, 0) point at nothing
+        let empty = n_events == 0 || n_params == 0;
+        if !empty && (d1 < d0 || d1 >= b.len()) {
             return bad(format!("bad DATA offsets {d0}..{d1} for a {}-byte file", b.len()));
         }
-        let data = &b[d0..=d1];
+        let data: &[u8] = if empty { &[] } else { &b[d0..=d1] };
         // every value occupies at least one byte, so a count the segment cannot hold is a lie
         let total = match n_events.checked_mul(n_params) {
             Some(t) if t <= data.len() => t,
@@ -154,6 +159,14 @@ impl Fcs {
             "D" => read_floats::<8>(data, total, big, &mut events, |a| f64::from_le_bytes(a) as f32)?,
             "I" => read_ints(data, &params, n_events, big, &mut events)?,
             other => return bad(format!("unsupported $DATATYPE '{other}'")),
+        }
+        // Time in seconds: stored ticks x $TIMESTEP, for the parameter named "Time" (any case), as FlowKit finds it
+        if let Some(step) = text.get("$TIMESTEP").and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0 && *s != 1.0) {
+            if let Some(t) = params.iter().position(|p| p.name.trim().eq_ignore_ascii_case("time")) {
+                let np = params.len();
+                // multiplied in double precision, then stored: the same value FlowKit has, rounded once
+                events.iter_mut().skip(t).step_by(np).for_each(|v| *v = (*v as f64 * step) as f32);
+            }
         }
         Ok(Fcs { version, text, params, n_events, events })
     }
@@ -190,13 +203,14 @@ fn read_ints(data: &[u8], params: &[Param], n_events: usize, big: bool, out: &mu
     if data.len() < row * n_events {
         return bad(format!("DATA segment holds {} bytes, need {}", data.len(), row * n_events));
     }
-    // mask = range-1 when the range is a power of two (the spec: unused high bits are not data)
+    // FCS 3.1 section 3.2.20 ($PnR): bits above the range are not data, and for a range that is not a
+    // power of two the mask is the next power of two minus one (so $PnR 1000 keeps 10 bits)
     let masks: Vec<u64> = params
         .iter()
         .map(|p| {
             let r = p.range as u64;
-            if r > 1 && r.is_power_of_two() {
-                r - 1
+            if r > 1 {
+                r.checked_next_power_of_two().map_or(u64::MAX, |p2| p2 - 1)
             } else {
                 u64::MAX
             }
@@ -219,6 +233,26 @@ fn read_ints(data: &[u8], params: &[Param], n_events: usize, big: bool, out: &mu
 
 fn kw_usize(text: &HashMap<String, String>, key: &str) -> Option<usize> {
     text.get(key).and_then(|s| s.trim().parse::<usize>().ok())
+}
+
+/// Where the real FCS files used by the tests live. They are not part of the repository: set the environment
+/// variable `STREAMFLOW_TEST_ASSETS` to their folder (the one holding `fcs/` and `workspace files/`); without it
+/// the old place, `test-assests/` beside `rust/`, is used. Tests that need a file skip when it is absent, so run
+/// the suite with the variable set to exercise them.
+pub fn test_assets() -> std::path::PathBuf {
+    match std::env::var_os("STREAMFLOW_TEST_ASSETS") {
+        Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests")),
+    }
+}
+
+/// TEXT bytes as a string: UTF-8 (FCS 3.1) when valid, else ISO-8859-1, which is what older writers
+/// used for characters such as the micro sign.
+fn text_of(b: &[u8]) -> String {
+    match std::str::from_utf8(b) {
+        Ok(s) => s.to_string(),
+        Err(_) => b.iter().map(|&c| c as char).collect(),
+    }
 }
 
 /// TEXT is `D key D value D key D value D`; a doubled delimiter inside a token is a literal one.
@@ -248,7 +282,7 @@ fn parse_text(seg: &[u8]) -> Result<HashMap<String, String>, FcsError> {
     let mut map = HashMap::new();
     for pair in tokens.chunks(2) {
         if let [k, v] = pair {
-            map.insert(String::from_utf8_lossy(k).trim().to_uppercase(), String::from_utf8_lossy(v).into_owned());
+            map.insert(text_of(k).trim().to_uppercase(), text_of(v));
         }
     }
     Ok(map)
@@ -298,6 +332,28 @@ mod tests {
     }
 
     #[test]
+    fn the_time_parameter_is_in_seconds_and_nothing_else_is_scaled() {
+        let vals: [f32; 6] = [10.0, 100.0, 20.0, 250.0, 30.0, 400.0];
+        let data: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let plain = make("F", "1,2,3,4", 32, 262144, data, 2, 3);
+        // the same file with parameter 2 named "Time" and $TIMESTEP 2 (a same-length edit of the TEXT segment)
+        let (from, to) = (b"$P2N/CH2/$P2S/marker2/".as_slice(), b"$P2N/Time/$TIMESTEP/2/".as_slice());
+        assert_eq!(from.len(), to.len());
+        let at = plain.windows(from.len()).position(|w| w == from).expect("the keywords are in TEXT");
+        let mut timed = plain.clone();
+        timed[at..at + to.len()].copy_from_slice(to);
+        let f = Fcs::parse(&timed).unwrap();
+        assert_eq!(f.column("Time").unwrap(), vec![200.0, 500.0, 800.0], "stored ticks x $TIMESTEP");
+        assert_eq!(f.column("CH1").unwrap(), vec![10.0, 20.0, 30.0], "other parameters are untouched");
+        // no $TIMESTEP, or no parameter called Time: values are as stored
+        assert_eq!(Fcs::parse(&plain).unwrap().events, vals);
+        // what the writer makes from those values reads back the same: it must not ask for a second scaling
+        let again = Fcs::parse(&crate::write::to_bytes(&f.params, &f.events, &[("$TIMESTEP".to_string(), "2".to_string())]).unwrap()).unwrap();
+        assert_eq!(again.column("Time").unwrap(), vec![200.0, 500.0, 800.0]);
+        assert!(!again.text.contains_key("$TIMESTEP"));
+    }
+
+    #[test]
     fn reads_float32_little_endian() {
         let vals: [f32; 6] = [1.0, 2.5, -3.0, 4.0, 5.0, 6.25];
         let data: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -331,6 +387,18 @@ mod tests {
         let data: Vec<u8> = vec![0x05, 0xFC, 0x10, 0x00];
         let f = Fcs::parse(&make("I", "1,2", 16, 1024, data, 1, 2)).unwrap();
         assert_eq!(f.events, vec![5.0, 16.0]);
+    }
+
+    #[test]
+    fn a_range_that_is_not_a_power_of_two_masks_to_the_next_power_and_latin1_text_is_kept() {
+        // $PnR 1000 keeps 10 bits (FCS 3.1; FlowIO does the same): 27561 & 1023 = 937, 65013 & 1023 = 501,
+        // 53431 & 1023 = 183
+        let data: Vec<u8> = [27561u16, 65013, 53431].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let f = Fcs::parse(&make("I", "1,2", 16, 1000, data, 1, 3)).unwrap();
+        assert_eq!(f.events, vec![937.0, 501.0, 183.0]);
+        // a micro sign written as one ISO-8859-1 byte is not valid UTF-8; it must not become U+FFFD
+        assert_eq!(text_of(&[0xB5, b'm']), "\u{b5}m");
+        assert_eq!(text_of("\u{b5}m".as_bytes()), "\u{b5}m");
     }
 
     #[test]

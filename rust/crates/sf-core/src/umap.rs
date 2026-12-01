@@ -191,70 +191,176 @@ fn clip(v: f64) -> f64 {
     v.clamp(-4.0, 4.0)
 }
 
-/// Spectral initialisation: coordinates from the leading non-trivial eigenvectors of `D^-1/2 W D^-1/2`,
-/// scaled to a `[0, 10]` box (umap-learn's convention) plus small noise. `None` when it cannot be computed.
-fn spectral_init(g: &FuzzyGraph, rng: &mut Rng) -> Option<Vec<f64>> {
-    let n = g.n;
-    let mut adj: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
-    for &(i, j, w) in &g.edges {
-        adj[i as usize].push((j, w));
-        adj[j as usize].push((i, w));
+/// The two leading non-trivial eigenvectors of the normalised graph `D^-1/2 W D^-1/2` of ONE connected piece
+/// (`adj` in the piece's own node numbering): umap-learn's spectral layout of that piece. `None` when it cannot
+/// be computed.
+///
+/// Block subspace iteration with the known trivial eigenvector (`sqrt(degree)`) projected out, a few guard
+/// vectors beyond the two wanted, and a Rayleigh-Ritz step, run until the two leading values stop changing.
+/// (A fixed 300 rounds on three vectors, as before, had not converged when eigenvalues are close, which they
+/// are for a trajectory or overlapping populations: the layout then differed from umap-learn's and from seed
+/// to seed.)
+fn spectral_coords(adj: &[Vec<(u32, f64)>], rng: &mut Rng) -> Option<Vec<[f64; 2]>> {
+    let n = adj.len();
+    if n < 4 {
+        return None;
     }
     let deg: Vec<f64> = adj.iter().map(|a| a.iter().map(|e| e.1).sum()).collect();
-    if deg.iter().any(|&d| d <= 0.0) || n < 4 {
+    if deg.iter().any(|&d| !(d > 0.0)) {
         return None;
     }
     let isq: Vec<f64> = deg.iter().map(|d| 1.0 / d.sqrt()).collect();
-    let dim = 3; // trivial eigenvector + 2 coordinates
-    let mut v: Vec<Vec<f64>> = (0..dim).map(|_| (0..n).map(|_| rng.next_f64() - 0.5).collect()).collect();
-    let orthonormalise = |v: &mut Vec<Vec<f64>>| {
+    let trivial: Vec<f64> = {
+        let norm = deg.iter().sum::<f64>().sqrt();
+        deg.iter().map(|d| d.sqrt() / norm).collect()
+    };
+    let dotp = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    // (M + I) / 2 has the eigenvectors of M with a non-negative spectrum; the trivial direction is removed
+    let apply = |v: &[f64]| -> Vec<f64> {
+        let mut out: Vec<f64> = (0..n).map(|i| 0.5 * (adj[i].iter().map(|&(j, w)| w * isq[i] * isq[j as usize] * v[j as usize]).sum::<f64>() + v[i])).collect();
+        let t = dotp(&out, &trivial);
+        out.iter_mut().zip(&trivial).for_each(|(x, y)| *x -= t * y);
+        out
+    };
+    let orthonormalise = |v: &mut Vec<Vec<f64>>| -> bool {
         for a in 0..v.len() {
-            for b in 0..a {
-                let dot: f64 = v[a].iter().zip(&v[b]).map(|(x, y)| x * y).sum();
-                let vb = v[b].clone();
-                v[a].iter_mut().zip(&vb).for_each(|(x, y)| *x -= dot * y);
+            for _ in 0..2 {
+                for b in 0..a {
+                    let d = dotp(&v[a], &v[b]);
+                    let vb = v[b].clone();
+                    v[a].iter_mut().zip(&vb).for_each(|(x, y)| *x -= d * y);
+                }
             }
-            let norm = v[a].iter().map(|x| x * x).sum::<f64>().sqrt();
-            if norm < 1e-300 {
+            let norm = dotp(&v[a], &v[a]).sqrt();
+            if !(norm > 1e-200) {
                 return false;
             }
             v[a].iter_mut().for_each(|x| *x /= norm);
         }
         true
     };
+    let block = 8.min(n - 2);
+    let mut v: Vec<Vec<f64>> = (0..block).map(|_| apply(&(0..n).map(|_| rng.next_f64() - 0.5).collect::<Vec<_>>())).collect();
     if !orthonormalise(&mut v) {
         return None;
     }
-    for _ in 0..300 {
-        for vec in v.iter_mut() {
-            // (M + I) / 2 has the same eigenvectors as M with a non-negative spectrum
-            let mut out = vec![0.0; n];
-            for i in 0..n {
-                let mut s = 0.0;
-                for &(j, w) in &adj[i] {
-                    s += w * isq[i] * isq[j as usize] * vec[j as usize];
-                }
-                out[i] = 0.5 * (s + vec[i]);
-            }
-            *vec = out;
-        }
+    let mut last = [f64::NAN; 2];
+    for round in 0..4000 {
+        v = v.iter().map(|x| apply(x)).collect();
         if !orthonormalise(&mut v) {
             return None;
         }
+        if round % 10 != 9 {
+            continue;
+        }
+        // Rayleigh-Ritz: the best eigenvector estimates inside the current block
+        let av: Vec<Vec<f64>> = v.iter().map(|x| apply(x)).collect();
+        let mut t = vec![0.0; block * block];
+        for a in 0..block {
+            for b in a..block {
+                let x = 0.5 * (dotp(&v[a], &av[b]) + dotp(&v[b], &av[a]));
+                t[a * block + b] = x;
+                t[b * block + a] = x;
+            }
+        }
+        let (vals, vecs) = crate::linalg::sym_eig(&t, block).ok()?;
+        v = (0..block).map(|c| (0..n).map(|i| (0..block).map(|a| vecs[a * block + c] * v[a][i]).sum()).collect()).collect();
+        let now = [vals[0], vals[1]];
+        if (now[0] - last[0]).abs() <= 1e-10 * now[0].abs() && (now[1] - last[1]).abs() <= 1e-10 * now[1].abs() {
+            break;
+        }
+        last = now;
     }
-    // drop the vector closest to the trivial eigenvector sqrt(deg)
-    let triv: Vec<f64> = {
-        let t: Vec<f64> = deg.iter().map(|d| d.sqrt()).collect();
-        let nn = t.iter().map(|x| x * x).sum::<f64>().sqrt();
-        t.iter().map(|x| x / nn).collect()
+    let out: Vec<[f64; 2]> = (0..n).map(|i| [v[0][i], v[1][i]]).collect();
+    out.iter().all(|p| p[0].is_finite() && p[1].is_finite()).then_some(out)
+}
+
+/// Starting layout, as umap-learn makes it. One connected graph: its spectral layout. A graph in several
+/// pieces (well-separated populations have no neighbours in common): each piece gets its own spectral layout,
+/// and the pieces are placed where their centres lie in the DATA (the two main axes of the centres), each
+/// given room in proportion to its distance from the nearest other piece. Without that, pieces started
+/// wherever a degenerate eigenvector put them and the arrangement of islands on the map was arbitrary.
+/// Finally the largest coordinate is scaled to 10, a little normal noise is added, and each axis is stretched
+/// to `[0, 10]`. `None` when no layout can be computed.
+fn spectral_init(data: &[f64], d: usize, g: &FuzzyGraph, rng: &mut Rng) -> Option<Vec<f64>> {
+    let n = g.n;
+    if n < 4 {
+        return None;
+    }
+    // connected pieces
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for &(i, j, _) in &g.edges {
+        let (a, b) = (find(&mut parent, i as usize), find(&mut parent, j as usize));
+        if a != b {
+            parent[a] = b;
+        }
+    }
+    let mut piece_of = vec![usize::MAX; n];
+    let mut pieces: Vec<Vec<usize>> = Vec::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        if piece_of[r] == usize::MAX {
+            piece_of[r] = pieces.len();
+            pieces.push(Vec::new());
+        }
+        let p = piece_of[r];
+        piece_of[i] = p;
+        pieces[p].push(i);
+    }
+    let local_layout = |members: &[usize], rng: &mut Rng| -> Vec<[f64; 2]> {
+        let mut local = vec![u32::MAX; n];
+        members.iter().enumerate().for_each(|(k, &i)| local[i] = k as u32);
+        let mut adj: Vec<Vec<(u32, f64)>> = vec![Vec::new(); members.len()];
+        for &(i, j, w) in &g.edges {
+            if local[i as usize] != u32::MAX && local[j as usize] != u32::MAX {
+                adj[local[i as usize] as usize].push((local[j as usize], w));
+                adj[local[j as usize] as usize].push((local[i as usize], w));
+            }
+        }
+        // a piece too small for a spectral layout (or a failed one) starts as a small random cloud
+        spectral_coords(&adj, rng).unwrap_or_else(|| members.iter().map(|_| [rng.next_f64() - 0.5, rng.next_f64() - 0.5]).collect())
     };
-    let align: Vec<f64> = v.iter().map(|vec| vec.iter().zip(&triv).map(|(x, y)| x * y).sum::<f64>().abs()).collect();
-    let drop = align.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
-    let keep: Vec<usize> = (0..dim).filter(|&c| c != drop).collect();
     let mut y = vec![0.0; n * 2];
-    for (c, &src) in keep.iter().enumerate() {
-        for i in 0..n {
-            y[2 * i + c] = v[src][i] * isq[i];
+    if pieces.len() == 1 {
+        let all: Vec<usize> = (0..n).collect();
+        for (i, p) in local_layout(&all, rng).into_iter().enumerate() {
+            y[2 * i] = p[0];
+            y[2 * i + 1] = p[1];
+        }
+    } else {
+        // centres of the pieces in the data, projected on their two main axes
+        let k = pieces.len();
+        let centres: Vec<Vec<f64>> = pieces.iter().map(|m| (0..d).map(|c| m.iter().map(|&i| data[i * d + c]).sum::<f64>() / m.len() as f64).collect()).collect();
+        let mean: Vec<f64> = (0..d).map(|c| centres.iter().map(|x| x[c]).sum::<f64>() / k as f64).collect();
+        let mut cov = vec![0.0; d * d];
+        for x in &centres {
+            for a in 0..d {
+                for b in 0..d {
+                    cov[a * d + b] += (x[a] - mean[a]) * (x[b] - mean[b]);
+                }
+            }
+        }
+        let (_, vecs) = crate::linalg::sym_eig(&cov, d).ok()?;
+        let axis = |c: usize| -> Vec<f64> { (0..d).map(|a| if c < d { vecs[a * d + c] } else { 0.0 }).collect() };
+        let (ax0, ax1) = (axis(0), axis(1));
+        let meta: Vec<[f64; 2]> = centres.iter().map(|x| [(0..d).map(|a| (x[a] - mean[a]) * ax0[a]).sum(), (0..d).map(|a| (x[a] - mean[a]) * ax1[a]).sum()]).collect();
+        for (p, members) in pieces.iter().enumerate() {
+            // room for this piece: half the distance to the nearest other centre on the meta layout
+            let nearest = (0..k).filter(|q| *q != p).map(|q| ((meta[p][0] - meta[q][0]).powi(2) + (meta[p][1] - meta[q][1]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
+            let room = if nearest.is_finite() && nearest > 0.0 { nearest / 2.0 } else { 1.0 };
+            let local = local_layout(members, rng);
+            let span = local.iter().fold(0.0f64, |m, q| m.max(q[0].abs()).max(q[1].abs())).max(1e-300);
+            for (q, &i) in local.iter().zip(members) {
+                y[2 * i] = meta[p][0] + q[0] / span * room;
+                y[2 * i + 1] = meta[p][1] + q[1] / span * room;
+            }
         }
     }
     if y.iter().any(|x| !x.is_finite()) {
@@ -264,9 +370,18 @@ fn spectral_init(g: &FuzzyGraph, rng: &mut Rng) -> Option<Vec<f64>> {
     if maxabs == 0.0 {
         return None;
     }
-    let expand = 10.0 / maxabs;
+    let mut gauss = || {
+        let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    };
     for val in y.iter_mut() {
-        *val = *val * expand + 1e-4 * (rng.next_f64() - 0.5);
+        *val = *val * (10.0 / maxabs) + 1e-4 * gauss();
+    }
+    for c in 0..2 {
+        let (lo, hi) = (0..n).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), i| (l.min(y[2 * i + c]), h.max(y[2 * i + c])));
+        if hi > lo {
+            (0..n).for_each(|i| y[2 * i + c] = 10.0 * (y[2 * i + c] - lo) / (hi - lo));
+        }
     }
     Some(y)
 }
@@ -303,11 +418,16 @@ pub fn umap(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<Vec
     let graph = fuzzy_graph(data, n, d, params.n_neighbors)?;
     let n_epochs = params.n_epochs.unwrap_or(if n <= 10_000 { 500 } else { 200 });
     let mut rng = Rng::new(params.seed);
-    let mut y = spectral_init(&graph, &mut rng).unwrap_or_else(|| (0..n * 2).map(|_| (rng.next_f64() - 0.5) * 20.0).collect());
+    let mut y = spectral_init(data, d, &graph, &mut rng).unwrap_or_else(|| (0..n * 2).map(|_| (rng.next_f64() - 0.5) * 20.0).collect());
 
     // drop edges too weak to be sampled even once, then schedule the rest by weight
     let wmax = graph.edges.iter().map(|e| e.2).fold(0.0, f64::max);
-    let edges: Vec<&(u32, u32, f64)> = graph.edges.iter().filter(|e| e.2 >= wmax / n_epochs as f64).collect();
+    // Every undirected edge is scheduled in BOTH directions, as umap-learn does with its symmetric graph:
+    // the head of a directed edge is the point that receives that edge's negative samples. Scheduling one
+    // direction only (head = the lower index) repelled low-index points more than high-index ones, so the
+    // map drew later events about 10 % denser than earlier ones, which in a pooled map means later samples.
+    let directed: Vec<(u32, u32, f64)> = graph.edges.iter().filter(|e| e.2 >= wmax / n_epochs as f64).flat_map(|&(i, j, w)| [(i, j, w), (j, i, w)]).collect();
+    let edges: Vec<&(u32, u32, f64)> = directed.iter().collect();
     let eps: Vec<f64> = edges.iter().map(|e| wmax / e.2).collect(); // epochs per sample
     let mut next_pos: Vec<f64> = eps.clone();
     let neg_eps: Vec<f64> = eps.iter().map(|e| e / params.negative_sample_rate as f64).collect();
@@ -335,7 +455,8 @@ pub fn umap(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<Vec
                 }
                 let (dx, dy) = (y[2 * i] - y[2 * k], y[2 * i + 1] - y[2 * k + 1]);
                 let c = repulsion_coeff(dx * dx + dy * dy, a, b, 1.0);
-                let (gx, gy) = if c > 0.0 { (clip(c * dx), clip(c * dy)) } else { (4.0, 4.0) };
+                // coincident points: no direction to push in (umap-learn 0.5 applies no step either)
+                let (gx, gy) = if c > 0.0 { (clip(c * dx), clip(c * dy)) } else { (0.0, 0.0) };
                 y[2 * i] += gx * alpha;
                 y[2 * i + 1] += gy * alpha;
             }
@@ -351,6 +472,81 @@ pub fn umap(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How well the map keeps far populations far: Pearson r between centre-to-centre distances in the data
+    /// and on the map. Two data sets: eight separate populations, and a chain of overlapping ones (a trajectory).
+    fn global_structure(seed: u64, chain: bool) -> f64 {
+        let mut rng = Rng::new(700 + seed);
+        let mut gauss = move || {
+            let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        let (k, per, d) = (8usize, 200usize, 10usize);
+        let centres: Vec<Vec<f64>> = (0..k)
+            .map(|c| (0..d).map(|j| if chain { if j < 2 { 2.2 * c as f64 * if j == 0 { 1.0 } else { (c as f64 * 0.5).sin() } } else { 0.0 } } else if j == c % 3 { 6.0 * (c / 3) as f64 + 3.0 * c as f64 } else { 4.0 * ((c * 7 + j * 3) % 5) as f64 }).collect())
+            .collect();
+        let n = k * per;
+        let x: Vec<f64> = (0..n).flat_map(|i| centres[i % k].clone()).map(|m| m + gauss()).collect();
+        let y = umap(&x, n, d, &UmapParams { seed, ..Default::default() }).unwrap();
+        let map_centre: Vec<[f64; 2]> = (0..k).map(|c| {
+            let m = (0..n).filter(|i| i % k == c).fold([0.0, 0.0], |a, i| [a[0] + y[2 * i], a[1] + y[2 * i + 1]]);
+            [m[0] / per as f64, m[1] / per as f64]
+        }).collect();
+        let (mut hi, mut lo) = (Vec::new(), Vec::new());
+        for a in 0..k {
+            for b in (a + 1)..k {
+                hi.push(centres[a].iter().zip(&centres[b]).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt());
+                lo.push(((map_centre[a][0] - map_centre[b][0]).powi(2) + (map_centre[a][1] - map_centre[b][1]).powi(2)).sqrt());
+            }
+        }
+        crate::stats::correlation(&hi, &lo)
+    }
+
+    #[test]
+    fn the_layout_keeps_far_populations_far_and_does_not_depend_much_on_the_seed() {
+        for chain in [false, true] {
+            let r: Vec<f64> = (0..5).map(|s| global_structure(s, chain)).collect();
+            let mean = r.iter().sum::<f64>() / 5.0;
+            let sd = (r.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 5.0).sqrt();
+            eprintln!("UMAP global structure ({}): mean r {mean:.3}, SD over seeds {sd:.3}  {r:.3?}", if chain { "chain" } else { "separate" });
+            // measured 2026-11-29: separate 0.644 (SD 0.029), chain 0.862 (SD 0.030). Before the starting layout
+            // placed disconnected pieces by their centres and converged: separate 0.012 (SD 0.133), chain 0.806 (0.051).
+            let floor = if chain { 0.78 } else { 0.5 };
+            assert!(mean > floor && sd < 0.1, "mean r {mean}, SD {sd}");
+        }
+    }
+
+    #[test]
+    fn map_density_does_not_depend_on_the_order_of_the_rows() {
+        // Three overlapping populations in random row order: the first and second half of the rows are the
+        // same mixture, so they must be packed equally tightly on the map (a pooled map lists sample after
+        // sample). With negative samples applied to one end of each edge only, the ratio was about 0.9.
+        let mut rng = Rng::new(17);
+        let n = 5000;
+        let mut gauss = || {
+            let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        let mut x = Vec::with_capacity(n * 8);
+        for i in 0..n {
+            let shift = [0.0, 2.5, 5.0][(i * 7919) % 3];
+            x.extend((0..8).map(|c| gauss() + if c < 3 { shift } else { 0.0 }));
+        }
+        let y = umap(&x, n, 8, &UmapParams { seed: 3, ..Default::default() }).unwrap();
+        let k = 15;
+        let nb = knn(&y, n, 2, k).unwrap();
+        let radius = |i: usize| {
+            let j = nb[i * k + k - 1] as usize;
+            ((y[2 * i] - y[2 * j]).powi(2) + (y[2 * i + 1] - y[2 * j + 1]).powi(2)).sqrt()
+        };
+        let median = |range: std::ops::Range<usize>| {
+            let mut r: Vec<f64> = range.map(radius).collect();
+            r.sort_by(f64::total_cmp);
+            r[r.len() / 2]
+        };
+        let ratio = median(n / 2..n) / median(0..n / 2);
+        assert!((ratio - 1.0).abs() < 0.04, "second half / first half neighbour radius = {ratio}");
+    }
 
     fn blobs(per: usize, seed: u64) -> (Vec<f64>, Vec<usize>) {
         let centres = [[0.0, 0.0, 0.0, 0.0, 0.0], [8.0, 0.0, 8.0, 0.0, 0.0], [0.0, 8.0, 0.0, 8.0, 0.0]];

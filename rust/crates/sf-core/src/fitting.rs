@@ -140,6 +140,12 @@ pub fn curve_fit_bounded(model: &dyn Fn(&[f64], &[f64], &mut [f64]), xs: &[f64],
             break;
         }
         let mut improved = false;
+        let mut solved = false;
+        // Damping is scaled by each parameter's own curvature (Marquardt), with a floor relative to the
+        // LARGEST curvature. A parameter that has no effect right now (the centre and width of a peak whose
+        // amplitude sits at 0) has zero curvature; without the floor its row of the system is all zeros, every
+        // solve fails, and the fit used to stop at once and call that convergence.
+        let hmax = free.iter().map(|&k| h[k * m + k]).fold(0.0, f64::max);
         for _ in 0..40 {
             let f = free.len();
             let mut a = vec![0.0; f * f];
@@ -148,13 +154,14 @@ pub fn curve_fit_bounded(model: &dyn Fn(&[f64], &[f64], &mut [f64]), xs: &[f64],
                 for (ib, &kb) in free.iter().enumerate() {
                     a[ia * f + ib] = h[ka * m + kb];
                 }
-                a[ia * f + ia] += lambda * h[ka * m + ka].max(1e-12);
+                a[ia * f + ia] += lambda * h[ka * m + ka].max(1e-9 * hmax).max(1e-12);
                 b[ia] = -g[ka];
             }
             let Ok(step) = solve(&a, f, &b, 1) else {
                 lambda *= 10.0;
                 continue;
             };
+            solved = true;
             let mut trial = p.clone();
             for (ia, &ka) in free.iter().enumerate() {
                 trial[ka] += step[ia];
@@ -181,7 +188,9 @@ pub fn curve_fit_bounded(model: &dyn Fn(&[f64], &[f64], &mut [f64]), xs: &[f64],
             }
         }
         if !improved {
-            converged = true; // no downhill step exists at any damping: a (local) minimum
+            // no downhill step exists at any damping: a (local) minimum. If the system could not even be
+            // solved, nothing was learned and the fit has NOT converged.
+            converged = solved;
             break;
         }
         if converged {
@@ -194,6 +203,27 @@ pub fn curve_fit_bounded(model: &dyn Fn(&[f64], &[f64], &mut [f64]), xs: &[f64],
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peak_whose_amplitude_starts_at_zero_is_still_found() {
+        // y = 300 G(30, 4) + 200 G(70, 5); the second amplitude starts at 0, where its centre and width have
+        // no effect on the curve. The fit used to stop there after one step and report convergence.
+        let model = |p: &[f64], x: &[f64], out: &mut [f64]| {
+            for (o, x) in out.iter_mut().zip(x) {
+                *o = p[0] * (-0.5 * ((x - p[1]) / p[2]).powi(2)).exp() + p[3] * (-0.5 * ((x - p[4]) / p[5]).powi(2)).exp();
+            }
+        };
+        let xs: Vec<f64> = (0..=100).map(f64::from).collect();
+        let truth = [300.0, 30.0, 4.0, 200.0, 70.0, 5.0];
+        let mut ys = vec![0.0; xs.len()];
+        model(&truth, &xs, &mut ys);
+        let start = [300.0, 30.0, 4.0, 0.0, 70.0, 5.0];
+        let fit = curve_fit_bounded(&model, &xs, &ys, &start, &[0.0, 0.0, 0.5, 0.0, 0.0, 0.5], &[1e4, 100.0, 50.0, 1e4, 100.0, 50.0], 300).unwrap();
+        assert!(fit.cost < 1e-6, "cost {} after {} iterations", fit.cost, fit.iterations);
+        for (got, want) in fit.params.iter().zip(truth) {
+            assert!((got - want).abs() < 1e-3, "{:?}", fit.params);
+        }
+    }
 
     #[test]
     fn erf_is_accurate_across_its_range() {

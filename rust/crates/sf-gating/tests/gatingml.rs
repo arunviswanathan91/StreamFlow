@@ -53,6 +53,26 @@ fn what_cannot_be_said_exactly_is_skipped_with_a_reason_and_takes_its_subtree_wi
 }
 
 #[test]
+fn a_gate_under_a_boolean_or_on_a_derived_channel_is_skipped_by_name_never_written_as_a_root_gate() {
+    let mut t = GateTree::new("All Events");
+    let a = t.add_gate(GateTree::ROOT, "A", rect(0.0, 1.0)).unwrap();
+    let not_a = t.add_boolean(GateTree::ROOT, "notA", BoolExpr::Not(Box::new(BoolExpr::Ref(a)))).unwrap();
+    let kid = t.add_gate(not_a, "KidOfBool", rect(0.2, 0.8)).unwrap();
+    t.add_gate(kid, "GrandKid", rect(0.3, 0.5)).unwrap();
+    t.add_gate(GateTree::ROOT, "OnComp", Gate::rectangle("Comp-FITC-A", "Y", 0.0, 1.0, 0.0, 1.0).unwrap()).unwrap();
+    t.add_gate(GateTree::ROOT, "OnUnmix", Gate::rectangle("X", "Unmix-PE", 0.0, 1.0, 0.0, 1.0).unwrap()).unwrap();
+    let ex = to_gatingml(&t, &HashMap::new());
+    let ids: Vec<&str> = ex.exported.iter().map(|(i, _)| i.as_str()).collect();
+    for gone in ["KidOfBool", "GrandKid", "OnComp", "OnUnmix"] {
+        assert!(!ids.contains(&gone), "{gone} must not be exported: {ids:?}");
+        assert!(!ex.xml.contains(&format!("gating:id=\"{gone}\"")), "{gone} is in the file");
+        assert!(ex.warnings.iter().any(|w| w.contains(gone)), "no warning names {gone}: {:?}", ex.warnings);
+    }
+    assert!(ids.contains(&"A"));
+    xml::parse(&ex.xml).unwrap();
+}
+
+#[test]
 fn inclusive_gates_are_exported_but_flagged_and_booleans_use_complement_flags() {
     let mut t = GateTree::new("All Events");
     let a = t.add_gate(GateTree::ROOT, "A", rect(0.0, 1.0).with_edges(EdgeRule::Inclusive)).unwrap();

@@ -36,6 +36,21 @@ impl Method {
 pub enum FeatureTransform {
     None,
     Arcsinh(f64),
+    /// The standard logicle the old engine used for maps (FlowKit `LogicleTransform(T=262144, W=0.5, M=4.5, A=0)`):
+    /// spreads compensated data with negative values the way the gating plots do.
+    Logicle,
+}
+
+/// Parameters of [`FeatureTransform::Logicle`]: T, W, M, A.
+pub const LOGICLE_STD: (f64, f64, f64, f64) = (262_144.0, 0.5, 4.5, 0.0);
+
+/// How a transform is stored as one number in the workspace (`map_cofactor`, kept for older workspaces):
+/// > 0 = arcsinh cofactor, 0 = none, this value = the standard logicle.
+pub const LOGICLE_CODE: f64 = -1.0;
+
+fn std_logicle() -> &'static sf_core::logicle::Logicle {
+    static L: std::sync::OnceLock<sf_core::logicle::Logicle> = std::sync::OnceLock::new();
+    L.get_or_init(|| sf_core::logicle::Logicle::new(LOGICLE_STD.0, LOGICLE_STD.1, LOGICLE_STD.2, LOGICLE_STD.3).expect("standard logicle parameters are valid"))
 }
 
 impl FeatureTransform {
@@ -43,6 +58,49 @@ impl FeatureTransform {
         match self {
             FeatureTransform::None => v,
             FeatureTransform::Arcsinh(c) => (v / c).asinh(),
+            FeatureTransform::Logicle => std_logicle().scale(v),
+        }
+    }
+    /// Back to raw channel units (`apply` is strictly increasing, so this is exact).
+    pub fn invert(self, t: f64) -> f64 {
+        match self {
+            FeatureTransform::None => t,
+            FeatureTransform::Arcsinh(c) => t.sinh() * c,
+            FeatureTransform::Logicle => std_logicle().inverse(t),
+        }
+    }
+    /// The one-number form stored in workspaces (see [`LOGICLE_CODE`]).
+    pub fn code(self) -> f64 {
+        match self {
+            FeatureTransform::None => 0.0,
+            FeatureTransform::Arcsinh(c) => c,
+            FeatureTransform::Logicle => LOGICLE_CODE,
+        }
+    }
+    pub fn from_code(c: f64) -> FeatureTransform {
+        if c == LOGICLE_CODE {
+            FeatureTransform::Logicle
+        } else if c > 0.0 {
+            FeatureTransform::Arcsinh(c)
+        } else {
+            FeatureTransform::None
+        }
+    }
+    /// The same transform as a plot axis scale (for gates drawn in the map's units).
+    pub fn scale_spec(self) -> sf_core::scale::ScaleSpec {
+        use sf_core::scale::ScaleSpec;
+        match self {
+            FeatureTransform::None => ScaleSpec::Identity,
+            FeatureTransform::Arcsinh(c) => ScaleSpec::Arcsinh { cofactor: c },
+            FeatureTransform::Logicle => ScaleSpec::Logicle { t: LOGICLE_STD.0, w: LOGICLE_STD.1, m: LOGICLE_STD.2, a: LOGICLE_STD.3 },
+        }
+    }
+    /// In words, for the methods text and captions.
+    pub fn describe(self) -> String {
+        match self {
+            FeatureTransform::None => "no transform".to_string(),
+            FeatureTransform::Arcsinh(c) => format!("arcsinh, cofactor {c}"),
+            FeatureTransform::Logicle => format!("logicle (T {}, W {}, M {}, A {})", LOGICLE_STD.0, LOGICLE_STD.1, LOGICLE_STD.2, LOGICLE_STD.3),
         }
     }
 }
@@ -112,6 +170,9 @@ pub fn build_input(session: &mut Session, req: &EmbedRequest) -> Result<EmbedInp
     if req.per_sample == 0 {
         return Err("events per sample must be at least 1".into());
     }
+    if req.clean.dead.as_ref().is_some_and(|d| d.channel.is_empty()) {
+        return Err("'Dead cells' is ticked but no viability-dye channel is chosen: choose it, or untick it".into());
+    }
     let (mut rows, mut feats, mut notes) = (Vec::new(), Vec::new(), Vec::new());
     let mut dropped = 0usize;
     for (k, &si) in req.samples.iter().enumerate() {
@@ -127,6 +188,9 @@ pub fn build_input(session: &mut Session, req: &EmbedRequest) -> Result<EmbedInp
             .collect::<Result<_, _>>()?;
         let mut eligible: Vec<usize> = session.evaluation(si)?.masks.get(node).and_then(|m| m.as_ref()).ok_or("population has no events")?.indices();
         if req.clean.any() {
+            if let Some(d) = req.clean.dead.as_ref().filter(|d| session.sample(si).channel_index(&d.channel).is_none()) {
+                notes.push(format!("{name}: has no channel {}, so its dead cells were NOT removed", d.channel));
+            }
             let (keep, steps) = crate::qc_clean::keep_mask(session.sample(si), &req.clean);
             eligible.retain(|&r| keep[r]);
             if let Some(m) = crate::qc_clean::summary(&steps) {
@@ -255,20 +319,14 @@ pub fn attach_map(session: &mut Session, emb: &Embedding) -> Result<MapAttached,
     }
     let r = &input.request;
     session.map_features = r.features.clone();
-    session.map_cofactor = match r.transform {
-        FeatureTransform::None => 0.0,
-        FeatureTransform::Arcsinh(c) => c,
-    };
+    session.map_cofactor = r.transform.code();
     session.map_info = Some(format!(
         "{} of {n} events pooled from {done} sample(s) ({} per sample{}), on {} ({}), seed {}",
         r.method.label(),
         r.per_sample,
         if r.restrict.is_empty() { String::new() } else { format!(", within {}", r.restrict.join(" > ")) },
         r.features.join(", "),
-        match r.transform {
-            FeatureTransform::None => "no transform".to_string(),
-            FeatureTransform::Arcsinh(c) => format!("arcsinh, cofactor {c}"),
-        },
+        r.transform.describe(),
         r.seed
     ));
     Ok(MapAttached { samples: done, events: n, first, frozen })
@@ -451,6 +509,134 @@ pub fn clusters_by_group(session: &Session, input: &EmbedInput, res: &ClusterRes
             GroupRow { cluster: c, percents, p, p_adjusted: p.map(|p| (p * k as f64).min(1.0)) }
         })
         .collect();
+    (names, rows)
+}
+
+/// Backgating onto the map: every pooled event's DEEPEST gated population in its own sample's tree (by population
+/// path, so "Lymphocytes ▸ CD3+" is one population across samples), `None` for an event in no gate. Returns the
+/// population names (paths joined with " ▸ ") and one label per pooled event.
+pub fn population_labels(session: &mut Session, input: &EmbedInput) -> Result<(Vec<String>, Vec<Option<usize>>), String> {
+    let n = input.n();
+    let mut names: Vec<String> = Vec::new();
+    let mut label: Vec<Option<usize>> = vec![None; n];
+    let mut depth = vec![0usize; n];
+    for &s in &input.request.samples {
+        let mine: Vec<usize> = (0..n).filter(|&i| input.rows[i].0 == s).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let tree = session.tree(s).clone();
+        let nodes = tree.self_and_descendants(GateTree::ROOT).map_err(|e| e.to_string())?;
+        let ev = session.evaluation(s)?;
+        for node in nodes.into_iter().filter(|&k| k != GateTree::ROOT) {
+            let Ok(path) = tree.path(node) else { continue };
+            let Some(mask) = ev.masks.get(node).and_then(|m| m.as_ref()) else { continue };
+            let d = path.len();
+            let name = path.join(" ▸ ");
+            let mut idx = None;
+            for &i in &mine {
+                if d > depth[i] && mask.get(input.rows[i].1 as usize) {
+                    let k = *idx.get_or_insert_with(|| match names.iter().position(|x| *x == name) {
+                        Some(k) => k,
+                        None => {
+                            names.push(name.clone());
+                            names.len() - 1
+                        }
+                    });
+                    label[i] = Some(k);
+                    depth[i] = d;
+                }
+            }
+        }
+    }
+    Ok((names, label))
+}
+
+/// A sample needs at least this many pooled events in a cluster before its median there is used: a median of two
+/// or three cells is noise, not a marker level.
+pub const MIN_EVENTS_FOR_MEDIAN: usize = 10;
+
+/// One marker in one cluster: each sample's median fluorescence there, by group, with a test between the groups.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarkerRow {
+    pub cluster: usize,
+    /// Index into the pooled features.
+    pub marker: usize,
+    /// For each group: the median (raw channel units, i.e. MFI) of every sample with enough events in the cluster.
+    pub medians: Vec<Vec<f64>>,
+    /// For each group: samples left out because they had fewer than [`MIN_EVENTS_FOR_MEDIAN`] events in the cluster.
+    pub too_few: Vec<usize>,
+    /// Two-sided p (Mann-Whitney for two groups, Kruskal-Wallis for more) and the same multiplied by the number of
+    /// cluster x marker rows that were tested (Bonferroni, capped at 1). `None` when a group has fewer than two
+    /// samples with enough events.
+    pub p: Option<f64>,
+    pub p_adjusted: Option<f64>,
+}
+
+/// Compare marker LEVELS inside each cluster between the sample groups (what a change of phenotype looks like
+/// when the cluster's size stays the same). A sample's value is the median of the marker over its own pooled events
+/// in the cluster, in raw channel units, so every sample counts once. Returns the group names and one row per
+/// cluster x marker, clusters in order.
+pub fn markers_by_group(session: &Session, input: &EmbedInput, res: &ClusterResult) -> (Vec<String>, Vec<MarkerRow>) {
+    let (k, d) = (res.n_clusters, input.d());
+    // raw values per (sample, cluster), one vector per marker
+    let mut vals: BTreeMap<(usize, usize), Vec<Vec<f64>>> = BTreeMap::new();
+    let mut samples = std::collections::BTreeSet::new();
+    let cols: BTreeMap<usize, Vec<Option<usize>>> = input
+        .request
+        .samples
+        .iter()
+        .map(|&s| (s, input.request.features.iter().map(|f| session.sample(s).channel_index(f)).collect()))
+        .collect();
+    for (i, &(s, r)) in input.rows.iter().enumerate() {
+        samples.insert(s);
+        let Some(c) = res.labels[i] else { continue };
+        let smp = session.sample(s);
+        let nch = smp.channels.len();
+        let e = vals.entry((s, c)).or_insert_with(|| vec![Vec::new(); d]);
+        for (j, col) in cols[&s].iter().enumerate() {
+            if let Some(col) = col {
+                let v = smp.events[r as usize * nch + col] as f64;
+                if v.is_finite() {
+                    e[j].push(v);
+                }
+            }
+        }
+    }
+    let groups: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name).into_iter().filter(|s| samples.contains(s)).collect::<Vec<_>>())).filter(|(_, m)| !m.is_empty()).collect();
+    let names: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
+    let mut rows: Vec<MarkerRow> = Vec::with_capacity(k * d);
+    for c in 0..k {
+        for j in 0..d {
+            let mut medians = Vec::with_capacity(groups.len());
+            let mut too_few = Vec::with_capacity(groups.len());
+            for (_, members) in &groups {
+                let (mut m, mut few) = (Vec::new(), 0usize);
+                for s in members {
+                    match vals.get(&(*s, c)).map(|v| &v[j]) {
+                        Some(v) if v.len() >= MIN_EVENTS_FOR_MEDIAN => m.push(sf_core::stats::median(v)),
+                        _ => few += 1,
+                    }
+                }
+                medians.push(m);
+                too_few.push(few);
+            }
+            let testable = groups.len() >= 2 && medians.iter().all(|m| m.len() >= 2);
+            let p = if !testable {
+                None
+            } else if groups.len() == 2 {
+                sf_core::htest::mann_whitney_u(&medians[0], &medians[1]).ok().map(|t| t.p)
+            } else {
+                let refs: Vec<&[f64]> = medians.iter().map(|v| v.as_slice()).collect();
+                sf_core::htest::kruskal_wallis(&refs).ok().map(|t| t.p)
+            };
+            rows.push(MarkerRow { cluster: c, marker: j, medians, too_few, p, p_adjusted: None });
+        }
+    }
+    let tested = rows.iter().filter(|r| r.p.is_some()).count();
+    for r in &mut rows {
+        r.p_adjusted = r.p.map(|p| (p * tested as f64).min(1.0));
+    }
     (names, rows)
 }
 
@@ -644,6 +830,20 @@ mod tests {
     use super::*;
     use crate::sample::LoadedSample;
     use sf_core::cluster::adjusted_rand_index;
+
+    #[test]
+    fn the_map_logicle_is_the_plots_logicle_round_trips_and_is_stored_as_a_code() {
+        let plot = FeatureTransform::Logicle.scale_spec().build().unwrap();
+        for v in [-5000.0, -100.0, 0.0, 37.0, 1500.0, 90_000.0, 262_144.0] {
+            let t = FeatureTransform::Logicle.apply(v);
+            assert_eq!(t, plot.forward(v), "the map and the gating plots put {v} at the same place");
+            assert!((FeatureTransform::Logicle.invert(t) - v).abs() <= 1e-6 * v.abs().max(1.0), "{v}");
+        }
+        assert!(FeatureTransform::Logicle.apply(-100.0) < FeatureTransform::Logicle.apply(0.0), "negatives are spread, not piled at zero");
+        for tf in [FeatureTransform::None, FeatureTransform::Arcsinh(150.0), FeatureTransform::Logicle] {
+            assert_eq!(FeatureTransform::from_code(tf.code()), tf);
+        }
+    }
 
     const CENTRES: [[f64; 4]; 4] = [[5.0, 5.0, 0.0, 0.0], [5.0, 0.0, 5.0, 0.0], [5.0, 5.0, 0.0, 5.0], [0.0, 0.0, 0.0, 0.0]];
 

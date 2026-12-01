@@ -1,16 +1,39 @@
 //! Export module: statistics tables, GatingML 2.0 gates, and the workspace.
 
 use super::{theme, App};
-use crate::stats_table::{compute, to_csv, Metric};
+use crate::stats_table::Metric;
 use eframe::egui::{self, RichText};
 use sf_gating::gatingml::to_gatingml;
 
-#[derive(Default)]
+const CSV_COUNTS: [Metric; 3] = [Metric::Count, Metric::PctParent, Metric::PctTotal];
+const CSV_STATS: [Metric; 7] = [Metric::Median, Metric::Mean, Metric::GeoMean, Metric::Sd, Metric::Cv, Metric::RobustCv, Metric::Mad];
+
 pub struct State {
     sample: usize,
+    /// Statistics CSV: which count statistics, which channel statistics, and for which channels.
+    pub csv_counts: [bool; 3],
+    pub csv_stats: [bool; 7],
+    pub csv_channels: std::collections::BTreeSet<String>,
     /// Warnings from the last GatingML export (things that could not be written exactly).
     gml_warnings: Vec<String>,
     last_gml: Option<(String, usize)>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State { sample: 0, csv_counts: [true; 3], csv_stats: [true, false, false, false, false, false, false], csv_channels: Default::default(), gml_warnings: Vec::new(), last_gml: None }
+    }
+}
+
+impl App {
+    /// The statistics CSV with the chosen statistics and channels (see `stats_table::wide_csv`).
+    pub fn statistics_csv(&mut self) -> Result<(String, Vec<String>), String> {
+        let samples: Vec<usize> = (0..self.session.samples().len()).collect();
+        let counts: Vec<Metric> = CSV_COUNTS.iter().zip(self.export.csv_counts).filter(|(_, on)| *on).map(|(m, _)| *m).collect();
+        let stats: Vec<Metric> = CSV_STATS.iter().zip(self.export.csv_stats).filter(|(_, on)| *on).map(|(m, _)| *m).collect();
+        let channels: Vec<String> = self.export.csv_channels.iter().cloned().collect();
+        crate::stats_table::wide_csv(&mut self.session, &samples, &counts, &stats, &channels)
+    }
 }
 
 impl App {
@@ -27,15 +50,41 @@ impl App {
             if self.export.sample >= n {
                 self.export.sample = 0;
             }
-            card(ui, "Statistics", "Count, % of parent and total, median, mean, SD, CV for every population of every sample.", |ui| {
+            card(ui, "Statistics", "Every population of every sample: the counts, and the statistics you tick for each channel you tick.", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (m, on) in CSV_COUNTS.iter().zip(self.export.csv_counts.iter_mut()) {
+                        ui.checkbox(on, m.label());
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (m, on) in CSV_STATS.iter().zip(self.export.csv_stats.iter_mut()) {
+                        ui.checkbox(on, m.label());
+                    }
+                });
+                let chans: Vec<String> = self.session.samples()[0].channels.iter().filter(|c| { let u = c.to_ascii_uppercase(); !u.starts_with("FSC") && !u.starts_with("SSC") && u != "TIME" }).cloned().collect();
+                ui.label(RichText::new("Channels for the channel statistics").size(12.0).color(theme::MUTED));
+                egui::ScrollArea::vertical().id_salt("csv_chans").max_height(140.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for c in &chans {
+                            let mut on = self.export.csv_channels.contains(c);
+                            if ui.checkbox(&mut on, self.session.channel_label(c)).changed() {
+                                if on {
+                                    self.export.csv_channels.insert(c.clone());
+                                } else {
+                                    self.export.csv_channels.remove(c);
+                                }
+                            }
+                        }
+                    });
+                });
+                if self.export.csv_stats.iter().any(|s| *s) && self.export.csv_channels.is_empty() {
+                    ui.label(RichText::new("No channel ticked: only the counts will be written.").size(11.0).color(theme::WARN));
+                }
                 if ui.button("Export all samples as CSV…").clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("statistics.csv").save_file() {
-                        let samples: Vec<usize> = (0..n).collect();
-                        let ch = self.session.samples()[0].channels.first().cloned();
-                        let metrics = [Metric::Count, Metric::PctParent, Metric::PctTotal, Metric::Median, Metric::Mean, Metric::Sd, Metric::Cv];
-                        let t = compute(&mut self.session, &samples, &metrics, ch.as_deref());
-                        self.status = match std::fs::write(&p, to_csv(&t)) {
-                            Ok(()) => format!("Saved {} rows to {} (channel statistics use {}; use the Statistics module to choose another).", t.rows.len(), p.display(), ch.unwrap_or_default()),
+                        self.status = match self.statistics_csv().and_then(|(csv, notes)| std::fs::write(&p, csv).map(|_| notes).map_err(|e| e.to_string())) {
+                            Ok(notes) if notes.is_empty() => format!("Saved {}.", p.display()),
+                            Ok(notes) => format!("Saved {} with {} note(s): {}", p.display(), notes.len(), notes.join(" | ")),
                             Err(e) => format!("Could not save: {e}"),
                         };
                     }
@@ -77,7 +126,7 @@ impl App {
                 }
             });
             card(ui, "Workspace", "Samples, gating trees (with each gate's scales), compensation and remembered views.", |ui| {
-                if ui.button("Save workspace…  (Ctrl+S)").clicked() {
+                if ui.button("Save workspace  (Ctrl+S)").clicked() {
                     self.save_workspace();
                 }
             });

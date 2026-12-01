@@ -78,7 +78,9 @@ fn column(s: &LoadedSample, c: usize) -> Vec<f64> {
     (0..s.n_events).map(|r| s.events[r * d + c] as f64).collect()
 }
 
-/// Slope of `y` against `x` through the medians of `bins` quantile bins of `x` (Theil–Sen on the bin medians).
+/// Slope of `y` against `x` through the medians of `bins` quantile bins of `x`: the median of the pairwise
+/// slopes between bin medians, each pair weighted by how far apart its two bins are in `x` (Sievers' weighted
+/// form of the Theil–Sen estimator).
 pub fn binned_slope(x: &[f64], y: &[f64], bins: usize) -> Option<f64> {
     let n = x.len();
     if n < bins * 5 || bins < 3 {
@@ -93,18 +95,34 @@ pub fn binned_slope(x: &[f64], y: &[f64], bins: usize) -> Option<f64> {
         let ys: Vec<f64> = idx[lo..hi].iter().map(|&i| y[i]).collect();
         pts.push((stats::median(&xs), stats::median(&ys)));
     }
-    // Theil-Sen: the median of all pairwise slopes between bin medians. Ordinary least squares would be dragged
-    // by the few brightest bins (large cells are also more autofluorescent), which the median is not.
-    let mut slopes = Vec::new();
+    // Ordinary least squares would be dragged by the few brightest bins (large cells are also more
+    // autofluorescent), which a median of pairwise slopes is not. The pairs are weighted by their distance in
+    // x: two bins that are both in the negative population lie almost on top of each other, so their slope is
+    // noise divided by nearly nothing. Unweighted, those pairs outnumber the informative ones as soon as fewer
+    // than about a quarter of the events are positive, and the estimate collapsed towards zero (a true 0.25
+    // came back as 0.02-0.10 with 5-20 % positives).
+    let mut slopes: Vec<(f64, f64)> = Vec::new(); // (slope, weight)
     for a in 0..pts.len() {
         for b in a + 1..pts.len() {
             let dx = pts[b].0 - pts[a].0;
             if dx > 0.0 {
-                slopes.push((pts[b].1 - pts[a].1) / dx);
+                slopes.push(((pts[b].1 - pts[a].1) / dx, dx));
             }
         }
     }
-    (!slopes.is_empty()).then(|| stats::median(&slopes))
+    if slopes.is_empty() {
+        return None;
+    }
+    slopes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let half = slopes.iter().map(|s| s.1).sum::<f64>() / 2.0;
+    let mut seen = 0.0;
+    for (slope, w) in &slopes {
+        seen += w;
+        if seen >= half {
+            return Some(*slope);
+        }
+    }
+    slopes.last().map(|s| s.0)
 }
 
 /// Compute the matrix for `detectors` (in that order). Detectors without a control keep an identity row and
@@ -179,6 +197,27 @@ pub fn spillover_from_controls(samples: &[&LoadedSample], controls: &[(usize, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_slope_is_right_whether_few_or_most_events_are_positive() {
+        use sf_core::rng::Rng;
+        let mut rng = Rng::new(8);
+        let mut gauss = || {
+            let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        for pos_pct in [5usize, 10, 20, 30, 50, 80] {
+            let (mut x, mut y) = (Vec::new(), Vec::new());
+            for i in 0..4000 {
+                let bright = if i % 100 < pos_pct { 8000.0 * (0.4 * gauss()).exp() } else { 0.0 };
+                // autofluorescence 100 in both detectors, true spillover 0.25, noise in both
+                x.push(100.0 + bright + 20.0 * gauss());
+                y.push(100.0 + 0.25 * bright + 20.0 * gauss());
+            }
+            let s = binned_slope(&x, &y, 25).unwrap();
+            assert!((s - 0.25).abs() < 0.01, "{pos_pct} % positive: slope {s}");
+        }
+    }
     use sf_core::compensation::{Compensation, Mode};
     use sf_core::rng::Rng;
 
@@ -288,7 +327,7 @@ mod tests {
     /// positive and negative events, before and after per-event compensation.
     #[test]
     fn the_real_single_stain_controls_are_decontaminated_by_their_own_matrix() {
-        let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs/multi stain"));
+        let dir = sf_fcs::test_assets().join("fcs/multi stain");
         if !dir.join("fitc alone.fcs").exists() {
             eprintln!("SKIPPED: fixtures missing");
             return;

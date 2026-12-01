@@ -294,7 +294,8 @@ mod tests {
 
     #[test]
     fn the_real_fixtures_carry_an_embedded_matrix() {
-        let p = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs/multi stain/AF700 alone.fcs"));
+        let p = sf_fcs::test_assets().join("fcs/multi stain/AF700 alone.fcs");
+        let p = p.as_path();
         if !p.exists() {
             eprintln!("SKIPPED: fixture missing");
             return;

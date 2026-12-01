@@ -67,6 +67,31 @@ pub struct SigInfo {
     pub n_pos: usize,
     pub n_neg: usize,
     pub n_saturated: usize,
+    /// How the signature was obtained, in words.
+    pub method: &'static str,
+    /// See [`control_crosstalk`]: percent of the control's own signal that unmixing puts on another dye.
+    pub crosstalk: Option<f64>,
+}
+
+/// With an unstained tube: the control's brightest, least autofluorescence-like events, each minus the
+/// unstained cells of the same scatter (`sf_core::spectral_cell::build_signature_brightest`).
+pub const SIG_BRIGHTEST: &str = "brightest events − scatter-matched unstained";
+/// The same without usable scatter channels: the unstained median is the background of every event.
+pub const SIG_BRIGHTEST_NO_SCATTER: &str = "brightest events − unstained median";
+/// Median of the control's positives minus the unstained median (or its own negatives without an unstained tube).
+pub const SIG_MEDIANS: &str = "median positive − median negative";
+/// Slope of every detector against the peak detector across the positive events
+/// (`sf_core::spectral_cell::build_signature_slope`).
+pub const SIG_SLOPE: &str = "slope across the positive events";
+
+/// The area scatter channels two samples share (FSC-A, SSC-A, ...), used to match cells of the same size and
+/// granularity. Empty when either lacks them.
+fn shared_scatter(a: &LoadedSample, b: &LoadedSample) -> Vec<String> {
+    let is_scatter = |c: &str| {
+        let u = c.to_ascii_uppercase();
+        (u.starts_with("FSC") || u.starts_with("SSC")) && u.ends_with("-A")
+    };
+    a.channels.iter().filter(|c| is_scatter(c) && b.channel_index(c).is_some()).cloned().collect()
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +136,53 @@ fn detector_matrix(s: &LoadedSample, detectors: &[String]) -> Result<Vec<f64>, S
 /// Build the signature matrix. Controls that fail (too few positive events, ...) are listed in `rejected`;
 /// the model needs at least two good signatures.
 pub fn build_model(session: &Session, refs: &[Reference], unstained: Option<usize>, detectors: &[String], af_clusters: usize, seed: u64) -> Result<SpectralModel, String> {
+    build_model_with(session, refs, unstained, detectors, af_clusters, seed, SigMethod::default())
+}
+
+/// How a control's signature is extracted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SigMethod {
+    /// Median of the positives minus the unstained median (or the control's own negatives). The default: on the
+    /// real 6-colour controls it gave 3-15 % crosstalk, where `Brightest` gave 55-97 % on four of the six.
+    #[default]
+    Medians,
+    /// Slope of every detector against the peak detector across the positive events. Needs no negative; in a
+    /// simulation it beat `Medians` when a dye sits on a cell type whose autofluorescence differs from the
+    /// tube's average; on the real controls it was better on four dyes and worse on two.
+    Slope,
+    /// Brightest events minus scatter-matched unstained cells (needs an unstained tube). Best in a clean
+    /// simulation, worst on real tubes: debris, dead cells and aggregates are exactly what it selects.
+    Brightest,
+}
+
+impl SigMethod {
+    pub const ALL: [SigMethod; 3] = [SigMethod::Medians, SigMethod::Slope, SigMethod::Brightest];
+    pub fn label(self) -> &'static str {
+        match self {
+            SigMethod::Medians => "Median of positives − negative (default)",
+            SigMethod::Slope => "Slope across the positive events",
+            SigMethod::Brightest => "Brightest events − matched unstained",
+        }
+    }
+}
+
+/// How cleanly a control unmixes with the finished model: among its brightest tenth in its own fluorochrome,
+/// the largest median amount of any OTHER fluorochrome, as a percentage of its own. A control is one dye, so
+/// anything else is error in the signatures. `None` when it cannot be computed.
+fn control_crosstalk(ev: &[f64], n: usize, d: usize, m: &[f64], f: usize, own: usize) -> Option<f64> {
+    let (ab, _) = spectral::unmix(ev, n, d, m, f, Method::Ols, None).ok()?;
+    let own_vals: Vec<f64> = (0..n).map(|i| ab[i * f + own]).collect();
+    let hi = stats::percentile(&own_vals, 90.0);
+    let top: Vec<usize> = (0..n).filter(|&i| own_vals[i] >= hi).collect();
+    let own_med = stats::median(&top.iter().map(|&i| own_vals[i]).collect::<Vec<_>>());
+    if top.len() < 20 || !(own_med > 0.0) {
+        return None;
+    }
+    let worst = (0..f).filter(|g| *g != own).map(|g| stats::median(&top.iter().map(|&i| ab[i * f + g]).collect::<Vec<_>>()).abs()).fold(0.0, f64::max);
+    Some(100.0 * worst / own_med)
+}
+
+pub fn build_model_with(session: &Session, refs: &[Reference], unstained: Option<usize>, detectors: &[String], af_clusters: usize, seed: u64, how: SigMethod) -> Result<SpectralModel, String> {
     let d = detectors.len();
     if d < 2 {
         return Err("choose at least two detectors".into());
@@ -124,6 +196,7 @@ pub fn build_model(session: &Session, refs: &[Reference], unstained: Option<usiz
         None => None,
     };
     let (mut rows, mut fluors, mut infos, mut rejected) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut kept: Vec<Vec<f64>> = Vec::new(); // detector values of every accepted control, for the crosstalk check
     for r in refs {
         let s = session.sample(r.sample);
         if fluors.contains(&r.label) {
@@ -131,13 +204,28 @@ pub fn build_model(session: &Session, refs: &[Reference], unstained: Option<usiz
         }
         let ev = detector_matrix(s, detectors)?;
         let ceiling: Vec<f64> = detectors.iter().map(|det| s.range_of(det)).collect();
-        let sig = spectral::build_signature(&ev, s.n_events, d, baseline.as_deref(), 50, Some(&ceiling));
+        // The method is fixed by what was provided, never chosen by which one happens to succeed: a control
+        // that fails is rejected with its reason.
+        let (sig, method) = match (how, unstained) {
+            (SigMethod::Slope, _) => (sf_core::spectral_cell::build_signature_slope(&ev, s.n_events, d, 50, Some(&ceiling)), SIG_SLOPE),
+            (SigMethod::Brightest, Some(u)) => {
+                let us = session.sample(u);
+                let um = detector_matrix(us, detectors)?;
+                let scatter = shared_scatter(s, us);
+                let (sc, usc) = (detector_matrix(s, &scatter)?, detector_matrix(us, &scatter)?);
+                let sig = sf_core::spectral_cell::build_signature_brightest(&ev, s.n_events, d, &sc, scatter.len(), &um, us.n_events, &usc, Some(&ceiling));
+                (sig, if scatter.is_empty() { SIG_BRIGHTEST_NO_SCATTER } else { SIG_BRIGHTEST })
+            }
+            (SigMethod::Brightest, None) => return Err("the brightest-events method needs an unstained tube".into()),
+            (SigMethod::Medians, _) => (spectral::build_signature(&ev, s.n_events, d, baseline.as_deref(), 50, Some(&ceiling)), SIG_MEDIANS),
+        };
         if !sig.ok {
             rejected.push(format!("{} ({}): {}", r.label, s.name, sig.reason));
             continue;
         }
         let v = sig.signature.clone().unwrap();
-        infos.push(SigInfo { fluor: r.label.clone(), sample: s.name.clone(), peak_detector: detectors[sig.peak.unwrap_or(0)].clone(), n_pos: sig.n_pos, n_neg: sig.n_neg, n_saturated: sig.n_saturated });
+        infos.push(SigInfo { fluor: r.label.clone(), sample: s.name.clone(), peak_detector: detectors[sig.peak.unwrap_or(0)].clone(), n_pos: sig.n_pos, n_neg: sig.n_neg, n_saturated: sig.n_saturated, method, crosstalk: None });
+        kept.push(ev);
         rows.extend(v);
         fluors.push(r.label.clone());
     }
@@ -146,6 +234,10 @@ pub fn build_model(session: &Session, refs: &[Reference], unstained: Option<usiz
     }
     let f = fluors.len();
     let qc = spectral::signature_qc(&rows, f, d);
+    for (k, ev) in kept.iter().enumerate() {
+        let info: &mut SigInfo = &mut infos[k];
+        info.crosstalk = control_crosstalk(ev, ev.len() / d, d, &rows, f, k);
+    }
     let af_library = match (unstained, af_clusters) {
         (Some(u), k) if k > 0 => {
             let us = session.sample(u);
@@ -419,7 +511,7 @@ mod tests {
     /// The real single-stain tubes (6 detectors): each control unmixes to mostly its own fluorochrome.
     #[test]
     fn the_real_single_stain_controls_unmix_to_their_own_fluorochromes() {
-        let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs/multi stain"));
+        let dir = sf_fcs::test_assets().join("fcs/multi stain");
         if !dir.join("fitc alone.fcs").exists() {
             eprintln!("SKIPPED: fixtures missing");
             return;
@@ -435,6 +527,31 @@ mod tests {
         let multi = s.load_fcs(&dir.join("multistain-bv421-pe-fitc-apc-bv711-AF700.fcs")).unwrap();
         let det = spectral_detectors(s.sample(0));
         assert_eq!(det.len(), 6, "{det:?}");
+        // every method on the same real controls, for the record (run with --nocapture)
+        for how in [SigMethod::Medians, SigMethod::Brightest, SigMethod::Slope] {
+            let Ok(m) = build_model_with(&s, &refs, Some(un), &det, 0, 1, how) else {
+                eprintln!("{how:?}: could not build a model");
+                continue;
+            };
+            let mut line = format!("{how:?}: condition {:.2}, rejected {}, crosstalk %:", m.qc.condition, m.rejected.len());
+            for (f, r) in refs.iter().enumerate().filter(|(_, r)| m.fluors.contains(&r.label)) {
+                let _ = f;
+                unmix_sample(&mut s, r.sample, &m, Method::Ols, false).unwrap();
+                let smp = s.sample(r.sample);
+                let d = smp.channels.len();
+                let own = smp.channel_index(&format!("Unmix-{}", r.label)).unwrap();
+                let own_vals: Vec<f64> = (0..smp.n_events).map(|k| smp.events[k * d + own] as f64).collect();
+                let hi = stats::percentile(&own_vals, 90.0);
+                let top: Vec<usize> = (0..smp.n_events).filter(|&k| smp.events[k * d + own] as f64 >= hi).collect();
+                let own_med = stats::median(&top.iter().map(|&k| smp.events[k * d + own] as f64).collect::<Vec<_>>());
+                let worst = m.fluors.iter().filter(|n| **n != r.label).map(|name| {
+                    let c = smp.channel_index(&format!("Unmix-{name}")).unwrap();
+                    stats::median(&top.iter().map(|&k| smp.events[k * d + c] as f64).collect::<Vec<_>>()).abs()
+                }).fold(0.0, f64::max);
+                line += &format!(" {} {:.1}", r.label, 100.0 * worst / own_med);
+            }
+            eprintln!("{line}");
+        }
         let m = build_model(&s, &refs, Some(un), &det, 0, 1).unwrap();
         eprintln!("signatures:");
         for (f, name) in m.fluors.iter().enumerate() {

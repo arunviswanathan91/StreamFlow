@@ -78,9 +78,24 @@ impl App {
     pub fn gate_copy(&mut self, si: usize, node: NodeId) {
         match self.session.gate_of(si, node) {
             Some(g) if !matches!(g.kind, GateKind::Indexed(_)) => {
-                let name = self.session.tree(si).name(node).unwrap_or("gate").to_string();
-                self.status = format!("Copied gate '{name}'. Right-click a population or a plot and choose Paste gate.");
+                let tree = self.session.tree(si).clone();
+                let name = tree.name(node).unwrap_or("gate").to_string();
+                // the geometric gates below it go with it (event-list populations hold one file's events and stay)
+                let base = tree.path(node).unwrap_or_default();
+                let below: Vec<(Vec<String>, Gate)> = tree
+                    .self_and_descendants(node)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|&k| k != node)
+                    .filter_map(|k| {
+                        let p = tree.path(k).ok()?;
+                        let g = self.session.gate_of(si, k).filter(|g| !matches!(g.kind, GateKind::Indexed(_)))?;
+                        Some((p[base.len()..].to_vec(), g))
+                    })
+                    .collect();
+                self.status = format!("Copied gate '{name}'{}. Right-click a population or a plot and choose Paste gate.", if below.is_empty() { String::new() } else { format!(" with the {} gate(s) below it", below.len()) });
                 self.ws.gate_clip = Some((g, name));
+                self.ws.gate_clip_below = below;
             }
             Some(_) => self.status = "Subsample and plugin populations hold event numbers of one file and cannot be copied as a gate.".into(),
             None => self.status = "Only a gate can be copied.".into(),
@@ -97,8 +112,20 @@ impl App {
         let name = if taken.contains(&name) { (2..).map(|i| format!("{name} ({i})")).find(|n| !taken.contains(n)).unwrap() } else { name };
         self.status = match self.session.paste_gate(si, parent, g, &name) {
             Ok(n) => {
+                // then the gates that were below it, parents first (the copy was taken in that order)
+                let top = self.session.tree(si).path(n).unwrap_or_default();
+                let (mut pasted, mut missed) = (0, 0);
+                for (rel, gate) in self.ws.gate_clip_below.clone() {
+                    let mut parent_path = top.clone();
+                    parent_path.extend(rel[..rel.len() - 1].iter().cloned());
+                    let refs: Vec<&str> = parent_path.iter().map(String::as_str).collect();
+                    match self.session.tree(si).find(&refs) {
+                        Some(p) if self.session.paste_gate(si, p, gate, rel.last().unwrap()).is_ok() => pasted += 1,
+                        _ => missed += 1,
+                    }
+                }
                 let c = self.session.count(si, n);
-                format!("Pasted '{name}' ({c} events). Ctrl+Z to undo.")
+                format!("Pasted '{name}' ({c} events){}{}. Ctrl+Z to undo.", if pasted > 0 { format!(" with {pasted} gate(s) below it") } else { String::new() }, if missed > 0 { format!("; {missed} could not be placed") } else { String::new() })
             }
             Err(e) => e,
         };
@@ -632,6 +659,26 @@ impl App {
             ui.close_menu();
             self.gate_paste(si, node);
         }
+        if node == GateTree::ROOT {
+            let has_gates = self.session.tree(si).children(GateTree::ROOT).map_or(false, |c| !c.is_empty());
+            ui.add_enabled_ui(has_gates, |ui| {
+                ui.menu_button("Apply the whole gating tree → group", |ui| {
+                    let mut pick = None;
+                    if ui.button(ALL_SAMPLES).clicked() {
+                        pick = Some(ALL_SAMPLES.to_string());
+                    }
+                    for g in self.session.groups_of(si) {
+                        if ui.button(&g).clicked() {
+                            pick = Some(g);
+                        }
+                    }
+                    if let Some(g) = pick {
+                        ui.close_menu();
+                        self.tree_apply_group(si, &g);
+                    }
+                });
+            });
+        }
         if node != GateTree::ROOT {
             let inverted = self.session.gate_of(si, node).map_or(false, |g| g.invert);
             if ui.add_enabled(self.session.gate_of(si, node).is_some(), egui::Button::new(if inverted { "Clear exclusion gate" } else { "Set as exclusion gate" })).clicked() {
@@ -643,7 +690,9 @@ impl App {
         if ui.button("Sub sample…").clicked() {
             ui.close_menu();
             let have = self.session.count(si, node);
-            self.dlg.subsample = Some((si, node, (have / 2).clamp(1, 50_000)));
+            // the smallest sample's size by default, so the same N can be drawn everywhere (as the old app did)
+            let smallest = self.session.population_size_range(si, node, ALL_SAMPLES).map_or(have, |r| r.0);
+            self.dlg.subsample = Some((si, node, smallest.min(have).max(1)));
         }
         if node == GateTree::ROOT && ui.button("FCS keywords…").clicked() {
             ui.close_menu();
@@ -753,18 +802,42 @@ impl App {
         // sub sample
         if let Some((si, node, mut n)) = self.dlg.subsample {
             let mut open = true;
-            let mut go = false;
+            let (mut go, mut go_all) = (false, false);
             let have = self.session.count(si, node);
+            let range = self.session.population_size_range(si, node, ALL_SAMPLES);
             egui::Window::new("Sub sample").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
                 theme::caption(ui, &format!("A random subset of this population's {have} events, as a new population. Seeded: the same number gives the same events."));
-                ui.add(egui::DragValue::new(&mut n).range(1..=have.max(1)).speed(50.0).suffix(" events"));
-                if ui.button("Create").clicked() {
-                    go = true;
+                if let Some((lo, hi)) = range {
+                    theme::caption(ui, &format!("Across the samples this population has {lo} (smallest) to {hi} (largest) events."));
                 }
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut n).range(1..=have.max(1)).speed(50.0).suffix(" events"));
+                    if let Some((lo, _)) = range {
+                        if ui.small_button("smallest").clicked() {
+                            n = lo.min(have).max(1);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Create in this sample").clicked() {
+                        go = true;
+                    }
+                    if ui.button("Create in every sample").on_hover_text("The same number of events in each sample, for comparisons at equal N. A sample with fewer events is named and left out.").clicked() {
+                        go_all = true;
+                    }
+                });
             });
             if go {
                 self.status = match self.session.subsample(si, node, n, 1, &format!("{n} events")) {
                     Ok(_) => format!("Created a subsample of {n} events."),
+                    Err(e) => e,
+                };
+                open = false;
+            }
+            if go_all {
+                self.status = match self.session.subsample_group(si, node, ALL_SAMPLES, n, 1, &format!("{n} events")) {
+                    Ok((k, notes)) if notes.is_empty() => format!("Created a subsample of {n} events in {k} sample(s)."),
+                    Ok((k, notes)) => format!("Created a subsample of {n} events in {k} sample(s); not in: {}", notes.join(" | ")),
                     Err(e) => e,
                 };
                 open = false;
@@ -898,8 +971,24 @@ impl App {
 
     pub fn gate_apply_group(&mut self, si: usize, node: NodeId, group: &str) {
         let name = self.session.tree(si).name(node).unwrap_or("population").to_string();
-        self.status = match self.session.apply_to_group(si, node, group) {
-            Ok(n) => format!("'{name}' now belongs to {group}: applied to {n} other sample(s). Editing it in one sample marks that sample's copy as edited."),
+        let below = self.session.tree(si).children(node).map_or(0, |c| c.len());
+        self.status = if self.ws.apply_children && below > 0 {
+            match self.session.apply_subtree_to_group(si, node, group) {
+                Ok((n, notes)) => format!("'{name}' and the gates below it now belong to {group} ({n} gates).{}", if notes.is_empty() { String::new() } else { format!(" Not copied: {}", notes.join(" | ")) }),
+                Err(e) => e,
+            }
+        } else {
+            match self.session.apply_to_group(si, node, group) {
+                Ok(n) => format!("'{name}' now belongs to {group}: applied to {n} other sample(s). Editing it in one sample marks that sample's copy as edited."),
+                Err(e) => e,
+            }
+        };
+    }
+
+    /// Give this sample's whole gating tree to a group (Workstation ▸ Populations menu).
+    pub fn tree_apply_group(&mut self, si: usize, group: &str) {
+        self.status = match self.session.apply_tree_to_group(si, group) {
+            Ok((n, notes)) => format!("The gating tree of {} now belongs to {group} ({n} gates).{}", self.session.samples()[si].name, if notes.is_empty() { String::new() } else { format!(" Not copied: {}", notes.join(" | ")) }),
             Err(e) => e,
         };
     }
@@ -921,6 +1010,8 @@ impl App {
     /// The "Apply gate → group" submenu: All Samples and every group the sample is in.
     pub(super) fn apply_group_menu(&mut self, ui: &mut egui::Ui, si: usize, node: NodeId) {
         let mut pick: Option<String> = None;
+        ui.checkbox(&mut self.ws.apply_children, "with every gate below it");
+        ui.separator();
         if ui.button(ALL_SAMPLES).clicked() {
             pick = Some(ALL_SAMPLES.to_string());
         }

@@ -120,6 +120,9 @@ impl ScaleSpec {
                 let v = nums(a, 2)?;
                 (ScaleSpec::Log { offset: v[0], decades: v[1] }, false)
             }
+            // the old app's bare "Log" was GatingML log(T = 262144, M = 4.5): y = log10(x / T) / M + 1,
+            // which is this scale with offset = T / 10^M and decades = M
+            ("log", None) => (ScaleSpec::Log { offset: 262144.0 / 10f64.powf(4.5), decades: 4.5 }, true),
             ("biex", Some(a)) => {
                 let v = nums(a, 4)?;
                 (ScaleSpec::Biex { neg: v[0], width: v[1], pos: v[2], max: v[3] }, false)
@@ -156,6 +159,21 @@ mod tests {
             assert!(y.is_finite(), "{s:?}");
             assert!((t.inverse(y) - 1234.5).abs() < 1e-3 * 1234.5, "{s:?}: {}", t.inverse(y));
         }
+    }
+
+    #[test]
+    fn bare_log_is_the_old_apps_gatingml_log_and_a_bad_biex_width_is_an_error_not_a_crash() {
+        let (spec, assumed) = ScaleSpec::parse("Log").unwrap();
+        assert!(assumed);
+        let t = spec.build().unwrap();
+        // GatingML log(T = 262144, M = 4.5): y = log10(x / T) / M + 1
+        for x in [10.0f64, 500.0, 262144.0] {
+            assert!((t.forward(x) - ((x / 262144.0).log10() / 4.5 + 1.0)).abs() < 1e-12);
+        }
+        for width in [-0.5, -0.1] {
+            assert!(ScaleSpec::parse(&format!("biex:0,{width},4.41854,262144")).unwrap().0.build().is_err(), "width {width}");
+        }
+        assert!(ScaleSpec::parse("biex:0,-1,4.41854,262144").unwrap().0.build().is_ok());
     }
 
     #[test]

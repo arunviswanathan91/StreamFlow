@@ -78,6 +78,10 @@ impl Biex {
         let extra = negative.max(0.0) + w / 2.0;
         let mut zero_point = ((extra * range) / (extra + decades)).trunc() as i64;
         zero_point = zero_point.min(BIEX_CHANNELS as i64 / 2);
+        if zero_point < 0 {
+            // a width basis between -1 and 0 puts the zero point below channel 0: there is no such table
+            return Err(format!("biex width basis {width} is too small in magnitude (needs width <= -1 for neg={negative})"));
+        }
         if decades <= 0.0 {
             return Err(format!("biex positive decades ({positive}) too small for width basis {width}"));
         }

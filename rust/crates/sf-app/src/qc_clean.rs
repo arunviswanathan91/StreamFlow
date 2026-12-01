@@ -36,6 +36,21 @@ impl CleanSpec {
     }
 }
 
+/// The channel that looks like a viability dye, by its channel name or the marker name the user gave it
+/// (`BV510-A` named "Live/Dead"). `None` when nothing does: the caller must ask which channel it is, never fall
+/// back to some other channel (that would remove the bright half of a real marker as "dead").
+pub fn guess_viability(channels: &[String], marker_of: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    const TOKENS: [&str; 14] = ["LIVE", "DEAD", "LD", "VIAB", "VIABILITY", "ZOMBIE", "7AAD", "DAPI", "PI", "DRAQ7", "SYTOX", "FVD", "AQUA", "TOPRO"];
+    let looks = |s: &str| {
+        let up = s.to_ascii_uppercase();
+        // "7-AAD" and "7 AAD" are one dye: join a lone digit to the token after it
+        let joined = up.replace("7-AAD", "7AAD").replace("7 AAD", "7AAD").replace("TO-PRO", "TOPRO");
+        let tokens: Vec<&str> = joined.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+        tokens.iter().any(|t| TOKENS.contains(t)) || joined.contains("LIVEDEAD") || joined.contains("VIABILITY")
+    };
+    channels.iter().find(|c| looks(c) || marker_of(c).is_some_and(|m| looks(&m))).cloned()
+}
+
 /// Events kept, and for each step the number it removed (of the events still kept when it ran).
 pub fn keep_mask(s: &LoadedSample, spec: &CleanSpec) -> (Vec<bool>, Vec<(&'static str, usize)>) {
     let n = s.n_events;
@@ -199,6 +214,22 @@ pub fn heavy_steps(steps: &[(&'static str, usize)], n_events: usize) -> Vec<&'st
 mod tests {
     use super::*;
     use sf_core::rng::Rng;
+
+    #[test]
+    fn the_viability_channel_is_recognised_by_name_or_marker_and_never_guessed() {
+        let ch = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let none = |_: &str| None;
+        for name in ["Live-Dead-A", "LIVE DEAD Aqua-A", "7-AAD-A", "7AAD-A", "Zombie NIR-A", "PI-A", "DAPI-A", "Viability-A", "FVD 780-A", "SYTOX Blue-A", "DRAQ7-A", "TO-PRO-3-A"] {
+            assert_eq!(guess_viability(&ch(&["CD3-A", name, "CD4-A"]), &none).as_deref(), Some(name), "{name}");
+        }
+        // nothing viability-like: no guess at all (the old code took the FIRST channel and dropped its bright half)
+        assert_eq!(guess_viability(&ch(&["CD3-A", "CD4-A", "APC-A", "PE-Cy7-A", "BV421-A"]), &none), None);
+        // "PI" must be a whole word: APC, PIPE or a "Pi" inside another name do not count
+        assert_eq!(guess_viability(&ch(&["APC-A", "SPICE-A"]), &none), None);
+        // a fluorochrome channel the user named "Live/Dead" is found through its marker name
+        let marker = |c: &str| (c == "BV510-A").then(|| "Live/Dead".to_string());
+        assert_eq!(guess_viability(&ch(&["CD3-A", "BV510-A"]), &marker).as_deref(), Some("BV510-A"));
+    }
 
     fn normal(rng: &mut Rng) -> f64 {
         let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());

@@ -125,6 +125,126 @@ fn the_navigation_rail_collapses_and_expands_without_losing_the_module() {
 }
 
 #[test]
+fn the_3d_scatter_draws_a_cloud_turns_with_a_drag_and_zooms_with_the_wheel() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::Scatter3d);
+    settle(&mut app, &ctx);
+    assert_eq!(app.s3d.chans, ["CD3-A".to_string(), "CD4-A".into(), "CD8-A".into()], "the first three fluorescence channels");
+    let cl = app.s3d.cloud.as_ref().unwrap().1.as_ref().expect("a cloud").clone();
+    assert_eq!((cl.pts.len(), cl.total), (1500, 1500));
+    assert!(cl.pts.iter().all(|p| p.iter().all(|v| (-0.56..=0.56).contains(v))), "inside the unit cube");
+    let r = app.s3d.rect.unwrap();
+    let yaw = app.s3d.yaw;
+    drag(&mut app, &ctx, r.center(), r.center() + egui::vec2(80.0, 0.0));
+    assert!((app.s3d.yaw - yaw - 0.8).abs() < 0.2, "turned by the drag: {} -> {}", yaw, app.s3d.yaw);
+    let zoom = app.s3d.zoom;
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(r.center()), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 120.0), modifiers: Default::default() }]);
+    for _ in 0..10 {
+        pointer(&mut app, &ctx, vec![]);
+    }
+    assert!(app.s3d.zoom > zoom, "zoomed in: {zoom} -> {}", app.s3d.zoom);
+    // a population the sample lacks says so instead of drawing something else
+    app.s3d.path = vec!["Nope".into()];
+    settle(&mut app, &ctx);
+    assert!(app.s3d.cloud.as_ref().unwrap().1.is_err());
+}
+
+#[test]
+fn the_longitudinal_screen_plots_one_line_per_subject() {
+    let ctx = egui::Context::default();
+    let mut app = three_sample_app();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 100_000.0, y0: 0.0, y1: 200_000.0 }, "Left").unwrap();
+    app.set_module(Module::Longitudinal);
+    settle(&mut app, &ctx);
+    assert_eq!(app.long.assigns.len(), 3);
+    app.long.path = vec!["Left".into()];
+    for (s, (subj, t)) in [("M1", "0"), ("M1", "14"), ("M2", "0")].iter().enumerate() {
+        app.long.assigns[s] = crate::longitudinal::Assign { subject: subj.to_string(), time: t.to_string() };
+    }
+    app.run_longitudinal();
+    settle(&mut app, &ctx);
+    let (lines, notes, what) = app.long.result.clone().unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(what, "% of total");
+    assert_eq!(lines.iter().map(|l| (l.subject.as_str(), l.points.len())).collect::<Vec<_>>(), vec![("M1", 2), ("M2", 1)]);
+    // about half of each sample's events are left of 100 000 on FSC-A
+    assert!(lines.iter().flat_map(|l| &l.points).all(|p| (p.value - 50.0).abs() < 5.0));
+    // a channel statistic without a channel is refused, not guessed
+    app.long.metric = crate::stats_table::Metric::Median;
+    app.long.channel.clear();
+    app.run_longitudinal();
+    assert!(app.status.contains("Choose a channel"), "{}", app.status);
+}
+
+#[test]
+fn a_plot_asks_to_be_copied_and_the_app_captures_exactly_its_rectangle() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    settle(&mut app, &ctx);
+    assert!(app.capture.is_none());
+    let rect = Rect::from_min_size(Pos2::new(100.0, 120.0), egui::vec2(400.0, 300.0));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(super::PLOT_CAPTURE), std::sync::Arc::new(std::sync::Mutex::new(Some((rect, super::CaptureDest::Clipboard))))));
+    frame(&mut app, &ctx);
+    let c = app.capture.as_ref().expect("the request became a capture");
+    assert_eq!(c.rect, rect);
+    // the request is used once
+    frame(&mut app, &ctx);
+    assert!(ctx.data_mut(|d| d.get_temp::<super::CaptureRequest>(egui::Id::new(super::PLOT_CAPTURE))).is_none());
+}
+
+#[test]
+fn a_graph_window_can_use_the_biex_and_log_scales() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    let biex = ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: 262_144.0 };
+    let log = ScaleSpec::Log { offset: 262_144.0 / 10f64.powf(4.5), decades: 4.5 };
+    for s in [&biex, &log] {
+        let t = s.build().expect("the default parameters are valid");
+        assert!(t.forward(1000.0) < t.forward(10_000.0) && t.forward(10_000.0) < t.forward(100_000.0), "increasing");
+    }
+    {
+        let win = app.session.window_mut(w).unwrap();
+        win.x_chan = "CD3-A".into();
+        win.y_chan = "CD4-A".into();
+        win.x_scale = biex.clone();
+        win.y_scale = log.clone();
+    }
+    app.ws.graphs.get_mut(&w).unwrap().refit = true;
+    settle(&mut app, &ctx);
+    // every event is drawn: on FlowJo's log scale values below the lowest one pile up at the bottom of the axis
+    assert_eq!(app.ws.graphs[&w].shown, 3000);
+    let t = log.build().unwrap();
+    assert_eq!(t.forward(-500.0), 0.0);
+    assert_eq!(t.forward(-500.0), t.forward(262_144.0 / 10f64.powf(4.5)));
+}
+
+#[test]
+fn a_population_further_down_is_backgated_on_a_parent_plot() {
+    let ctx = egui::Context::default();
+    let mut app = two_sample_app();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    let g = app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 100_000.0, y0: 0.0, y1: 50_000.0 }, "Small").unwrap();
+    let n_small = app.session.count(0, g);
+    settle(&mut app, &ctx);
+    assert_eq!(app.ws.graphs[&w].bg_shown, 0, "nothing backgated yet");
+    app.ws.graphs.get_mut(&w).unwrap().backgate = Some(vec!["Small".into()]);
+    settle(&mut app, &ctx);
+    let shown = app.ws.graphs[&w].bg_shown;
+    assert!(shown > 0 && shown <= n_small, "{shown} of {n_small}");
+    assert!(shown as f64 >= 0.95 * n_small as f64, "nearly all of the population lies in the parent's view: {shown} of {n_small}");
+    // stepping to the other sample (arrow key) keeps the backgate by population path
+    pointer(&mut app, &ctx, vec![key(egui::Key::ArrowRight, false, false)]);
+    assert_eq!(app.session.window(w).unwrap().sample, 1);
+    settle(&mut app, &ctx);
+    let n1 = app.session.count(1, app.session.tree(1).find(&["Small"]).expect("drawn on all samples"));
+    let shown1 = app.ws.graphs[&w].bg_shown;
+    assert!(shown1 as f64 >= 0.95 * n1 as f64 && shown1 <= n1, "{shown1} of {n1}");
+}
+
+#[test]
 fn opening_a_population_creates_a_tab_with_a_density_texture_and_gates_are_drawn() {
     let ctx = egui::Context::default();
     let mut app = app_with_sample();
@@ -348,7 +468,7 @@ fn statistics_compensation_export_and_overview_screens_render_on_loaded_data() {
 /// FlowJo's compensation, checked against the counts FlowJo itself saved.
 #[test]
 fn importing_the_real_flowjo_workspace_reproduces_flowjos_counts() {
-    let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/workspace files/ARUN COCULTURE 29102024"));
+    let dir = sf_fcs::test_assets().join("workspace files/ARUN COCULTURE 29102024");
     let wsp = dir.join("31-Oct-2024.wsp");
     let Ok(text) = std::fs::read_to_string(&wsp) else {
         eprintln!("SKIPPED: fixture workspace not found");
@@ -372,7 +492,7 @@ fn importing_the_real_flowjo_workspace_reproduces_flowjos_counts() {
 
 #[test]
 fn the_app_shows_an_import_summary_and_renders_after_it() {
-    let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/workspace files/ARUN COCULTURE 29102024"));
+    let dir = sf_fcs::test_assets().join("workspace files/ARUN COCULTURE 29102024");
     let wsp = dir.join("31-Oct-2024.wsp");
     if !wsp.exists() {
         eprintln!("SKIPPED: fixture workspace not found");
@@ -502,6 +622,15 @@ fn rules_name_and_approve_and_a_drawn_region_becomes_a_population() {
     app.disc.rules.push(discover_view::RuleUi { name: "CD8 T".into(), clauses: vec![("CD3-A".into(), true), ("CD8-A".into(), true)] });
     app.disc.color = discover_view::ColorBy::Rule(0);
     settle(&mut app, &ctx);
+    // no threshold is set by itself: a rule on markers without one matches nothing (never a silent guess)
+    let input = app.disc.input.clone().unwrap();
+    assert!(app.disc.thresholds.is_empty());
+    let none = embed::rule_membership(&input, &[sf_core::discovery::Rule { name: "Treg".into(), clauses: vec![sf_core::discovery::Clause { channel: "CD3-A".into(), positive: true }] }], &app.disc.thresholds);
+    assert!(none[0].iter().all(|m| !m));
+    // the user presses 'auto' on each marker
+    for (j, f) in input.request.features.iter().enumerate() {
+        app.disc.thresholds.insert(f.clone(), sf_core::stats::otsu(&input.column(j)));
+    }
     app.disc_approve_rules(embed::Scope::FullFile);
     let treg = app.session.count(0, app.session.tree(0).find(&["Treg"]).unwrap());
     assert!((treg as f64 - 375.0).abs() < 25.0, "a quarter of 1500 events are Treg: {treg}");
@@ -518,6 +647,121 @@ fn rules_name_and_approve_and_a_drawn_region_becomes_a_population() {
     assert!(app.status.contains("Region 1"), "{}", app.status);
     let region = app.session.count(0, app.session.tree(0).find(&["Region 1"]).unwrap());
     assert_eq!(region, 500, "all pooled events of sample 0 fall inside a full-plot rectangle");
+}
+
+#[test]
+fn the_map_is_coloured_by_hand_gated_populations_and_follows_gate_changes() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    // gate CD3+ CD4+ cells in sample 0 (two of its four cell types: half its events)
+    let w = app.open_tab(0, GateTree::ROOT).unwrap();
+    settle(&mut app, &ctx);
+    let (xc, yc) = (app.session.window(w).unwrap().x_chan.clone(), app.session.window(w).unwrap().y_chan.clone());
+    assert_eq!((xc.as_str(), yc.as_str()), ("CD3-A", "CD4-A"));
+    // gate corners are in the window's display scale: convert the raw limits
+    let disp = |app: &App, w: u64, x: f64, y: f64| {
+        let win = app.session.window(w).unwrap();
+        (win.x_scale.build().unwrap().forward(x), win.y_scale.build().unwrap().forward(y))
+    };
+    let ((x0, y0), (x1, y1)) = (disp(&app, w, 500.0, 500.0), disp(&app, w, 3000.0, 3000.0));
+    app.session.commit_shape(w, &Shape::Rect { x0, x1, y0, y1 }, "T helper").unwrap();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 400;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the map", |a| a.disc.emb.is_some());
+    app.disc.color = discover_view::ColorBy::Population;
+    settle(&mut app, &ctx);
+    let (_, names, labels) = app.disc.pop_labels.clone().expect("labels computed for the map");
+    assert_eq!(names, vec!["T helper"]);
+    let input = app.disc.input.clone().unwrap();
+    // the app draws new gates on every sample by default: one population, matched by path across both samples
+    let in_gate = (0..input.n()).filter(|&i| labels[i] == Some(0)).count();
+    assert!((in_gate as f64 - 400.0).abs() < 30.0, "half of the 800 pooled events: {in_gate}");
+    assert!(input.rows.iter().zip(&labels).any(|(r, l)| r.0 == 1 && l.is_some()), "sample 1's events are labelled too");
+
+    // a child gate takes over (deepest population wins), and the map follows without being made again
+    let w2 = app.open_tab(0, app.session.tree(0).find(&["T helper"]).unwrap()).unwrap();
+    {
+        let win = app.session.window_mut(w2).unwrap();
+        win.x_chan = "FoxP3-A".into();
+        win.y_chan = "CD8-A".into();
+    }
+    let ((x0, y0), (x1, y1)) = (disp(&app, w2, 500.0, -1000.0), disp(&app, w2, 3000.0, 3000.0));
+    app.session.commit_shape(w2, &Shape::Rect { x0, x1, y0, y1 }, "Treg").unwrap();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    let (_, names, labels) = app.disc.pop_labels.clone().unwrap();
+    assert_eq!(names.len(), 2);
+    let treg = names.iter().position(|n| n == "T helper ▸ Treg").expect("child path");
+    let n_treg = labels.iter().filter(|l| **l == Some(treg)).count();
+    assert!((n_treg as f64 - 200.0).abs() < 30.0, "a quarter of the pooled events: {n_treg}");
+}
+
+#[test]
+fn a_map_can_be_made_on_the_logicle_scale_and_says_so() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.logicle = true;
+    app.disc.per_sample = 300;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the map", |a| a.disc.emb.is_some());
+    let input = app.disc.input.clone().unwrap();
+    assert_eq!(input.request.transform, embed::FeatureTransform::Logicle);
+    // logicle puts the whole instrument range on 0..1; arcsinh(150) would give values up to ~3
+    assert!(input.feats.iter().all(|v| (-0.2..=1.0).contains(v)), "logicle units");
+    let s = app.session.sample(input.rows[0].0);
+    let col = s.channel_index(&input.request.features[0]).unwrap();
+    let raw = s.events[input.rows[0].1 as usize * s.channels.len() + col] as f64;
+    assert_eq!(input.feats[0], embed::FeatureTransform::Logicle.apply(raw));
+}
+
+#[test]
+fn clusters_are_named_by_marker_and_dead_cell_removal_never_takes_a_marker_channel() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::Clustering);
+    settle(&mut app, &ctx);
+    // CD4-A carries the marker name "Helper" (a cluster of CD3+ CD4+ cells is named from two markers)
+    app.session.set_marker("CD4-A", Some("Helper"));
+    app.disc.per_sample = 500;
+    app.disc.cluster_method = embed::ClusterMethod::KMeans;
+    app.disc.k = 4;
+    app.disc_run_clustering();
+    wait_for(&mut app, &ctx, "the clustering", |a| a.disc.clus.is_some());
+    settle(&mut app, &ctx);
+    let names = app.disc.names.join(" | ");
+    assert!(names.contains("Helper+"), "the marker name is used: {names}");
+    assert!(!names.contains("CD4+"), "not the channel name: {names}");
+
+    // none of these channels is a viability dye: ticking 'Dead cells' must not pick one, and pooling refuses
+    app.disc.clean.dead = Some(crate::qc_clean::DeadSpec { channel: String::new(), threshold: None });
+    assert!(!app.disc_pool_only());
+    assert!(app.status.contains("viability-dye channel"), "{}", app.status);
+    // a channel a sample does not have is reported, not silently skipped
+    app.disc.clean.dead = Some(crate::qc_clean::DeadSpec { channel: "Zombie-A".into(), threshold: None });
+    assert!(app.disc_pool_only());
+    assert!(app.session.log.iter().any(|l| l.contains("has no channel Zombie-A") && l.contains("NOT removed")), "{:?}", app.session.log);
+}
+
+#[test]
+fn scatter_channels_can_be_chosen_as_markers_and_min_max_scaling_is_offered() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.set_module(Module::Clustering);
+    settle(&mut app, &ctx);
+    let f = app.disc.features.clone();
+    assert!(f.iter().any(|(c, on)| c == "FSC-A" && !on), "scatter offered, unticked: {f:?}");
+    assert!(f.iter().any(|(c, on)| c == "CD3-A" && *on), "fluorescence ticked: {f:?}");
+    assert!(f.iter().position(|(c, _)| c == "CD3-A") < f.iter().position(|(c, _)| c == "FSC-A"), "markers first");
+    app.disc.minmax = true;
+    app.disc.cluster_method = embed::ClusterMethod::KMeans;
+    app.disc.k = 2;
+    app.disc.per_sample = 500;
+    app.disc_run_clustering();
+    wait_for(&mut app, &ctx, "the clustering", |a| a.disc.clus.is_some());
 }
 
 #[test]
@@ -541,9 +785,134 @@ fn clustering_screen_shows_the_heat_map_and_pools_on_its_own() {
     assert!(app.status.contains("FlowSOM"), "{}", app.status);
 }
 
+/// `marker_app` plus three control tubes for FoxP3: unstained (every marker negative), an FMO (FoxP3 negative,
+/// the rest as in the samples) and a FoxP3 single stain (a quarter positive).
+fn controls_app() -> App {
+    let mut app = marker_app();
+    let gauss = |rng: &mut Rng| {
+        let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    };
+    let raw = |centre: f64, z: f64| ((centre + 0.5 * z) * 150.0 * 1.2 + 40.0) as f32;
+    for (k, name) in ["Unstained.fcs", "FMO FoxP3.fcs", "FoxP3 single.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(90 + k as u64);
+        let mut ev = Vec::new();
+        for i in 0..2000 {
+            for m in 0..4 {
+                let centre = match (k, m) {
+                    (0, _) | (1, 3) => 0.0,
+                    (1, _) => if i % 2 == 0 { 5.0 } else { 0.0 },
+                    (2, 3) => if i % 4 == 0 { 5.0 } else { 0.0 },
+                    _ => 0.0,
+                };
+                ev.push(raw(centre, gauss(&mut rng)));
+            }
+        }
+        app.session.add_sample(LoadedSample::synthetic(name, &["CD3-A", "CD4-A", "CD8-A", "FoxP3-A"], vec![1e5; 4], ev));
+    }
+    app
+}
+
+#[test]
+fn a_threshold_is_set_against_the_controls_by_auto_or_by_clicking_and_survives_a_new_pool() {
+    let ctx = egui::Context::default();
+    let mut app = controls_app();
+    app.set_module(Module::Clustering);
+    settle(&mut app, &ctx);
+    // pool only the two stained samples
+    app.disc.sel = vec![true, true, false, false, false];
+    app.disc.per_sample = 800;
+    assert!(app.disc_pool_only(), "{}", app.status);
+    assert!(!app.disc.thresholds.contains_key("FoxP3-A"), "no threshold until one is set");
+    assert!(app.disc.from_controls("FoxP3-A").is_none());
+
+    app.open_positivity("FoxP3-A");
+    // roles guessed from the names: the unstained tube, the only FMO tube; single stains are never guessed
+    assert_eq!(&app.disc.pos.roles[2..], &[crate::positivity::Role::Unstained, crate::positivity::Role::Fmo, crate::positivity::Role::Ignore]);
+    app.disc.pos.roles[4] = crate::positivity::Role::SingleStain;
+    settle(&mut app, &ctx);
+    let traces = app.disc.pos.traces();
+    assert_eq!(traces.len(), 3, "three controls read");
+    assert!(traces.iter().all(|t| t.values.len() == 2000 && t.note.is_none()));
+
+    // Auto: the 99th percentile of the FMO (preferred to the unstained tube), in the map's units
+    let fmo_vals = traces.iter().find(|t| t.role == crate::positivity::Role::Fmo).unwrap().values.clone();
+    let single = traces.iter().find(|t| t.role == crate::positivity::Role::SingleStain).unwrap().values.clone();
+    let (v, basis) = crate::positivity::auto_threshold(traces, crate::positivity::Auto::Percentile(99.0)).unwrap();
+    assert!((v - sf_core::stats::percentile(&fmo_vals, 99.0)).abs() < 1e-12 && basis.contains("FMO FoxP3"), "{basis}");
+    // about a quarter of the single stain is above it, about 1 % of the FMO
+    assert!((crate::positivity::percent_above(&single, v) - 25.0).abs() < 2.0);
+    assert!((crate::positivity::percent_above(&fmo_vals, v) - 1.0).abs() < 0.2);
+
+    // a click in the middle of the plot moves the line there and says it was set by eye
+    let r = app.disc.pos.plot_rect.expect("the plot is drawn");
+    let (lo, hi) = app.disc.pos.plot_range;
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(r.center()), button(r.center(), true)]);
+    pointer(&mut app, &ctx, vec![button(r.center(), false)]);
+    assert!((app.disc.pos.value - (lo + hi) / 2.0).abs() < (hi - lo) * 0.01, "{} vs {}", app.disc.pos.value, (lo + hi) / 2.0);
+    assert!(app.disc.pos.basis.starts_with("set by eye against"), "{}", app.disc.pos.basis);
+
+    // apply the Auto value
+    app.disc.pos.value = v;
+    app.disc.pos.basis = basis.clone();
+    app.positivity_apply().unwrap();
+    assert_eq!(app.disc.thresholds["FoxP3-A"], v);
+    assert!(app.disc.thr_basis["FoxP3-A"].starts_with("controls"));
+    assert_eq!(app.disc.from_controls("FoxP3-A").unwrap().basis, basis);
+    settle(&mut app, &ctx);
+
+    // a new pool with the same transform keeps it; a different transform does not (other units)
+    assert!(app.disc_pool_only());
+    assert_eq!(app.disc.thresholds["FoxP3-A"], v);
+    app.disc.cofactor = 500.0;
+    assert!(app.disc_pool_only());
+    assert!(!app.disc.thresholds.contains_key("FoxP3-A"), "other units: not carried over, and nothing guessed instead");
+    assert!(app.disc.from_controls("FoxP3-A").is_none());
+
+    // without a negative control it cannot be applied
+    app.open_positivity("FoxP3-A");
+    app.disc.pos.roles = vec![crate::positivity::Role::Ignore; 5];
+    app.disc.pos.roles[4] = crate::positivity::Role::SingleStain;
+    settle(&mut app, &ctx);
+    assert!(app.positivity_apply().unwrap_err().contains("unstained or FMO"));
+}
+
+#[test]
+fn a_matrix_in_the_editor_is_checked_by_residual_correlation_and_a_before_after_picture() {
+    let ctx = egui::Context::default();
+    let mut app = App::new();
+    let mut ev = Vec::new();
+    for i in 0..4000 {
+        let fitc = (i % 100) as f32 * 100.0;
+        ev.extend([50_000.0, 20_000.0, fitc, ((i * 37) % 50) as f32 + 0.15 * fitc]);
+    }
+    app.session.add_sample(LoadedSample::synthetic("FITC single.fcs", &["FSC-A", "SSC-A", "FITC-A", "PE-A"], vec![262_144.0; 4], ev));
+    app.set_module(Module::Compensation);
+    settle(&mut app, &ctx);
+    // the editor starts from the identity: the residual check finds the spill
+    app.comp_run_residual(0);
+    let (_, r) = app.comp.residual.clone().unwrap();
+    let r = r.unwrap();
+    assert_eq!(r.flagged.len(), 1);
+    assert_eq!(r.flagged[0].verdict(), "under-compensated");
+    settle(&mut app, &ctx);
+    let before_key = app.comp_check_key(0);
+    // edit the matrix by hand (FITC -> PE 15 %): the old result is marked out of date, a new run is clean
+    let mut m = app.comp.matrix_for_test().unwrap();
+    let k = m.detectors.len();
+    let (fi, pi) = (m.detectors.iter().position(|d| d == "FITC-A").unwrap(), m.detectors.iter().position(|d| d == "PE-A").unwrap());
+    m.spill[fi * k + pi] = 0.15;
+    app.comp.use_matrix(m, vec![]);
+    assert_ne!(app.comp_check_key(0), before_key);
+    settle(&mut app, &ctx);
+    app.comp_run_residual(0);
+    assert!(app.comp.residual.as_ref().unwrap().1.as_ref().unwrap().flagged.is_empty());
+    assert_eq!((app.comp.prev_x.as_str(), app.comp.prev_y.as_str()), ("FITC-A", "PE-A"), "the picture defaults to the first two detectors");
+}
+
 #[test]
 fn compensation_is_computed_from_the_real_controls_and_applied_through_the_screen() {
-    let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs/multi stain"));
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
     if !dir.join("fitc alone.fcs").exists() {
         eprintln!("SKIPPED: fixtures missing");
         return;
@@ -568,7 +937,7 @@ fn compensation_is_computed_from_the_real_controls_and_applied_through_the_scree
 
 #[test]
 fn spectral_screen_builds_signatures_and_unmixes_real_controls() {
-    let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs/multi stain"));
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
     if !dir.join("fitc alone.fcs").exists() {
         eprintln!("SKIPPED: fixtures missing");
         return;
@@ -617,7 +986,7 @@ fn spectral_screen_builds_signatures_and_unmixes_real_controls() {
 
 #[test]
 fn analysis_screens_run_on_the_real_annexin_and_dna_files_and_show_honest_results() {
-    let base = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs"));
+    let base = sf_fcs::test_assets().join("fcs");
     if !base.join("dual stain/annexin alone.fcs").exists() {
         eprintln!("SKIPPED: fixtures missing");
         return;
@@ -671,7 +1040,7 @@ fn analysis_screens_run_on_the_real_annexin_and_dna_files_and_show_honest_result
 // ---- stats comparison and kinetic screens -----------------------------------------------------------------
 
 fn multi_stain_app(n: usize) -> Option<App> {
-    let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs/multi stain"));
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).ok()?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().map_or(false, |x| x == "fcs")).collect();
     files.sort();
     files.truncate(n);
@@ -714,6 +1083,8 @@ fn stats_comparison_screen_matches_the_tests_run_directly_and_reports_what_it_dr
     let ch = app.cmp.channel.clone();
     let m0 = app.session.population_values(0, GateTree::ROOT, &ch).unwrap();
     assert!((a[0] - sf_core::stats::percentile(&m0, 50.0)).abs() < 1e-9);
+    // the value column beside each sample shows exactly the numbers the test used
+    assert_eq!(app.cmp.values.iter().take(4).map(|v| v.unwrap()).collect::<Vec<_>>(), a);
     settle(&mut app, &ctx);
     // three groups -> Kruskal-Wallis
     for i in 6..8 {
@@ -944,6 +1315,130 @@ fn two_sample_app() -> App {
     let events = (0..3000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (rng.next_f64() * 20_000.0 + 4_000.0) as f32, (rng.next_f64() * 20_000.0 - 500.0) as f32]).collect();
     app.session.add_sample(LoadedSample::synthetic("u.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
     app
+}
+
+#[test]
+fn unsaved_work_is_never_lost_silently() {
+    use super::workspace_file::Pending;
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    settle(&mut app, &ctx);
+    assert!(app.has_unsaved_changes(), "loaded samples that were never saved are unsaved work");
+    let path = scratch("unsaved.sfw");
+    app.write_workspace(&path).unwrap();
+    assert!(!app.has_unsaved_changes());
+    assert_eq!(app.file.path.as_deref(), Some(path.as_path()), "Save now goes to this file without asking");
+
+    // a gate is an unsaved change
+    let (w, _) = ready_tab(&mut app, &ctx);
+    app.write_workspace(&path).unwrap(); // the opened window's view is part of the workspace
+    settle(&mut app, &ctx);
+    assert!(!app.has_unsaved_changes(), "drawing frames is not a change: no question on every close");
+    app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 1e5, y0: 0.0, y1: 1e5 }, "G").unwrap();
+    assert!(app.has_unsaved_changes());
+
+    // asking to close (or open, or start new) stops and asks; Cancel keeps everything
+    app.request(Pending::New, &ctx);
+    assert_eq!(app.file.pending, Some(Pending::New));
+    settle(&mut app, &ctx); // the question is drawn
+    app.file.pending = None; // Cancel
+    assert!(app.session.tree(0).find(&["G"]).is_some(), "nothing discarded");
+
+    // the window's own close button: the close is cancelled and the question asked
+    let input = egui::RawInput { screen_rect: Some(screen()), viewports: std::iter::once((egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() })).collect(), ..Default::default() };
+    let out = ctx.run(input, |c| app.show(c));
+    assert_eq!(app.file.pending, Some(Pending::Close));
+    let cmds = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default();
+    assert!(cmds.contains(&egui::ViewportCommand::CancelClose), "{cmds:?}");
+
+    // the recovery copy is written when it is due and there are unsaved changes, beside the workspace file
+    let rec = super::workspace_file::recovery_path(Some(&path));
+    let _ = std::fs::remove_file(&rec);
+    app.autosave_tick(super::workspace_file::AUTOSAVE_MINUTES * 60.0 + 1.0);
+    assert!(rec.is_file(), "recovery copy at {}", rec.display());
+    assert!(std::fs::read_to_string(&rec).unwrap().contains("\"G\""));
+    // saving removes it
+    app.write_workspace(&path).unwrap();
+    assert!(!rec.exists());
+
+    // New with nothing unsaved happens at once and leaves an empty session; Open restores the saved gate
+    app.request(Pending::New, &ctx);
+    assert!(app.session.samples().is_empty() && app.file.pending.is_none());
+    let notes = app.open_workspace_path(&path);
+    assert!(notes.is_ok(), "{notes:?}");
+    assert!(!app.has_unsaved_changes(), "just opened: nothing unsaved");
+    // the analysis log came back with the workspace (the methods text is built from it)
+    assert!(app.journal.iter().any(|(_, m)| m.starts_with("Saved ")), "{:?}", app.journal);
+    settle(&mut app, &ctx);
+    assert!(!app.has_unsaved_changes(), "a new log line is not an unsaved change");
+}
+
+#[test]
+fn a_folder_is_searched_for_fcs_files_with_or_without_its_sub_folders() {
+    let root = scratch("folder_load");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("plate1").join("row A")).unwrap();
+    for p in ["a.fcs", "B.FCS", "notes.txt", "plate1/c.fcs", "plate1/row A/d.fcs"] {
+        std::fs::write(root.join(p), b"x").unwrap();
+    }
+    let names = |v: Vec<std::path::PathBuf>| v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    assert_eq!(names(App::fcs_in_folder(&root, false)), vec!["B.FCS", "a.fcs"]);
+    let all = names(App::fcs_in_folder(&root, true));
+    assert_eq!(all.len(), 4);
+    assert!(all.contains(&"d.fcs".to_string()) && !all.contains(&"notes.txt".to_string()));
+}
+
+#[test]
+fn opening_a_workspace_loads_its_fcs_files_and_restores_their_gates() {
+    let ctx = egui::Context::default();
+    let dir = scratch("ws_reload");
+    std::fs::create_dir_all(&dir).unwrap();
+    let params: Vec<sf_fcs::Param> = ["FSC-A", "SSC-A", "CD3-A"].iter().map(|n| sf_fcs::Param { name: n.to_string(), stain: String::new(), range: 262_144.0, bits: 32, exponent: "0,0".into() }).collect();
+    let mut rng = Rng::new(5);
+    let mut paths = Vec::new();
+    for name in ["r1.fcs", "r2.fcs"] {
+        let ev: Vec<f32> = (0..2000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (rng.next_f64() * 20_000.0) as f32]).collect();
+        let p = dir.join(name);
+        std::fs::write(&p, sf_fcs::write_fcs(&params, &ev, &[]).unwrap()).unwrap();
+        paths.push(p);
+    }
+    let mut app = App::new();
+    app.load_files(&paths);
+    assert_eq!(app.session.samples().len(), 2, "{}", app.status);
+    let (w, _) = ready_tab(&mut app, &ctx);
+    app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 100_000.0, y0: 0.0, y1: 50_000.0 }, "Cells").unwrap();
+    let doc = app.workspace_document();
+
+    // a fresh app with NOTHING loaded: opening the workspace brings the files and their gates back
+    let mut fresh = App::new();
+    let notes = fresh.load_workspace_samples(&doc, Some(&dir));
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(fresh.session.samples().len(), 2);
+    let applied = fresh.apply_workspace_document(&doc).unwrap();
+    assert!(applied.iter().all(|n| !n.contains("not loaded")), "{applied:?}");
+    assert!(fresh.session.tree(0).find(&["Cells"]).is_some(), "the gate is restored");
+
+    // the folder moved: the files are found beside the workspace file instead
+    let moved = scratch("ws_reload_moved");
+    std::fs::create_dir_all(&moved).unwrap();
+    for p in &paths {
+        std::fs::copy(p, moved.join(p.file_name().unwrap())).unwrap();
+    }
+    let gone: Vec<std::path::PathBuf> = paths.iter().map(|p| p.with_extension("fcs.gone")).collect();
+    for (p, g) in paths.iter().zip(&gone) {
+        std::fs::rename(p, g).unwrap();
+    }
+    let mut third = App::new();
+    assert!(third.load_workspace_samples(&doc, Some(&moved)).is_empty());
+    assert_eq!(third.session.samples().len(), 2);
+    // and a file found nowhere is named, not silently dropped
+    let mut fourth = App::new();
+    let notes = fourth.load_workspace_samples(&doc, None);
+    assert_eq!(notes.len(), 2);
+    assert!(notes[0].contains("r1.fcs") && notes[0].contains("file not found"), "{notes:?}");
+    for (p, g) in paths.iter().zip(&gone) {
+        std::fs::rename(g, p).unwrap();
+    }
 }
 
 #[test]
@@ -1666,6 +2161,52 @@ fn three_sample_app() -> App {
 }
 
 #[test]
+fn gates_go_to_other_samples_with_everything_below_them_and_an_equal_subsample_is_drawn_everywhere() {
+    let ctx = egui::Context::default();
+    let mut app = three_sample_app();
+    app.session.draw_target = crate::session::DrawTarget::ThisSample;
+    let (w, _) = ready_tab(&mut app, &ctx);
+    let a = app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 150_000.0, y0: 0.0, y1: 150_000.0 }, "A").unwrap();
+    let wa = app.open_tab(0, a).unwrap();
+    let b = app.session.commit_shape(wa, &Shape::Rect { x0: 0.0, x1: 100_000.0, y0: 0.0, y1: 100_000.0 }, "B").unwrap();
+    let wb = app.open_tab(0, b).unwrap();
+    app.session.commit_shape(wb, &Shape::Rect { x0: 0.0, x1: 50_000.0, y0: 0.0, y1: 50_000.0 }, "C").unwrap();
+    assert!(app.session.tree(1).find(&["A"]).is_none(), "drawn in sample 0 only");
+
+    // Apply 'A' to all samples with the gates below it (the default)
+    assert!(app.ws.apply_children);
+    app.gate_apply_group(0, a, crate::session::ALL_SAMPLES);
+    for s in 1..3 {
+        let c = app.session.tree(s).find(&["A", "B", "C"]).expect("the whole branch arrived");
+        assert!(app.session.count(s, c) > 0);
+    }
+    // a whole tree from sample 1 (with a gate only it has) goes everywhere
+    let w1 = app.open_tab(1, GateTree::ROOT).unwrap();
+    app.session.commit_shape(w1, &Shape::Rect { x0: 100_000.0, x1: 200_000.0, y0: 0.0, y1: 200_000.0 }, "D").unwrap();
+    app.tree_apply_group(1, crate::session::ALL_SAMPLES);
+    assert!(app.session.tree(2).find(&["D"]).is_some() && app.session.tree(0).find(&["A", "B", "C"]).is_some(), "{}", app.status);
+
+    // copy 'B' with its child and paste it under All Events of sample 2
+    app.gate_copy(0, b);
+    assert_eq!(app.ws.gate_clip_below.len(), 1);
+    app.gate_paste(2, GateTree::ROOT);
+    assert!(app.session.tree(2).find(&["B", "C"]).is_some(), "{}", app.status);
+
+    // an equal-N subsample of 'A' in every sample, defaulting to the smallest
+    let (lo, hi) = app.session.population_size_range(0, a, crate::session::ALL_SAMPLES).unwrap();
+    assert!(lo <= hi && lo > 0);
+    let (made, notes) = app.session.subsample_group(0, a, crate::session::ALL_SAMPLES, lo - 1, 1, "N").unwrap();
+    assert_eq!((made, notes.len()), (3, 0), "{notes:?}");
+    for s in 0..3 {
+        let n = app.session.tree(s).find(&["A", "N"]).unwrap();
+        assert_eq!(app.session.count(s, n), lo - 1, "the same N in every sample");
+    }
+    // asking for more than a sample has names it instead of failing silently
+    let (_, notes) = app.session.subsample_group(0, a, crate::session::ALL_SAMPLES, hi + 1, 1, "Too many").unwrap();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+}
+
+#[test]
 fn a_gate_drawn_in_one_sample_appears_in_all_and_editing_it_shows_an_edited_signal() {
     let ctx = egui::Context::default();
     let mut app = three_sample_app();
@@ -2031,7 +2572,7 @@ fn crowded_axis_labels_are_thinned_so_none_overlap() {
 
 #[test]
 fn the_compensation_wizard_calculates_from_real_controls_and_its_windows_draw() {
-    let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs/multi stain"));
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
     if !dir.join("fitc alone.fcs").exists() {
         eprintln!("SKIPPED: fixtures missing");
         return;
@@ -2097,7 +2638,7 @@ fn the_compensation_wizard_calculates_from_real_controls_and_its_windows_draw() 
 
 #[test]
 fn the_compensation_wizard_fits_the_screen_on_both_pages_maximised_or_not() {
-    let dir = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs/multi stain"));
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
     if !dir.join("apc alone.fcs").exists() {
         eprintln!("SKIPPED: fixtures missing");
         return;
@@ -2811,6 +3352,221 @@ fn embedding_inside_a_map_population_keeps_the_old_maps_gates_as_fixed_event_set
     assert!(!app.status.contains("kept as fixed sets"), "{}", app.status);
 }
 
+/// Six samples, each 30 % "high" cells (CD3/CD4/CD8 high) and 70 % low; in the three treated samples the high
+/// cells SPLIT in two on FoxP3 (3.5 and 6.5 instead of 5). Cluster sizes are identical.
+fn split_app() -> App {
+    let mut app = App::new();
+    for (k, name) in ["c1.fcs", "c2.fcs", "c3.fcs", "t1.fcs", "t2.fcs", "t3.fcs"].iter().enumerate() {
+        let treated = k >= 3;
+        let mut rng = Rng::new(300 + k as u64);
+        let mut ev = Vec::new();
+        for i in 0..1000 {
+            let high = i % 10 < 3;
+            for m in 0..4 {
+                let centre = match (high, m) {
+                    (false, _) => 0.0,
+                    (true, 3) if treated => if i % 2 == 0 { 3.5 } else { 6.5 },
+                    (true, _) => 5.0,
+                };
+                let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+                let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+                ev.push(((centre + 0.3 * z) * 180.0 + 40.0) as f32);
+            }
+        }
+        app.session.add_sample(LoadedSample::synthetic(name, &["CD3-A", "CD4-A", "CD8-A", "FoxP3-A"], vec![1e5; 4], ev));
+    }
+    app
+}
+
+/// Measurement, run by hand (`--ignored --nocapture`): what the cross entropy test sees for three kinds of change
+/// between 3 + 3 samples of two same-shaped populations (3,000 pooled cells per group). Measured 2026-12-01:
+///   FoxP3 shifted by 5 SD in one population:  D 0.02 (UMAP and t-SNE), p 0.6-0.8
+///   one population 30 % -> 60 %:              D 0.02, p 0.65
+///   one population split in two on FoxP3:     D 0.05-0.06, p 1e-3 .. 6e-5
+/// and with a SEPARATE map per group (the paper's methods text) D 0.03, 0.02-0.035, 0.04-0.05. The test responds to a
+/// change of structure; a shift or a frequency change between populations of the same shape barely moves it. Those
+/// are what the cluster-size and marker-level tables are for.
+#[test]
+#[ignore]
+fn measure_what_the_cross_entropy_test_detects() {
+    // kind 0: FoxP3 shifted in the high cells; 1: high cells 30 % -> 60 %; 2: treated high cells split in two on FoxP3
+    for kind in 0..3 {
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        for (k, name) in ["c1.fcs", "c2.fcs", "c3.fcs", "t1.fcs", "t2.fcs", "t3.fcs"].iter().enumerate() {
+            let treated = k >= 3;
+            let mut rng = Rng::new(500 + k as u64);
+            let mut ev = Vec::new();
+            for i in 0..1000 {
+                let high = i % 10 < if kind == 1 && treated { 6 } else { 3 };
+                for m in 0..4 {
+                    let centre = match (high, m) {
+                        (false, _) => 0.0,
+                        (true, 3) if treated && kind == 0 => 6.5,
+                        (true, 3) if treated && kind == 2 => if i % 2 == 0 { 3.5 } else { 6.5 },
+                        (true, _) => 5.0,
+                    };
+                    let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+                    ev.push(((centre + 0.3 * (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) * 180.0 + 40.0) as f32);
+                }
+            }
+            app.session.add_sample(LoadedSample::synthetic(name, &["CD3-A", "CD4-A", "CD8-A", "FoxP3-A"], vec![1e5; 4], ev));
+        }
+        app.set_module(Module::DimReduction);
+        settle(&mut app, &ctx);
+        app.disc.per_sample = 1000;
+        app.disc.features = ["CD3-A", "CD4-A", "CD8-A", "FoxP3-A"].iter().map(|f| (f.to_string(), true)).collect();
+        for umap in [true, false] {
+            app.disc.umap = umap;
+            app.disc_run_embedding();
+            wait_for(&mut app, &ctx, "the map", |a| a.disc.emb.is_some() && !a.disc.is_busy());
+            if app.session.groups.is_empty() {
+                app.session.create_group("Control", &[0, 1, 2]).unwrap();
+                app.session.create_group("Treated", &[3, 4, 5]).unwrap();
+            }
+            let emb = app.disc.emb.clone().unwrap();
+            let v = crate::map_compare::point_cross_entropy(&emb).unwrap();
+            let labels = crate::map_compare::labels(&mut app.session, &emb.input, crate::map_compare::Partition::Group, None).unwrap();
+            let c = crate::map_compare::compare(&emb.input, &v, &labels, crate::map_compare::Partition::Group).unwrap();
+            eprintln!("kind {kind} {}: D {:.3} p {:.2e} samples p {:?}", if umap { "UMAP" } else { "t-SNE" }, c.cells.pairs[0].d, c.cells.pairs[0].p, c.samples.as_ref().map(|s| s.test.p));
+            // the paper's text: a SEPARATE map per data set (here per group), cross entropies taken on each
+            let mut per_group = Vec::new();
+            for g in 0..2 {
+                let idx: Vec<usize> = (0..emb.input.n()).filter(|&i| labels.label[i] == Some(g)).collect();
+                let d = emb.input.d();
+                let sub = embed::EmbedInput { rows: idx.iter().map(|&i| emb.input.rows[i]).collect(), feats: idx.iter().flat_map(|&i| emb.input.feats[i * d..(i + 1) * d].iter().copied()).collect(), request: emb.input.request.clone(), notes: vec![] };
+                let xy = embed::run_embedding(&sub).unwrap();
+                per_group.push(crate::map_compare::point_cross_entropy(&embed::Embedding { input: sub, xy }).unwrap().ce);
+            }
+            let ks = sf_core::crossentropy::ks_two_sample(&per_group[0], &per_group[1]).unwrap();
+            eprintln!("        separate maps per group: D {:.3} p {:.2e}", ks.d, ks.p);
+            app.disc.emb = None;
+        }
+    }
+}
+
+#[test]
+fn groups_are_tested_inside_each_cluster_on_a_map_of_that_cluster_alone() {
+    let ctx = egui::Context::default();
+    let mut app = split_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 1000;
+    app.disc.features = ["CD3-A", "CD4-A", "CD8-A", "FoxP3-A"].iter().map(|f| (f.to_string(), true)).collect();
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the map", |a| a.disc.emb.is_some());
+    app.disc.cluster_method = embed::ClusterMethod::KMeans;
+    app.disc.k = 2;
+    app.disc_run_clustering();
+    wait_for(&mut app, &ctx, "the clustering", |a| a.disc.clus.is_some());
+    app.session.create_group("Control", &[0, 1, 2]).unwrap();
+    app.session.create_group("Treated", &[3, 4, 5]).unwrap();
+    app.disc.cmp.open = true;
+    app.disc_test_inside_clusters();
+    wait_for(&mut app, &ctx, "the per-cluster maps", |a| a.disc.cmp.inside.is_some());
+    let tests = app.disc.cmp.inside.clone().unwrap().unwrap();
+    let res = app.disc.clus.clone().unwrap();
+    let high = (0..2).find(|&c| res.counts[c] < res.counts[1 - c]).unwrap();
+    for t in &tests {
+        eprintln!("{} n {} D {:?} p_samples {:?} err {:?}", t.name, t.n, t.largest_d(), t.sample_p(), t.result.as_ref().err());
+    }
+    assert_eq!(tests.len(), 2);
+    assert_eq!((tests[high].n, tests[1 - high].n), (1800, 4200), "every pooled event of the grouped samples, by cluster");
+    let (d_high, p_high) = tests[high].largest_d().expect("tested");
+    let (d_low, p_low) = tests[1 - high].largest_d().expect("tested");
+    // the split cluster is told apart at the cell level; the unchanged one is not
+    assert!(d_high > 2.0 * d_low && p_high < 0.01 && p_low > 0.05, "split cluster D {d_high} p {p_high}; unchanged D {d_low} p {p_low}");
+    // every sample counted once: 3 against 3 cannot go below about 0.1
+    assert!(tests[high].sample_p().unwrap() >= 0.09);
+    // a cluster too small to map on its own is skipped with the reason, not tested on a handful of cells
+    let tiny = crate::map_compare::test_inside_clusters(&app.disc.input.clone().unwrap(), &res.labels.iter().map(|l| l.map(|c| if c == high { 0 } else { 1 })).collect::<Vec<_>>(), &["a".into(), "b".into()], &crate::map_compare::Labels { names: vec!["g1".into(), "g2".into()], label: (0..app.disc.input.as_ref().unwrap().n()).map(|i| if i % 50 == 0 { Some(0) } else { None }).collect(), notes: vec![] }).unwrap();
+    assert!(tiny.iter().all(|t| t.result.as_ref().is_err_and(|e| e.contains("fewer than"))), "{:?}", tiny.iter().map(|t| t.n).collect::<Vec<_>>());
+    settle(&mut app, &ctx);
+    let text = crate::map_compare::cluster_tests_text(&tests);
+    assert_eq!(text.lines().count(), 2 + 2 + 2, "{text}");
+}
+
+#[test]
+fn marker_levels_inside_a_cluster_are_compared_between_groups_when_cluster_sizes_do_not_change() {
+    let ctx = egui::Context::default();
+    // six samples, each 30 % "high" cells (CD3/CD4/CD8 high) and 70 % low; in the three treated samples FoxP3 is
+    // brighter in the high cells only (centre 6.5 instead of 5). Cluster sizes are identical between the groups.
+    let mut app = App::new();
+    for (k, name) in ["c1.fcs", "c2.fcs", "c3.fcs", "t1.fcs", "t2.fcs", "t3.fcs"].iter().enumerate() {
+        let treated = k >= 3;
+        let mut rng = Rng::new(300 + k as u64);
+        let mut ev = Vec::new();
+        for i in 0..1000 {
+            let high = i % 10 < 3;
+            for m in 0..4 {
+                let centre = match (high, m) {
+                    (false, _) => 0.0,
+                    (true, 3) => if treated { 6.5 } else { 5.0 },
+                    (true, _) => 5.0,
+                };
+                let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+                let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+                ev.push(((centre + 0.3 * z) * 180.0 + 40.0) as f32);
+            }
+        }
+        app.session.add_sample(LoadedSample::synthetic(name, &["CD3-A", "CD4-A", "CD8-A", "FoxP3-A"], vec![1e5; 4], ev));
+    }
+    // a seventh sample with almost no high cells: it must be left out of the high cluster's medians, not counted
+    {
+        let mut rng = Rng::new(399);
+        let mut ev = Vec::new();
+        for i in 0..1000 {
+            let centre = if i < 5 { 5.0 } else { 0.0 };
+            for _ in 0..4 {
+                let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+                ev.push(((centre + 0.3 * (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) * 180.0 + 40.0) as f32);
+            }
+        }
+        app.session.add_sample(LoadedSample::synthetic("c4.fcs", &["CD3-A", "CD4-A", "CD8-A", "FoxP3-A"], vec![1e5; 4], ev));
+    }
+    app.set_module(Module::Clustering);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 1000;
+    app.disc.cluster_method = embed::ClusterMethod::KMeans;
+    app.disc.k = 2;
+    app.disc.features = ["CD3-A", "CD4-A", "CD8-A", "FoxP3-A"].iter().map(|f| (f.to_string(), true)).collect();
+    app.disc_run_clustering();
+    wait_for(&mut app, &ctx, "the clustering", |a| a.disc.clus.is_some());
+    app.session.create_group("Control", &[0, 1, 2, 6]).unwrap();
+    app.session.create_group("Treated", &[3, 4, 5]).unwrap();
+    let (input, res) = (app.disc.input.clone().unwrap(), app.disc.clus.clone().unwrap());
+
+    // cluster SIZES do not differ ...
+    let (_, sizes) = embed::clusters_by_group(&app.session, &input, &res);
+    let high = sizes.iter().find(|r| r.percents[1].iter().all(|p| (p - 30.0).abs() < 2.0)).expect("a cluster of the high cells").cluster;
+    // ... but FoxP3 inside the high cluster does
+    let (groups, rows) = app.markers_by_group().unwrap();
+    assert_eq!(groups, vec!["Control", "Treated"]);
+    assert_eq!(rows.len(), 2 * 4, "one row per cluster x marker");
+    let foxp3 = rows.iter().find(|r| r.cluster == high && r.marker == 3).unwrap();
+    let mfi = |c: f64| c * 180.0 + 40.0;
+    assert!(foxp3.medians[0].iter().all(|m| (m - mfi(5.0)).abs() < 25.0), "control medians near {}: {:?}", mfi(5.0), foxp3.medians[0]);
+    assert!(foxp3.medians[1].iter().all(|m| (m - mfi(6.5)).abs() < 25.0), "treated medians near {}: {:?}", mfi(6.5), foxp3.medians[1]);
+    // the near-empty sample is left out of the high cluster (fewer than 10 events there) and says so
+    assert_eq!((foxp3.medians[0].len(), foxp3.too_few[0]), (3, 1));
+    // 3 against 3 with complete separation: the exact two-sided Mann-Whitney p is 0.1, the smallest possible
+    assert!((foxp3.p.unwrap() - 0.1).abs() < 1e-9, "{:?}", foxp3.p);
+    let tested = rows.iter().filter(|r| r.p.is_some()).count();
+    assert_eq!(tested, 8);
+    assert!((foxp3.p_adjusted.unwrap() - (0.1 * 8.0f64).min(1.0)).abs() < 1e-9);
+    // a marker that did not change is not separated
+    let cd3 = rows.iter().find(|r| r.cluster == high && r.marker == 0).unwrap();
+    assert!(cd3.p.unwrap() > 0.1, "{:?}", cd3.p);
+
+    // the window shows the marker table, and Copy gives every row
+    app.disc.by_group_open = true;
+    app.disc.by_group_markers = true;
+    settle(&mut app, &ctx);
+    let text = app.markers_by_group_text().unwrap();
+    assert_eq!(text.lines().count(), 1 + 8, "{text}");
+    assert!(text.contains("Control left out") && text.contains("0.10000"), "{text}");
+}
+
 #[test]
 fn cluster_frequencies_are_compared_between_groups_per_sample_and_the_map_difference_shows_where() {
     use crate::map_split::{difference_rgb, split_panels, SplitBy};
@@ -2884,4 +3640,84 @@ fn cluster_frequencies_are_compared_between_groups_per_sample_and_the_map_differ
     assert!(low_px[0] == 255 && low_px[2] < 120, "and more low cells: red, got {low_px:?}");
     assert_eq!(at(20, 20), [255, 255, 255], "nothing where neither has events");
     assert!(difference_rgb(&xy, &panels[ctl].events, &panels[ctl].events, range, 40, 40).iter().all(|&b| b == 255), "a panel minus itself is blank");
+}
+
+#[test]
+fn the_cross_entropy_test_compares_groups_samples_and_map_gates_and_changed_regions_colour_the_map() {
+    use crate::map_compare::Partition;
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 300;
+    app.disc.umap = false;
+    app.disc.perplexity = 20.0;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the embedding", |a| a.disc.emb.is_some());
+    let n = app.disc.input.as_ref().unwrap().n();
+
+    // by sample needs no groups; the window is open while it runs and while it shows the result
+    app.disc.cmp.open = true;
+    app.disc.cmp.by = Partition::Sample;
+    app.disc_run_cross_entropy_test();
+    wait_for(&mut app, &ctx, "the cross entropy test", |a| a.disc.cmp.result.is_some());
+    settle(&mut app, &ctx);
+    let values = app.disc.cmp.values.clone().expect("one value per pooled event");
+    assert!(values.ce.len() == n && values.ce.iter().all(|v| v.is_finite()));
+    assert!(values.method.contains("perplexity 20"), "{}", values.method);
+    let by_sample = app.disc.cmp.result.clone().unwrap().unwrap();
+    assert_eq!((by_sample.cells.names.len(), by_sample.cells.pairs.len()), (2, 1));
+    assert_eq!(by_sample.cells.n.iter().sum::<usize>(), n, "every pooled event is in exactly one sample");
+    let d = by_sample.cells.pairs[0].d;
+    assert!((0.0..=1.0).contains(&d) && by_sample.samples.is_none());
+    let text = app.map_comparison_text().unwrap();
+    assert!(text.contains("KS D") && text.contains("read D"), "{text}");
+
+    // by group without groups: a reason, not a number; the values are reused, nothing is recomputed
+    app.disc.cmp.by = Partition::Group;
+    app.disc_run_cross_entropy_test();
+    assert!(app.disc.cmp.result.as_ref().unwrap().as_ref().unwrap_err().contains("two sample groups"), "{}", app.status);
+    assert!(app.map_comparison_text().is_none());
+    app.session.create_group("Control", &[0]).unwrap();
+    app.session.create_group("Treated", &[1]).unwrap();
+    app.disc_run_cross_entropy_test();
+    let by_group = app.disc.cmp.result.clone().unwrap().unwrap();
+    assert_eq!(by_group.cells.names, vec!["Control", "Treated"]);
+    assert!((by_group.cells.pairs[0].d - d).abs() < 1e-12, "one sample per group is the same split as by sample");
+    assert!(by_group.samples.is_none() && by_group.notes.iter().any(|x| x.contains("at least two pooled samples")), "{:?}", by_group.notes);
+    settle(&mut app, &ctx);
+
+    // changed regions colour the map and can be chosen again from the colour list
+    app.disc_colour_changed_regions(0, 1);
+    assert!(app.status.contains("blue = more Control"), "{}", app.status);
+    let (share, a, b) = app.disc.cmp.changed.clone().unwrap();
+    assert_eq!((a.as_str(), b.as_str(), share.share.len()), ("Control", "Treated", n));
+    assert!(share.share.iter().all(|s| s.is_some_and(|v| (0.0..=1.0).contains(&v))) && (share.expected - 0.5).abs() < 1e-12);
+    app.disc_colour_changed_regions(0, 0);
+    assert!(app.status.contains("two different groups"), "{}", app.status);
+    settle(&mut app, &ctx);
+
+    // populations gated on the map are a partition too
+    app.disc.cmp.by = Partition::MapGate;
+    app.disc_run_cross_entropy_test();
+    assert!(app.disc.cmp.result.as_ref().unwrap().as_ref().unwrap_err().contains("draw gates"), "{}", app.status);
+    app.disc_open_map();
+    let Tab::Graph(w) = app.ws.tab else { panic!() };
+    settle(&mut app, &ctx);
+    let r = app.ws.graphs[&w].range.unwrap();
+    let mid = (r.x0 + r.x1) / 2.0;
+    app.session.commit_shape(w, &Shape::Rect { x0: r.x0, x1: mid, y0: r.y0, y1: r.y1 }, "Left").unwrap();
+    app.session.commit_shape(w, &Shape::Rect { x0: mid, x1: r.x1 + 1.0, y0: r.y0, y1: r.y1 + 1.0 }, "Right").unwrap();
+    app.disc_run_cross_entropy_test();
+    let gates = app.disc.cmp.result.clone().unwrap().unwrap();
+    assert_eq!(gates.cells.names, vec!["Left", "Right"]);
+    assert!(gates.cells.n.iter().all(|c| *c > 0) && gates.cells.n.iter().sum::<usize>() <= n, "{:?}", gates.cells.n);
+
+    // a new map voids what was computed from the old one
+    app.set_module(Module::DimReduction);
+    app.disc.seed += 1;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the second embedding", |a| a.disc.cmp.values.is_none() && a.disc.emb.is_some() && !a.disc.is_busy());
+    assert!(app.disc.cmp.result.is_none() && app.disc.cmp.changed.is_none());
+    assert_ne!(app.disc.color, super::discover_view::ColorBy::Changed);
 }

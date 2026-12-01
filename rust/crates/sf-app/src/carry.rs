@@ -86,12 +86,10 @@ fn find(session: &Session, sample: usize, path: &[String]) -> Option<NodeId> {
     session.tree(sample).find(&p)
 }
 
+/// The map's transform, from its stored code (`cofactor`: arcsinh cofactor, 0 = none, or the logicle code; see
+/// `embed::FeatureTransform::code`).
 fn transform(v: f64, cofactor: f64) -> f64 {
-    if cofactor > 0.0 {
-        (v / cofactor).asinh()
-    } else {
-        v
-    }
+    crate::embed::FeatureTransform::from_code(cofactor).apply(v)
 }
 
 /// Collect the training events for a population that lies under "Map events": from every sample that has it, the
@@ -258,7 +256,7 @@ pub fn suggest_path(tr: &Training, max_steps: usize) -> Vec<PathStep> {
         for i in 0..n {
             keep[i] = keep[i] && ((tr.x[i * d + j] >= t) == above);
         }
-        let threshold = if tr.cofactor > 0.0 { t.sinh() * tr.cofactor } else { t };
+        let threshold = crate::embed::FeatureTransform::from_code(tr.cofactor).invert(t);
         steps.push(PathStep { channel: tr.features[j].clone(), above, threshold, t, quality });
     }
     steps
@@ -271,7 +269,7 @@ pub fn make_path_gates(session: &mut Session, sample: usize, tr: &Training, step
         return Err("there is no gating path to draw".into());
     }
     let mut parent = find(session, sample, &tr.source).ok_or("this sample does not have the population the map was made from")?;
-    let scale = if tr.cofactor > 0.0 { ScaleSpec::Arcsinh { cofactor: tr.cofactor } } else { ScaleSpec::Identity };
+    let scale = crate::embed::FeatureTransform::from_code(tr.cofactor).scale_spec();
     // far beyond any real value on the arcsinh scale, so the gate is open on that side
     const FAR: f64 = 40.0;
     for (k, s) in steps.iter().enumerate() {

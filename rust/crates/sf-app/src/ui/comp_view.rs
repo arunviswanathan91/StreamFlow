@@ -19,6 +19,12 @@ pub struct State {
     pub(super) matrix: Option<CompInfo>,
     pub(super) for_sample: Option<usize>,
     non_negative: bool,
+    /// Residual correlation of the matrix in the editor on the chosen sample, and the matrix/sample it was made for.
+    pub residual: Option<(u64, Result<crate::comp_check::Residual, String>)>,
+    /// Before/after picture: the two detectors, and the two textures with the key they were made for.
+    pub prev_x: String,
+    pub prev_y: String,
+    prev_tex: Option<(u64, egui::TextureHandle, egui::TextureHandle)>,
 }
 
 /// Fluorescence detectors of a sample: area channels that are not scatter, time or already compensated.
@@ -219,6 +225,7 @@ impl App {
             });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::same(16.0))).show_inside(ui, |ui| {
+            self.comp_check_panel(ui, si);
             let Some(m) = self.comp.matrix.as_mut() else { return };
             let k = m.detectors.len();
             if k == 0 {
@@ -261,6 +268,156 @@ impl App {
             });
         });
     }
+}
+
+impl App {
+    /// The key of the matrix in the editor on a sample (a residual or picture made for another key is out of date).
+    pub fn comp_check_key(&self, si: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(m) = &self.comp.matrix {
+            (&m.detectors, m.spill.iter().map(|v| v.to_bits()).collect::<Vec<_>>()).hash(&mut h);
+        }
+        (si, self.comp.non_negative).hash(&mut h);
+        h.finish()
+    }
+
+    /// Run the residual correlation of the matrix in the editor on the chosen sample.
+    pub fn comp_run_residual(&mut self, si: usize) {
+        let Some(m) = self.comp.matrix.clone() else { return };
+        let mode = if self.comp.non_negative { Mode::NonNegative } else { Mode::Standard };
+        let r = crate::comp_check::residual(self.session.sample(si), &m, mode, crate::comp_check::RESIDUAL_THRESHOLD);
+        self.comp.residual = Some((self.comp_check_key(si), r));
+    }
+
+    /// Under the matrix: the residual check and the before/after picture, both of the matrix AS EDITED.
+    fn comp_check_panel(&mut self, ui: &mut egui::Ui, si: usize) {
+        let Some(m) = self.comp.matrix.clone() else { return };
+        if m.detectors.len() < 2 {
+            return;
+        }
+        let key = self.comp_check_key(si);
+        let mode = if self.comp.non_negative { Mode::NonNegative } else { Mode::Standard };
+        if !m.detectors.contains(&self.comp.prev_x) {
+            self.comp.prev_x = m.detectors[0].clone();
+        }
+        if !m.detectors.contains(&self.comp.prev_y) {
+            self.comp.prev_y = m.detectors[1].clone();
+        }
+        let sname = self.session.samples()[si].name.clone();
+        egui::TopBottomPanel::bottom("comp_check").resizable(true).default_height(290.0).frame(egui::Frame::none().fill(theme::PANEL).inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Check this matrix").strong());
+                theme::caption(ui, format!("as it is in the editor (applied or not), on {sname}"));
+            });
+            ui.columns(2, |cols| {
+                // ---- residual correlation
+                let ui = &mut cols[0];
+                if ui.button("Residual correlation").on_hover_text("Pearson r between every pair of compensated channels").clicked() {
+                    self.comp_run_residual(si);
+                }
+                theme::caption(ui, "On a single-stain control, good compensation leaves no correlation: |r| > 0.2 is flagged, r > 0 = spill left (under), r < 0 = too much removed (over). In a stained sample, co-expressed markers also correlate, so check a flag on the single-stain control.");
+                match &self.comp.residual {
+                    None => {}
+                    Some((k, _)) if *k != key => {
+                        ui.label(RichText::new("The matrix or sample changed: run it again.").size(11.0).color(theme::WARN));
+                    }
+                    Some((_, Err(e))) => {
+                        ui.label(RichText::new(e).color(theme::WARN));
+                    }
+                    Some((_, Ok(r))) => {
+                        if r.flagged.is_empty() {
+                            ui.label(RichText::new(format!("✔ No pair above |r| {} ({} events).", crate::comp_check::RESIDUAL_THRESHOLD, r.n)).color(theme::GOOD));
+                        } else {
+                            egui::ScrollArea::vertical().id_salt("resid").max_height(150.0).show(ui, |ui| {
+                                for f in &r.flagged {
+                                    ui.label(RichText::new(format!("{} ↔ {}   r {:+.2}   {}", r.detectors[f.a], r.detectors[f.b], f.r, f.verdict())).monospace().size(11.0).color(if f.r > 0.0 { theme::WARN } else { theme::GATE_RED }));
+                                }
+                            });
+                        }
+                    }
+                }
+                // ---- before / after
+                let ui = &mut cols[1];
+                ui.horizontal(|ui| {
+                    for (id, which) in [("prev_x", true), ("prev_y", false)] {
+                        let cur = if which { self.comp.prev_x.clone() } else { self.comp.prev_y.clone() };
+                        let mut pick = cur.clone();
+                        egui::ComboBox::from_id_salt(id).width(110.0).selected_text(&pick).show_ui(ui, |ui| {
+                            for d in &m.detectors {
+                                ui.selectable_value(&mut pick, d.clone(), d);
+                            }
+                        });
+                        if pick != cur {
+                            if which { self.comp.prev_x = pick } else { self.comp.prev_y = pick }
+                        }
+                        if which {
+                            ui.label("vs");
+                        }
+                    }
+                });
+                let pkey = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (key, &self.comp.prev_x, &self.comp.prev_y).hash(&mut h);
+                    h.finish()
+                };
+                if self.comp.prev_tex.as_ref().map(|t| t.0) != Some(pkey) {
+                    match crate::comp_check::preview(self.session.sample(si), &m, mode, &self.comp.prev_x, &self.comp.prev_y, 20_000) {
+                        Ok((raw, comp)) => {
+                            let (a, b) = before_after_images(&raw, &comp, 180);
+                            let ctx = ui.ctx().clone();
+                            let ta = ctx.load_texture("comp_before", a, egui::TextureOptions::NEAREST);
+                            let tb = ctx.load_texture("comp_after", b, egui::TextureOptions::NEAREST);
+                            self.comp.prev_tex = Some((pkey, ta, tb));
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(e).color(theme::WARN));
+                            return;
+                        }
+                    }
+                }
+                if let Some((_, ta, tb)) = &self.comp.prev_tex {
+                    ui.horizontal(|ui| {
+                        for (t, title) in [(ta, "before"), (tb, "after (this matrix)")] {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(title).size(11.0).color(theme::MUTED));
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(180.0, 180.0), egui::Sense::hover());
+                                ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+                                ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, Color32::from_gray(150)));
+                            });
+                        }
+                    });
+                    theme::caption(ui, format!("{} → , {} ↑, logicle scale, same axes in both", self.comp.prev_x, self.comp.prev_y));
+                }
+            });
+        });
+    }
+}
+
+/// The before/after pictures: both on the standard logicle, on ONE shared range (so a population that moves, moves),
+/// drawn with the app's usual pseudocolour density.
+pub(crate) fn before_after_images(raw: &[(f64, f64)], comp: &[(f64, f64)], px: usize) -> (egui::ColorImage, egui::ColorImage) {
+    use crate::embed::FeatureTransform;
+    let tf = |p: &(f64, f64)| (FeatureTransform::Logicle.apply(p.0), FeatureTransform::Logicle.apply(p.1));
+    let (a, b): (Vec<(f64, f64)>, Vec<(f64, f64)>) = (raw.iter().map(tf).collect(), comp.iter().map(tf).collect());
+    let both = || a.iter().chain(b.iter());
+    let xs: Vec<f64> = both().map(|p| p.0).filter(|v| v.is_finite()).collect();
+    let ys: Vec<f64> = both().map(|p| p.1).filter(|v| v.is_finite()).collect();
+    let pad = |lo: f64, hi: f64| {
+        let s = (hi - lo).max(1e-6) * 0.05;
+        (lo - s, hi + s)
+    };
+    let (x0, x1) = pad(sf_core::stats::percentile(&xs, 0.2), sf_core::stats::percentile(&xs, 99.8));
+    let (y0, y1) = pad(sf_core::stats::percentile(&ys, 0.2), sf_core::stats::percentile(&ys, 99.8));
+    let range = crate::density::Range { x0, x1, y0, y1 };
+    let img = |pts: &[(f64, f64)]| {
+        let grid = crate::density::bin(pts.iter().copied(), range, px, px);
+        let pixels = crate::density::render(&grid).into_iter().map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect();
+        egui::ColorImage { size: [px, px], pixels }
+    };
+    (img(&a), img(&b))
 }
 
 impl State {

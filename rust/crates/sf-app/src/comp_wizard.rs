@@ -404,11 +404,11 @@ fn gmm_cut(z: &[f64]) -> Option<f64> {
     cut
 }
 
-/// The right edge of the negative population on the arcsinh scale: find the highest peak, estimate its width from
+/// The tallest peak and the right edge of the population around it, `(mode, edge)`, on the arcsinh scale: find the highest peak, estimate its width from
 /// the side away from the positives (the left half, mirrored), and cut a few widths above the peak. Unlike a
 /// two-class split this does not need a second peak: a control whose positives are a thin bright tail on a large
 /// dim body (common for weakly stained or very autofluorescent cells) is cut above the body, not through it.
-fn negative_edge(z: &[f64], widths: f64) -> Option<f64> {
+fn tallest_peak(z: &[f64], widths: f64) -> Option<(f64, f64)> {
     if z.len() < 200 {
         return None;
     }
@@ -432,7 +432,7 @@ fn negative_edge(z: &[f64], widths: f64) -> Option<f64> {
         return None;
     }
     let sd = 1.4826 * stats::median(&left);
-    (sd > 0.0).then(|| mode + widths * sd)
+    (sd > 0.0).then(|| (mode, mode + widths * sd))
 }
 
 /// The automatic cut on a primary detector, in raw units. Automatic never cuts inside the negative body (three
@@ -448,9 +448,12 @@ pub fn auto_cut(values: &[f64], how: SplitMethod) -> f64 {
         SplitMethod::Gmm => gmm_cut(&z).unwrap_or_else(|| stats::otsu(&z)),
         // Automatic: never cut inside the negative body. A mixture valley beyond the negative's edge wins (a distinct
         // bright population); otherwise the edge itself is the cut.
-        SplitMethod::Auto => match (negative_edge(&z, 3.0), gmm_cut(&z)) {
-            (Some(e), Some(g)) => e.max(g),
-            (Some(e), None) => e,
+        SplitMethod::Auto => match (tallest_peak(&z, 3.0), gmm_cut(&z)) {
+            // the tallest peak lies ABOVE the valley between two distinct populations: most events are
+            // positive, the tall peak is the stain and not the negative body, and the valley is the cut
+            (Some((mode, _)), Some(g)) if mode > g => g,
+            (Some((_, e)), Some(g)) => e.max(g),
+            (Some((_, e)), None) => e,
             (None, Some(g)) => g,
             (None, None) => stats::otsu(&z),
         },
@@ -592,6 +595,20 @@ pub fn compute(samples: &[&LoadedSample], setups: &[ControlSetup], detectors: &[
         }
         // how far the brightest events stand above the background, in background widths
         let reach = (stats::percentile(&primary, 99.5) - med_neg) / neg_sd.max(1e-9);
+        // The automatic cut takes the TALLEST peak for the negative body. In a control where most events are
+        // positive that peak is the stain itself, and "reach" above it is small although the control spans a wide
+        // range. Methods that fit a slope need that range, not a negative population, so they also accept the
+        // reach measured from the dimmer of the two classes of a plain two-class split.
+        let reach = if opt.method.needs_split() {
+            reach
+        } else {
+            let z: Vec<f64> = primary.iter().map(|v| (v / 150.0).asinh()).collect();
+            let t = stats::otsu(&z);
+            let low: Vec<f64> = (0..n).filter(|&r| z[r] <= t).map(|r| primary[r]).collect();
+            let low_sd = if low.len() > 10 { 1.4826 * stats::mad(&low) } else { f64::NAN };
+            let from_low = (stats::percentile(&primary, 99.5) - stats::median(&low)) / low_sd.max(1e-9);
+            if from_low.is_finite() && !(reach >= from_low) { from_low } else { reach }
+        };
         let split_gap = pos.len() < 100 || (pos.len() as f64) < 0.003 * n as f64;
         if (opt.method.needs_split() && split_gap) || (!opt.method.needs_split() && reach.is_finite() && reach < 8.0) {
             badges.push(Badge::MissingPositive);
@@ -941,6 +958,22 @@ mod tests {
         // a true-zero negative ignores the 80-unit background: the coefficients still land close, not exactly
         let zero = run(&s, Options { method: Method::Medians, clean: CleanMode::Off, negative: NegSource::TrueZero, ..Options::default() });
         close_to_truth(&zero, 0.03);
+    }
+
+    #[test]
+    fn the_automatic_cut_falls_between_the_populations_whichever_of_them_is_larger() {
+        use sf_core::rng::Rng;
+        let mut rng = Rng::new(5);
+        let mut gauss = || {
+            let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        for pos_pct in [5usize, 30, 70, 90] {
+            let v: Vec<f64> = (0..4000).map(|i| if i % 100 < pos_pct { 9000.0 * (0.4 * gauss()).exp() } else { 100.0 + 25.0 * gauss() }).collect();
+            let cut = auto_cut(&v, SplitMethod::Auto);
+            let above = v.iter().filter(|x| **x >= cut).count() as f64 / 40.0;
+            assert!(cut > 200.0 && cut < 3500.0 && (above - pos_pct as f64).abs() < 1.5, "{pos_pct} % positive: cut {cut}, {above} % above it");
+        }
     }
 
     #[test]

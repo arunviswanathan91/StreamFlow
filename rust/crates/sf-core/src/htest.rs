@@ -184,7 +184,9 @@ pub fn mann_whitney_u(x: &[f64], y: &[f64]) -> Result<TestResult, String> {
     let tie_term: f64 = ties.iter().map(|t| t * t * t - t).sum();
     let s = (n1 * n2 / 12.0 * ((n + 1.0) - tie_term / (n * (n - 1.0)))).sqrt();
     if !(s > 0.0) {
-        return Err("All values are identical, so Mann-Whitney is undefined.".into());
+        // every value is the same: there is no difference to find. SciPy (and so the old engine) reports
+        // U = n1 n2 / 2 and p = 1 rather than refusing.
+        return Ok(TestResult { statistic: u1, p: 1.0, method: "all values identical" });
     }
     let mut num = u1 - n1 * n2 / 2.0;
     let sign = if num > 0.0 { 1.0 } else if num < 0.0 { -1.0 } else { 0.0 };
@@ -218,7 +220,8 @@ pub fn wilcoxon_signed_rank(d: &[f64]) -> Result<TestResult, String> {
     let n_zero = n_total - nz.len();
     let count = nz.len();
     if count == 0 {
-        return Err("All paired differences are zero, so Wilcoxon is undefined.".into());
+        // every pair is identical: no difference to find (SciPy reports p = 1 for small n)
+        return Ok(TestResult { statistic: 0.0, p: 1.0, method: "all differences zero" });
     }
     let abs: Vec<f64> = nz.iter().map(|v| v.abs()).collect();
     let (ranks, ties) = rank_average(&abs);
@@ -501,6 +504,16 @@ pub fn kinetics(inputs: &[KineticInput], bins: usize) -> Result<Vec<KineticSerie
 mod tests {
     use super::*;
 
+    #[test]
+    fn identical_groups_are_not_different_rather_than_an_error() {
+        // scipy.stats.mannwhitneyu([2.5, 2.5], [2.5, 2.5]) -> U = 2, p = 1
+        let t = mann_whitney_u(&[2.5, 2.5], &[2.5, 2.5]).unwrap();
+        assert_eq!((t.statistic, t.p), (2.0, 1.0));
+        let big = vec![7.0; 30];
+        assert_eq!(mann_whitney_u(&big, &big).unwrap().p, 1.0);
+        assert_eq!(wilcoxon_signed_rank(&[0.0, 0.0, 0.0]).unwrap().p, 1.0);
+    }
+
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol * b.abs().max(1e-300) + 1e-300
     }
@@ -541,7 +554,7 @@ mod tests {
         let r = wilcoxon_signed_rank(&[1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
         assert_eq!(r.method, "exact");
         assert!(close(r.p, 0.0625, 1e-12) && r.statistic == 0.0, "{r:?}");
-        assert!(wilcoxon_signed_rank(&[0.0, 0.0]).is_err());
+        assert!(wilcoxon_signed_rank(&[0.0, 0.0]).is_ok_and(|t| t.p == 1.0));
         assert!(wilcoxon_signed_rank(&[1.0, f64::NAN]).is_err());
     }
 

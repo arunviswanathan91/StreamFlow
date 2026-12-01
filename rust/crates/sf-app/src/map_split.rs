@@ -101,9 +101,11 @@ pub fn panel_rgb(xy: &[f64], events: &[usize], colours: Option<&[[u8; 3]]>, rang
 
 /// Where panel A has more events than panel B (red) or fewer (blue), cell by cell, on white where they are
 /// alike. Both panels hold the same number of events, so the difference is one of distribution. Counts are taken
-/// on a grid of 4-pixel cells and smoothed over the neighbouring cells, so single events do not speckle it.
+/// on a grid of 2-pixel cells and lightly smoothed over the neighbouring cells, so single events do not speckle it.
+/// The colour runs to full at the 99th percentile of the differences (not the largest one), so a single hot spot
+/// cannot wash out everything else; anything beyond it is drawn at full colour.
 pub fn difference_rgb(xy: &[f64], a: &[usize], b: &[usize], range: Range, w: usize, h: usize) -> Vec<u8> {
-    let (gw, gh) = ((w / 4).max(1), (h / 4).max(1));
+    let (gw, gh) = ((w / 2).max(1), (h / 2).max(1));
     let count = |ev: &[usize]| -> Vec<f64> {
         let mut g = vec![0.0f64; gw * gh];
         for &i in ev {
@@ -133,14 +135,21 @@ pub fn difference_rgb(xy: &[f64], a: &[usize], b: &[usize], range: Range, w: usi
     };
     let (ga, gb) = (count(a), count(b));
     let diff: Vec<f64> = ga.iter().zip(&gb).map(|(p, q)| p - q).collect();
-    let top = diff.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let mut rgb = vec![255u8; w * h * 3];
+    // scale: the 99th percentile of |difference| over the cells where either panel has events
+    let occupied: Vec<f64> = diff.iter().zip(ga.iter().zip(&gb)).filter(|(_, (p, q))| **p > 0.0 || **q > 0.0).map(|(d, _)| d.abs()).collect();
+    if occupied.is_empty() {
+        return rgb;
+    }
+    let max = occupied.iter().copied().fold(0.0f64, f64::max);
+    let p99 = sf_core::stats::percentile(&occupied, 99.0);
+    let top = if p99 > 0.0 { p99 } else { max };
     if top <= 0.0 {
         return rgb;
     }
     for py in 0..h {
         for px in 0..w {
-            let v = diff[(py * gh / h).min(gh - 1) * gw + (px * gw / w).min(gw - 1)] / top;
+            let v = (diff[(py * gh / h).min(gh - 1) * gw + (px * gw / w).min(gw - 1)] / top).clamp(-1.0, 1.0);
             let fade = (255.0 * (1.0 - v.abs())).round() as u8;
             let k = (py * w + px) * 3;
             // red where A has more, blue where B has more
@@ -168,4 +177,51 @@ pub fn split_figure(title: &str, note: &str, panels: &[MapPanel], images: &[Vec<
         fig.push(Item::Rect { x, y: y + label, w: side, h: side, fill: None, stroke: Some(Stroke::new([150, 150, 150, 255], 0.6)) });
     }
     fig
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R: Range = Range { x0: 0.0, x1: 10.0, y0: 0.0, y1: 10.0 };
+
+    fn px(img: &[u8], w: usize, x: usize, y: usize) -> [u8; 3] {
+        let k = (y * w + x) * 3;
+        [img[k], img[k + 1], img[k + 2]]
+    }
+
+    #[test]
+    fn a_point_like_difference_stays_sharp() {
+        // 50 events of A at one spot, none of B there; B's 50 events far away
+        let mut xy = vec![5.0, 5.0].repeat(50);
+        xy.extend([1.0, 1.0].repeat(50));
+        let (a, b): (Vec<usize>, Vec<usize>) = ((0..50).collect(), (50..100).collect());
+        let w = 200;
+        let img = difference_rgb(&xy, &a, &b, R, w, w);
+        // the red spot is centred on (100, 99) and is at most 6 pixels across (2-pixel cells + one ring of smoothing)
+        let red: Vec<usize> = (0..w).filter(|&x| px(&img, w, x, 99) != [255, 255, 255]).collect();
+        assert!(!red.is_empty() && red.len() <= 6, "{red:?}");
+        assert_eq!(px(&img, w, 100, 99)[0], 255);
+        assert!(px(&img, w, 100, 99)[1] < 60, "full red at the spot: {:?}", px(&img, w, 100, 99));
+    }
+
+    #[test]
+    fn one_hot_spot_does_not_wash_out_the_rest() {
+        // A: 400 events piled on one spot and 1 event at each of 300 scattered places; B: 701 events far away in a line
+        let mut xy = vec![2.0, 8.0].repeat(400);
+        for k in 0..300 {
+            xy.extend([3.0 + 6.0 * (k as f64 / 300.0), 3.0 + 4.0 * ((k * 7 % 300) as f64 / 300.0)]);
+        }
+        for k in 0..700 {
+            xy.extend([0.5 + 9.0 * (k as f64 / 700.0), 0.5]);
+        }
+        let a: Vec<usize> = (0..700).collect();
+        let b: Vec<usize> = (700..1400).collect();
+        let w = 200;
+        let img = difference_rgb(&xy, &a, &b, R, w, w);
+        // a single scattered A event must still show (with max scaling it was 1/400 of the hot spot: 254, invisible)
+        let (x, y) = ((3.0f64 / 10.0 * w as f64) as usize, w - 1 - (3.0f64 / 10.0 * w as f64) as usize);
+        let c = px(&img, w, x, y);
+        assert!(c[0] == 255 && c[1] <= 230, "scattered A events visible: {c:?}");
+    }
 }

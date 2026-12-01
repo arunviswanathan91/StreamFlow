@@ -3,7 +3,7 @@
 
 use super::{theme, App};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke};
-use sf_core::analysis::{apoptosis, cell_cycle, proliferation, ApoptosisResult, CycleModel, CycleOptions, CycleResult, ProliferationResult};
+use sf_core::analysis::{apoptosis, apoptosis_with_control, cell_cycle, proliferation, ApoptosisResult, CycleModel, CycleOptions, CycleResult, ProliferationResult};
 use sf_gating::GateTree;
 
 const G1: Color32 = Color32::from_rgb(0x4C, 0xAF, 0x50);
@@ -39,8 +39,17 @@ pub struct State {
     pub dj_fox: bool,
     pub use_hint: bool,
     pub mu_hint: f64,
+    /// Cell cycle: start the fit from a G2/M peak position instead (G0/G1 is then half of it).
+    pub use_g2_hint: bool,
+    pub g2_hint: f64,
+    /// Cell cycle: histogram bins of the fit (64–1024).
+    pub cycle_bins: usize,
     pub generations: usize,
     pub cofactor: f64,
+    /// Apoptosis: the negative control (sample name) the thresholds are taken from; `None` = automatic guess.
+    pub control: Option<String>,
+    /// Apoptosis: the percentile of the control used as the threshold on each axis.
+    pub control_percentile: f64,
     pub cycle: Option<(String, CycleResult)>,
     pub prolif: Option<(String, ProliferationResult)>,
     pub apop: Option<(String, ApoptosisResult, Vec<(f64, f64)>)>,
@@ -58,8 +67,13 @@ impl Default for State {
             dj_fox: true,
             use_hint: false,
             mu_hint: 0.0,
+            use_g2_hint: false,
+            g2_hint: 0.0,
+            cycle_bins: 256,
             generations: 8,
             cofactor: 150.0,
+            control: None,
+            control_percentile: 99.0,
             cycle: None,
             prolif: None,
             apop: None,
@@ -105,7 +119,11 @@ impl App {
 
     /// Raw values of `channel` for the chosen population of the chosen sample.
     fn ana_values(&mut self, channel: &str) -> Result<Vec<f64>, String> {
-        let si = self.ana.sample;
+        self.ana_values_of(self.ana.sample, channel)
+    }
+
+    /// The same for any sample: the population with the same path there.
+    fn ana_values_of(&mut self, si: usize, channel: &str) -> Result<Vec<f64>, String> {
         let path: Vec<String> = self.ana.restrict.clone();
         let node = if path.is_empty() {
             GateTree::ROOT
@@ -129,7 +147,11 @@ impl App {
         self.ana_sync();
         let ch = self.ana.cycle_channel.clone();
         let result = self.ana_values(&ch).and_then(|v| {
-            let opt = CycleOptions { mu_g1_hint: if self.ana.use_hint && self.ana.mu_hint > 0.0 { Some(self.ana.mu_hint) } else { None }, ..Default::default() };
+            let opt = CycleOptions {
+                bins: Some(self.ana.cycle_bins.clamp(64, 1024)),
+                mu_g1_hint: if self.ana.use_hint && self.ana.mu_hint > 0.0 { Some(self.ana.mu_hint) } else { None },
+                mu_g2_hint: if self.ana.use_g2_hint && self.ana.g2_hint > 0.0 { Some(self.ana.g2_hint) } else { None },
+            };
             cell_cycle(&v, if self.ana.dj_fox { CycleModel::DeanJettFox } else { CycleModel::Watson }, &opt)
         });
         match result {
@@ -167,8 +189,25 @@ impl App {
             self.status = "Choose two different channels for Annexin V and the viability dye.".into();
             return;
         }
+        // the negative control, when one is chosen: the same population and channels of that sample
+        let control: Option<Result<(Vec<f64>, Vec<f64>), String>> = self.ana.control.clone().map(|name| {
+            let ci = self.session.samples().iter().position(|s| s.name == name).ok_or_else(|| format!("the control '{name}' is no longer loaded"))?;
+            if ci == self.ana.sample {
+                return Err("the control is the sample itself: choose an unstained or untreated tube".to_string());
+            }
+            let ca = self.ana_values_of(ci, &a_ch).map_err(|e| format!("control '{name}': {e}"))?;
+            let cp = self.ana_values_of(ci, &p_ch).map_err(|e| format!("control '{name}': {e}"))?;
+            Ok((ca, cp))
+        });
+        let pct = self.ana.control_percentile;
         let res = self.ana_values(&a_ch).and_then(|a| self.ana_values(&p_ch).map(|p| (a, p))).and_then(|(a, p)| {
-            let r = apoptosis(&a, &p, self.ana.cofactor)?;
+            let r = match control {
+                Some(c) => {
+                    let (ca, cp) = c?;
+                    apoptosis_with_control(&a, &p, &ca, &cp, pct)?
+                }
+                None => apoptosis(&a, &p, self.ana.cofactor)?,
+            };
             // an even stride through the finite events, at most 5000 points, for the picture
             let pts: Vec<(f64, f64)> = a.iter().zip(&p).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (*x, *y)).collect();
             let step = (pts.len() / 5000).max(1);
@@ -177,7 +216,7 @@ impl App {
         match res {
             Ok((r, pts)) => {
                 let q = r.quadrants;
-                self.status = format!("Apoptosis: live {:.1}%, early {:.1}%, late {:.1}%, necrotic {:.1}%.", q.live, q.early, q.late, q.necrotic);
+                self.status = format!("Apoptosis: live {:.1}%, early {:.1}%, late {:.1}%, necrotic {:.1}%.{}", q.live, q.early, q.late, q.necrotic, if r.annexin_basis.is_doubtful() || r.pi_basis.is_doubtful() { " The thresholds are an automatic guess with weak support: check them against a control." } else { "" });
                 self.ana.apop = Some((self.ana_label(), r, pts));
             }
             Err(e) => {
@@ -448,6 +487,17 @@ impl App {
                 if self.ana.use_hint {
                     ui.add(egui::DragValue::new(&mut self.ana.mu_hint).speed(100.0).range(0.0..=1e9));
                 }
+                if ui.checkbox(&mut self.ana.use_g2_hint, "Start from a G2/M peak position").on_hover_text("When the G0/G1 peak is small (G2/M arrest), give where G2/M sits; G0/G1 is taken as half of it").changed() && self.ana.use_g2_hint {
+                    self.ana.use_hint = false;
+                }
+                if self.ana.use_g2_hint {
+                    self.ana.use_hint = false;
+                    ui.add(egui::DragValue::new(&mut self.ana.g2_hint).speed(100.0).range(0.0..=1e9));
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Histogram bins");
+                    ui.add(egui::DragValue::new(&mut self.ana.cycle_bins).range(64..=1024).speed(4.0)).on_hover_text("Fewer bins for small samples or broad peaks, more for sharp peaks (default 256)");
+                });
             }
             Kind::Prolif => {
                 pick(ui, "pf_chan", "Dye channel", &mut self.ana.prolif_channel);
@@ -463,7 +513,25 @@ impl App {
                     ui.label("arcsinh cofactor");
                     ui.add(egui::DragValue::new(&mut self.ana.cofactor).range(0.0..=100_000.0).speed(1.0));
                 });
-                theme::caption(ui, "Thresholds are found on the arcsinh scale and counted on the raw values. 0 = raw.");
+                theme::caption(ui, "Automatic thresholds are found on the arcsinh scale and counted on the raw values. 0 = raw.");
+                theme::section(ui, "Thresholds from");
+                let names: Vec<String> = self.session.samples().iter().enumerate().filter(|(i, _)| *i != self.ana.sample).map(|(_, s)| s.name.clone()).collect();
+                let shown = self.ana.control.clone().unwrap_or_else(|| "Automatic (a guess)".to_string());
+                egui::ComboBox::from_id_salt("ap_control").width(250.0).selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.ana.control, None, "Automatic (a guess)");
+                    for n in &names {
+                        ui.selectable_value(&mut self.ana.control, Some(n.clone()), format!("Negative control: {n}"));
+                    }
+                });
+                if self.ana.control.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.label("Control percentile");
+                        ui.add(egui::DragValue::new(&mut self.ana.control_percentile).range(90.0..=99.9).speed(0.1));
+                    });
+                    theme::caption(ui, "The threshold on each axis is this percentile of the control (an unstained or untreated tube, same population). At 99, 1 % of the control is positive by construction.");
+                } else {
+                    theme::caption(ui, "Without a control the thresholds are a guess from this sample's own shape. No automatic rule is reliable on real data: an unstained tube can be split at 90 % \"positive\". Use a control for numbers you will report.");
+                }
             }
         }
         ui.add_space(10.0);
@@ -631,8 +699,12 @@ impl App {
             });
             ui.add_space(6.0);
             ui.label(format!("Thresholds (raw units): {a_ch} {:.1} · {p_ch} {:.1}", r.annexin_threshold, r.pi_threshold));
+            ui.label(RichText::new(format!("{a_ch}: {} · {p_ch}: {}", r.annexin_basis.label(), r.pi_basis.label())).size(11.0).color(theme::MUTED));
+            if r.annexin_basis.is_doubtful() || r.pi_basis.is_doubtful() {
+                ui.label(RichText::new("At least one threshold is an automatic guess with weak support (the populations overlap, or there is only one). The percentages on that axis are not reliable: choose a negative control under 'Thresholds from', or move the gates by hand after making them.").color(theme::WARN));
+            }
             if ui.button("Copy results").clicked() {
-                let t = format!("sample\t{label}\nlive %\t{:.2}\nearly apoptotic %\t{:.2}\nlate apoptotic %\t{:.2}\nnecrotic %\t{:.2}\nannexin threshold\t{:.4}\nviability threshold\t{:.4}\nevents\t{}\n", q.live, q.early, q.late, q.necrotic, r.annexin_threshold, r.pi_threshold, r.n);
+                let t = format!("sample\t{label}\nlive %\t{:.2}\nearly apoptotic %\t{:.2}\nlate apoptotic %\t{:.2}\nnecrotic %\t{:.2}\nannexin threshold\t{:.4}\t{}\nviability threshold\t{:.4}\t{}\nevents\t{}\n", q.live, q.early, q.late, q.necrotic, r.annexin_threshold, r.annexin_basis.label(), r.pi_threshold, r.pi_basis.label(), r.n);
                 ui.ctx().copy_text(t);
             }
             app.ana_gates_ui(ui, Kind::Apoptosis);
@@ -663,8 +735,23 @@ fn phase_card(ui: &mut egui::Ui, name: &str, pct: f64, colour: Color32, cv: Opti
 
 pub(super) fn plot_area(ui: &mut egui::Ui, height: f32) -> Rect {
     let w = ui.available_width().min(900.0);
+    // Copy / Save above the plot (outside it, so they are never part of the picture)
+    let mut asked: Option<super::CaptureDest> = None;
+    ui.allocate_ui_with_layout(egui::vec2(w, 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.small_button("Save PNG…").on_hover_text("Save this plot as a PNG, as shown on screen").clicked() {
+            if let Some(p) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name("plot.png").save_file() {
+                asked = Some(super::CaptureDest::File(p));
+            }
+        }
+        if ui.small_button("Copy image").on_hover_text("Copy this plot to the clipboard, as shown on screen").clicked() {
+            asked = Some(super::CaptureDest::Clipboard);
+        }
+    });
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, height), Sense::hover());
     ui.painter().rect_filled(rect, 6.0, theme::INPUT);
+    if let Some(dest) = asked {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(super::PLOT_CAPTURE), std::sync::Arc::new(std::sync::Mutex::new(Some((rect, dest))))));
+    }
     rect
 }
 

@@ -405,6 +405,27 @@ impl App {
                         ui.label(RichText::new(format!("● {g}")).color(GEN[gi % GEN.len()]));
                     }
                 });
+                egui::CollapsingHeader::new("Top loadings (the populations that drive PC1 and PC2)").id_salt("cls_loadings").show(ui, |ui| {
+                    egui::Grid::new("cls_load_grid").striped(true).num_columns(3).show(ui, |ui| {
+                        for h in ["Population", "PC1", "PC2"] {
+                            ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+                        }
+                        ui.end_row();
+                        for &j in &r.top_loading {
+                            ui.label(RichText::new(&r.feature_names[j]).size(12.0));
+                            ui.label(RichText::new(format!("{:+.3}", r.loadings[j][0])).monospace());
+                            ui.label(RichText::new(r.loadings[j].get(1).map_or("—".to_string(), |v| format!("{v:+.3}"))).monospace());
+                            ui.end_row();
+                        }
+                    });
+                    if ui.small_button("Copy all loadings").clicked() {
+                        let mut t = String::from("population\tPC1\tPC2\n");
+                        for (j, name) in r.feature_names.iter().enumerate() {
+                            t += &format!("{name}\t{}\t{}\n", r.loadings[j][0], r.loadings[j].get(1).copied().unwrap_or(f64::NAN));
+                        }
+                        ui.ctx().copy_text(t);
+                    }
+                });
                 if let Some(a) = r.oob_accuracy {
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("Out-of-bag accuracy {:.0}%  (forest trained on {} labelled samples, scored on {})", 100.0 * a, r.rf_samples, r.oob_counted)).strong());

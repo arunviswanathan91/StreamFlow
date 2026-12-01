@@ -6,17 +6,19 @@ use sf_fcs::Fcs;
 use sf_gating::{BoolExpr, EdgeRule, EventView, Gate, GateKind, GateTree, NodeId};
 use std::collections::HashMap;
 
-const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs/multi stain/AF700 alone.fcs");
+fn fixture_path() -> std::path::PathBuf {
+    sf_fcs::test_assets().join("fcs/multi stain/AF700 alone.fcs")
+}
 const REFERENCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference_gating.txt");
 
 /// The fixture lives in `test-assests/`, which is not in the repository (CI has no copy). Absent, the
 /// tests here skip themselves; present, a file that will not parse is still a failure.
 fn fixture() -> Option<Fcs> {
-    if !std::path::Path::new(FIXTURE).exists() {
-        eprintln!("SKIPPED: fixture missing ({FIXTURE})");
+    if !fixture_path().exists() {
+        eprintln!("SKIPPED: fixture missing ({})", fixture_path().display());
         return None;
     }
-    Some(Fcs::read(FIXTURE).expect("fixture"))
+    Some(Fcs::read(fixture_path()).expect("fixture"))
 }
 
 struct Case {

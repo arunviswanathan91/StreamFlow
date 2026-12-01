@@ -276,6 +276,80 @@ impl Session {
         Ok(done)
     }
 
+    /// Give a gate AND every gate below it to a group (parents first, so each child finds its parent in every member).
+    /// Populations that hold one file's events (subsample, plugin, map index sets) cannot be copied and are named in
+    /// the returned notes, with everything below them. Returns (gates applied, notes).
+    pub fn apply_subtree_to_group(&mut self, sample: usize, node: NodeId, group: &str) -> Result<(usize, Vec<String>), String> {
+        let tree = self.states[sample].tree.clone();
+        let nodes = tree.self_and_descendants(node).map_err(|e| e.to_string())?;
+        let (mut applied, mut notes) = (0usize, Vec::new());
+        let mut skipped_under: Vec<Vec<String>> = Vec::new();
+        for k in nodes {
+            let path = tree.path(k).map_err(|e| e.to_string())?;
+            if path.is_empty() || skipped_under.iter().any(|s| path.starts_with(s)) {
+                continue;
+            }
+            match tree.kind(k).map_err(|e| e.to_string())? {
+                NodeKind::Gate(g) if is_geometric(g) => {
+                    self.apply_to_group(sample, k, group)?;
+                    applied += 1;
+                }
+                _ => {
+                    notes.push(format!("'{}' holds this file's own events (subsample, plugin or map set) and was not copied, nor anything below it", path.join(" ▸ ")));
+                    skipped_under.push(path);
+                }
+            }
+        }
+        Ok((applied, notes))
+    }
+
+    /// Give the sample's whole gating tree to a group (see [`Session::apply_subtree_to_group`]).
+    pub fn apply_tree_to_group(&mut self, sample: usize, group: &str) -> Result<(usize, Vec<String>), String> {
+        let tops: Vec<NodeId> = self.states[sample].tree.children(GateTree::ROOT).map_err(|e| e.to_string())?.to_vec();
+        if tops.is_empty() {
+            return Err("This sample has no gates to apply".into());
+        }
+        let (mut n, mut notes) = (0, Vec::new());
+        for t in tops {
+            let (a, nn) = self.apply_subtree_to_group(sample, t, group)?;
+            n += a;
+            notes.extend(nn);
+        }
+        Ok((n, notes))
+    }
+
+    /// The same number of events drawn (seeded) from the same population in every member of a group, so samples
+    /// can be compared at equal N. A sample with fewer events than asked, or without the population, is named in the
+    /// notes and gets no subsample. Returns (samples subsampled, notes).
+    pub fn subsample_group(&mut self, sample: usize, node: NodeId, group: &str, n: usize, seed: u64, name: &str) -> Result<(usize, Vec<String>), String> {
+        let path = self.states[sample].tree.path(node).map_err(|e| e.to_string())?;
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let (mut done, mut notes) = (0, Vec::new());
+        for s in self.member_indices(group) {
+            let target = if refs.is_empty() { Some(GateTree::ROOT) } else { self.states[s].tree.find(&refs) };
+            let Some(t) = target else {
+                notes.push(format!("{}: has no '{}'", self.samples[s].name, path.join(" ▸ ")));
+                continue;
+            };
+            match self.subsample(s, t, n, seed, name) {
+                Ok(_) => done += 1,
+                Err(e) => notes.push(format!("{}: {e}", self.samples[s].name)),
+            }
+        }
+        Ok((done, notes))
+    }
+
+    /// The smallest and largest number of events of a population (by path) across a group's members that have it.
+    pub fn population_size_range(&mut self, sample: usize, node: NodeId, group: &str) -> Option<(usize, usize)> {
+        let path = self.states[sample].tree.path(node).ok()?;
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let sizes: Vec<usize> = self.member_indices(group).into_iter().filter_map(|s| {
+            let t = if refs.is_empty() { Some(GateTree::ROOT) } else { self.states[s].tree.find(&refs) }?;
+            Some(self.count(s, t))
+        }).collect();
+        Some((*sizes.iter().min()?, *sizes.iter().max()?))
+    }
+
     /// Hand the sample's gate back to the samples: the group stops owning it and every copy stays as it is.
     pub fn release_gate(&mut self, sample: usize, node: NodeId) -> Result<(), String> {
         let path = self.states[sample].tree.path(node).map_err(|e| e.to_string())?;

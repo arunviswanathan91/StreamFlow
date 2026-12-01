@@ -141,7 +141,14 @@ pub fn histogram(values: &[f64], bins: usize, range: Option<(f64, f64)>) -> (Vec
     let finite = || values.iter().copied().filter(|v| v.is_finite());
     let (lo, hi) = range.unwrap_or_else(|| (finite().fold(f64::INFINITY, f64::min), finite().fold(f64::NEG_INFINITY, f64::max)));
     let (lo, hi) = if lo == hi { (lo - 0.5, hi + 0.5) } else { (lo, hi) }; // numpy widens a degenerate range
-    let edges: Vec<f64> = (0..=bins).map(|i| lo + (hi - lo) * i as f64 / bins as f64).collect();
+    // numpy.linspace: start + i * step, with the last edge set to the end exactly. (lo + (hi - lo) * i / bins
+    // differs from it by one unit in the last place for bin counts that are not a power of two, which moves
+    // a value lying exactly on an edge into the neighbouring bin.)
+    let step = (hi - lo) / bins as f64;
+    let mut edges: Vec<f64> = (0..=bins).map(|i| lo + i as f64 * step).collect();
+    if let Some(last) = edges.last_mut() {
+        *last = hi;
+    }
     let mut counts = vec![0.0; bins];
     for v in finite() {
         if v < lo || v > hi {
@@ -220,6 +227,15 @@ pub fn savgol_filter(x: &[f64], window: usize, order: usize) -> Result<Vec<f64>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn histogram_edges_are_numpys_so_a_value_on_an_edge_lands_in_numpys_bin() {
+        // numpy.histogram([0.3], 10, (0, 1)): edge 3 is 0.30000000000000004, so 0.3 is counted in bin 2
+        let (counts, edges) = histogram(&[0.3], 10, Some((0.0, 1.0)));
+        assert_eq!(counts.iter().position(|c| *c == 1.0), Some(2));
+        assert_eq!(edges[3], 0.30000000000000004);
+        assert_eq!((edges[0], edges[10]), (0.0, 1.0));
+    }
 
     #[test]
     fn local_maxima_handle_plateaus_and_ends() {

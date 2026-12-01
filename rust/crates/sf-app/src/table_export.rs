@@ -15,10 +15,14 @@ fn fmt_value(m: Metric, v: f64) -> String {
 /// Header row, then one row per sample and population. Undefined values are blank cells, never zero.
 pub fn table_rows(t: &Table) -> Vec<Vec<Cell>> {
     let mut head = vec![Cell::Text("Sample".into()), Cell::Text("Population".into())];
-    head.extend(t.metrics.iter().map(|m| Cell::Text(match (&t.channel, m.needs_channel()) {
-        (Some(c), true) => format!("{} {c}", m.label()),
-        _ => m.label(),
-    })));
+    if t.headers.len() == t.metrics.len() {
+        head.extend(t.headers.iter().map(|h| Cell::Text(h.clone())));
+    } else {
+        head.extend(t.metrics.iter().map(|m| Cell::Text(match (&t.channel, m.needs_channel()) {
+            (Some(c), true) => format!("{} {c}", m.label()),
+            _ => m.label(),
+        })));
+    }
     let mut rows = vec![head];
     for r in &t.rows {
         let mut row = vec![Cell::Text(r.sample.clone()), Cell::Text(pop_label(&r.population))];
@@ -105,6 +109,7 @@ mod tests {
             channel: Some("FITC-A".into()),
             rows: (0..n).map(|i| Row { sample: format!("sample {i}.fcs"), population: if i % 3 == 0 { vec![] } else { vec!["Lymphocytes".into(), "CD3+".into()] }, values: vec![Some(1000.0 + i as f64), Some(45.678), if i % 5 == 0 { None } else { Some(12345.6) }] }).collect(),
             notes: vec!["geometric mean ignored 3 events".into()],
+            headers: vec![],
         }
     }
 

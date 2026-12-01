@@ -22,13 +22,31 @@ pub enum Metric {
     Min,
     Max,
     Percentile(f64),
+    /// rSD = (P84.13 − P15.87) / 2 (FlowJo's and the old app's definition).
+    RobustSd,
+    /// Count as a percentage of the parent's parent (undefined for a population directly under All Events' child level).
+    PctGrandparent,
+    /// Count as a percentage of a named population (`Extras::of`), found by path in each sample.
+    PctOf,
+    /// Pearson r between the channel and a second channel (`Extras::vs`); 0 when either is constant.
+    Correlation,
+}
+
+/// What two statistics need besides a channel: the second channel of a correlation, the population of "% of".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Extras {
+    pub vs: Option<String>,
+    pub of: Option<Vec<String>>,
 }
 
 impl Metric {
     /// Statistics that need a channel (everything but the counts).
     pub fn needs_channel(self) -> bool {
-        !matches!(self, Metric::Count | Metric::PctParent | Metric::PctTotal)
+        !matches!(self, Metric::Count | Metric::PctParent | Metric::PctTotal | Metric::PctGrandparent | Metric::PctOf)
     }
+
+    /// Statistics on the Statistics screen beyond [`Metric::COMMON`].
+    pub const MORE: [Metric; 4] = [Metric::RobustSd, Metric::PctGrandparent, Metric::PctOf, Metric::Correlation];
 
     pub fn label(self) -> String {
         match self {
@@ -46,6 +64,19 @@ impl Metric {
             Metric::Min => "Min".into(),
             Metric::Max => "Max".into(),
             Metric::Percentile(p) => format!("P{p}"),
+            Metric::RobustSd => "rSD".into(),
+            Metric::PctGrandparent => "% of grandparent".into(),
+            Metric::PctOf => "% of".into(),
+            Metric::Correlation => "Correlation".into(),
+        }
+    }
+
+    /// The column header, with what the statistic refers to (`% of Lymphocytes`, `Correlation vs PE-A`).
+    pub fn header(self, extras: &Extras) -> String {
+        match self {
+            Metric::PctOf => format!("% of {}", extras.of.as_ref().map_or("?".to_string(), |p| pop_label(p))),
+            Metric::Correlation => format!("Correlation vs {}", extras.vs.clone().unwrap_or_else(|| "?".into())),
+            m => m.label(),
         }
     }
 
@@ -82,6 +113,8 @@ pub struct Table {
     pub rows: Vec<Row>,
     /// Things the reader must know to interpret the numbers (geometric-mean exclusions, missing channels).
     pub notes: Vec<String>,
+    /// One header per value column (`Median (CD4-A)`, `% of Lymphocytes`), in the order of `Row::values`.
+    pub headers: Vec<String>,
 }
 
 pub fn pop_label(path: &[String]) -> String {
@@ -119,6 +152,9 @@ pub fn apply_metric(m: Metric, values: &[f64], count: usize, parent_count: Optio
         Metric::Min => Some(stats::min(values)),
         Metric::Max => Some(stats::max(values)),
         Metric::Percentile(p) => Some(stats::percentile(values, p)),
+        Metric::RobustSd => Some(stats::rsd(values)),
+        // these need more than one population's values: see `compute_ext`
+        Metric::PctGrandparent | Metric::PctOf | Metric::Correlation => None,
     };
     v.filter(|x| x.is_finite())
 }
@@ -137,6 +173,12 @@ pub fn node_stat(session: &mut Session, sample: usize, node: usize, metric: Metr
 
 /// Compute the table for `samples` (all populations of each tree, parents before children).
 pub fn compute(session: &mut Session, samples: &[usize], metrics: &[Metric], channel: Option<&str>) -> Table {
+    compute_ext(session, samples, metrics, channel, &Extras::default())
+}
+
+/// [`compute`] with what correlation and "% of" need. Every statistic of a population that cannot be defined
+/// (empty population, missing channel, no such named population in that sample) is blank, never zero.
+pub fn compute_ext(session: &mut Session, samples: &[usize], metrics: &[Metric], channel: Option<&str>, extras: &Extras) -> Table {
     let mut rows = Vec::new();
     let mut notes = Vec::new();
     for &si in samples {
@@ -147,34 +189,48 @@ pub fn compute(session: &mut Session, samples: &[usize], metrics: &[Metric], cha
         if channel.is_some() && col.is_none() && metrics.iter().any(|m| m.needs_channel()) {
             notes.push(format!("{sname}: channel '{}' is not in this sample; channel statistics are blank", channel.unwrap()));
         }
+        let vs_col = extras.vs.as_deref().and_then(|c| session.sample(si).channel_index(c));
+        if metrics.contains(&Metric::Correlation) && vs_col.is_none() {
+            notes.push(format!("{sname}: no second channel '{}' for the correlation", extras.vs.clone().unwrap_or_default()));
+        }
+        let of_node = extras.of.as_ref().and_then(|p| {
+            let refs: Vec<&str> = p.iter().map(String::as_str).collect();
+            if refs.is_empty() { Some(GateTree::ROOT) } else { session.tree(si).find(&refs) }
+        });
+        if metrics.contains(&Metric::PctOf) && of_node.is_none() {
+            notes.push(format!("{sname}: has no population '{}' for '% of'", extras.of.as_ref().map_or(String::new(), |p| pop_label(p))));
+        }
         // evaluate once; collect masks' rows per node
         let Ok(ev) = session.evaluation(si) else { continue };
         let counts = ev.counts.clone();
         let rows_of: Vec<Option<Vec<usize>>> = ev.masks.iter().map(|m| m.as_ref().map(|m| m.indices())).collect();
-        let parents: Vec<Option<usize>> = nodes.iter().map(|&n| session.tree(si).parent(n).ok().flatten()).collect();
+        let parent_of = |n: usize| session.tree(si).parent(n).ok().flatten();
+        let parents: Vec<Option<usize>> = nodes.iter().map(|&n| parent_of(n)).collect();
+        let grandparents: Vec<Option<usize>> = parents.iter().map(|p| p.and_then(parent_of)).collect();
         let s = session.sample(si);
         let d = s.channels.len();
-        let mut geo_excluded = 0usize;
         for (k, &node) in nodes.iter().enumerate() {
             let path = session.tree(si).path(node).unwrap_or_default();
             let values: Vec<f64> = match (col, &rows_of[node]) {
                 (Some(c), Some(r)) => r.iter().map(|&i| s.events[i * d + c] as f64).collect(),
                 _ => Vec::new(),
             };
-            let have = !values.is_empty();
             let out: Vec<Option<f64>> = metrics
                 .iter()
-                .map(|m| {
-                    let (denom, geo) = (parents[k].map(|p| counts[p]), ());
-                    let _ = geo;
-                    let v = apply_metric(*m, &values, counts[node], denom, total);
-                    if let (Metric::GeoMean, true) = (m, have) {
-                        geo_excluded = geo_excluded.max(stats::geo_mean(&values).excluded);
-                    }
-                    v
+                .map(|m| match m {
+                    Metric::PctGrandparent => grandparents[k].map(|g| counts[g]).filter(|&g| g > 0).map(|g| 100.0 * counts[node] as f64 / g as f64),
+                    Metric::PctOf => of_node.map(|o| counts[o]).filter(|&o| o > 0).map(|o| 100.0 * counts[node] as f64 / o as f64),
+                    Metric::Correlation => match (vs_col, &rows_of[node]) {
+                        (Some(vc), Some(r)) if !values.is_empty() => {
+                            let ys: Vec<f64> = r.iter().map(|&i| s.events[i * d + vc] as f64).collect();
+                            Some(stats::correlation(&values, &ys)).filter(|x| x.is_finite())
+                        }
+                        _ => None,
+                    },
+                    m => apply_metric(*m, &values, counts[node], parents[k].map(|p| counts[p]), total),
                 })
                 .collect();
-            if metrics.contains(&Metric::GeoMean) && have {
+            if metrics.contains(&Metric::GeoMean) && !values.is_empty() {
                 let g = stats::geo_mean(&values);
                 if g.excluded > 0 {
                     notes.push(format!("{sname} / {}: geometric mean ignored {} of {} events with value <= 0", pop_label(&path), g.excluded, g.total));
@@ -182,9 +238,47 @@ pub fn compute(session: &mut Session, samples: &[usize], metrics: &[Metric], cha
             }
             rows.push(Row { sample: sname.clone(), population: path, values: out });
         }
-        let _ = geo_excluded;
     }
-    Table { metrics: metrics.to_vec(), channel: channel.map(str::to_string), rows, notes }
+    let headers = metrics
+        .iter()
+        .map(|m| match (channel, m.needs_channel()) {
+            (Some(c), true) => format!("{} ({c})", m.header(extras)),
+            _ => m.header(extras),
+        })
+        .collect();
+    Table { metrics: metrics.to_vec(), channel: channel.map(str::to_string), rows, notes, headers }
+}
+
+/// One table for several channels: each count statistic once, then each channel statistic for every channel
+/// (`Median (CD4-A)`, `Median (PE-A)`). With no channel, only the count statistics.
+pub fn compute_channels(session: &mut Session, samples: &[usize], metrics: &[Metric], channels: &[String], extras: &Extras) -> Result<Table, String> {
+    let counts: Vec<Metric> = metrics.iter().copied().filter(|m| !m.needs_channel()).collect();
+    let per: Vec<Metric> = metrics.iter().copied().filter(|m| m.needs_channel()).collect();
+    if counts.is_empty() && (per.is_empty() || channels.is_empty()) {
+        return Err("choose at least one statistic (and a channel for the channel statistics)".into());
+    }
+    let mut base = compute_ext(session, samples, &counts, None, extras);
+    if per.is_empty() {
+        return Ok(base);
+    }
+    for c in channels {
+        let t = compute_ext(session, samples, &per, Some(c), extras);
+        if t.rows.len() != base.rows.len() || t.rows.iter().zip(&base.rows).any(|(a, b)| a.sample != b.sample || a.population != b.population) {
+            return Err("internal: the per-channel tables do not line up with the population rows".into());
+        }
+        for (r, tr) in base.rows.iter_mut().zip(t.rows) {
+            r.values.extend(tr.values);
+        }
+        base.metrics.extend(t.metrics);
+        base.headers.extend(t.headers);
+        for n in t.notes {
+            if !base.notes.contains(&n) {
+                base.notes.push(n);
+            }
+        }
+    }
+    base.channel = (channels.len() == 1).then(|| channels[0].clone());
+    Ok(base)
 }
 
 fn csv_field(s: &str) -> String {
@@ -198,13 +292,9 @@ fn csv_field(s: &str) -> String {
 /// CSV with a header row; blanks for undefined values; full float precision (no display rounding).
 pub fn to_csv(t: &Table) -> String {
     let mut out = String::from("Sample,Population");
-    for m in &t.metrics {
-        let label = match (&t.channel, m.needs_channel()) {
-            (Some(c), true) => format!("{} ({c})", m.label()),
-            _ => m.label(),
-        };
+    for h in &t.headers {
         out.push(',');
-        out.push_str(&csv_field(&label));
+        out.push_str(&csv_field(h));
     }
     out.push('\n');
     for r in &t.rows {
@@ -220,6 +310,16 @@ pub fn to_csv(t: &Table) -> String {
         out.push('\n');
     }
     out
+}
+
+/// One CSV for every sample and population: the count statistics once, then each channel statistic for each
+/// channel, labelled `Median (CD4-A)`. With no channel chosen, only the counts are written: a channel is never
+/// picked on the user's behalf. Returns the CSV and the notes (missing channels, geometric-mean exclusions).
+pub fn wide_csv(session: &mut Session, samples: &[usize], counts: &[Metric], per_channel: &[Metric], channels: &[String]) -> Result<(String, Vec<String>), String> {
+    let metrics: Vec<Metric> = counts.iter().chain(per_channel.iter()).copied().collect();
+    let channels = if per_channel.is_empty() { &[][..] } else { channels };
+    let t = compute_channels(session, samples, &metrics, channels, &Extras::default())?;
+    Ok((to_csv(&t), t.notes))
 }
 
 #[cfg(test)]
@@ -264,6 +364,54 @@ mod tests {
         assert!((val(&t, "High", Metric::Sd).unwrap() - 2.0f64.sqrt()).abs() < 1e-12, "population SD, not sample SD");
         assert_eq!((val(&t, "High", Metric::Min), val(&t, "High", Metric::Max)), (Some(5.0), Some(9.0)));
         assert_eq!(val(&t, "All Events", Metric::Percentile(50.0)), Some(4.5), "type-7 percentile of 0..9");
+    }
+
+    #[test]
+    fn robust_sd_grandparent_named_population_and_correlation_match_hand_values() {
+        let (mut s, i) = session();
+        // "Top" under High: FITC in [8, 10): 2 events
+        let high = s.tree(i).find(&["High"]).unwrap();
+        let w = s.open_population(i, high).unwrap();
+        {
+            let win = s.window_mut(w).unwrap();
+            win.x_scale = sf_core::scale::ScaleSpec::Identity;
+            win.y_scale = sf_core::scale::ScaleSpec::Identity;
+        }
+        s.commit_shape(w, &Shape::Rect { x0: 8.0, x1: 10.0, y0: -1.0, y1: 5.0 }, "Top").unwrap();
+        let extras = Extras { vs: Some("FITC-A".into()), of: Some(vec!["High".into()]) };
+        let t = compute_ext(&mut s, &[i], &[Metric::RobustSd, Metric::PctGrandparent, Metric::PctOf, Metric::Correlation], Some("FITC-A"), &extras);
+        // High = {5,6,7,8,9}: type-7 P84.13 = 8.3652, P15.87 = 5.6348 -> rSD 1.3652
+        assert!((val(&t, "High", Metric::RobustSd).unwrap() - 1.3652).abs() < 1e-9);
+        assert_eq!(val(&t, "High ▸ Top", Metric::PctGrandparent), Some(20.0), "2 of All Events' 10");
+        assert_eq!(val(&t, "High", Metric::PctGrandparent), None, "All Events has no parent: undefined, not 0");
+        assert_eq!(val(&t, "High ▸ Top", Metric::PctOf), Some(40.0));
+        assert_eq!(val(&t, "High", Metric::PctOf), Some(100.0));
+        assert!((val(&t, "High", Metric::Correlation).unwrap() - 1.0).abs() < 1e-12, "a channel with itself");
+        assert_eq!(t.headers, vec!["rSD (FITC-A)", "% of grandparent", "% of High", "Correlation vs FITC-A (FITC-A)"]);
+        // "% of" a population a sample lacks: blank and said so
+        let none = compute_ext(&mut s, &[i], &[Metric::PctOf], None, &Extras { vs: None, of: Some(vec!["Nope".into()]) });
+        assert_eq!(val(&none, "High", Metric::PctOf), None);
+        assert!(none.notes.iter().any(|n| n.contains("Nope")));
+        // one table, two channels: counts once, channel statistics per channel
+        let multi = compute_channels(&mut s, &[i], &[Metric::Count, Metric::Median], &["FITC-A".into(), "PE-A".into()], &Extras::default()).unwrap();
+        assert_eq!(multi.headers, vec!["Count", "Median (FITC-A)", "Median (PE-A)"]);
+        assert_eq!(multi.rows.iter().find(|r| pop_label(&r.population) == "High").unwrap().values, vec![Some(5.0), Some(7.0), Some(1.0)]);
+    }
+
+    #[test]
+    fn the_wide_csv_has_counts_once_and_each_statistic_per_chosen_channel() {
+        let (mut s, i) = session();
+        let (csv, notes) = wide_csv(&mut s, &[i], &[Metric::Count, Metric::PctParent], &[Metric::Median], &["FITC-A".into(), "PE-A".into()]).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "Sample,Population,Count,% of parent,Median (FITC-A),Median (PE-A)");
+        assert_eq!(lines.len(), 3);
+        // High = FITC {5..9}, PE all 1
+        assert!(lines.iter().any(|l| l.ends_with("High,5,50,7,1")), "{csv}");
+        assert!(notes.is_empty(), "{notes:?}");
+        // no channel chosen: only the counts, never a channel picked for the user
+        let (counts_only, _) = wide_csv(&mut s, &[i], &[Metric::Count], &[Metric::Median], &[]).unwrap();
+        assert_eq!(counts_only.lines().next().unwrap(), "Sample,Population,Count");
+        assert!(wide_csv(&mut s, &[i], &[], &[Metric::Median], &[]).is_err());
     }
 
     #[test]

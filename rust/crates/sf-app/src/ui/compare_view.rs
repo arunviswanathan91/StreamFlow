@@ -16,6 +16,8 @@ pub struct State {
     pub channel: String,
     pub paired: bool,
     pub result: Option<(String, Comparison)>,
+    /// Each sample's value of the chosen statistic (shown beside the group, to check outliers before testing).
+    pub values: Vec<Option<f64>>,
     pub k_sel: Vec<bool>,
     pub k_channel: String,
     pub k_time: String,
@@ -32,7 +34,7 @@ pub struct KineticRun {
 
 impl Default for State {
     fn default() -> Self {
-        State { groups: vec![], restrict: vec![], metric: 3, channel: String::new(), paired: false, result: None, k_sel: vec![], k_channel: String::new(), k_time: "Time".into(), k_bins: 100, k_result: None }
+        State { groups: vec![], restrict: vec![], metric: 3, channel: String::new(), paired: false, result: None, values: vec![], k_sel: vec![], k_channel: String::new(), k_time: "Time".into(), k_bins: 100, k_result: None }
     }
 }
 
@@ -73,21 +75,34 @@ impl App {
     }
 
     /// Run the group comparison for the chosen population and statistic.
+    /// The chosen statistic of the chosen population in one sample (`None` when the sample lacks either).
+    fn cmp_value(&mut self, si: usize) -> Option<f64> {
+        let metric = Metric::COMMON[self.cmp.metric.min(Metric::COMMON.len() - 1)];
+        let channel = if metric.needs_channel() { Some(self.cmp.channel.clone()) } else { None };
+        let table = stats_table::compute(&mut self.session, &[si], &[metric], channel.as_deref());
+        table.rows.iter().find(|r| r.population == self.cmp.restrict).and_then(|r| r.values[0])
+    }
+
+    /// Fill the value column for every sample (the "Show values" button).
+    pub fn cmp_show_values(&mut self) {
+        self.cmp_sync();
+        self.cmp.values = (0..self.session.samples().len()).map(|si| self.cmp_value(si)).collect();
+    }
+
     pub fn run_comparison(&mut self) {
         self.cmp_sync();
         let metric = Metric::COMMON[self.cmp.metric.min(Metric::COMMON.len() - 1)];
-        let channel = if metric.needs_channel() { Some(self.cmp.channel.clone()) } else { None };
         let path = self.cmp.restrict.clone();
         let mut order: Vec<String> = Vec::new();
         let mut vals: Vec<Vec<f64>> = Vec::new();
+        self.cmp_show_values();
         for si in 0..self.session.samples().len() {
             let g = self.cmp.groups[si].trim().to_string();
             if g.is_empty() {
                 continue;
             }
-            let table = stats_table::compute(&mut self.session, &[si], &[metric], channel.as_deref());
             // a sample that lacks the population (or the channel) contributes NaN, which the comparison reports as dropped
-            let v = table.rows.iter().find(|r| r.population == path).and_then(|r| r.values[0]).unwrap_or(f64::NAN);
+            let v = self.cmp.values[si].unwrap_or(f64::NAN);
             let gi = order.iter().position(|o| *o == g).unwrap_or_else(|| {
                 order.push(g.clone());
                 vals.push(Vec::new());
@@ -181,6 +196,9 @@ impl App {
             if ui.small_button("Clear").clicked() {
                 self.cmp.groups.iter_mut().for_each(|x| x.clear());
             }
+            if !with_check && ui.small_button("Show values").on_hover_text("Each sample's value of the statistic, to spot an outlier before testing").clicked() {
+                self.cmp_show_values();
+            }
         });
         egui::ScrollArea::vertical().id_salt("cmp_samples").max_height(300.0).show(ui, |ui| {
             for i in 0..n {
@@ -190,6 +208,10 @@ impl App {
                         ui.checkbox(&mut self.cmp.k_sel[i], "");
                     }
                     ui.add(egui::TextEdit::singleline(&mut self.cmp.groups[i]).desired_width(70.0).hint_text("group"));
+                    if !with_check {
+                        let v = self.cmp.values.get(i).copied().flatten();
+                        ui.add_sized([70.0, 16.0], egui::Label::new(RichText::new(v.map_or("—".to_string(), |v| format!("{v:.4}"))).monospace().size(11.0).color(theme::MUTED)));
+                    }
                     ui.label(RichText::new(name.trim_end_matches(".fcs")).size(12.0));
                 });
             }

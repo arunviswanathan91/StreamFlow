@@ -4,10 +4,16 @@
 use crate::Param;
 
 /// Keywords the writer sets itself; any of these in `extra` are ignored.
-const OWN: &[&str] = &["$BEGINDATA", "$ENDDATA", "$BEGINANALYSIS", "$ENDANALYSIS", "$BEGINSTEXT", "$ENDSTEXT", "$NEXTDATA", "$BYTEORD", "$DATATYPE", "$MODE", "$PAR", "$TOT"];
+/// `$TIMESTEP` is one of them: the reader hands out Time already in seconds, so a file written from those
+/// values must not ask the next reader to scale them again.
+const OWN: &[&str] = &["$TIMESTEP", "$BEGINDATA", "$ENDDATA", "$BEGINANALYSIS", "$ENDANALYSIS", "$BEGINSTEXT", "$ENDSTEXT", "$NEXTDATA", "$BYTEORD", "$DATATYPE", "$MODE", "$PAR", "$TOT"];
 
-fn escape(v: &str) -> String {
-    v.replace('/', "//")
+/// Delimiters tried in order. A value may not start (or end) with the delimiter even when doubled,
+/// because `D D` there reads as an empty value, so the writer uses one that occurs in no key or value.
+const DELIMITERS: &[char] = &['/', '|', '!', '~', '^', 30u8 as char, 12u8 as char];
+
+fn escape(v: &str, delim: char) -> String {
+    v.replace(delim, &format!("{delim}{delim}"))
 }
 
 /// `events` is row-major `n x params.len()`. `extra` keywords (instrument, date, ...) are kept; per-parameter
@@ -19,6 +25,9 @@ pub fn to_bytes(params: &[Param], events: &[f32], extra: &[(String, String)]) ->
     }
     let n = events.len() / p;
     let data_len = events.len() * 4;
+    // no events: an empty DATA segment is `start .. start - 1` (zero bytes), which is the form FlowIO and
+    // FlowKit accept; `start .. start` would claim one byte that is not in the file
+    let offsets = |data_start: usize| (data_start, (data_start + data_len).saturating_sub(1));
     // TEXT first with placeholder offsets of fixed width, so its length is known before the offsets are
     let mk_text = |data_start: usize| -> String {
         let mut kv: Vec<(String, String)> = vec![
@@ -26,8 +35,8 @@ pub fn to_bytes(params: &[Param], events: &[f32], extra: &[(String, String)]) ->
             ("$ENDANALYSIS".into(), "0".into()),
             ("$BEGINSTEXT".into(), "0".into()),
             ("$ENDSTEXT".into(), "0".into()),
-            ("$BEGINDATA".into(), format!("{data_start:010}")),
-            ("$ENDDATA".into(), format!("{:010}", data_start + data_len.max(1) - 1)),
+            ("$BEGINDATA".into(), format!("{:010}", offsets(data_start).0)),
+            ("$ENDDATA".into(), format!("{:010}", offsets(data_start).1)),
             ("$BYTEORD".into(), "1,2,3,4".into()),
             ("$DATATYPE".into(), "F".into()),
             ("$MODE".into(), "L".into()),
@@ -52,12 +61,13 @@ pub fn to_bytes(params: &[Param], events: &[f32], extra: &[(String, String)]) ->
                 kv.push((k, v.clone()));
             }
         }
-        let mut t = String::from("/");
+        let delim = DELIMITERS.iter().copied().find(|d| !kv.iter().any(|(k, v)| k.contains(*d) || v.contains(*d))).unwrap_or('/');
+        let mut t = String::from(delim);
         for (k, v) in kv {
-            t.push_str(&escape(&k));
-            t.push('/');
-            t.push_str(&escape(&v));
-            t.push('/');
+            t.push_str(&escape(&k, delim));
+            t.push(delim);
+            t.push_str(&escape(&v, delim));
+            t.push(delim);
         }
         t
     };
@@ -67,8 +77,8 @@ pub fn to_bytes(params: &[Param], events: &[f32], extra: &[(String, String)]) ->
     let data_start = text_end + 1;
     let text = mk_text(data_start);
     debug_assert_eq!(text.len(), len);
-    let data_end = data_start + data_len.max(1) - 1;
-    let header_data = if data_end > 99_999_999 { (0, 0) } else { (data_start, data_end) };
+    let (data_start_kw, data_end) = offsets(data_start);
+    let header_data = if data_end > 99_999_999 { (0, 0) } else { (data_start_kw, data_end) };
     let mut out = format!("FCS3.1    {text_start:>8}{text_end:>8}{:>8}{:>8}{:>8}{:>8}", header_data.0, header_data.1, 0, 0).into_bytes();
     out.resize(text_start, b' ');
     out.extend_from_slice(text.as_bytes());
@@ -85,6 +95,23 @@ mod tests {
 
     fn params() -> Vec<Param> {
         ["FSC-A", "FITC/A", "SSC-A"].iter().map(|n| Param { name: n.to_string(), stain: if *n == "FITC/A" { "CD3".into() } else { String::new() }, range: 262144.0, bits: 32, exponent: "0,0".into() }).collect()
+    }
+
+    #[test]
+    fn an_empty_file_and_a_value_starting_with_the_delimiter_read_back() {
+        let f = Fcs::parse(&to_bytes(&params(), &[], &[]).unwrap()).unwrap();
+        assert_eq!((f.n_events, f.n_params(), f.events.len()), (0, 3, 0));
+        let (begin, end): (usize, usize) = (f.text["$BEGINDATA"].parse().unwrap(), f.text["$ENDDATA"].parse().unwrap());
+        assert_eq!(end + 1, begin, "an empty DATA segment spans zero bytes");
+
+        let ev = vec![1.0f32, 2.0, 3.0];
+        let extra = [("$FIL".to_string(), "/home/user/run 1.fcs".to_string()), ("$CYT".to_string(), "Aurora|5L!".to_string()), ("$DATE".to_string(), "29-NOV-2026".to_string())];
+        let f = Fcs::parse(&to_bytes(&params(), &ev, &extra).unwrap()).unwrap();
+        assert_eq!(f.text["$FIL"], "/home/user/run 1.fcs");
+        assert_eq!(f.text["$CYT"], "Aurora|5L!");
+        assert_eq!(f.text["$DATE"], "29-NOV-2026");
+        assert_eq!(f.params[1].name, "FITC/A");
+        assert_eq!(f.events, ev);
     }
 
     #[test]

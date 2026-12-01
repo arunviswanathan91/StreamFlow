@@ -108,7 +108,16 @@ pub fn cell_cycle(values: &[f64], model: CycleModel, opt: &CycleOptions) -> Resu
             best = i; // first maximum, like numpy.argmax
         }
     }
-    let g1_idx = pk.indices[best];
+    let mut g1_idx = pk.indices[best];
+    // The tallest peak is G0/G1 in a cycling population, but in a G2/M-arrested one it is G2/M, and taking it
+    // for G1 reported such samples as 100 % G0/G1. If there is a peak at half its DNA content and none at
+    // twice, the tallest peak is G2/M and the one at half is G1. (The Python engine had only the first rule.)
+    if opt.mu_g1_hint.is_none() && opt.mu_g2_hint.is_none() {
+        let near = |target: f64| pk.indices.iter().copied().filter(|&p| p != g1_idx && (x[p] / target - 1.0).abs() < 0.1).min_by(|&a, &b| (x[a] - target).abs().total_cmp(&(x[b] - target).abs()));
+        if let (Some(half), None) = (near(x[g1_idx] / 2.0), near(x[g1_idx] * 2.0)) {
+            g1_idx = half;
+        }
+    }
     let mut mu1_seed = x[g1_idx];
     if let Some(h) = opt.mu_g1_hint {
         mu1_seed = h;
@@ -272,17 +281,14 @@ pub fn proliferation(values: &[f64], max_generations: usize, bins: Option<usize>
     let amps = &fit.params[3..];
     let areas: Vec<f64> = amps.iter().map(|a| a * sig * (2.0 * std::f64::consts::PI).sqrt()).collect();
     let thr = areas.iter().cloned().fold(f64::NEG_INFINITY, f64::max) * 0.02;
-    let mut gens = Vec::new();
-    for g in 0..n_peaks {
-        if areas[g] >= thr {
-            gens.push(g); // generations are contiguous from 0: a gap ends the series
-        } else {
-            break;
-        }
-    }
-    if gens.is_empty() {
+    // Every generation up to the LAST one that holds cells counts, including an empty one in between: the
+    // peak positions are fixed by the halving of the dye, so a gap is a depleted generation, not the end of
+    // the series. (Stopping at the first gap, as the Python engine did, reported non-responders plus strongly
+    // divided responders as 0 % divided.)
+    let Some(last) = (0..n_peaks).rev().find(|&g| areas[g] >= thr) else {
         return Err("No generation peaks above threshold.".into());
-    }
+    };
+    let gens: Vec<usize> = (0..=last).collect();
     let p_of = |g: usize| areas[g] / 2f64.powi(g as i32); // precursor cohort
     let sum_p: f64 = gens.iter().map(|&g| p_of(g)).sum();
     let sum_p_div: f64 = gens.iter().filter(|&&g| g >= 1).map(|&g| p_of(g)).sum();
@@ -315,18 +321,58 @@ pub struct Quadrants {
     pub necrotic: f64,
 }
 
+/// Where a positivity threshold came from, strongest first. Real files show that NO automatic rule separates
+/// positive from negative reliably without a control (an unstained tube was split at 92 % "positive" by the
+/// valley rule; a real 7 % population gave only a shallow dip), so everything but `Control` is a guess the
+/// reader must be told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThresholdBasis {
+    /// A percentile of a negative control (unstained or untreated tube) on the same axis.
+    Control,
+    /// Automatic: a clear dip (to half the lower peak or less) between two populations of this sample.
+    Valley,
+    /// Automatic: two bumps were found but the curve barely dips between them. Often one population.
+    WeakValley,
+    /// Automatic: one population only; the threshold is this sample's 95th percentile, so about 5 % of its
+    /// events are "positive" by construction.
+    Percentile,
+}
+
+impl ThresholdBasis {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThresholdBasis::Control => "negative control",
+            ThresholdBasis::Valley => "automatic: valley between two populations",
+            ThresholdBasis::WeakValley => "automatic: weak valley (the populations overlap, or there is only one)",
+            ThresholdBasis::Percentile => "automatic: 95th percentile (one population)",
+        }
+    }
+    /// Not taken from a control and not a clear valley: the percentages need checking before use.
+    pub fn is_doubtful(self) -> bool {
+        matches!(self, ThresholdBasis::WeakValley | ThresholdBasis::Percentile)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ApoptosisResult {
     pub quadrants: Quadrants,
     pub counts: [usize; 4],
     pub annexin_threshold: f64,
     pub pi_threshold: f64,
+    pub annexin_basis: ThresholdBasis,
+    pub pi_basis: ThresholdBasis,
     pub n: usize,
 }
 
-/// Valley between the two dominant populations of a 1-D distribution (in the space the values are given in);
-/// falls back to the 95th percentile when fewer than two populations are found.
+/// Valley between the first two populations of a 1-D distribution (in the space the values are given in);
+/// falls back to the 95th percentile when fewer than two are found. The engine's rule, kept as the automatic
+/// guess; [`valley_with_basis`] also says how far to trust it.
 pub fn valley_threshold(vals: &[f64], bins: usize) -> f64 {
+    valley_with_basis(vals, bins).0
+}
+
+/// [`valley_threshold`] and what it rests on.
+pub fn valley_with_basis(vals: &[f64], bins: usize) -> (f64, ThresholdBasis) {
     let finite: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
     let (lo, hi) = (stats::percentile(&finite, 0.5), stats::percentile(&finite, 99.5));
     let (counts, edges) = histogram(&finite, bins, Some((lo, hi)));
@@ -334,40 +380,67 @@ pub fn valley_threshold(vals: &[f64], bins: usize) -> f64 {
     let win = ((bins / 10) * 2 + 1).max(5);
     let smooth: Vec<f64> = match savgol_filter(&counts, win, 2) {
         Ok(s) => s.into_iter().map(|v| v.max(0.0)).collect(),
-        Err(_) => return stats::percentile(&finite, 95.0),
+        Err(_) => return (stats::percentile(&finite, 95.0), ThresholdBasis::Percentile),
     };
     let smax = smooth.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let pk = find_peaks(&smooth, &PeakOptions { height: Some(smax * 0.05), distance: Some(bins / 8), prominence: None });
-    if pk.indices.len() >= 2 {
-        let (p1, p2) = (pk.indices[0], pk.indices[1]);
+    // A population sitting at the very edge of the histogram (compensated negatives piled at the bottom of
+    // the range) is not an interior maximum, so a peak finder alone misses it. One empty bin on each side makes
+    // the edges ordinary places for a peak; an edge counts only when it is a real pile, at least half as tall as
+    // the tallest population (the histogram is cut at the 0.5th and 99.5th percentile, and the smoothed curve
+    // can turn up slightly at a cut tail).
+    let mut padded = Vec::with_capacity(bins + 2);
+    padded.push(0.0);
+    padded.extend_from_slice(&smooth);
+    padded.push(0.0);
+    let found = find_peaks(&padded, &PeakOptions { height: Some(smax * 0.05), distance: Some(bins / 8), prominence: None });
+    let indices: Vec<usize> = found.indices.iter().map(|i| i - 1).filter(|&i| (i > 0 && i + 1 < bins) || smooth[i] >= 0.5 * smax).collect();
+    if indices.len() >= 2 {
+        let (p1, p2) = (indices[0], indices[1]);
         let mut v = p1;
         for i in p1..=p2 {
             if smooth[i] < smooth[v] {
                 v = i; // first minimum, like numpy.argmin
             }
         }
-        return mids[v];
+        let clear = smooth[v] <= 0.5 * smooth[p1].min(smooth[p2]);
+        return (mids[v], if clear { ThresholdBasis::Valley } else { ThresholdBasis::WeakValley });
     }
-    stats::percentile(&finite, 95.0)
+    (stats::percentile(&finite, 95.0), ThresholdBasis::Percentile)
 }
 
-/// Quadrant analysis. Thresholds are found on the arcsinh scale (`cofactor`; 0 = raw) and mapped back to raw
-/// units, so the quadrants are counted on the raw values. Events with a non-finite value are excluded, not
-/// silently filed under "live".
-pub fn apoptosis(annexin: &[f64], pi: &[f64], cofactor: f64) -> Result<ApoptosisResult, String> {
+/// A positivity threshold from a negative control: the given percentile (e.g. 99) of the control's values on
+/// that axis, in raw units. By construction `100 - percentile` percent of the CONTROL lies above it.
+pub fn control_threshold(control: &[f64], percentile: f64) -> Result<f64, String> {
+    let finite: Vec<f64> = control.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.len() < 100 {
+        return Err(format!("the control has only {} usable events on this axis (need at least 100)", finite.len()));
+    }
+    if !(percentile > 50.0 && percentile < 100.0) {
+        return Err(format!("the control percentile must be between 50 and 100 (got {percentile})"));
+    }
+    Ok(stats::percentile(&finite, percentile))
+}
+
+fn finite_pairs(annexin: &[f64], pi: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
     if annexin.len() != pi.len() {
         return Err("annexin and PI must have the same events".into());
     }
     let (a, p): (Vec<f64>, Vec<f64>) = annexin.iter().zip(pi).filter(|(a, p)| a.is_finite() && p.is_finite()).map(|(a, p)| (*a, *p)).unzip();
-    let n = a.len();
-    if n < 100 {
+    if a.len() < 100 {
         return Err("Too few finite events for apoptosis analysis.".into());
     }
-    let (fwd, inv): (Box<dyn Fn(f64) -> f64>, Box<dyn Fn(f64) -> f64>) = if cofactor > 0.0 { (Box::new(move |v| (v / cofactor).asinh()), Box::new(move |t: f64| cofactor * t.sinh())) } else { (Box::new(|v| v), Box::new(|t| t)) };
-    let at: Vec<f64> = a.iter().map(|&v| fwd(v)).collect();
-    let pt: Vec<f64> = p.iter().map(|&v| fwd(v)).collect();
-    let ann_thr = inv(valley_threshold(&at, 256));
-    let pi_thr = inv(valley_threshold(&pt, 256));
+    Ok((a, p))
+}
+
+/// Quadrants at given thresholds (raw units). Events with a non-finite value are excluded, not silently filed
+/// under "live". A value equal to a threshold is positive.
+pub fn apoptosis_at(annexin: &[f64], pi: &[f64], thresholds: (f64, f64), basis: (ThresholdBasis, ThresholdBasis)) -> Result<ApoptosisResult, String> {
+    let (a, p) = finite_pairs(annexin, pi)?;
+    let n = a.len();
+    let (ann_thr, pi_thr) = thresholds;
+    if !ann_thr.is_finite() || !pi_thr.is_finite() {
+        return Err("the thresholds must be finite".into());
+    }
     let mut c = [0usize; 4]; // live, early, late, necrotic
     for (x, y) in a.iter().zip(&p) {
         let (ap, pp) = (*x >= ann_thr, *y >= pi_thr);
@@ -379,7 +452,25 @@ pub fn apoptosis(annexin: &[f64], pi: &[f64], cofactor: f64) -> Result<Apoptosis
         }] += 1;
     }
     let pc = |k: usize| 100.0 * c[k] as f64 / n as f64;
-    Ok(ApoptosisResult { quadrants: Quadrants { live: pc(0), early: pc(1), late: pc(2), necrotic: pc(3) }, counts: c, annexin_threshold: ann_thr, pi_threshold: pi_thr, n })
+    Ok(ApoptosisResult { quadrants: Quadrants { live: pc(0), early: pc(1), late: pc(2), necrotic: pc(3) }, counts: c, annexin_threshold: ann_thr, pi_threshold: pi_thr, annexin_basis: basis.0, pi_basis: basis.1, n })
+}
+
+/// Quadrant analysis with AUTOMATIC thresholds, found on the arcsinh scale (`cofactor`; 0 = raw) and mapped
+/// back to raw units. The result says what each threshold rests on; see [`ThresholdBasis`].
+pub fn apoptosis(annexin: &[f64], pi: &[f64], cofactor: f64) -> Result<ApoptosisResult, String> {
+    let (a, p) = finite_pairs(annexin, pi)?;
+    let (fwd, inv): (Box<dyn Fn(f64) -> f64>, Box<dyn Fn(f64) -> f64>) = if cofactor > 0.0 { (Box::new(move |v| (v / cofactor).asinh()), Box::new(move |t: f64| cofactor * t.sinh())) } else { (Box::new(|v| v), Box::new(|t| t)) };
+    let at: Vec<f64> = a.iter().map(|&v| fwd(v)).collect();
+    let pt: Vec<f64> = p.iter().map(|&v| fwd(v)).collect();
+    let ((ann_t, ann_b), (pi_t, pi_b)) = (valley_with_basis(&at, 256), valley_with_basis(&pt, 256));
+    apoptosis_at(&a, &p, (inv(ann_t), inv(pi_t)), (ann_b, pi_b))
+}
+
+/// Quadrant analysis with thresholds from a negative control (the same two channels of an unstained or
+/// untreated tube): the `percentile`-th percentile of the control on each axis.
+pub fn apoptosis_with_control(annexin: &[f64], pi: &[f64], control_annexin: &[f64], control_pi: &[f64], percentile: f64) -> Result<ApoptosisResult, String> {
+    let thresholds = (control_threshold(control_annexin, percentile)?, control_threshold(control_pi, percentile)?);
+    apoptosis_at(annexin, pi, thresholds, (ThresholdBasis::Control, ThresholdBasis::Control))
 }
 
 #[cfg(test)]
@@ -425,6 +516,82 @@ mod tests {
         // a hint pins the G1 seed (G2 hint is halved)
         let h = cell_cycle(&dna(60_000, 1), CycleModel::Watson, &CycleOptions { mu_g2_hint: Some(400.0), ..Default::default() }).unwrap();
         assert!((h.mu_g1 - 200.0).abs() < 25.0);
+    }
+
+    #[test]
+    fn a_g2m_arrested_population_is_not_reported_as_all_g1() {
+        // truth: 25 % G1 at 200, 15 % S, 60 % G2/M at 400 (e.g. nocodazole)
+        let mut rng = Rng::new(21);
+        let v: Vec<f64> = (0..30_000)
+            .map(|_| {
+                let u = rng.next_f64();
+                if u < 0.25 {
+                    200.0 + 8.0 * normal(&mut rng)
+                } else if u < 0.40 {
+                    200.0 + 200.0 * rng.next_f64() + 8.0 * normal(&mut rng)
+                } else {
+                    400.0 + 16.0 * normal(&mut rng)
+                }
+            })
+            .collect();
+        let r = cell_cycle(&v, CycleModel::DeanJettFox, &CycleOptions::default()).unwrap();
+        assert!((r.mu_g1 - 200.0).abs() < 6.0, "G1 peak at {}", r.mu_g1);
+        assert!((r.g1_pct - 25.0).abs() < 4.0 && (r.g2_pct - 60.0).abs() < 4.0 && (r.s_pct - 15.0).abs() < 5.0, "G1 {:.1} S {:.1} G2 {:.1}", r.g1_pct, r.s_pct, r.g2_pct);
+    }
+
+    #[test]
+    fn a_depleted_generation_does_not_end_the_proliferation_series() {
+        // non-responders (generation 0) plus responders that have all divided at least twice: cells
+        // [5000, 0, 5000, 10000] -> precursors [5000, 0, 1250, 1250]: 33.3 % divided, PI 2.5, DI 0.833
+        let mut rng = Rng::new(22);
+        let mut v = Vec::new();
+        for (g, n) in [(0, 15_000usize), (2, 15_000), (3, 30_000)] {
+            for _ in 0..n {
+                v.push(10f64.powf(4.5 - g as f64 * 2f64.log10() + 0.045 * normal(&mut rng)));
+            }
+        }
+        let r = proliferation(&v, 8, None).unwrap();
+        assert!((r.pct_divided - 33.3).abs() < 3.0 && (r.pi - 2.5).abs() < 0.15 && (r.di - 0.833).abs() < 0.1, "divided {} PI {} DI {}", r.pct_divided, r.pi, r.di);
+        assert_eq!(r.generations.iter().map(|g| g.gen).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert!(r.generations[1].pct < 2.0, "the depleted generation is reported as (nearly) empty: {}", r.generations[1].pct);
+    }
+
+    #[test]
+    fn automatic_thresholds_say_what_they_rest_on_and_a_control_gives_the_real_answer() {
+        let mut rng = Rng::new(23);
+        // a healthy sample: one population on both axes. Whatever the automatic rule returns, it is doubtful
+        let (ha, hp): (Vec<f64>, Vec<f64>) = (0..8000).map(|_| (300.0 * (0.3 * normal(&mut rng)).exp(), 250.0 * (0.3 * normal(&mut rng)).exp())).unzip();
+        let healthy = apoptosis(&ha, &hp, 150.0).unwrap();
+        assert!(healthy.annexin_basis.is_doubtful() && healthy.pi_basis.is_doubtful(), "{:?} {:?}", healthy.annexin_basis, healthy.pi_basis);
+        // compensated-style data: negatives centred on zero, bright positives. Truth 60 / 15 / 15 / 10
+        let (mut a, mut p) = (Vec::new(), Vec::new());
+        for i in 0..20_000 {
+            let (ap, pp) = match i % 20 {
+                0..=11 => (false, false),
+                12..=14 => (true, false),
+                15..=17 => (true, true),
+                _ => (false, true),
+            };
+            a.push(if ap { 8000.0 * (0.4 * normal(&mut rng)).exp() } else { 40.0 * normal(&mut rng) });
+            p.push(if pp { 6000.0 * (0.4 * normal(&mut rng)).exp() } else { 40.0 * normal(&mut rng) });
+        }
+        let r = apoptosis(&a, &p, 150.0).unwrap();
+        assert_eq!((r.annexin_basis, r.pi_basis), (ThresholdBasis::Valley, ThresholdBasis::Valley));
+        let q = &r.quadrants;
+        assert!((q.live - 60.0).abs() < 2.0 && (q.early - 15.0).abs() < 2.0 && (q.late - 15.0).abs() < 2.0 && (q.necrotic - 10.0).abs() < 2.0, "{q:?}");
+        // with an unstained control (the same negatives, no positives) the thresholds are its 99th percentile:
+        // the same answer on the stained sample, about 1 % positive per axis on the control itself
+        let (ca, cp): (Vec<f64>, Vec<f64>) = (0..6000).map(|_| (40.0 * normal(&mut rng), 40.0 * normal(&mut rng))).unzip();
+        let c = apoptosis_with_control(&a, &p, &ca, &cp, 99.0).unwrap();
+        assert_eq!((c.annexin_basis, c.pi_basis), (ThresholdBasis::Control, ThresholdBasis::Control));
+        let q = &c.quadrants;
+        assert!((q.live - 60.0).abs() < 2.5 && (q.early - 15.0).abs() < 2.0 && (q.late - 15.0).abs() < 2.0 && (q.necrotic - 10.0).abs() < 2.0, "{q:?}");
+        let on_control = apoptosis_with_control(&ca, &cp, &ca, &cp, 99.0).unwrap();
+        assert!((on_control.quadrants.live - 98.0).abs() < 0.3, "{:?}", on_control.quadrants);
+        // the healthy sample against its own kind of control is ~98 % live, not "5 % positive by construction"
+        let (ua, up): (Vec<f64>, Vec<f64>) = (0..6000).map(|_| (300.0 * (0.3 * normal(&mut rng)).exp(), 250.0 * (0.3 * normal(&mut rng)).exp())).unzip();
+        assert!(apoptosis_with_control(&ha, &hp, &ua, &up, 99.0).unwrap().quadrants.live > 97.0);
+        assert!(apoptosis_with_control(&a, &p, &ca[..50], &cp[..50], 99.0).is_err() && control_threshold(&ca, 100.0).is_err());
     }
 
     #[test]
@@ -476,12 +643,14 @@ mod tests {
         let v: Vec<f64> = (0..20_000).map(|i| if i % 4 == 0 { 8.0 + 0.6 * normal(&mut rng) } else { 2.0 + 0.6 * normal(&mut rng) }).collect();
         let t = valley_threshold(&v, 256);
         assert!(t > 3.5 && t < 6.5, "{t}");
-        // A unimodal sample: scipy (find_peaks + savgol_filter on the same data) finds two noise peaks, at bins
-        // 26 and 114, in the smoothed histogram and the engine's rule returns the valley between them,
-        // 0.9872782914767502. The port matches scipy exactly, weakness of the rule included; it is not
-        // corrected silently (the fallback to the 95th percentile only applies when fewer than two peaks exist).
+        // A unimodal sample: scipy (find_peaks + savgol_filter on the same data) finds two bumps of counting
+        // noise, at bins 26 and 114, in the smoothed histogram, and the rule returns the "valley" between them,
+        // 0.9872782914767502: a cut through the only population. The number is kept (it is the engine's), but
+        // the curve does not dip to half the lower bump there, so it is labelled a weak valley, not a finding.
         let one: Vec<f64> = (0..5000).map(|_| 3.0 + normal(&mut rng)).collect();
-        assert!((valley_threshold(&one, 256) - 0.9872782914767502).abs() < 1e-9);
+        let (t1, basis) = valley_with_basis(&one, 256);
+        assert!((t1 - 0.9872782914767502).abs() < 1e-9 && basis == ThresholdBasis::WeakValley, "{t1} {basis:?}");
+        assert_eq!(valley_with_basis(&v, 256).1, ThresholdBasis::Valley, "two real populations are a clear valley");
         // the 95th-percentile fallback: used when the histogram is too short to smooth (or has <2 peaks)
         let few: Vec<f64> = (0..400).map(|i| i as f64).collect();
         assert!((valley_threshold(&few, 4) - stats::percentile(&few, 95.0)).abs() < 1e-12);

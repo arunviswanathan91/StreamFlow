@@ -7,7 +7,7 @@ use sf_core::analysis::*;
 use sf_fcs::Fcs;
 
 fn fixture(rel: &str) -> Option<Fcs> {
-    let p = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test-assests/fcs/")).join(rel);
+    let p = sf_fcs::test_assets().join("fcs/").join(rel);
     if !p.exists() {
         eprintln!("SKIPPED: {rel} missing");
         return None;

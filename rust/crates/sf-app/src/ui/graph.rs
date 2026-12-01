@@ -92,6 +92,13 @@ pub struct GraphUi {
     pub label_rects: Vec<(NodeId, Rect)>,
     /// The two-parameter plot type shown before switching to a histogram, to go back to.
     pub last_2d: Option<PlotKind>,
+    /// Backgating: a population below the shown one (path from the root, so it follows when the sample changes),
+    /// drawn on top of the plot in `backgate_colour`.
+    pub backgate: Option<Vec<String>>,
+    pub backgate_colour: [u8; 3],
+    /// The backgate overlay as last drawn (key, texture) and how many of its events were inside the view.
+    bg_tex: Option<(u64, TextureHandle)>,
+    pub bg_shown: usize,
 }
 
 /// One sample's picture in the compare strip.
@@ -124,7 +131,7 @@ pub struct EditDrag {
 
 impl GraphUi {
     pub fn new() -> GraphUi {
-        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None }
+        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0 }
     }
 }
 
@@ -210,6 +217,12 @@ fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[String], labels
             if ui.selectable_label(matches!(scale, ScaleSpec::Logicle { .. }), "Logicle").clicked() {
                 *scale = ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 };
             }
+            if ui.selectable_label(matches!(scale, ScaleSpec::Biex { .. }), "Biex").on_hover_text("FlowJo's biexponential (width basis -10, 4.42 positive decades)").clicked() {
+                *scale = ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: range.max(262_144.0) };
+            }
+            if ui.selectable_label(matches!(scale, ScaleSpec::Log { .. }), "Log").on_hover_text("Logarithmic, 4.5 decades below the top of the range; values below the lowest one pile up at the bottom of the axis (as in FlowJo)").clicked() {
+                *scale = ScaleSpec::Log { offset: range.max(262_144.0) / 10f64.powf(4.5), decades: 4.5 };
+            }
         });
         ui.menu_button("⚙", |ui| {
             ui.set_min_width(190.0);
@@ -224,6 +237,22 @@ fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[String], labels
                             }
                         }
                     });
+                }
+                ScaleSpec::Biex { neg, width, pos, max } => {
+                    ui.label("Width basis");
+                    ui.add(egui::DragValue::new(width).speed(1.0).range(-1000.0..=-1.0));
+                    ui.label("Positive decades");
+                    ui.add(egui::DragValue::new(pos).speed(0.05).range(2.0..=7.0));
+                    ui.label("Extra negative decades");
+                    ui.add(egui::DragValue::new(neg).speed(0.05).range(0.0..=1.0));
+                    ui.label("Top of scale");
+                    ui.add(egui::DragValue::new(max).speed(100.0).range(1.0..=1.0e9));
+                }
+                ScaleSpec::Log { offset, decades } => {
+                    ui.label("Decades");
+                    ui.add(egui::DragValue::new(decades).speed(0.05).range(1.0..=8.0));
+                    ui.label("Lowest value shown");
+                    ui.add(egui::DragValue::new(offset).speed(0.1).range(1e-6..=1.0e6));
                 }
                 ScaleSpec::Logicle { t, w, m, a } => {
                     ui.label("Top of scale (T)");
@@ -643,6 +672,38 @@ impl App {
                     ui.checkbox(&mut g.style.freqs, "Show gate frequencies");
                     ui.checkbox(&mut g.style.medians, "Show gate medians");
                     ui.checkbox(&mut g.style.fill, "Tint inside");
+                }
+            });
+            egui::CollapsingHeader::new("Backgate").default_open(false).show(ui, |ui| {
+                theme::caption(ui, "Draw a population gated further down on this plot, to check where its cells sit here.");
+                let tree = self.session.tree(w.sample).clone();
+                let base = tree.path(w.node).unwrap_or_default();
+                let below: Vec<Vec<String>> = tree.self_and_descendants(w.node).unwrap_or_default().into_iter().filter(|&k| k != w.node).filter_map(|k| tree.path(k).ok()).collect();
+                if let Some(g) = self.ws.graphs.get_mut(&id) {
+                    if below.is_empty() {
+                        ui.label(RichText::new("No population below this one.").size(11.0).color(theme::MUTED));
+                    } else {
+                        let shown = g.backgate.as_ref().map_or("none".to_string(), |p| p[base.len().min(p.len())..].join(" ▸ "));
+                        egui::ComboBox::from_id_salt(("backgate", id)).width(180.0).selected_text(shown).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut g.backgate, None, "none");
+                            for p in &below {
+                                ui.selectable_value(&mut g.backgate, Some(p.clone()), p[base.len()..].join(" ▸ "));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Colour");
+                            ui.color_edit_button_srgb(&mut g.backgate_colour);
+                        });
+                        if g.backgate.is_some() {
+                            if w.kind == PlotKind::Histogram {
+                                ui.label(RichText::new("Backgating is drawn on two-parameter plots.").size(11.0).color(theme::WARN));
+                            } else if g.backgate.as_ref().is_some_and(|p| tree.find(&p.iter().map(String::as_str).collect::<Vec<_>>()).is_none()) {
+                                ui.label(RichText::new("This sample has no such population.").size(11.0).color(theme::WARN));
+                            } else {
+                                theme::caption(ui, format!("{} of its events inside the view", g.bg_shown));
+                            }
+                        }
+                    }
                 }
             });
             egui::CollapsingHeader::new("FMO reference").default_open(false).show(ui, |ui| {
@@ -1622,6 +1683,53 @@ impl App {
         } else if let Some(tex) = &g.tex {
             painter.image(tex.id(), map.rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
+        self.paint_backgate(ctx, id, w, map, painter, gw, gh);
+    }
+
+    /// The backgated population's events on top of the plot, one dot each, on the plot's own axes and scales. The
+    /// plot underneath is unchanged. Not drawn on a histogram.
+    fn paint_backgate(&mut self, ctx: &egui::Context, id: u64, w: &GraphWindow, map: &Mapper, painter: &egui::Painter, gw: usize, gh: usize) {
+        let Some(path) = self.ws.graphs.get(&id).and_then(|g| g.backgate.clone()) else { return };
+        if w.kind == PlotKind::Histogram {
+            return;
+        }
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let Some(node) = self.session.tree(w.sample).find(&refs) else {
+            if let Some(g) = self.ws.graphs.get_mut(&id) {
+                g.bg_tex = None;
+                g.bg_shown = 0;
+            }
+            return;
+        };
+        let colour = self.ws.graphs.get(&id).map_or([0, 0, 0], |g| g.backgate_colour);
+        let range = map.range;
+        let key = hash_of(((self.session.version(w.sample), node, &w.x_chan, &w.y_chan, w.x_scale.to_text(), w.y_scale.to_text()), (range.x0.to_bits(), range.x1.to_bits(), range.y0.to_bits(), range.y1.to_bits()), gw, gh, colour));
+        if self.ws.graphs.get(&id).and_then(|g| g.bg_tex.as_ref()).map(|t| t.0) != Some(key) {
+            let pts = match self.session.population_points(w.sample, node, &w.x_chan, &w.y_chan, &w.x_scale, &w.y_scale) {
+                Ok(p) => p,
+                Err(_) => Vec::new(),
+            };
+            let c = Color32::from_rgb(colour[0], colour[1], colour[2]);
+            let mut pixels = vec![Color32::TRANSPARENT; gw * gh];
+            let mut shown = 0usize;
+            for (x, y) in pts {
+                if !(x.is_finite() && y.is_finite()) || x < range.x0 || x > range.x1 || y < range.y0 || y > range.y1 {
+                    continue;
+                }
+                shown += 1;
+                let cx = ((((x - range.x0) / (range.x1 - range.x0)) * gw as f64) as usize).min(gw - 1);
+                let cy = gh - 1 - ((((y - range.y0) / (range.y1 - range.y0)) * gh as f64) as usize).min(gh - 1);
+                pixels[cy * gw + cx] = c;
+            }
+            let tex = ctx.load_texture(format!("backgate{id}"), egui::ColorImage { size: [gw, gh], pixels }, TextureOptions::NEAREST);
+            if let Some(g) = self.ws.graphs.get_mut(&id) {
+                g.bg_tex = Some((key, tex));
+                g.bg_shown = shown;
+            }
+        }
+        if let Some((_, tex)) = self.ws.graphs.get(&id).and_then(|g| g.bg_tex.as_ref()) {
+            painter.image(tex.id(), map.rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
     }
 
     fn draw_child_gates(&mut self, painter: &egui::Painter, map: &Mapper, w: &GraphWindow, style: &GateStyle, id: u64) {
@@ -1742,6 +1850,12 @@ fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan: &mut Stri
         if ui.selectable_label(matches!(scale, ScaleSpec::Logicle { .. }), "Logicle").clicked() {
             *scale = ScaleSpec::Logicle { t: range, w: 0.5, m: 4.5, a: 0.0 };
         }
+        if ui.selectable_label(matches!(scale, ScaleSpec::Biex { .. }), "Biex").clicked() {
+            *scale = ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: range };
+        }
+        if ui.selectable_label(matches!(scale, ScaleSpec::Log { .. }), "Log").clicked() {
+            *scale = ScaleSpec::Log { offset: range / 10f64.powf(4.5), decades: 4.5 };
+        }
     });
     ui.menu_button("⚙", |ui| {
         ui.set_min_width(190.0);
@@ -1749,6 +1863,22 @@ fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan: &mut Stri
             ScaleSpec::Arcsinh { cofactor } => {
                 ui.label("Cofactor");
                 ui.add(egui::DragValue::new(cofactor).speed(1.0).range(0.1..=100_000.0));
+            }
+            ScaleSpec::Biex { neg, width, pos, max } => {
+                ui.label("Width basis");
+                ui.add(egui::DragValue::new(width).speed(1.0).range(-1000.0..=-1.0));
+                ui.label("Positive decades");
+                ui.add(egui::DragValue::new(pos).speed(0.05).range(2.0..=7.0));
+                ui.label("Extra negative decades");
+                ui.add(egui::DragValue::new(neg).speed(0.05).range(0.0..=1.0));
+                ui.label("Top of scale");
+                ui.add(egui::DragValue::new(max).speed(100.0).range(1.0..=1.0e9));
+            }
+            ScaleSpec::Log { offset, decades } => {
+                ui.label("Decades");
+                ui.add(egui::DragValue::new(decades).speed(0.05).range(1.0..=8.0));
+                ui.label("Lowest value shown");
+                ui.add(egui::DragValue::new(offset).speed(0.1).range(1e-6..=1.0e6));
             }
             ScaleSpec::Logicle { t, w, m, a } => {
                 ui.label("Top of scale (T)");

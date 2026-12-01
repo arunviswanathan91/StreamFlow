@@ -182,6 +182,21 @@ pub fn to_gatingml(tree: &GateTree, meta: &HashMap<NodeId, NodeMeta>) -> Export 
                     skipped.insert(n);
                     continue;
                 }
+                // a gate under a Boolean population: Booleans are written last and (under a parent) not at
+                // all, so there is no id to name as this gate's parent. Writing it without one would make
+                // it a root gate with different members.
+                if parent != GateTree::ROOT && !ids.contains_key(&parent) {
+                    warnings.push(format!("'{label}': not exported — its parent is a Boolean population, which GatingML cannot name as a parent here"));
+                    skipped.insert(n);
+                    continue;
+                }
+                // derived channels exist only in this app: a reader has no "Comp-FITC-A" or "Unmix-FITC" column
+                // and this export carries no matrix to make one
+                if let Some(c) = std::iter::once(&g.x_chan).chain(g.y_chan.iter()).find(|c| c.starts_with("Comp-") || c.starts_with("Unmix-")) {
+                    warnings.push(format!("'{label}': not exported — it is drawn on the derived channel '{c}', and the compensation or unmixing matrix is not part of this export"));
+                    skipped.insert(n);
+                    continue;
+                }
                 let id = file_id(n);
                 let pid = if parent == GateTree::ROOT { None } else { ids.get(&parent).cloned() };
                 let mut block = String::new();

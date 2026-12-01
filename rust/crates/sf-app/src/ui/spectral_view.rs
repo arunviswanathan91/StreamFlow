@@ -1,7 +1,7 @@
 //! Spectral Unmixing screen: assign controls, build and inspect signatures, unmix samples.
 
 use super::{theme, App};
-use crate::spectral_app::{build_model, guess_role, spectral_detectors, unmix_sample, Reference, Role, SpectralModel};
+use crate::spectral_app::{build_model_with, guess_role, SigMethod, spectral_detectors, unmix_sample, Reference, Role, SpectralModel};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke};
 use sf_core::spectral::Method;
 
@@ -30,6 +30,8 @@ pub struct State {
     pub model: Option<SpectralModel>,
     pub method: Method,
     pub use_af: bool,
+    /// How signatures are extracted from the controls.
+    pub sig: SigMethod,
     pub af_k: usize,
     pub unmix_sel: Vec<bool>,
     pub log: Vec<String>,
@@ -39,7 +41,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { roles: vec![], model: None, method: Method::Wls, use_af: true, af_k: 4, unmix_sel: vec![], log: vec![], done: vec![] }
+        State { roles: vec![], model: None, method: Method::Wls, use_af: true, sig: SigMethod::default(), af_k: 4, unmix_sel: vec![], log: vec![], done: vec![] }
     }
 }
 
@@ -65,7 +67,7 @@ impl App {
         }
         let unstained = (0..n).find(|&i| self.spec.roles[i] == Assign::Unstained);
         let detectors = spectral_detectors(self.session.sample(refs[0].sample));
-        let m = build_model(&self.session, &refs, unstained, &detectors, if unstained.is_some() { self.spec.af_k } else { 0 }, 42)?;
+        let m = build_model_with(&self.session, &refs, unstained, &detectors, if unstained.is_some() { self.spec.af_k } else { 0 }, 42, self.spec.sig)?;
         self.status = format!("Built {} signatures over {} detectors (condition number {:.1}).", m.f(), m.d(), m.qc.condition);
         self.spec.model = Some(m);
         Ok(())
@@ -180,6 +182,15 @@ impl App {
                 });
                 theme::caption(ui, "Clusters the unstained tube into typical autofluorescence spectra (0 = off). Each cell is then unmixed with its best-fitting one.");
                 ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Signatures from");
+                    egui::ComboBox::from_id_salt("sig_method").width(250.0).selected_text(self.spec.sig.label()).show_ui(ui, |ui| {
+                        for m in SigMethod::ALL {
+                            ui.selectable_value(&mut self.spec.sig, m, m.label());
+                        }
+                    });
+                });
+                theme::caption(ui, "After building, the Crosstalk % column shows how cleanly each control unmixes; build with another method and compare.");
                 if ui.add(egui::Button::new(RichText::new("Build signatures").strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(290.0, 32.0))).clicked() {
                     self.run_busy("Building signatures…", |app| {
                         if let Err(e) = app.spectral_build() {
@@ -306,7 +317,7 @@ impl App {
                 });
                 ui.add_space(8.0);
                 egui::Grid::new("siginfo").spacing([14.0, 3.0]).show(ui, |ui| {
-                    for h in ["Fluorochrome", "Control", "Peak detector", "Positive", "Negative", "Saturated"] {
+                    for h in ["Fluorochrome", "Control", "Peak detector", "Positive", "Negative", "Saturated", "Crosstalk %", "Signature from"] {
                         ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
                     }
                     ui.end_row();
@@ -317,6 +328,12 @@ impl App {
                         ui.label(format!("{}", i.n_pos));
                         ui.label(format!("{}", i.n_neg));
                         ui.label(format!("{}", i.n_saturated));
+                        match i.crosstalk {
+                            Some(c) => ui.label(RichText::new(format!("{c:.1}")).monospace().color(if c < 10.0 { theme::GOOD } else if c < 25.0 { theme::TEXT } else { theme::WARN })),
+                            None => ui.label("—"),
+                        }
+                        .on_hover_text("Unmixing this control with the finished model: among its brightest tenth, the largest amount of any other fluorochrome as a percentage of its own. A single-stain control should show almost none; compare the signature methods by this number.");
+                        ui.label(RichText::new(i.method).size(11.0).color(theme::MUTED));
                         ui.end_row();
                     }
                 });

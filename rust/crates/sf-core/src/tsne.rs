@@ -324,7 +324,8 @@ pub struct TsneParams {
     pub n_iter: usize,
     pub early_exaggeration_iters: usize,
     pub exaggeration: f64,
-    /// `None` = `max(n / exaggeration, 50)`.
+    /// `None` = openTSNE's "auto": `n / exaggeration` in each phase, i.e. `n / 12` while the affinities are
+    /// exaggerated and `n` afterwards (Belkina et al. 2019). A value is used for both phases.
     pub learning_rate: Option<f64>,
     pub theta: f64,
     pub seed: u64,
@@ -395,19 +396,35 @@ pub fn tsne(data: &[f64], n: usize, d: usize, params: &TsneParams) -> Result<Tsn
     let p = affinities(data, n, d, params.perplexity)?;
     let mut rng = Rng::new(params.seed);
     let mut y = pca_init(data, n, d, &mut rng);
-    let lr = params.learning_rate.unwrap_or_else(|| (n as f64 / params.exaggeration).max(50.0));
+    // The optimiser follows openTSNE 1.0 (read from its source, tsne.py): learning rate n / exaggeration per
+    // phase, momentum 0.8 throughout, gains +0.2 when a coordinate keeps its direction and x0.8 + 0.01 when it
+    // turns, and no point moves more than 5 units in one step. openTSNE's gradient leaves out the constant 4
+    // that ours carries, hence the division. (Until 2026-11-29 this used max(n/12, 50) in both phases, momentum
+    // 0.5 then 0.8 and no step limit. Measured on `the_layout_reaches_a_low_cost_...`: cost 1.2294 before,
+    // 1.2275 after; centre-distance correlation 0.624 before, 0.620 after, i.e. no real difference. The
+    // schedule is kept for parity with the library this is checked against, and for the step limit.)
+    const MOMENTUM: f64 = 0.8;
+    const MAX_STEP: f64 = 5.0;
     let (mut update, mut gains) = (vec![0.0; n * 2], vec![1.0; n * 2]);
     let mut history = Vec::new();
     for it in 0..params.n_iter {
         let early = it < params.early_exaggeration_iters;
-        let (exag, mom) = if early { (params.exaggeration, 0.5) } else { (1.0, 0.8) };
+        let exag = if early { params.exaggeration } else { 1.0 };
+        let lr = params.learning_rate.unwrap_or(n as f64 / exag) / 4.0;
         let (g, z) = gradient_bh(&p, &y, exag, params.theta);
         for q in 0..n * 2 {
-            let same_sign = (g[q] > 0.0) == (update[q] > 0.0);
-            let g2: f64 = if same_sign { gains[q] * 0.8 } else { gains[q] + 0.2 };
-            gains[q] = g2.max(0.01);
-            update[q] = mom * update[q] - lr * gains[q] * g[q];
-            y[q] += update[q];
+            let turned = (g[q] > 0.0) == (update[q] > 0.0);
+            gains[q] = if turned { gains[q] * 0.8 + 0.01 } else { gains[q] + 0.2 };
+            update[q] = MOMENTUM * update[q] - lr * gains[q] * g[q];
+        }
+        for i in 0..n {
+            let step = (update[2 * i].powi(2) + update[2 * i + 1].powi(2)).sqrt();
+            if step > MAX_STEP {
+                update[2 * i] *= MAX_STEP / step;
+                update[2 * i + 1] *= MAX_STEP / step;
+            }
+            y[2 * i] += update[2 * i];
+            y[2 * i + 1] += update[2 * i + 1];
         }
         let (mx, my) = ((0..n).map(|i| y[2 * i]).sum::<f64>() / n as f64, (0..n).map(|i| y[2 * i + 1]).sum::<f64>() / n as f64);
         for i in 0..n {
@@ -437,6 +454,43 @@ pub fn tsne(data: &[f64], n: usize, d: usize, params: &TsneParams) -> Result<Tsn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Eight populations whose centres lie at very different distances from each other, in 10 dimensions.
+    fn layout_quality(seed: u64) -> (f64, f64) {
+        let mut rng = Rng::new(900 + seed);
+        let mut gauss = move || {
+            let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        let (k, per, d) = (8usize, 250usize, 10usize);
+        let centres: Vec<Vec<f64>> = (0..k).map(|c| (0..d).map(|j| if j == c % 3 { 6.0 * (c / 3) as f64 + 3.0 * c as f64 } else { 4.0 * ((c * 7 + j * 3) % 5) as f64 }).collect()).collect();
+        let n = k * per;
+        let x: Vec<f64> = (0..n).flat_map(|i| centres[i % k].clone()).map(|m| m + gauss()).collect();
+        let res = tsne(&x, n, d, &TsneParams { seed, ..Default::default() }).unwrap();
+        // global structure: do the map's centre-to-centre distances rank like the real ones? (Pearson r)
+        let map_centre: Vec<[f64; 2]> = (0..k).map(|c| {
+            let m = (0..n).filter(|i| i % k == c).fold([0.0, 0.0], |a, i| [a[0] + res.y[2 * i], a[1] + res.y[2 * i + 1]]);
+            [m[0] / per as f64, m[1] / per as f64]
+        }).collect();
+        let (mut hi, mut lo) = (Vec::new(), Vec::new());
+        for a in 0..k {
+            for b in (a + 1)..k {
+                hi.push(centres[a].iter().zip(&centres[b]).map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt());
+                lo.push(((map_centre[a][0] - map_centre[b][0]).powi(2) + (map_centre[a][1] - map_centre[b][1]).powi(2)).sqrt());
+            }
+        }
+        let p = affinities(&x, n, d, 30.0).unwrap();
+        (kl_divergence(&p, &res.y), crate::stats::correlation(&hi, &lo))
+    }
+
+    #[test]
+    fn the_layout_reaches_a_low_cost_and_keeps_far_populations_far() {
+        let runs: Vec<(f64, f64)> = (0..3).map(layout_quality).collect();
+        let (kl, global) = (runs.iter().map(|r| r.0).sum::<f64>() / 3.0, runs.iter().map(|r| r.1).sum::<f64>() / 3.0);
+        eprintln!("t-SNE layout: mean KL {kl:.4}, mean centre-distance correlation {global:.3}  ({runs:?})");
+        // measured 2026-11-29: KL 1.2275, correlation 0.620 (seed to seed 0.61-0.63)
+        assert!(kl < 1.26 && global > 0.55, "KL {kl}, centre-distance correlation {global}");
+    }
 
     fn blobs(per: usize, seed: u64) -> (Vec<f64>, Vec<usize>) {
         let centres = [[0.0, 0.0, 0.0, 0.0, 0.0], [8.0, 0.0, 8.0, 0.0, 0.0], [0.0, 8.0, 0.0, 8.0, 0.0]];

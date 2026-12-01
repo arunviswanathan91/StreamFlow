@@ -24,13 +24,17 @@ pub struct Logicle {
 
 impl Logicle {
     /// `t` top of scale (> 0), `w` linear width in decades (>= 0, typ. 0.5), `m` total decades
-    /// (> 0, typ. 4.5), `a` extra negative decades (>= 0, typ. 0). Requires `2w <= m`.
+    /// (> 0, typ. 4.5), `a` extra negative decades (typ. 0). Requires `2w <= m` and `-w <= a <= m - 2w`.
     pub fn new(t: f64, w: f64, m: f64, a: f64) -> Result<Logicle, String> {
-        if !(t > 0.0 && m > 0.0 && w >= 0.0 && a >= 0.0) || ![t, w, m, a].iter().all(|v| v.is_finite()) {
+        // Gating-ML 2.0 allows -W <= A <= M - 2W: a negative A trims the negative range
+        if !(t > 0.0 && m > 0.0 && w >= 0.0 && a >= -w) || ![t, w, m, a].iter().all(|v| v.is_finite()) {
             return Err(format!("invalid logicle parameters T={t} W={w} M={m} A={a}"));
         }
         if 2.0 * w > m {
             return Err(format!("logicle width W={w} too large: needs 2W <= M ({m})"));
+        }
+        if a > m - 2.0 * w {
+            return Err(format!("logicle A={a} too large: needs A <= M - 2W ({})", m - 2.0 * w));
         }
         let w_ = w / (m + a);
         let x2 = a / (m + a);
@@ -143,6 +147,17 @@ mod tests {
 
     fn lg() -> Logicle {
         Logicle::new(T, 0.5, 4.5, 0.0).unwrap()
+    }
+
+    #[test]
+    fn a_negative_a_down_to_minus_w_is_valid_and_matches_flowutils() {
+        // flowutils.transforms.logicle(x, T=262144, W=0.5, M=4.5, A=-0.25), recorded 2026-11-29
+        let l = Logicle::new(T, 0.5, 4.5, -0.25).unwrap();
+        for (x, want) in [(-10.0, 0.04697), (0.0, 0.05882), (100.0, 0.16690), (1e4, 0.66523)] {
+            assert!((l.scale(x) - want).abs() < 1e-5, "x={x}: {} vs {want}", l.scale(x));
+        }
+        assert!(Logicle::new(T, 0.5, 4.5, -0.5).is_ok(), "A = -W is the limit");
+        assert!(Logicle::new(T, 0.5, 4.5, -0.51).is_err() && Logicle::new(T, 0.5, 4.5, 3.6).is_err());
     }
 
     #[test]

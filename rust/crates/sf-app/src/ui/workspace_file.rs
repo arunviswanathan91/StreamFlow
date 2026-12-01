@@ -1,0 +1,242 @@
+//! The workspace file: Save (to the file it came from) / Save As / Open / New, a "save changes?" question before
+//! anything that would discard unsaved work (closing the window, opening another workspace, starting a new one),
+//! and a recovery copy written every few minutes while there are unsaved changes.
+//!
+//! "Unsaved" is decided by comparing the workspace document with the one last saved or opened (a hash), so every
+//! kind of change counts without each feature having to report itself.
+
+use super::{theme, App};
+use eframe::egui::{self, RichText};
+use sf_core::json::Json;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+/// Minutes between recovery copies.
+pub const AUTOSAVE_MINUTES: f64 = 5.0;
+
+/// What was asked for while there were unsaved changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pending {
+    Close,
+    Open,
+    New,
+}
+
+pub struct FileState {
+    /// The workspace file this session was opened from or last saved to.
+    pub path: Option<PathBuf>,
+    saved_hash: u64,
+    /// Waiting for an answer to "save changes?".
+    pub pending: Option<Pending>,
+    /// The user answered; the window may now close.
+    pub(super) allow_close: bool,
+    /// Write a recovery copy every [`AUTOSAVE_MINUTES`] while there are unsaved changes.
+    pub autosave: bool,
+    last_autosave: f64,
+    /// Where the last recovery copy went.
+    pub recovery: Option<PathBuf>,
+}
+
+impl Default for FileState {
+    fn default() -> Self {
+        FileState { path: None, saved_hash: hash_doc(&Json::obj()), pending: None, allow_close: false, autosave: true, last_autosave: 0.0, recovery: None }
+    }
+}
+
+fn hash_doc(doc: &Json) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    doc.write().hash(&mut h);
+    h.finish()
+}
+
+/// The recovery copy for a workspace: `name.autosave.sfw` beside it, or `%APPDATA%/StreamFLOW/unsaved.autosave.sfw`
+/// for a workspace that has never been saved.
+pub fn recovery_path(path: Option<&Path>) -> PathBuf {
+    match path {
+        Some(p) => p.with_extension("autosave.sfw"),
+        None => std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("StreamFLOW").join("unsaved.autosave.sfw"),
+    }
+}
+
+impl App {
+    /// True when the workspace differs from the one last saved or opened. An empty session is never unsaved.
+    pub fn has_unsaved_changes(&mut self) -> bool {
+        if self.session.samples().is_empty() {
+            return false;
+        }
+        // the analysis log is left out: it records the saving itself
+        let doc = self.workspace_content();
+        hash_doc(&doc) != self.file.saved_hash
+    }
+
+    fn mark_saved(&mut self) {
+        let doc = self.workspace_content();
+        self.file.saved_hash = hash_doc(&doc);
+    }
+
+    /// Write the workspace to `path`; on success it becomes the workspace's file and the recovery copy is removed.
+    pub fn write_workspace(&mut self, path: &Path) -> Result<(), String> {
+        let doc = self.workspace_document();
+        std::fs::write(path, doc.write()).map_err(|e| format!("could not save {}: {e}", path.display()))?;
+        self.mark_saved();
+        if let Some(r) = self.file.recovery.take() {
+            let _ = std::fs::remove_file(r);
+        }
+        self.file.path = Some(path.to_path_buf());
+        self.status = format!("Saved {}", path.display());
+        Ok(())
+    }
+
+    /// Save to the workspace's own file, or ask where when it has none. Returns false when nothing was saved.
+    pub(crate) fn save_workspace(&mut self) -> bool {
+        match self.file.path.clone() {
+            Some(p) => self.write_or_report(&p),
+            None => self.save_workspace_as(),
+        }
+    }
+
+    pub(crate) fn save_workspace_as(&mut self) -> bool {
+        let name = self.file.path.as_ref().and_then(|p| p.file_name()).map_or("experiment.sfw".to_string(), |n| n.to_string_lossy().into_owned());
+        let Some(path) = rfd::FileDialog::new().add_filter("StreamFLOW workspace", &["sfw"]).set_file_name(name).save_file() else { return false };
+        self.write_or_report(&path)
+    }
+
+    fn write_or_report(&mut self, path: &Path) -> bool {
+        match self.write_workspace(path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.status = e;
+                false
+            }
+        }
+    }
+
+    /// Open a workspace file: its FCS files are loaded first, then its gates, compensation, FMO levels and layout.
+    pub fn open_workspace_path(&mut self, path: &Path) -> Result<Vec<String>, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let j = Json::parse(&text).map_err(|e| e.to_string())?;
+        let mut notes = self.load_workspace_samples(&j, path.parent());
+        notes.extend(self.apply_workspace_document(&j)?);
+        self.ws.reset();
+        self.file.path = Some(path.to_path_buf());
+        self.mark_saved();
+        Ok(notes)
+    }
+
+    fn open_workspace_now(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("StreamFLOW workspace", &["sfw"]).pick_file() else { return };
+        // a workspace replaces the session: start from a clean one so samples of the old workspace do not linger
+        self.new_workspace_now();
+        self.status = match self.open_workspace_path(&path) {
+            Ok(w) if w.is_empty() => format!("Opened {}", path.display()),
+            Ok(w) => format!("Opened {} with {} note(s): {}", path.display(), w.len(), w.join(" | ")),
+            Err(e) => format!("Could not open {}: {e}", path.display()),
+        };
+    }
+
+    /// An empty session (all samples, gates and screens cleared); the interface settings are kept.
+    pub fn new_workspace_now(&mut self) {
+        let nav = self.nav_expanded;
+        let autosave = self.file.autosave;
+        *self = App::new();
+        self.nav_expanded = nav;
+        self.file.autosave = autosave;
+    }
+
+    /// Ask for an action that would discard unsaved work: done at once when nothing is unsaved, otherwise after the
+    /// user answers "save changes?".
+    pub fn request(&mut self, what: Pending, ctx: &egui::Context) {
+        if self.has_unsaved_changes() {
+            self.file.pending = Some(what);
+        } else {
+            self.run_pending(what, ctx);
+        }
+    }
+
+    fn run_pending(&mut self, what: Pending, ctx: &egui::Context) {
+        self.file.pending = None;
+        match what {
+            Pending::Close => {
+                self.file.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Pending::Open => self.open_workspace_now(),
+            Pending::New => {
+                self.new_workspace_now();
+                self.status = "New workspace.".into();
+            }
+        }
+    }
+
+    /// Called every frame: stop a window close that would lose work, ask the question, write recovery copies.
+    pub(super) fn workspace_file_frame(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.file.allow_close && self.has_unsaved_changes() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.file.pending = Some(Pending::Close);
+        }
+        self.save_changes_dialog(ctx);
+        self.autosave_tick(ctx.input(|i| i.time));
+    }
+
+    /// Write a recovery copy when it is due and there is something unsaved. `now` is seconds (egui's clock).
+    pub fn autosave_tick(&mut self, now: f64) {
+        if !self.file.autosave || now - self.file.last_autosave < AUTOSAVE_MINUTES * 60.0 {
+            return;
+        }
+        self.file.last_autosave = now;
+        if !self.has_unsaved_changes() {
+            return;
+        }
+        let path = recovery_path(self.file.path.as_deref());
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let doc = self.workspace_document();
+        match std::fs::write(&path, doc.write()) {
+            Ok(()) => {
+                self.session.log.push(format!("Recovery copy of the unsaved workspace written to {}", path.display()));
+                self.file.recovery = Some(path);
+            }
+            Err(e) => self.session.log.push(format!("Could not write the recovery copy {}: {e}", path.display())),
+        }
+    }
+
+    fn save_changes_dialog(&mut self, ctx: &egui::Context) {
+        let Some(what) = self.file.pending else { return };
+        let name = self.file.path.as_ref().and_then(|p| p.file_name()).map_or("this workspace".to_string(), |n| n.to_string_lossy().into_owned());
+        let verb = match what {
+            Pending::Close => "closing",
+            Pending::Open => "opening another workspace",
+            Pending::New => "starting a new workspace",
+        };
+        let mut choice = None;
+        egui::Window::new("Save changes?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label(format!("{name} has unsaved changes. Save them before {verb}?"));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Save").strong()).fill(theme::ACCENT_DIM)).clicked() {
+                    choice = Some(0);
+                }
+                if ui.button("Don't save").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(2);
+                }
+            });
+        });
+        match choice {
+            Some(0) => {
+                // a cancelled Save dialog cancels the whole action: nothing is lost
+                if self.save_workspace() {
+                    self.run_pending(what, ctx);
+                } else {
+                    self.file.pending = None;
+                }
+            }
+            Some(1) => self.run_pending(what, ctx),
+            Some(2) => self.file.pending = None,
+            _ => {}
+        }
+    }
+}
