@@ -1,5 +1,5 @@
 //! The StreamFLOW icon family: original 20 x 20 line icons (1.5 px stroke) drawn with the painter, so they need no
-//! font and follow the theme's colour. GENERATED from .taste/demo-v2/assets/icons.svg by gen-icons.mjs; edit the
+//! font and follow the theme's colour. GENERATED from rust/tools/icons/icons.svg by rust/tools/icons/gen-icons.mjs; edit the
 //! SVG and regenerate rather than editing the tables by hand.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
