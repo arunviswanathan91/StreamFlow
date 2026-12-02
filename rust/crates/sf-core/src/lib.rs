@@ -1,6 +1,7 @@
 //! StreamFLOW numerics. All statistics live in [`stats`] (one place, by project convention).
 
 pub mod analysis;
+pub mod bgmm;
 pub mod classify;
 pub mod cluster;
 pub mod compensation;
@@ -8,6 +9,7 @@ pub mod crossentropy;
 pub mod discovery;
 pub mod embedmetrics;
 pub mod fitting;
+pub mod flowgrid;
 pub mod flowjo;
 pub mod graphcluster;
 pub mod htest;

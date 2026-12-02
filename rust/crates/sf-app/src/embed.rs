@@ -339,20 +339,27 @@ pub enum ClusterMethod {
     FlowSom,
     PhenoGraph,
     KMeans,
+    /// Variational Gaussian mixture with a Dirichlet-process prior: finds how many clusters (up to 2k) and gives each
+    /// event a confidence (`sf_core::bgmm`, ported from scikit-learn and checked against it).
+    Bayesian,
+    /// Density on a grid over the first 5 principal components (`sf_core::flowgrid`, the original FlowGrid's partition).
+    FlowGrid,
 }
 
 impl ClusterMethod {
-    pub const ALL: [ClusterMethod; 3] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::KMeans];
+    pub const ALL: [ClusterMethod; 5] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::KMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid];
     pub fn label(self) -> &'static str {
         match self {
             ClusterMethod::FlowSom => "FlowSOM",
             ClusterMethod::PhenoGraph => "PhenoGraph",
             ClusterMethod::KMeans => "k-means",
+            ClusterMethod::Bayesian => "Bayesian (DP-GMM)",
+            ClusterMethod::FlowGrid => "FlowGrid",
         }
     }
-    /// PhenoGraph chooses its own number of clusters.
+    /// PhenoGraph and FlowGrid choose their own number of clusters (Bayesian uses k as a guide: up to 2k).
     pub fn uses_k(self) -> bool {
-        !matches!(self, ClusterMethod::PhenoGraph)
+        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid)
     }
 }
 
@@ -386,6 +393,10 @@ pub struct ClusterResult {
     /// How separate the clusters are in the space they were found in: the mean silhouette of an even subsample
     /// (-1..1). Near 0 the events form one continuous cloud and the "clusters" are only a way of cutting it up.
     pub separation: f64,
+    /// Bayesian only: each pooled event's probability of belonging to its cluster.
+    pub confidence: Option<Vec<f64>>,
+    /// What the method decided or left out, in words (FlowGrid's noise, the Bayesian mixture's empty components).
+    pub notes: Vec<String>,
 }
 
 /// Mean silhouette of an even subsample of at most `max` clustered events (`x` is `n x d`).
@@ -436,6 +447,7 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
     let (n, d) = (input.n(), input.d());
     let scaler = Scaler::fit(&input.feats, n, d, req.scale);
     let x = scaler.transform(&input.feats, n);
+    let (mut confidence, mut notes) = (None, Vec::new());
     let (labels, k, model): (Vec<Option<usize>>, usize, Option<ClusterModel>) = match req.method {
         ClusterMethod::FlowSom => {
             let grid = if n >= 2000 { 10 } else { 6 };
@@ -452,6 +464,29 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             let r = phenograph(&x, n, d, 30.min(n - 1), 10, 5, req.seed)?;
             (r.labels, r.n_clusters, None)
         }
+        ClusterMethod::Bayesian => {
+            // the old engine's model (2k components, reg_covar 1e-4); five k-means starts, the best lower bound kept
+            let p = sf_core::bgmm::BgmmParams { n_init: 5, ..sf_core::bgmm::BgmmParams::engine(req.k.max(1), n, req.seed) };
+            let r = sf_core::bgmm::bayesian_gmm(&x, n, d, &p)?;
+            notes.push(format!("{} of {} offered components hold events; the rest got no weight", r.n_clusters, p.n_components));
+            if !r.converged {
+                notes.push(format!("the fit did not converge in {} iterations", p.max_iter));
+            }
+            confidence = Some(r.confidence);
+            (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, None)
+        }
+        ClusterMethod::FlowGrid => {
+            // on the first 5 principal components, as the old engine and the FlowGrid authors do
+            let c = 5.min(d);
+            let proj = sf_core::flowgrid::pca_project(&x, n, d, c)?;
+            let r = sf_core::flowgrid::flowgrid(&proj, n, c, &sf_core::flowgrid::FlowGridParams::default())?;
+            let noise = r.labels.iter().filter(|l| l.is_none()).count();
+            notes.push(format!("{} of {} events ({:.1} %) are in no dense region (noise) and are unclustered", noise, n, 100.0 * noise as f64 / n.max(1) as f64));
+            if r.n_clusters == 0 {
+                return Err("FlowGrid found no dense region: every event is noise".into());
+            }
+            (r.labels, r.n_clusters, None)
+        }
     };
     let mut counts = vec![0usize; k];
     for l in labels.iter().flatten() {
@@ -461,7 +496,7 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
     let flat: Vec<f64> = okf.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].to_vec()).collect();
     let medians = discovery::cluster_medians(&flat, okf.len(), d, &okl, k);
     let separation = separation(&x, d, &labels, k, 1500);
-    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation })
+    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation, confidence, notes })
 }
 
 // ---- clusters between groups ------------------------------------------------------------------------
@@ -974,6 +1009,9 @@ mod tests {
             }
             assert_eq!(res.counts.iter().sum::<usize>(), l.len());
             assert_eq!(res.model.is_some(), method == ClusterMethod::FlowSom);
+            // only the Bayesian mixture gives each event a confidence; FlowGrid says how much it left as noise
+            assert_eq!(res.confidence.as_ref().map(|c| c.len()), (method == ClusterMethod::Bayesian).then_some(input.n()));
+            assert_eq!(res.notes.iter().any(|n| n.contains("noise")), method == ClusterMethod::FlowGrid, "{:?}", res.notes);
         }
     }
 
