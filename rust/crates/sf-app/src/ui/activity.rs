@@ -68,7 +68,7 @@ impl App {
             let x0 = screen.left() - seg + phase * (w + seg);
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("activity_line")));
             painter.rect_filled(egui::Rect::from_min_max(egui::pos2(screen.left(), screen.bottom() - h), egui::pos2(screen.right(), screen.bottom())), 0.0, Color32::from_rgba_unmultiplied(0x2D, 0x6C, 0xDF, 50));
-            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x0.max(screen.left()), screen.bottom() - h), egui::pos2((x0 + seg).min(screen.right()), screen.bottom())), 0.0, theme::ACCENT);
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x0.max(screen.left()), screen.bottom() - h), egui::pos2((x0 + seg).min(screen.right()), screen.bottom())), 0.0, theme::accent());
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         // let two frames paint the cue, then do the work

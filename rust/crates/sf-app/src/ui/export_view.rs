@@ -44,7 +44,7 @@ impl App {
             ui.add_space(12.0);
             let n = self.session.samples().len();
             if n == 0 {
-                ui.label(RichText::new("Load samples first.").color(theme::MUTED));
+                ui.label(RichText::new("Load samples first.").color(theme::muted()));
                 return;
             }
             if self.export.sample >= n {
@@ -62,7 +62,7 @@ impl App {
                     }
                 });
                 let chans: Vec<String> = self.session.samples()[0].channels.iter().filter(|c| { let u = c.to_ascii_uppercase(); !u.starts_with("FSC") && !u.starts_with("SSC") && u != "TIME" }).cloned().collect();
-                ui.label(RichText::new("Channels for the channel statistics").size(12.0).color(theme::MUTED));
+                ui.label(RichText::new("Channels for the channel statistics").size(12.0).color(theme::muted()));
                 egui::ScrollArea::vertical().id_salt("csv_chans").max_height(140.0).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for c in &chans {
@@ -78,7 +78,7 @@ impl App {
                     });
                 });
                 if self.export.csv_stats.iter().any(|s| *s) && self.export.csv_channels.is_empty() {
-                    ui.label(RichText::new("No channel ticked: only the counts will be written.").size(11.0).color(theme::WARN));
+                    ui.label(RichText::new("No channel ticked: only the counts will be written.").size(11.0).color(theme::warn()));
                 }
                 if ui.button("Export all samples as CSV…").clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("statistics.csv").save_file() {
@@ -117,7 +117,7 @@ impl App {
                 }
                 if !self.export.gml_warnings.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("Not exported ({}):", self.export.gml_warnings.len())).color(theme::WARN).size(12.0));
+                    ui.label(RichText::new(format!("Not exported ({}):", self.export.gml_warnings.len())).color(theme::warn()).size(12.0));
                     egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                         for w in &self.export.gml_warnings {
                             theme::caption(ui, w);
@@ -135,7 +135,7 @@ impl App {
 }
 
 fn card(ui: &mut egui::Ui, title: &str, blurb: &str, body: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::none().fill(theme::PANEL_2).rounding(10.0).inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
+    egui::Frame::none().fill(theme::panel_2()).rounding(10.0).inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
         ui.set_width(ui.available_width().min(760.0));
         ui.label(RichText::new(title).strong().size(14.0));
         theme::caption(ui, blurb);

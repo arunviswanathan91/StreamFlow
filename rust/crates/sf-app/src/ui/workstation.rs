@@ -5,7 +5,7 @@ use super::graph::GraphUi;
 use super::{theme, App};
 use crate::density::{bin, render, Range};
 use crate::session::default_scale;
-use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, TextureHandle, TextureOptions};
+use eframe::egui::{self, Color32, RichText, Sense, TextureHandle, TextureOptions};
 use sf_core::scale::ScaleSpec;
 use sf_gating::{GateTree, NodeId};
 use std::collections::{HashMap, HashSet};
@@ -49,6 +49,13 @@ pub struct State {
     pub gate_stats: HashMap<(usize, NodeId), Vec<super::gate_menu::GateStat>>,
     pub stat_cache: HashMap<(usize, NodeId, String), (u64, Option<f64>)>,
     thumbs: HashMap<(usize, u64), (u64, TextureHandle)>,
+    /// How the graph area arranges the open graphs.
+    pub layout: super::graph_area::GraphLayout,
+    /// The graph shown alone (maximised), if any.
+    pub maxed: Option<u64>,
+    /// A graph header being dragged onto another, and a finished drop (from, onto).
+    pub dragging: Option<u64>,
+    pub drop: Option<(u64, u64)>,
 }
 
 impl Default for State {
@@ -56,6 +63,10 @@ impl Default for State {
         State {
             pops_open: true,
             options_open: false,
+            layout: super::graph_area::GraphLayout::Auto,
+            maxed: None,
+            dragging: None,
+            drop: None,
             detached: HashSet::new(),
             tab: Tab::Overview,
             graphs: HashMap::new(),
@@ -146,8 +157,8 @@ impl App {
             ui.add_space(4.0);
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 egui::Grid::new("marker_grid").num_columns(3).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
-                    ui.label(RichText::new("Channel").strong().color(theme::MUTED));
-                    ui.label(RichText::new("Marker").strong().color(theme::MUTED));
+                    ui.label(RichText::new("Channel").strong().color(theme::muted()));
+                    ui.label(RichText::new("Marker").strong().color(theme::muted()));
                     ui.label("");
                     ui.end_row();
                     for c in &channels {
@@ -164,7 +175,7 @@ impl App {
                                 self.session.set_marker(c, None);
                             }
                         } else {
-                            ui.label(RichText::new(if before.is_empty() { "" } else { "from file" }).size(10.5).color(theme::MUTED));
+                            ui.label(RichText::new(if before.is_empty() { "" } else { "from file" }).size(10.5).color(theme::muted()));
                         }
                         ui.end_row();
                     }
@@ -187,32 +198,12 @@ impl App {
             self.ws.tree_sample = 0;
         }
 
-        if self.ws.pops_open {
-            egui::SidePanel::left("pops").resizable(true).default_width(300.0).width_range(230.0..=560.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| self.populations_panel(ui));
-        } else {
-            egui::SidePanel::left("pops_ribbon").exact_width(24.0).resizable(false).frame(egui::Frame::none().fill(theme::PANEL_2)).show_inside(ui, |ui| {
-                ui.add_space(6.0);
-                if ui.add(egui::Button::new("▶").frame(false)).on_hover_text("Show the populations panel").clicked() {
-                    self.ws.pops_open = true;
-                }
-            });
-        }
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BG)).show_inside(ui, |ui| {
-            self.tab_strip(ui);
-            match self.ws.tab {
-                Tab::Overview => self.overview(ui, ctx),
-                Tab::Graph(id) if self.ws.detached.contains(&id) => {
-                    ui.add_space(40.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("This graph is open in its own window.").color(theme::MUTED));
-                        if ui.button("Bring it back into the tab").clicked() {
-                            self.ws.detached.remove(&id);
-                        }
-                    });
-                }
-                Tab::Graph(id) => self.graph_tab(ui, ctx, id),
-            }
+        self.dock(ui, super::docks::Side::Left, 300.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| app.populations_panel(ui));
         });
+        self.dock(ui, super::docks::Side::Right, 300.0, |app, ui| app.inspector(ui));
+        self.dock(ui, super::docks::Side::Bottom, 200.0, |app, ui| app.stats_dock(ui));
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show_inside(ui, |ui| self.graph_area(ui, ctx));
         self.detached_graphs(ctx);
     }
 
@@ -227,7 +218,7 @@ impl App {
             let pop = self.session.breadcrumb(w.sample, w.node).last().map(|b| b.0.clone()).unwrap_or_default();
             let title = format!("{} — {}", self.session.samples()[w.sample].name.trim_end_matches(".fcs"), pop);
             let mut open = true;
-            egui::Window::new(title).id(egui::Id::new(("g_detached", id))).open(&mut open).resizable(true).collapsible(false).default_size([780.0, 640.0]).default_pos([200.0, 80.0]).show(ctx, |ui| self.graph_tab(ui, ctx, id));
+            egui::Window::new(title).id(egui::Id::new(("g_detached", id))).open(&mut open).resizable(true).collapsible(false).default_size([780.0, 640.0]).default_pos([200.0, 80.0]).show(ctx, |ui| self.graph_view(ui, ctx, id, true));
             if !open {
                 self.ws.detached.remove(&id);
             }
@@ -238,22 +229,16 @@ impl App {
 
     fn populations_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Populations").strong().size(15.0));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(egui::Button::new("◀").frame(false)).on_hover_text("Hide this panel").clicked() {
-                    self.ws.pops_open = false;
-                }
-                if ui.add(egui::Button::new("＋ FCS")).on_hover_text("Load FCS files (Ctrl+O)").clicked() {
-                    self.open_fcs();
-                }
-                if ui.add(egui::Button::new("Markers")).on_hover_text("Name the marker on each channel (BV711-A :: CD45). Shown on axes, in menus and on exports.").clicked() {
-                    self.ws.markers_open = true;
-                }
-                if ui.add(egui::Button::new("◈ Groups")).on_hover_text("Make and edit sample groups; gates applied to a group are the same gate in every member").clicked() {
-                    let name = self.ws.cur_group.clone().unwrap_or_else(|| crate::session::ALL_SAMPLES.to_string());
-                    self.open_group_manager(&name);
-                }
-            });
+            if super::icons::button(ui, super::icons::Icon::Groups, 26.0, false, "Groups: make and edit sample groups; gates applied to a group are the same gate in every member").clicked() {
+                let name = self.ws.cur_group.clone().unwrap_or_else(|| crate::session::ALL_SAMPLES.to_string());
+                self.open_group_manager(&name);
+            }
+            if super::icons::button(ui, super::icons::Icon::Markers, 26.0, false, "Channel markers: name the marker on each channel (BV711-A :: CD45), shown on axes, in menus and on exports").clicked() {
+                self.ws.markers_open = true;
+            }
+            if super::icons::button(ui, super::icons::Icon::Plus, 26.0, false, "Load FCS files (Ctrl+O)").clicked() {
+                self.open_fcs();
+            }
         });
         let n = self.session.samples().len();
         if n == 0 {
@@ -338,16 +323,16 @@ impl App {
         let row_h = 24.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(260.0), row_h), Sense::click());
         if selected {
-            ui.painter().rect_filled(rect, 6.0, theme::ACCENT_DIM);
+            ui.painter().rect_filled(rect, 6.0, theme::accent_dim());
         } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 6.0, theme::RAISED);
+            ui.painter().rect_filled(rect, 6.0, theme::raised());
         }
         let x0 = rect.left() + 6.0 + depth.min(40) as f32 * 14.0;
         // expand / collapse caret (its own click target)
         if has_kids {
             let caret = egui::Rect::from_center_size(egui::pos2(x0 + 7.0, rect.center().y), egui::vec2(16.0, row_h));
             let open = !self.ws.collapsed.contains(&(si, node));
-            ui.painter().text(caret.center(), egui::Align2::CENTER_CENTER, if open { "▾" } else { "▸" }, egui::FontId::proportional(13.0), theme::MUTED);
+            ui.painter().text(caret.center(), egui::Align2::CENTER_CENTER, if open { "▾" } else { "▸" }, egui::FontId::proportional(13.0), theme::muted());
             if resp.clicked() && resp.interact_pointer_pos().map_or(false, |p| caret.contains(p)) {
                 if open {
                     self.ws.collapsed.insert((si, node));
@@ -357,7 +342,7 @@ impl App {
                 return;
             }
         }
-        let name_color = if opened { theme::ACCENT } else { theme::TEXT };
+        let name_color = if opened { theme::accent() } else { theme::text() };
         if let Some((rs, rn, text)) = self.ws.rename.as_mut() {
             if *rs == si && *rn == node {
                 let edit_rect = egui::Rect::from_min_max(egui::pos2(x0 + 16.0, rect.top() + 1.0), egui::pos2(rect.right() - 4.0, rect.bottom() - 1.0));
@@ -400,7 +385,7 @@ impl App {
         }
         let _ = galley;
         let right = format!("{count}   {:.1}%", 100.0 * count as f64 / parent_count as f64);
-        ui.painter().text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, right, egui::FontId::monospace(11.5), theme::MUTED);
+        ui.painter().text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, right, egui::FontId::monospace(11.5), theme::muted());
         if resp.clicked() {
             self.session.selected = Some((si, node));
         }
@@ -436,8 +421,8 @@ impl App {
 
     // ---- tabs -----------------------------------------------------------------------------------
 
-    fn tab_strip(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::none().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
+    pub(super) fn tab_strip(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
             egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let r = ui.selectable_label(self.ws.tab == Tab::Overview, RichText::new("▦  Overview").size(13.0));
@@ -460,7 +445,7 @@ impl App {
                         let r = ui.selectable_label(active, RichText::new(&title).size(13.0));
                         if active {
                             let y = r.rect.bottom() + 1.0;
-                            ui.painter().line_segment([egui::pos2(r.rect.left(), y), egui::pos2(r.rect.right(), y)], egui::Stroke::new(2.0_f32, theme::ACCENT));
+                            ui.painter().line_segment([egui::pos2(r.rect.left(), y), egui::pos2(r.rect.right(), y)], egui::Stroke::new(2.0_f32, theme::accent()));
                         }
                         if r.clicked() {
                             self.ws.tab = Tab::Graph(id);
@@ -468,7 +453,7 @@ impl App {
                         if r.middle_clicked() {
                             close = Some(id);
                         }
-                        if ui.add(egui::Button::new(RichText::new("✕").size(11.0).color(theme::MUTED)).frame(false)).on_hover_text("Close tab").clicked() {
+                        if super::icons::close_button(ui, "Close this graph (middle-click the tab also closes it)").clicked() {
                             close = Some(id);
                         }
                         ui.add_space(4.0);
@@ -484,7 +469,7 @@ impl App {
 
     // ---- overview -------------------------------------------------------------------------------
 
-    fn overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(super) fn overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::Frame::none().inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
             if self.session.samples().is_empty() {
                 ui.add_space(40.0);
@@ -493,7 +478,7 @@ impl App {
                     ui.add_space(6.0);
                     theme::caption(ui, "File ▸ Load FCS…   (Ctrl+O)      or      File ▸ Import FlowJo workspace…");
                     ui.add_space(14.0);
-                    if ui.add(egui::Button::new(RichText::new("Load FCS files").size(14.0)).fill(theme::ACCENT_DIM).min_size(egui::vec2(180.0, 34.0))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("Load FCS files").size(14.0)).fill(theme::accent_dim()).min_size(egui::vec2(180.0, 34.0))).clicked() {
                         self.open_fcs();
                     }
                 });
@@ -530,7 +515,7 @@ impl App {
                         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
                         let node = if refs.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(si).find(&refs) };
                         let name = self.session.samples()[si].name.clone();
-                        egui::Frame::none().fill(theme::PANEL_2).rounding(10.0).inner_margin(egui::Margin::same(8.0)).show(ui, |ui| {
+                        egui::Frame::none().fill(theme::panel_2()).rounding(10.0).inner_margin(egui::Margin::same(8.0)).show(ui, |ui| {
                             ui.vertical(|ui| {
                             ui.set_width(176.0);
                             ui.set_min_height(196.0);

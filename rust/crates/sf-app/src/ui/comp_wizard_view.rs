@@ -313,7 +313,7 @@ impl App {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("Calculate").strong()).fill(theme::ACCENT_DIM).min_size(Vec2::new(130.0, 30.0))).clicked() {
+                if ui.add(egui::Button::new(RichText::new("Calculate").strong()).fill(theme::accent_dim()).min_size(Vec2::new(130.0, 30.0))).clicked() {
                     calc = true;
                 }
                 let ok = matches!(wiz.result, Some(Ok(_)));
@@ -325,7 +325,7 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(format!("✕ {e}")).color(theme::GATE_RED)).truncate());
                     }
                     Some(Ok(_)) => {
-                        ui.label(RichText::new("✓ calculated").color(theme::GOOD));
+                        ui.label(RichText::new("✓ calculated").color(theme::good()));
                     }
                     None => {
                         theme::caption(ui, "Press Calculate.");
@@ -371,8 +371,8 @@ impl App {
                 ui.label(RichText::new("Controls").strong());
                 egui::ScrollArea::vertical().id_salt("wiz_rows").max_height(((n as f32 + 1.0) * 38.0).min(height * 0.5).max(150.0)).auto_shrink([false, true]).show(ui, |ui| {
                     egui::Grid::new("wiz_grid").spacing([8.0, 4.0]).striped(true).show(ui, |ui| {
-                        for h in ["Sample", "Parameter", "Neg | Pos", ""] {
-                            ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+                        for h in ["Sample", "Parameter", "Status · neg | pos", ""] {
+                            ui.label(RichText::new(h).size(11.0).color(theme::muted()));
                         }
                         ui.end_row();
                         for i in 0..n {
@@ -420,10 +420,17 @@ impl App {
                             };
                             match status {
                                 Some((t, bad, warn, tip)) => {
-                                    ui.label(RichText::new(t).size(11.5).color(if bad { theme::GATE_RED } else if warn { theme::WARN } else { theme::GOOD })).on_hover_text(tip);
+                                    ui.label(RichText::new(t).size(11.5).color(if bad { theme::GATE_RED } else if warn { theme::warn() } else { theme::good() })).on_hover_text(tip);
+                                }
+                                // before Calculate: what the tube is, in a word
+                                None if wiz.rows[i].detector.is_some() => {
+                                    theme::pill(ui, theme::Pill::Ok, "✓ Assigned");
+                                }
+                                None if is_un => {
+                                    theme::pill(ui, theme::Pill::Neutral, "Unstained");
                                 }
                                 None => {
-                                    ui.label("");
+                                    theme::pill(ui, theme::Pill::Neutral, "Not a control");
                                 }
                             }
                             ui.horizontal(|ui| {
@@ -438,7 +445,7 @@ impl App {
                                 let guess = detector_from_name(&self.session.samples()[i].name, dets);
                                 if wiz.rows[i].detector.is_some() && guess != wiz.rows[i].detector {
                                     let tip = if guess.is_some() { "The file name looks like a different detector. Check that this is the right control." } else { "The file name does not mention this detector. Are you sure this is the right control?" };
-                                    ui.label(RichText::new("⚠").color(theme::WARN)).on_hover_text(tip);
+                                    ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(tip);
                                 }
                             });
                             ui.end_row();
@@ -480,11 +487,10 @@ impl App {
                 });
                 ui.separator();
                 ui.label(RichText::new("Method").strong());
-                ui.horizontal_wrapped(|ui| {
-                    for m in Method::ALL {
-                        ui.radio_value(&mut wiz.opt.method, m, m.label());
-                    }
-                });
+                // one choice per line, so the group reads as one list
+                for m in Method::ALL {
+                    ui.radio_value(&mut wiz.opt.method, m, m.label());
+                }
                 theme::caption(ui, match wiz.opt.method {
                     Method::Medians => "Needs a clear negative and positive population in every control.",
                     Method::Slope => "Needs no negative population; uses the whole intensity range of the control.",
@@ -555,7 +561,7 @@ impl App {
                         }
                         ui.vertical(|ui| {
                             if let Some(c) = wiz.cache.get(&si) {
-                                ui.label(RichText::new(format!("{} of {} events inside", c.vals.len(), c.n_events)).size(12.0).color(theme::MUTED));
+                                ui.label(RichText::new(format!("{} of {} events inside", c.vals.len(), c.n_events)).size(12.0).color(theme::muted()));
                             }
                             ui.label("Negative for this control");
                             let cur = match wiz.rows[si].neg {
@@ -588,7 +594,7 @@ impl App {
                                 let nm = self.session.samples()[i].name.trim_end_matches(".fcs").to_string();
                                 let det = wiz.rows[i].detector.clone().unwrap_or_default();
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new(format!("{nm} — {}", det.trim_end_matches("-A"))).size(11.5).color(if wiz.sel == Some(i) { theme::ACCENT } else { theme::MUTED }));
+                                    ui.label(RichText::new(format!("{nm} — {}", det.trim_end_matches("-A"))).size(11.5).color(if wiz.sel == Some(i) { theme::accent() } else { theme::muted() }));
                                     let (c, row) = (wiz.cache.get(&i).unwrap(), &mut wiz.rows[i]);
                                     if hist_editor(ui, c, row, Vec2::new(260.0, 130.0), ("wiz_h", i)).clicked() {
                                         wiz.sel = Some(i);
@@ -1088,7 +1094,7 @@ fn result_headline(ui: &mut egui::Ui, r: &WizardResult) {
     ui.label(format!("{} controls", r.reports.len()));
     ui.label("·");
     let c = r.condition;
-    ui.label(RichText::new(format!("condition {}", if c.is_finite() { format!("{c:.1}") } else { "∞".into() })).color(if !c.is_finite() || c > 30.0 { theme::GATE_RED } else if c > 10.0 { theme::WARN } else { theme::GOOD }));
+    ui.label(RichText::new(format!("condition {}", if c.is_finite() { format!("{c:.1}") } else { "∞".into() })).color(if !c.is_finite() || c > 30.0 { theme::GATE_RED } else if c > 10.0 { theme::warn() } else { theme::good() }));
     if r.rounds > 0 {
         ui.label("·");
         ui.label(format!("refined in {} round(s), largest leftover slope {:.4}", r.rounds, r.residual_slope));
@@ -1099,7 +1105,7 @@ fn result_headline(ui: &mut egui::Ui, r: &WizardResult) {
 fn controls_table(ui: &mut egui::Ui, r: &WizardResult, session: &crate::session::Session) {
     egui::Grid::new("wiz_sum").spacing([14.0, 3.0]).striped(true).show(ui, |ui| {
         for h in ["Control", "Detector", "Events kept", "Negative", "Positive", "Stain index", "Warnings"] {
-            ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+            ui.label(RichText::new(h).size(11.0).color(theme::muted()));
         }
         ui.end_row();
         for c in &r.reports {
@@ -1110,7 +1116,7 @@ fn controls_table(ui: &mut egui::Ui, r: &WizardResult, session: &crate::session:
             ui.label(RichText::new(format!("{} (≥{})", c.n_pos, short(c.pos_min))).size(12.0));
             ui.label(RichText::new(if c.stain_index.is_finite() { format!("{:.1}", c.stain_index) } else { "—".into() }).size(12.0));
             let w: Vec<&str> = c.badges.iter().map(|b| b.label()).collect();
-            ui.label(RichText::new(if w.is_empty() { "—".to_string() } else { w.join("; ") }).size(11.5).color(if w.is_empty() { theme::MUTED } else { theme::WARN }));
+            ui.label(RichText::new(if w.is_empty() { "—".to_string() } else { w.join("; ") }).size(11.5).color(if w.is_empty() { theme::muted() } else { theme::warn() }));
             ui.end_row();
         }
     });
@@ -1188,7 +1194,7 @@ pub(super) fn matrix_table(ui: &mut egui::Ui, id: &str, det: &[String], m: &[f64
             (c >= 0.0 && r >= 0.0 && (c as usize) < k && (r as usize) < k).then_some((r as usize, c as usize))
         });
         for (j, name) in names.iter().enumerate() {
-            let color = if hover.map(|h| h.1) == Some(j) { theme::TEXT } else { theme::MUTED };
+            let color = if hover.map(|h| h.1) == Some(j) { theme::text() } else { theme::muted() };
             let cx = origin.x + (j as f32 + 0.5) * cw;
             if turned {
                 let galley = p.layout_no_wrap(name.to_string(), FontId::proportional(lab), color);
@@ -1200,7 +1206,7 @@ pub(super) fn matrix_table(ui: &mut egui::Ui, id: &str, det: &[String], m: &[f64
         }
         for i in 0..k {
             let cy = origin.y + (i as f32 + 0.5) * ch;
-            let color = if hover.map(|h| h.0) == Some(i) { theme::TEXT } else { theme::MUTED };
+            let color = if hover.map(|h| h.0) == Some(i) { theme::text() } else { theme::muted() };
             p.text(egui::pos2(origin.x - 6.0, cy), egui::Align2::RIGHT_CENTER, names[i], FontId::proportional(lab), color);
             for j in 0..k {
                 let v = m[i * k + j];
@@ -1208,10 +1214,10 @@ pub(super) fn matrix_table(ui: &mut egui::Ui, id: &str, det: &[String], m: &[f64
                 p.rect_filled(cell, 2.0, heat(v, scale, col));
                 let text = matrix_value(v, cw);
                 if !text.is_empty() {
-                    p.text(cell.center(), egui::Align2::CENTER_CENTER, text, FontId::monospace(font), theme::TEXT);
+                    p.text(cell.center(), egui::Align2::CENTER_CENTER, text, FontId::monospace(font), theme::text());
                 }
                 if hover == Some((i, j)) {
-                    p.rect_stroke(cell, 2.0, Stroke::new(1.5_f32, theme::ACCENT));
+                    p.rect_stroke(cell, 2.0, Stroke::new(1.5_f32, theme::accent()));
                 }
             }
         }

@@ -290,14 +290,14 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
-                    ui.label(RichText::new("Format").strong().size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("Format").strong().size(12.0).color(theme::muted()));
                     ui.horizontal(|ui| {
                         for f in Format::ALL {
                             ui.selectable_value(&mut set.format, f, f.label());
                         }
                     });
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Size").strong().size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("Size").strong().size(12.0).color(theme::muted()));
                     ui.horizontal(|ui| {
                         let mut u = set.unit;
                         egui::ComboBox::from_id_salt("pe_unit").width(56.0).selected_text(u.label()).show_ui(ui, |ui| {
@@ -327,7 +327,7 @@ impl App {
                         }
                     });
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Resolution").strong().size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("Resolution").strong().size(12.0).color(theme::muted()));
                     ui.add_enabled_ui(set.format == Format::Png, |ui| {
                         ui.horizontal(|ui| {
                             for d in DPI_CHOICES {
@@ -342,13 +342,13 @@ impl App {
                         let (pw, ph) = set.pixels();
                         let big = pw as u64 * ph as u64 > crate::raster::MAX_PIXELS;
                         let text = format!("{pw} × {ph} px  ({:.1} × {:.1} in)", set.width_pt / 72.0, set.height_pt / 72.0);
-                        ui.label(RichText::new(text).color(if big { theme::GATE_RED } else { theme::MUTED }).size(12.0));
+                        ui.label(RichText::new(text).color(if big { theme::GATE_RED } else { theme::muted() }).size(12.0));
                         ui.checkbox(&mut set.transparent, "Transparent background");
                     } else {
-                        ui.label(RichText::new("Vector formats have no resolution; they scale without loss.").color(theme::MUTED).size(11.5));
+                        ui.label(RichText::new("Vector formats have no resolution; they scale without loss.").color(theme::muted()).size(11.5));
                     }
                     ui.add_space(6.0);
-                    ui.label(RichText::new("On the plot").strong().size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("On the plot").strong().size(12.0).color(theme::muted()));
                     ui.checkbox(&mut set.gates, "Gates");
                     ui.checkbox(&mut set.fmo, "FMO lines");
                     ui.checkbox(&mut set.titles, "Sample and population titles");
@@ -360,7 +360,7 @@ impl App {
                 });
                 ui.separator();
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Preview").strong().size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("Preview").strong().size(12.0).color(theme::muted()));
                     let key = format!("{}|{}", self.pexp.fig.as_ref().map_or("", |f| f.0.as_str()), set.transparent);
                     if let Some((_, tex)) = &self.pexp.preview {
                         let sz = tex.size_vec2();
@@ -520,7 +520,7 @@ impl App {
     pub(super) fn page_image_row(&mut self, ui: &mut egui::Ui, pages: &[Figure], current: usize, stem: &str) {
         let have = !pages.is_empty() && current < pages.len();
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Image").size(12.0).color(theme::MUTED));
+            ui.label(RichText::new("Image").size(12.0).color(theme::muted()));
             ui.add(egui::DragValue::new(&mut self.pexp.set.dpi).range(72.0..=600.0).speed(1.0).suffix(" dpi"));
             if ui.add_enabled(have, egui::Button::new("This page as PNG…")).clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name(format!("{stem}.png")).save_file() {

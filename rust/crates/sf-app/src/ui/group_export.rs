@@ -260,7 +260,7 @@ impl App {
                 });
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("Events").strong().color(theme::MUTED).size(12.0));
+            ui.label(RichText::new("Events").strong().color(theme::muted()).size(12.0));
             theme::caption(ui, "The same population in every sample, saved as new files.");
             ui.horizontal(|ui| {
                 ui.label("Population");
@@ -280,7 +280,7 @@ impl App {
                 act = Some("data");
             }
             ui.separator();
-            ui.label(RichText::new("Statistics table").strong().color(theme::MUTED).size(12.0));
+            ui.label(RichText::new("Statistics table").strong().color(theme::muted()).size(12.0));
             theme::caption(ui, "Every population of every sample in the group, with the statistics ticked on the Statistics screen.");
             ui.horizontal(|ui| {
                 for (label, f) in [("CSV…", TableFormat::Csv), ("Excel…", TableFormat::Excel), ("PDF…", TableFormat::Pdf)] {
@@ -294,7 +294,7 @@ impl App {
                 }
             });
             ui.separator();
-            ui.label(RichText::new("Layout").strong().color(theme::MUTED).size(12.0));
+            ui.label(RichText::new("Layout").strong().color(theme::muted()).size(12.0));
             theme::caption(ui, "A page of plots for the group's samples, saved as PDF, PowerPoint or PNG from the Layout screen.");
             if ui.button("Open Layout with this group…").clicked() {
                 act = Some("layout");

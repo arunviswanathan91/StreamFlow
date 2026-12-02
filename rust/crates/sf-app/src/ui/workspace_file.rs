@@ -214,7 +214,7 @@ impl App {
             ui.label(format!("{name} has unsaved changes. Save them before {verb}?"));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("Save").strong()).fill(theme::ACCENT_DIM)).clicked() {
+                if ui.add(egui::Button::new(RichText::new("Save").strong()).fill(theme::accent_dim())).clicked() {
                     choice = Some(0);
                 }
                 if ui.button("Don't save").clicked() {

@@ -249,7 +249,7 @@ impl App {
                 match self.disc.cmp.result.as_ref().filter(|_| self.disc.cmp.result_by == Some(self.disc.cmp.by)) {
                     None => theme::caption(ui, "Not run yet for this choice."),
                     Some(Err(e)) => {
-                        ui.label(RichText::new(e).color(theme::WARN));
+                        ui.label(RichText::new(e).color(theme::warn()));
                     }
                     Some(Ok(c)) => {
                         let values = self.disc.cmp.values.as_ref().map(|v| v.ce.as_slice()).unwrap_or(&[]);
@@ -262,7 +262,7 @@ impl App {
                 ui.add_space(8.0);
                 theme::section(ui, "Groups inside each cluster");
                 theme::caption(ui, format!("As the paper does for each cell type: every cluster's events are mapped again on their own (same method and settings) and the groups are tested on that map. One map per cluster, so it takes a while. Clusters with fewer than {} pooled events in grouped samples are skipped.", map_compare::MIN_CLUSTER_EVENTS));
-                ui.label(RichText::new("What it can and cannot see: it responds when a cluster's inner structure changes (a sub-population appears or splits off). A whole cluster moving on a marker, or a change in how common two similar-looking populations are, can leave it almost unchanged. For those use Clusters between groups ▸ Marker levels and Cluster sizes.").size(11.0).color(theme::WARN));
+                ui.label(RichText::new("What it can and cannot see: it responds when a cluster's inner structure changes (a sub-population appears or splits off). A whole cluster moving on a marker, or a change in how common two similar-looking populations are, can leave it almost unchanged. For those use Clusters between groups ▸ Marker levels and Cluster sizes.").size(11.0).color(theme::warn()));
                 ui.horizontal(|ui| {
                     let busy = self.disc.cmp.inside_busy();
                     let can = self.disc.clus.is_some() && group_names.len() >= 2;
@@ -276,13 +276,13 @@ impl App {
                 match &self.disc.cmp.inside {
                     None => {}
                     Some(Err(e)) => {
-                        ui.label(RichText::new(e).color(theme::WARN));
+                        ui.label(RichText::new(e).color(theme::warn()));
                     }
                     Some(Ok(tests)) => {
                         let tested = tests.iter().filter(|t| t.sample_p().is_some()).count();
                         egui::Grid::new("ce_inside").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
                             for h in ["Cluster", "events", "largest D", "p cells", "p samples", "p samples × clusters"] {
-                                ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+                                ui.label(RichText::new(h).size(11.0).color(theme::muted()));
                             }
                             ui.end_row();
                             for t in tests {
@@ -290,7 +290,7 @@ impl App {
                                 ui.label(RichText::new(t.n.to_string()).monospace());
                                 match &t.result {
                                     Err(e) => {
-                                        ui.label(RichText::new(e).size(11.0).color(theme::MUTED));
+                                        ui.label(RichText::new(e).size(11.0).color(theme::muted()));
                                     }
                                     Ok(_) => {
                                         let (d, pc) = t.largest_d().unwrap_or((f64::NAN, f64::NAN));
@@ -299,7 +299,7 @@ impl App {
                                         let ps = t.sample_p();
                                         ui.label(RichText::new(ps.map_or("—".into(), fmt_p)).monospace());
                                         let adj = ps.map(|p| (p * tested as f64).min(1.0));
-                                        ui.label(RichText::new(adj.map_or("—".into(), fmt_p)).monospace().color(if adj.is_some_and(|p| p < 0.05) { theme::GOOD } else { theme::TEXT }));
+                                        ui.label(RichText::new(adj.map_or("—".into(), fmt_p)).monospace().color(if adj.is_some_and(|p| p < 0.05) { theme::good() } else { theme::text() }));
                                     }
                                 }
                                 ui.end_row();
@@ -315,7 +315,7 @@ impl App {
                 theme::section(ui, "Changed regions between two groups");
                 theme::caption(ui, "Colours every pooled cell of the two groups by the share of its 30 nearest neighbours IN MARKER SPACE that come from the second group. Grey = an even mix for the numbers of cells the two groups contribute; blue = mostly the first group; red = mostly the second. It shows WHERE the groups differ; it is not a test.");
                 if group_names.len() < 2 {
-                    ui.label(RichText::new("This needs at least two sample groups that contain pooled samples.").color(theme::WARN));
+                    ui.label(RichText::new("This needs at least two sample groups that contain pooled samples.").color(theme::warn()));
                 } else {
                     let (mut a, mut b) = (self.disc.cmp.pair.0.min(group_names.len() - 1), self.disc.cmp.pair.1.min(group_names.len() - 1));
                     ui.horizontal(|ui| {
@@ -366,7 +366,7 @@ impl App {
         let k = c.cells.names.len();
         egui::Grid::new("ce_parts").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
             for h in ["", "Partition", "Cells", "Median cross entropy"] {
-                ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+                ui.label(RichText::new(h).size(11.0).color(theme::muted()));
             }
             ui.end_row();
             for i in 0..k {
@@ -381,7 +381,7 @@ impl App {
         egui::ScrollArea::vertical().id_salt("ce_pairs_scroll").max_height(180.0).show(ui, |ui| {
             egui::Grid::new("ce_pairs").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
                 for h in ["A", "B", "D", "p", "p (Holm)"] {
-                    ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new(h).size(11.0).color(theme::muted()));
                 }
                 ui.end_row();
                 for p in &c.cells.pairs {
@@ -397,14 +397,14 @@ impl App {
         theme::caption(ui, "D is the largest gap between two partitions' cumulative curves below: 0 = the same distribution, 1 = no overlap. p is from the Kolmogorov-Smirnov test with the CELLS as replicates, so with thousands of cells almost any difference is \"significant\": read D, and use the line below for a claim about groups of samples.");
         match (&c.samples, c.by) {
             (Some(s), _) => {
-                ui.label(RichText::new(format!("Between groups of samples: pseudo-F {:.2}, R² {:.2}, p {}  ({} samples, {} groups)", s.test.pseudo_f, s.test.r2, fmt_p(s.test.p), s.n_samples, s.n_groups)).color(theme::TEXT));
+                ui.label(RichText::new(format!("Between groups of samples: pseudo-F {:.2}, R² {:.2}, p {}  ({} samples, {} groups)", s.test.pseudo_f, s.test.r2, fmt_p(s.test.p), s.n_samples, s.n_groups)).color(theme::text()));
                 theme::caption(ui, format!("PERMANOVA on the D between every pair of samples, {} permutations of the group labels. Here each SAMPLE counts once. With few samples per group the smallest possible p is large (two against two cannot go below about 0.33).", s.test.permutations));
             }
             (None, Partition::Group) => {}
             _ => {}
         }
         for n in &c.notes {
-            ui.label(RichText::new(n).size(11.0).color(theme::WARN));
+            ui.label(RichText::new(n).size(11.0).color(theme::warn()));
         }
 
         // cumulative curves
@@ -413,18 +413,18 @@ impl App {
             if let Some(labels) = self.disc.cmp.curves.as_ref().filter(|v| v.len() == k) {
                 let (resp, painter) = ui.allocate_painter(egui::vec2(ui.available_width().min(600.0), 190.0), Sense::hover());
                 let r = resp.rect.shrink2(egui::vec2(34.0, 16.0));
-                painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, theme::MUTED));
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, theme::muted()));
                 let to = |x: f64, f: f64| Pos2::new(r.left() + ((x - lo) / (hi - lo)) as f32 * r.width(), r.bottom() - f as f32 * r.height());
                 for (g, part) in labels.iter().enumerate() {
                     let pts: Vec<Pos2> = ecdf_curve(part, lo, hi, 160).into_iter().map(|(x, f)| to(x, f)).collect();
                     painter.add(egui::Shape::line(pts, Stroke::new(1.6_f32, COLOURS[g % COLOURS.len()])));
                 }
                 let font = FontId::proportional(10.0);
-                painter.text(Pos2::new(r.left(), r.bottom() + 2.0), Align2::LEFT_TOP, format!("{lo:.2}"), font.clone(), theme::MUTED);
-                painter.text(Pos2::new(r.right(), r.bottom() + 2.0), Align2::RIGHT_TOP, format!("{hi:.2}"), font.clone(), theme::MUTED);
-                painter.text(Pos2::new(r.center().x, r.bottom() + 2.0), Align2::CENTER_TOP, "cross entropy per cell", font.clone(), theme::MUTED);
-                painter.text(Pos2::new(r.left() - 4.0, r.top()), Align2::RIGHT_TOP, "1", font.clone(), theme::MUTED);
-                painter.text(Pos2::new(r.left() - 4.0, r.bottom()), Align2::RIGHT_BOTTOM, "0", font, theme::MUTED);
+                painter.text(Pos2::new(r.left(), r.bottom() + 2.0), Align2::LEFT_TOP, format!("{lo:.2}"), font.clone(), theme::muted());
+                painter.text(Pos2::new(r.right(), r.bottom() + 2.0), Align2::RIGHT_TOP, format!("{hi:.2}"), font.clone(), theme::muted());
+                painter.text(Pos2::new(r.center().x, r.bottom() + 2.0), Align2::CENTER_TOP, "cross entropy per cell", font.clone(), theme::muted());
+                painter.text(Pos2::new(r.left() - 4.0, r.top()), Align2::RIGHT_TOP, "1", font.clone(), theme::muted());
+                painter.text(Pos2::new(r.left() - 4.0, r.bottom()), Align2::RIGHT_BOTTOM, "0", font, theme::muted());
             }
         }
 
@@ -441,7 +441,7 @@ impl App {
             let mut pos: Vec<(f32, f64)> = (0..k).map(|l| (leaf_x(l), 0.0)).collect();
             for m in &c.cells.dendrogram {
                 let (a, b) = (pos[m.a], pos[m.b]);
-                let stroke = Stroke::new(1.3_f32, theme::TEXT);
+                let stroke = Stroke::new(1.3_f32, theme::text());
                 painter.line_segment([Pos2::new(a.0, y_of(a.1)), Pos2::new(a.0, y_of(m.height))], stroke);
                 painter.line_segment([Pos2::new(b.0, y_of(b.1)), Pos2::new(b.0, y_of(m.height))], stroke);
                 painter.line_segment([Pos2::new(a.0, y_of(m.height)), Pos2::new(b.0, y_of(m.height))], stroke);
@@ -451,7 +451,7 @@ impl App {
                 let name: String = c.cells.names[l].chars().take(14).collect();
                 painter.text(Pos2::new(leaf_x(l), r.bottom() + 3.0), Align2::CENTER_TOP, name, FontId::proportional(10.0), COLOURS[l % COLOURS.len()]);
             }
-            painter.text(Pos2::new(r.left() - 4.0, r.top()), Align2::RIGHT_TOP, format!("{top:.2}"), FontId::proportional(10.0), theme::MUTED);
+            painter.text(Pos2::new(r.left() - 4.0, r.top()), Align2::RIGHT_TOP, format!("{top:.2}"), FontId::proportional(10.0), theme::muted());
         }
     }
 }

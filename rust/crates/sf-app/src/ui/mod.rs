@@ -24,18 +24,24 @@ mod modules;
 mod spectral_view;
 mod stats_view;
 mod theme;
+pub mod icons;
+mod shell;
+pub(crate) mod docks;
+mod graph_area;
 mod workspace_file;
 mod workstation;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod snapshot;
 
 pub use discover_view::ColorBy;
 pub use graph::Mapper;
 
 use crate::session::Session;
 use sf_gating::{GateTree, NodeId};
-use eframe::egui::{self, Align, Color32, Layout, RichText};
+use eframe::egui::{self, Align, Layout, RichText};
 use sf_core::json::Json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -147,7 +153,16 @@ pub struct App {
     /// can forget to log itself.
     pub journal: Vec<(String, String)>,
     journal_last: String,
-    themed: bool,
+    /// The theme in effect (dark = true), once applied.
+    themed: Option<bool>,
+    /// The user's theme preference (View ▸ Theme), saved between runs.
+    pub theme_choice: theme::Choice,
+    /// Help ▸ Keyboard shortcuts.
+    pub shortcuts_open: bool,
+    /// Open state of every module's docks.
+    pub docks: std::collections::HashMap<Module, docks::DockState>,
+    /// Focus mode: every dock and the module bar folded (F11).
+    pub focus: bool,
     /// The workspace file, unsaved changes and recovery copies.
     pub file: workspace_file::FileState,
     shot: Option<Shot>,
@@ -177,7 +192,7 @@ impl App {
                 s
             },
             module: Module::Workstation,
-            nav_expanded: true,
+            nav_expanded: false,
             ws: workstation::State::default(),
             stats: stats_view::State::default(),
             comp: comp_view::State::default(),
@@ -198,7 +213,11 @@ impl App {
             status: "Open FCS files from the File menu (Ctrl+O).".into(),
             journal: Vec::new(),
             journal_last: "Open FCS files from the File menu (Ctrl+O).".into(),
-            themed: false,
+            themed: None,
+            theme_choice: theme::load_choice(),
+            shortcuts_open: false,
+            docks: Default::default(),
+            focus: false,
             file: Default::default(),
             shot: None,
             capture: None,
@@ -356,18 +375,39 @@ impl App {
 
     // ---- frame ----------------------------------------------------------------------------------
 
+    /// Change the theme now and keep the choice for the next start (not from tests: they must not touch the
+    /// user's preferences).
+    pub fn set_theme(&mut self, c: theme::Choice) {
+        self.theme_choice = c;
+        self.status = if cfg!(test) {
+            format!("Theme: {}.", c.label())
+        } else {
+            match theme::save_choice(c) {
+                Ok(()) => format!("Theme: {}.", c.label()),
+                Err(e) => format!("Theme: {}. It could not be saved for the next start: {e}", c.label()),
+            }
+        };
+    }
+
     /// One frame of UI. Separate from `eframe::App::update` so it can be run headlessly in tests.
     pub fn show(&mut self, ctx: &egui::Context) {
-        if !self.themed {
-            theme::apply(ctx);
-            self.themed = true;
+        // re-applied when the preference or the system's theme changes
+        let dark = theme::resolve(self.theme_choice, ctx.input(|i| i.raw.system_theme));
+        if self.themed != Some(dark) {
+            theme::apply(ctx, dark);
+            self.themed = Some(dark);
         }
         self.record_activity();
+        self.dock_shortcuts(ctx);
         self.shortcuts(ctx);
-        self.title_bar(ctx);
+        self.menu_bar(ctx);
+        self.toolbar(ctx);
         self.status_bar(ctx);
-        self.nav_rail(ctx);
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BG)).show(ctx, |ui| match self.module {
+        if !self.focus {
+            self.module_bar(ctx);
+        }
+        self.shortcuts_window(ctx);
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| match self.module {
             Module::Workstation => self.workstation(ui, ctx),
             Module::Compensation => self.compensation(ui),
             Module::Statistics => self.statistics(ui),
@@ -406,8 +446,8 @@ impl App {
             return;
         }
         let ctrl = |ctx: &egui::Context, k: egui::Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
-        if ctrl(ctx, egui::Key::B) {
-            self.nav_expanded = !self.nav_expanded;
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.shortcuts_open = !self.shortcuts_open;
         }
         if ctrl(ctx, egui::Key::O) {
             self.open_fcs();
@@ -420,96 +460,8 @@ impl App {
         }
     }
 
-    fn title_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("titlebar").frame(egui::Frame::none().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10.0, 6.0))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("☰").size(16.0)).frame(false)).on_hover_text("Show / hide the navigation (Ctrl+B)").clicked() {
-                    self.nav_expanded = !self.nav_expanded;
-                }
-                ui.label(RichText::new("StreamFLOW").strong().size(16.0).color(theme::ACCENT));
-                ui.add_space(14.0);
-                ui.menu_button("File", |ui| {
-                    if ui.button("Load FCS…        Ctrl+O").clicked() {
-                        ui.close_menu();
-                        self.open_fcs();
-                    }
-                    if ui.button("Load folder…").on_hover_text("Every .fcs file in one folder").clicked() {
-                        ui.close_menu();
-                        self.open_folder(false);
-                    }
-                    if ui.button("Load folder with sub-folders…").on_hover_text("Every .fcs file in a folder and all folders inside it (a plate or run folder)").clicked() {
-                        ui.close_menu();
-                        self.open_folder(true);
-                    }
-                    ui.separator();
-                    if ui.button("New workspace").clicked() {
-                        ui.close_menu();
-                        self.request(workspace_file::Pending::New, ctx);
-                    }
-                    if ui.button("Open workspace…").clicked() {
-                        ui.close_menu();
-                        self.request(workspace_file::Pending::Open, ctx);
-                    }
-                    if ui.button("Import FlowJo workspace…").clicked() {
-                        ui.close_menu();
-                        self.import_flowjo();
-                    }
-                    if ui.button("Save workspace              Ctrl+S").clicked() {
-                        ui.close_menu();
-                        self.save_workspace();
-                    }
-                    if ui.button("Save workspace as…   Ctrl+Shift+S").clicked() {
-                        ui.close_menu();
-                        self.save_workspace_as();
-                    }
-                    ui.checkbox(&mut self.file.autosave, format!("Recovery copy every {} min", workspace_file::AUTOSAVE_MINUTES)).on_hover_text("While there are unsaved changes, a copy is written beside the workspace file (name.autosave.sfw), or to %APPDATA%\\StreamFLOW for a workspace never saved. Your workspace file itself is only written when you save.");
-                    if ui.button("Export group…").on_hover_text("Events, statistics and layout pages of a group of samples").clicked() {
-                        ui.close_menu();
-                        self.gx.group = self.ws.cur_group.clone().unwrap_or_else(|| crate::session::ALL_SAMPLES.to_string());
-                        self.gx.open = true;
-                    }
-                    ui.separator();
-                    if ui.button("Quit").clicked() {
-                        ui.close_menu();
-                        self.request(workspace_file::Pending::Close, ctx);
-                    }
-                });
-                ui.menu_button("View", |ui| {
-                    if ui.button(if self.nav_expanded { "Collapse navigation" } else { "Expand navigation" }).clicked() {
-                        ui.close_menu();
-                        self.nav_expanded = !self.nav_expanded;
-                    }
-                    if ui.button(if self.ws.pops_open { "Hide populations panel" } else { "Show populations panel" }).clicked() {
-                        ui.close_menu();
-                        self.ws.pops_open = !self.ws.pops_open;
-                    }
-                    if ui.button(if self.ws.options_open { "Hide plot options" } else { "Show plot options" }).clicked() {
-                        ui.close_menu();
-                        self.ws.options_open = !self.ws.options_open;
-                    }
-                });
-                ui.menu_button("Help", |ui| {
-                    ui.label("Double-click a population to open it.");
-                    ui.label("P R E I Q  – gate tools,  N – pointer");
-                    ui.label("Ctrl+Z / Ctrl+Y – undo / redo");
-                    ui.label("Ctrl+B – hide / show navigation");
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(job) = self.disc.job_label() {
-                        ui.label(RichText::new(format!("⏳ {job}")).color(theme::WARN).size(12.0));
-                        ui.add(egui::Spinner::new().size(14.0));
-                        ui.add_space(8.0);
-                    }
-                    let n = self.session.samples().len();
-                    let ev: usize = self.session.samples().iter().map(|s| s.n_events).sum();
-                    ui.label(RichText::new(format!("{n} sample{}  ·  {ev} events", if n == 1 { "" } else { "s" })).color(theme::MUTED).size(12.0));
-                });
-            });
-        });
-    }
-
     fn status_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status").frame(egui::Frame::none().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(12.0, 4.0))).show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("status").frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(12.0, 4.0))).show(ctx, |ui| {
             let w = ui.available_width();
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(egui::vec2(w * 0.68, 18.0), Layout::left_to_right(Align::Center), |ui| {
@@ -517,35 +469,9 @@ impl App {
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(l) = self.session.log.last() {
-                        ui.add(egui::Label::new(RichText::new(l).size(11.0).color(theme::WARN)).truncate()).on_hover_text(l);
+                        ui.add(egui::Label::new(RichText::new(l).size(11.0).color(theme::warn())).truncate()).on_hover_text(l);
                     }
                 });
-            });
-        });
-    }
-
-    fn nav_rail(&mut self, ctx: &egui::Context) {
-        let target = if self.nav_expanded { 214.0 } else { 54.0 };
-        let w = ctx.animate_value_with_time(egui::Id::new("nav_width"), target, 0.12);
-        egui::SidePanel::left("nav").exact_width(w).resizable(false).frame(egui::Frame::none().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(6.0, 8.0))).show(ctx, |ui| {
-            let expanded = self.nav_expanded && w > 120.0;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for (gi, (group, items)) in Module::GROUPS.iter().enumerate() {
-                    if gi > 0 {
-                        ui.add_space(6.0);
-                    }
-                    if expanded {
-                        ui.label(RichText::new(group.to_uppercase()).size(10.0).strong().color(theme::MUTED));
-                    } else if gi > 0 {
-                        theme::rule(ui);
-                    }
-                    for &m in items.iter() {
-                        let r = theme::nav_item(ui, m.icon(), m.label(), self.module == m, expanded);
-                        if r.clicked() {
-                            self.module = m;
-                        }
-                    }
-                }
             });
         });
     }
@@ -690,24 +616,24 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 theme::section(ui, "Steps");
                 if self.journal.is_empty() {
-                    ui.label(RichText::new("Nothing has been done yet.").color(theme::MUTED));
+                    ui.label(RichText::new("Nothing has been done yet.").color(theme::muted()));
                 }
                 for (t, m) in self.journal.iter().rev() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(t).color(theme::MUTED).monospace());
+                        ui.label(RichText::new(t).color(theme::muted()).monospace());
                         let bad = m.contains("failed") || m.contains("Could not") || m.contains("Cannot") || m.contains("Nothing was");
-                        ui.label(RichText::new(m).color(if bad { theme::WARN } else { Color32::LIGHT_GRAY }));
+                        ui.label(RichText::new(m).color(if bad { theme::warn() } else { theme::text() }));
                     });
                 }
                 ui.add_space(10.0);
                 theme::section(ui, "Warnings");
                 if self.session.log.is_empty() {
-                    ui.label(RichText::new("Nothing to report.").color(theme::MUTED));
+                    ui.label(RichText::new("Nothing to report.").color(theme::muted()));
                 }
                 for (i, l) in self.session.log.iter().enumerate().rev() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("{:>3}", i + 1)).color(theme::MUTED).monospace());
-                        ui.label(RichText::new(l).color(if l.contains("skipped") || l.contains("not in this") || l.contains("CHECK") { theme::WARN } else { Color32::LIGHT_GRAY }));
+                        ui.label(RichText::new(format!("{:>3}", i + 1)).color(theme::muted()).monospace());
+                        ui.label(RichText::new(l).color(if l.contains("skipped") || l.contains("not in this") || l.contains("CHECK") { theme::warn() } else { theme::text() }));
                     });
                 }
             });

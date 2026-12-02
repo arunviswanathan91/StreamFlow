@@ -419,7 +419,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.disc.sel[i], name);
                     if ctl {
-                        ui.label(RichText::new("control tube").size(10.0).color(theme::MUTED)).on_hover_text("Left out of the map by default: control tubes form islands of their own. Tick it to include it.");
+                        ui.label(RichText::new("control tube").size(10.0).color(theme::muted())).on_hover_text("Left out of the map by default: control tubes form islands of their own. Tick it to include it.");
                     }
                 });
             }
@@ -461,7 +461,7 @@ impl App {
             }
             if let Some(d) = c.dead.as_mut() {
                 if d.channel.is_empty() {
-                    ui.label(RichText::new("No channel looks like a viability dye: choose it below.").size(11.0).color(theme::WARN));
+                    ui.label(RichText::new("No channel looks like a viability dye: choose it below.").size(11.0).color(theme::warn()));
                 }
                 ui.horizontal(|ui| {
                     let shown = if d.channel.is_empty() { "choose the channel…".to_string() } else { self.session.channel_label(&d.channel) };
@@ -527,10 +527,10 @@ impl App {
         if with_embedding {
             let busy = self.disc.embed_job.is_some();
             let label = if busy { format!("Running… {}", self.disc.job_label().unwrap_or_default()) } else { "Run embedding".to_string() };
-            if ui.add_enabled(!self.disc.is_busy(), egui::Button::new(RichText::new(label).strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(250.0, 32.0))).clicked() {
+            if ui.add_enabled(!self.disc.is_busy(), egui::Button::new(RichText::new(label).strong()).fill(theme::accent_dim()).min_size(egui::vec2(250.0, 32.0))).clicked() {
                 self.disc_run_embedding();
             }
-        } else if ui.add_enabled(!self.disc.is_busy(), egui::Button::new(RichText::new("Pool events").strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(250.0, 30.0))).clicked() {
+        } else if ui.add_enabled(!self.disc.is_busy(), egui::Button::new(RichText::new("Pool events").strong()).fill(theme::accent_dim()).min_size(egui::vec2(250.0, 30.0))).clicked() {
             self.disc_pool_only();
             if self.disc.input.is_some() {
                 self.status = format!("Pooled {} events.", self.disc.input.as_ref().unwrap().n());
@@ -591,7 +591,7 @@ impl App {
             let actual = self.disc.clus.as_ref().unwrap().actual;
             theme::caption(ui, format!("{} · named by marker medians · unclustered events are not listed", actual.label()));
             let sep = self.disc.clus.as_ref().unwrap().separation;
-            ui.label(RichText::new(format!("Separation {sep:.2} — {}", embed::separation_verdict(sep))).size(11.0).color(if sep < 0.15 { theme::WARN } else if sep < 0.35 { theme::TEXT } else { theme::GOOD }))
+            ui.label(RichText::new(format!("Separation {sep:.2} — {}", embed::separation_verdict(sep))).size(11.0).color(if sep < 0.15 { theme::warn() } else if sep < 0.35 { theme::text() } else { theme::good() }))
                 .on_hover_text("Mean silhouette of a subsample, in the space the clusters were found in. k-means and FlowSOM always return the number of clusters asked for, whether or not the data has that many groups; this says how real they are. Colour the map by Sample to see whether a cluster is just one tube.");
             egui::ScrollArea::vertical().id_salt("clus_list").max_height(230.0).show(ui, |ui| {
                 for c in 0..n_clusters {
@@ -604,7 +604,7 @@ impl App {
                         if let Some(nm) = self.disc.names.get_mut(c) {
                             ui.add(egui::TextEdit::singleline(nm).desired_width(120.0));
                         }
-                        ui.label(RichText::new(format!("{}  {:.1}%", counts[c], 100.0 * counts[c] as f64 / total as f64)).monospace().size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(format!("{}  {:.1}%", counts[c], 100.0 * counts[c] as f64 / total as f64)).monospace().size(11.0).color(theme::muted()));
                     });
                 }
             });
@@ -661,7 +661,7 @@ impl App {
                                 }
                             }
                             None => {
-                                ui.label(RichText::new("not set").size(11.0).color(theme::WARN));
+                                ui.label(RichText::new("not set").size(11.0).color(theme::warn()));
                             }
                         }
                         if ui.small_button("auto").on_hover_text("Otsu split of the pooled samples of this marker: a guess, not control-derived").clicked() {
@@ -674,15 +674,15 @@ impl App {
                         }
                         let basis = self.disc.thr_basis.get(f).cloned().unwrap_or_default();
                         let (tag, colour) = if basis.starts_with("controls") {
-                            ("✔ controls", theme::GOOD)
+                            ("✔ controls", theme::good())
                         } else if basis.starts_with("FMO") {
-                            ("✔ FMO line", theme::GOOD)
+                            ("✔ FMO line", theme::good())
                         } else if basis.starts_with("Otsu") {
-                            ("pooled guess", theme::WARN)
+                            ("pooled guess", theme::warn())
                         } else if basis == "typed" {
-                            ("typed", theme::MUTED)
+                            ("typed", theme::muted())
                         } else {
-                            ("", theme::MUTED)
+                            ("", theme::muted())
                         };
                         if !tag.is_empty() {
                             ui.label(RichText::new(tag).size(11.0).color(colour)).on_hover_text(basis);
@@ -707,7 +707,7 @@ impl App {
                         if theme::toggle(ui, *pos, format!("{}{}", short_name(c), if *pos { "+" } else { "−" })).clicked() {
                             *pos = !*pos;
                         }
-                        if ui.add(egui::Button::new(RichText::new("×").color(theme::MUTED)).frame(false)).clicked() {
+                        if ui.add(egui::Button::new(RichText::new("×").color(theme::muted())).frame(false)).clicked() {
                             drop_clause = Some(ci);
                         }
                     }
@@ -828,20 +828,20 @@ impl App {
         });
         let tested = rows.iter().filter(|r| r.p.is_some()).count();
         if tested == 0 {
-            ui.label(RichText::new("No test is given: every group needs at least two samples with enough events in the cluster.").color(theme::WARN));
+            ui.label(RichText::new("No test is given: every group needs at least two samples with enough events in the cluster.").color(theme::warn()));
         }
         let fmt = |p: Option<f64>| p.map_or("—".to_string(), |p| if p < 0.001 { "< 0.001".into() } else { format!("{p:.3}") });
         let shown: Vec<&embed::MarkerRow> = rows.iter().filter(|r| self.disc.by_group_marker.map_or(true, |j| r.marker == j) && (!self.disc.by_group_signif || r.p_adjusted.map_or(false, |p| p < 0.05))).collect();
         egui::ScrollArea::both().max_height(420.0).show(ui, |ui| {
             egui::Grid::new("markers_by_group").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
                 for h in ["Cluster", "Marker"] {
-                    ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new(h).size(11.0).color(theme::muted()));
                 }
                 for g in &groups {
-                    ui.label(RichText::new(format!("{g} MFI")).size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new(format!("{g} MFI")).size(11.0).color(theme::muted()));
                 }
-                ui.label(RichText::new("p").size(11.0).color(theme::MUTED));
-                ui.label(RichText::new("p × tests").size(11.0).color(theme::MUTED));
+                ui.label(RichText::new("p").size(11.0).color(theme::muted()));
+                ui.label(RichText::new("p × tests").size(11.0).color(theme::muted()));
                 ui.end_row();
                 for r in &shown {
                     ui.label(self.disc.names.get(r.cluster).cloned().unwrap_or_else(|| format!("Cluster {}", r.cluster + 1)));
@@ -854,7 +854,7 @@ impl App {
                         }
                     }
                     ui.label(RichText::new(fmt(r.p)).monospace());
-                    ui.label(RichText::new(fmt(r.p_adjusted)).monospace().color(if r.p_adjusted.map_or(false, |p| p < 0.05) { theme::GOOD } else { theme::TEXT }));
+                    ui.label(RichText::new(fmt(r.p_adjusted)).monospace().color(if r.p_adjusted.map_or(false, |p| p < 0.05) { theme::good() } else { theme::text() }));
                     ui.end_row();
                 }
             });
@@ -879,7 +879,7 @@ impl App {
         let (mut copy, mut copy_markers) = (false, false);
         egui::Window::new("Clusters between groups").open(&mut open).collapsible(false).resizable(true).default_width(620.0).show(ctx, |ui| {
             if groups.len() < 2 {
-                ui.label(RichText::new("This needs at least two sample groups that contain pooled samples.").color(theme::WARN));
+                ui.label(RichText::new("This needs at least two sample groups that contain pooled samples.").color(theme::warn()));
                 theme::caption(ui, "Make groups (for example Control and Treated) in Workstation ▸ Populations ▸ Groups.");
                 if ui.button("Open the group manager").clicked() {
                     self.open_group_manager(crate::session::ALL_SAMPLES);
@@ -901,16 +901,16 @@ impl App {
             theme::caption(ui, "Each sample's value is the percentage of its own pooled events in the cluster, so every sample counts once. Mean ± SD per group; n = samples.");
             let tested = rows.iter().any(|r| r.p.is_some());
             if !tested {
-                ui.label(RichText::new("No test is given: every group needs at least two samples.").color(theme::WARN));
+                ui.label(RichText::new("No test is given: every group needs at least two samples.").color(theme::warn()));
             }
             egui::ScrollArea::both().max_height(420.0).show(ui, |ui| {
                 egui::Grid::new("clus_by_group").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Cluster").size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new("Cluster").size(11.0).color(theme::muted()));
                     for g in &groups {
-                        ui.label(RichText::new(format!("{g} %")).size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(format!("{g} %")).size(11.0).color(theme::muted()));
                     }
-                    ui.label(RichText::new("p").size(11.0).color(theme::MUTED));
-                    ui.label(RichText::new("p × clusters").size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new("p").size(11.0).color(theme::muted()));
+                    ui.label(RichText::new("p × clusters").size(11.0).color(theme::muted()));
                     ui.end_row();
                     for r in &rows {
                         ui.label(self.disc.names.get(r.cluster).cloned().unwrap_or_else(|| format!("Cluster {}", r.cluster + 1)));
@@ -919,7 +919,7 @@ impl App {
                         }
                         let fmt = |p: Option<f64>| p.map_or("—".to_string(), |p| if p < 0.001 { "< 0.001".into() } else { format!("{p:.3}") });
                         ui.label(RichText::new(fmt(r.p)).monospace());
-                        ui.label(RichText::new(fmt(r.p_adjusted)).monospace().color(if r.p_adjusted.map_or(false, |p| p < 0.05) { theme::GOOD } else { theme::TEXT }));
+                        ui.label(RichText::new(fmt(r.p_adjusted)).monospace().color(if r.p_adjusted.map_or(false, |p| p < 0.05) { theme::good() } else { theme::text() }));
                         ui.end_row();
                     }
                 });
@@ -991,7 +991,7 @@ impl App {
         if panels.is_empty() {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(if self.disc.split == SplitBy::Group { "There are no sample groups yet." } else { "No pooled events to show." }).color(theme::MUTED).size(15.0));
+                ui.label(RichText::new(if self.disc.split == SplitBy::Group { "There are no sample groups yet." } else { "No pooled events to show." }).color(theme::muted()).size(15.0));
                 if self.disc.split == SplitBy::Group {
                     theme::caption(ui, "Make groups (for example Control and Treated) and put the samples in them: Workstation ▸ Populations ▸ Groups.");
                     if ui.button("Open the group manager").clicked() {
@@ -1002,8 +1002,9 @@ impl App {
             return;
         }
         ui.horizontal_wrapped(|ui| {
+            let export = ui.button("Export…").on_hover_text("Save this comparison as PDF, SVG or PNG").clicked();
             theme::caption(ui, format!("{} events in every panel, thinned evenly to the smallest, on shared axes: a denser region in one panel is a real difference, not a bigger file. Gating is done on the single map.", panels[0].events.len()));
-            if ui.button("Export…").on_hover_text("Save this comparison as PDF, SVG or PNG").clicked() {
+            if export {
                 if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).add_filter("SVG", &["svg"]).add_filter("PNG", &["png"]).set_file_name("split_map.pdf").save_file() {
                     self.status = match self.save_split_map(&p) {
                         Ok(m) => m,
@@ -1031,7 +1032,7 @@ impl App {
                 self.disc.diff = (0, 1);
             }
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Difference").size(11.0).strong().color(theme::MUTED));
+                ui.label(RichText::new("Difference").size(11.0).strong().color(theme::muted()));
                 for (which, id) in [(0usize, "diff_a"), (1, "diff_b")] {
                     let cur = if which == 0 { self.disc.diff.0 } else { self.disc.diff.1 };
                     let mut next = cur;
@@ -1155,7 +1156,7 @@ impl App {
 
     pub(super) fn dimred(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.session.samples().is_empty() {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first (File ▸ Load FCS…).").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first (File ▸ Load FCS…).").color(theme::muted())));
             return;
         }
         self.disc_sync();
@@ -1165,17 +1166,21 @@ impl App {
         if self.disc.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
-        egui::SidePanel::left("disc_cfg").resizable(false).exact_width(290.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.disc_config(ui, true));
+        self.dock(ui, super::docks::Side::Left, 290.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.disc_config(ui, true));
         });
-        egui::SidePanel::right("disc_right").resizable(true).default_width(310.0).width_range(260.0..=460.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
+        });
+        self.dock(ui, super::docks::Side::Right, 310.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 theme::section(ui, "Colour by");
-                self.colour_picker(ui);
-                self.disc_discovery(ui);
+                app.colour_picker(ui);
+                app.disc_discovery(ui);
             });
         });
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| self.embedding_canvas(ui, ctx));
+        });
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| self.embedding_canvas(ui, ctx));
     }
 
     /// What the map is coloured by, in words.
@@ -1228,7 +1233,7 @@ impl App {
             }
         }
         if names.is_empty() {
-            ui.label(RichText::new("No gated population holds these events: gate in the Workstation first.").size(11.0).color(theme::WARN));
+            ui.label(RichText::new("No gated population holds these events: gate in the Workstation first.").size(11.0).color(theme::warn()));
             return;
         }
         theme::caption(ui, "Each event takes the colour of its deepest gated population in its own sample.");
@@ -1317,7 +1322,8 @@ impl App {
     }
 
     fn embedding_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
+        // wraps onto a second line when a side panel narrows the map, never under the panel
+        ui.horizontal_wrapped(|ui| {
             for tool in [Tool::Pointer, Tool::Polygon, Tool::Rectangle, Tool::Ellipse] {
                 if ui.selectable_label(self.disc.tool == tool, tool.label()).clicked() {
                     self.disc.tool = tool;
@@ -1335,13 +1341,13 @@ impl App {
             }
             if let Some(l) = self.disc.job_label() {
                 ui.add(egui::Spinner::new());
-                ui.label(RichText::new(l).color(theme::WARN));
+                ui.label(RichText::new(l).color(theme::warn()));
             }
         });
         let Some(emb) = self.disc.emb.clone() else {
             ui.centered_and_justified(|ui| {
                 let msg = if self.disc.embed_job.is_some() { "Embedding…" } else { "Choose samples and markers, then press “Run embedding”." };
-                ui.label(RichText::new(msg).color(theme::MUTED).size(15.0))
+                ui.label(RichText::new(msg).color(theme::muted()).size(15.0))
             });
             return;
         };
@@ -1541,7 +1547,7 @@ impl App {
 
     pub(super) fn clustering(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.session.samples().is_empty() {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first (File ▸ Load FCS…).").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first (File ▸ Load FCS…).").color(theme::muted())));
             return;
         }
         self.disc_sync();
@@ -1551,15 +1557,19 @@ impl App {
         if self.disc.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
-        egui::SidePanel::left("clus_cfg").resizable(false).exact_width(290.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.disc_config(ui, false));
+        self.dock(ui, super::docks::Side::Left, 290.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.disc_config(ui, false));
         });
-        egui::SidePanel::right("clus_right").resizable(true).default_width(310.0).width_range(260.0..=460.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.disc_discovery(ui));
         });
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
+        self.dock(ui, super::docks::Side::Right, 310.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.disc_discovery(ui));
+        });
+        });
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             let (Some(input), Some(res)) = (&self.disc.input, &self.disc.clus) else {
-                ui.centered_and_justified(|ui| ui.label(RichText::new(if self.disc.cluster_job.is_some() { "Clustering…" } else { "Pool events, then cluster them." }).color(theme::MUTED).size(15.0)));
+                ui.centered_and_justified(|ui| ui.label(RichText::new(if self.disc.cluster_job.is_some() { "Clustering…" } else { "Pool events, then cluster them." }).color(theme::muted()).size(15.0)));
                 return;
             };
             ui.label(RichText::new(format!("Cluster heat map · {} on {} events", res.actual.label(), input.n())).strong());
@@ -1595,9 +1605,9 @@ impl App {
                     ui.label("");
                     ui.label("");
                     for f in &input.request.features {
-                        ui.label(RichText::new(session.marker(f).unwrap_or_else(|| short_name(f))).size(11.0).color(theme::MUTED)).on_hover_text(f.as_str());
+                        ui.label(RichText::new(session.marker(f).unwrap_or_else(|| short_name(f))).size(11.0).color(theme::muted())).on_hover_text(f.as_str());
                     }
-                    ui.label(RichText::new("events").size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new("events").size(11.0).color(theme::muted()));
                     ui.end_row();
                     for c in 0..k {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
@@ -1609,7 +1619,7 @@ impl App {
                             let col = if z >= 0.0 { Color32::from_rgba_unmultiplied(0, 180, 216, (z / 2.0 * 200.0) as u8 + 20) } else { Color32::from_rgba_unmultiplied(214, 39, 40, (-z / 2.0 * 160.0) as u8 + 20) };
                             egui::Frame::none().fill(col).rounding(4.0).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| ui.label(RichText::new(format!("{v:.2}")).monospace().size(11.0)));
                         }
-                        ui.label(RichText::new(format!("{}", res.counts[c])).monospace().size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(format!("{}", res.counts[c])).monospace().size(11.0).color(theme::muted()));
                         ui.end_row();
                     }
                 })

@@ -116,8 +116,12 @@ fn the_navigation_rail_collapses_and_expands_without_losing_the_module() {
         frame(&mut app, &ctx);
     }
     assert_eq!(app.module(), Module::Statistics);
-    // the Ctrl+B shortcut toggles it back
+    // names come back from View; Ctrl+B now folds the left panel and leaves the module and the bar alone
+    app.nav_expanded = true;
+    app.set_module(Module::Workstation);
+    let before = app.ws.pops_open;
     pointer(&mut app, &ctx, vec![key(egui::Key::B, true, false)]);
+    assert_eq!(app.ws.pops_open, !before, "Ctrl+B folds / opens the populations panel");
     assert!(app.nav_expanded);
     for _ in 0..12 {
         frame(&mut app, &ctx);
@@ -3720,4 +3724,193 @@ fn the_cross_entropy_test_compares_groups_samples_and_map_gates_and_changed_regi
     wait_for(&mut app, &ctx, "the second embedding", |a| a.disc.cmp.values.is_none() && a.disc.emb.is_some() && !a.disc.is_busy());
     assert!(app.disc.cmp.result.is_none() && app.disc.cmp.changed.is_none());
     assert_ne!(app.disc.color, super::discover_view::ColorBy::Changed);
+}
+
+/// Pictures of the real screens, for review (run by hand):
+/// `SF_SNAPSHOT_DIR=<folder> SF_SNAPSHOT=workstation,compensation cargo test -p sf-app --release --lib snapshots -- --ignored`
+/// Scenes are module labels in lower case without spaces or dots ("dimreduction"); empty = every module.
+/// Loads three real Treg-exp01 samples and opens All Events in a graph.
+#[test]
+#[ignore]
+fn snapshots() {
+    let dir = sf_fcs::test_assets().join("Treg-exp01");
+    if !dir.join("TREG_G1-1_014.fcs").exists() {
+        eprintln!("SKIPPED: Treg-exp01 missing");
+        return;
+    }
+    let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
+    std::fs::create_dir_all(&out).unwrap();
+    let want: Vec<String> = std::env::var("SF_SNAPSHOT").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(|s| s.to_lowercase()).collect();
+    let (w, h) = (1440usize, 900usize);
+    let ctx = egui::Context::default();
+    let mut snap = super::snapshot::Snapshotter::default();
+    let mut app = App::new();
+    app.theme_choice = match std::env::var("SF_THEME").as_deref() {
+        Ok("light") => theme::Choice::Light,
+        _ => theme::Choice::Dark,
+    };
+    app.load_files(&["TREG_G1-1_014.fcs", "TREG_G1-2_015.fcs", "TREG_G2-1_018.fcs"].iter().map(|f| dir.join(f)).collect::<Vec<_>>());
+    let _ = app.open_tab(0, GateTree::ROOT);
+    let mut t = 1.0;
+    let run = |app: &mut App, snap: &mut super::snapshot::Snapshotter, t: &mut f64, n: usize| {
+        let mut last = None;
+        for _ in 0..n {
+            *t += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32))), time: Some(*t), ..Default::default() };
+            let o = ctx.run(input, |c| app.show(c));
+            snap.update(&o.textures_delta);
+            last = Some(o);
+        }
+        last.unwrap()
+    };
+    if want.iter().any(|w| w == "wizard") {
+        let mut all: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "fcs")).collect();
+        all.sort();
+        let mut app = App::new();
+        app.theme_choice = if std::env::var("SF_THEME").as_deref() == Ok("light") { theme::Choice::Light } else { theme::Choice::Dark };
+        app.load_files(&all);
+        app.set_module(Module::Compensation);
+        let _ = run(&mut app, &mut snap, &mut t, 3);
+        app.open_comp_wizard();
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("wizard-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "grid") {
+        // four graphs: three samples and a histogram, with the Inspector and the statistics table open
+        for si in 1..3 {
+            let _ = app.open_tab(si, GateTree::ROOT);
+        }
+        let hid = app.open_tab(0, GateTree::ROOT).unwrap();
+        if let Some(w) = app.session.window_mut(hid) {
+            w.x_chan = "BV711-A".into();
+            w.x_scale = crate::session::default_scale("BV711-A", 262_144.0);
+            w.kind = crate::density::PlotKind::Histogram;
+        }
+        app.set_module(Module::Workstation);
+        app.ws.options_open = true;
+        app.set_dock(super::docks::Side::Bottom, true);
+        let o = run(&mut app, &mut snap, &mut t, 6);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("grid-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    let all: Vec<Module> = Module::GROUPS.iter().flat_map(|(_, m)| m.iter().copied()).collect();
+    for m in all {
+        let name: String = m.label().to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if !want.is_empty() && !want.contains(&name) {
+            continue;
+        }
+        app.set_module(m);
+        let _ = run(&mut app, &mut snap, &mut t, 2);
+        match m {
+            Module::CellCycle => app.run_cell_cycle(),
+            Module::Proliferation => app.run_proliferation(),
+            Module::Apoptosis => app.run_apoptosis(),
+            Module::Statistics => {
+                app.compute_statistics();
+            }
+            Module::CrossSample => app.run_cross_sample(),
+            _ => {}
+        }
+        let o = run(&mut app, &mut snap, &mut t, 5);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("{name}-{suffix}.png")), w, h, &rgba).unwrap();
+    }
+    eprintln!("snapshots in {}", out.display());
+}
+
+/// The icon family at 20 and 40 points with names, for review (run by hand like `snapshots`).
+#[test]
+#[ignore]
+fn icon_sheet() {
+    let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
+    std::fs::create_dir_all(&out).unwrap();
+    let (w, h) = (1200usize, 760usize);
+    for dark in [false, true] {
+        let ctx = egui::Context::default();
+        let mut snap = super::snapshot::Snapshotter::default();
+        theme::apply(&ctx, dark);
+        let mut last = None;
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32))), ..Default::default() };
+            let o = ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    egui::Grid::new("icons").spacing([10.0, 6.0]).show(ui, |ui| {
+                        for (k, i) in super::icons::ALL.iter().enumerate() {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                            super::icons::paint(ui.painter(), r, *i, theme::text());
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                            super::icons::paint(ui.painter(), r, *i, theme::text());
+                            ui.label(egui::RichText::new(format!("{i:?}")).size(11.0));
+                            if k % 5 == 4 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                });
+            });
+            snap.update(&o.textures_delta);
+            last = Some(o);
+        }
+        let rgba = snap.render(&ctx, &last.unwrap(), w, h);
+        super::snapshot::write_png(&out.join(format!("icons-{}.png", if dark { "dark" } else { "light" })), w, h, &rgba).unwrap();
+    }
+}
+
+#[test]
+fn docks_fold_with_their_keys_graphs_share_the_area_and_a_header_double_click_maximises() {
+    use super::docks::Side;
+    use super::graph_area::GraphLayout;
+    let ctx = egui::Context::default();
+    let mut app = three_sample_app();
+    for s in 0..3 {
+        app.open_tab(s, GateTree::ROOT).unwrap();
+    }
+    settle(&mut app, &ctx);
+    // the Workstation has all three docks; Ctrl+Alt+B, Ctrl+J and F11 fold and open them
+    assert!(app.has_dock(Side::Right).is_some() && app.has_dock(Side::Bottom).is_some());
+    let alt_ctrl = |k| egui::Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers: egui::Modifiers { ctrl: true, command: true, alt: true, ..Default::default() } };
+    pointer(&mut app, &ctx, vec![alt_ctrl(egui::Key::B)]);
+    assert!(app.dock_open(Side::Right), "Ctrl+Alt+B opens the Inspector");
+    pointer(&mut app, &ctx, vec![key(egui::Key::J, true, false)]);
+    assert!(app.dock_open(Side::Bottom), "Ctrl+J opens the statistics table");
+    pointer(&mut app, &ctx, vec![key(egui::Key::F11, false, false)]);
+    assert!(app.focus && !app.dock_open(Side::Left) && !app.dock_open(Side::Right));
+    pointer(&mut app, &ctx, vec![key(egui::Key::Escape, false, false)]);
+    assert!(!app.focus && app.dock_open(Side::Right), "Esc leaves focus and the docks come back as they were");
+    // Auto fits every open graph: three graphs are drawn side by side, each with its own plot
+    assert_eq!(app.ws.layout, GraphLayout::Auto);
+    assert_eq!(GraphLayout::Auto.cells(3), (2, 2));
+    settle(&mut app, &ctx);
+    let rects: Vec<Rect> = app.session.windows.iter().map(|w| app.ws.graphs[&w.id].plot_rect.expect("every graph is drawn")).collect();
+    assert_eq!(rects.len(), 3);
+    for i in 0..3 {
+        for j in i + 1..3 {
+            assert!(!rects[i].intersects(rects[j]), "graphs do not overlap");
+        }
+    }
+    // double-clicking a header maximises that graph; Esc restores the layout
+    let id = app.session.windows[1].id;
+    let head = egui::pos2(rects[1].center().x, rects[1].top() - 40.0);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(head), button(head, true)]);
+    pointer(&mut app, &ctx, vec![button(head, false)]);
+    pointer(&mut app, &ctx, vec![button(head, true)]);
+    pointer(&mut app, &ctx, vec![button(head, false)]);
+    settle(&mut app, &ctx);
+    assert_eq!(app.ws.maxed, Some(id), "double-click on the header maximises the graph");
+    assert_eq!(app.active_graph(), Some(id), "and makes it the active graph");
+    pointer(&mut app, &ctx, vec![key(egui::Key::Escape, false, false)]);
+    assert_eq!(app.ws.maxed, None);
+    // the theme switches at run time
+    app.set_theme(theme::Choice::Light);
+    settle(&mut app, &ctx);
+    assert!(!theme::is_dark());
+    app.set_theme(theme::Choice::Dark);
+    settle(&mut app, &ctx);
+    assert!(theme::is_dark());
 }

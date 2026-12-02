@@ -17,13 +17,13 @@ pub fn placeholder(ui: &mut egui::Ui, m: Module) {
     egui::Frame::none().inner_margin(egui::Margin::same(28.0)).show(ui, |ui| {
         ui.label(RichText::new(format!("{}  {}", m.icon(), m.label())).strong().size(22.0));
         ui.add_space(10.0);
-        egui::Frame::none().fill(theme::PANEL_2).rounding(10.0).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
+        egui::Frame::none().fill(theme::panel_2()).rounding(10.0).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
             ui.set_width(ui.available_width().min(720.0));
             theme::section(ui, "In the original app");
             ui.label(what);
             ui.add_space(10.0);
             theme::section(ui, "State of the Rust port");
-            ui.label(RichText::new(status).color(theme::WARN));
+            ui.label(RichText::new(status).color(theme::warn()));
         });
     });
 }

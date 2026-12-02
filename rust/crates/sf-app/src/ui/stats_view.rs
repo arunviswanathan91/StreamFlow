@@ -75,56 +75,57 @@ impl App {
         let n = self.session.samples().len();
         self.stats.selected.resize(n, true);
         if n == 0 {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first (File ▸ Load FCS…).").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first (File ▸ Load FCS…).").color(theme::muted())));
             return;
         }
-        egui::SidePanel::left("stats_cfg").resizable(false).exact_width(270.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
+        self.dock(ui, super::docks::Side::Left, 270.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(RichText::new("Statistics").strong().size(16.0));
                 theme::caption(ui, "One row per sample and population.");
                 theme::section(ui, "Samples");
                 ui.horizontal(|ui| {
                     if ui.small_button("All").clicked() {
-                        self.stats.selected.iter_mut().for_each(|s| *s = true);
+                        app.stats.selected.iter_mut().for_each(|s| *s = true);
                     }
                     if ui.small_button("None").clicked() {
-                        self.stats.selected.iter_mut().for_each(|s| *s = false);
+                        app.stats.selected.iter_mut().for_each(|s| *s = false);
                     }
                 });
                 egui::ScrollArea::vertical().id_salt("stats_samples").max_height(190.0).show(ui, |ui| {
                     for i in 0..n {
-                        let name = self.session.samples()[i].name.clone();
-                        ui.checkbox(&mut self.stats.selected[i], name);
+                        let name = app.session.samples()[i].name.clone();
+                        ui.checkbox(&mut app.stats.selected[i], name);
                     }
                 });
                 theme::section(ui, "Channel");
-                let channels = self.session.samples()[0].channels.clone();
-                if self.stats.channel.is_empty() || !channels.contains(&self.stats.channel) {
-                    self.stats.channel = channels.first().cloned().unwrap_or_default();
+                let channels = app.session.samples()[0].channels.clone();
+                if app.stats.channel.is_empty() || !channels.contains(&app.stats.channel) {
+                    app.stats.channel = channels.first().cloned().unwrap_or_default();
                 }
-                egui::ComboBox::from_id_salt("stats_chan").width(220.0).selected_text(self.session.channel_label(&self.stats.channel)).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("stats_chan").width(220.0).selected_text(app.session.channel_label(&app.stats.channel)).show_ui(ui, |ui| {
                     for c in &channels {
-                        ui.selectable_value(&mut self.stats.channel, c.clone(), self.session.channel_label(c));
+                        ui.selectable_value(&mut app.stats.channel, c.clone(), app.session.channel_label(c));
                     }
                 });
-                let n_more = self.stats.more_channels.len();
+                let n_more = app.stats.more_channels.len();
                 egui::CollapsingHeader::new(if n_more > 0 { format!("More channels ({n_more})") } else { "More channels".to_string() }).id_salt("stats_more").show(ui, |ui| {
                     theme::caption(ui, "Every channel statistic is also given for each channel ticked here, in one table.");
                     egui::ScrollArea::vertical().id_salt("stats_more_list").max_height(160.0).show(ui, |ui| {
-                        for c in channels.iter().filter(|c| **c != self.stats.channel) {
-                            let mut on = self.stats.more_channels.contains(c);
-                            if ui.checkbox(&mut on, self.session.channel_label(c)).changed() {
+                        for c in channels.iter().filter(|c| **c != app.stats.channel) {
+                            let mut on = app.stats.more_channels.contains(c);
+                            if ui.checkbox(&mut on, app.session.channel_label(c)).changed() {
                                 if on {
-                                    self.stats.more_channels.insert(c.clone());
+                                    app.stats.more_channels.insert(c.clone());
                                 } else {
-                                    self.stats.more_channels.remove(c);
+                                    app.stats.more_channels.remove(c);
                                 }
                             }
                         }
                     });
                 });
                 theme::section(ui, "Statistics");
-                for (m, on) in self.stats.metrics.iter_mut() {
+                for (m, on) in app.stats.metrics.iter_mut() {
                     ui.checkbox(on, m.label()).on_hover_text(match m {
                         Metric::RobustSd => "rSD = (P84.13 − P15.87) / 2: an SD that ignores outliers (FlowJo's definition)",
                         Metric::PctGrandparent => "Count as a percentage of the parent's parent",
@@ -133,75 +134,76 @@ impl App {
                         _ => "",
                     });
                 }
-                let on = |m: Metric| self.stats.metrics.iter().any(|(x, o)| *x == m && *o);
+                let on = |m: Metric| app.stats.metrics.iter().any(|(x, o)| *x == m && *o);
                 if on(Metric::Correlation) {
                     ui.horizontal(|ui| {
                         ui.label("Correlation with");
-                        let shown = if self.stats.vs.is_empty() { "choose…".to_string() } else { self.session.channel_label(&self.stats.vs) };
+                        let shown = if app.stats.vs.is_empty() { "choose…".to_string() } else { app.session.channel_label(&app.stats.vs) };
                         egui::ComboBox::from_id_salt("stats_vs").width(140.0).selected_text(shown).show_ui(ui, |ui| {
                             for c in &channels {
-                                ui.selectable_value(&mut self.stats.vs, c.clone(), self.session.channel_label(c));
+                                ui.selectable_value(&mut app.stats.vs, c.clone(), app.session.channel_label(c));
                             }
                         });
                     });
                 }
-                let first = (0..n).find(|&i| self.stats.selected[i]).unwrap_or(0);
-                let tree = self.session.tree(first).clone();
+                let first = (0..n).find(|&i| app.stats.selected[i]).unwrap_or(0);
+                let tree = app.session.tree(first).clone();
                 let paths: Vec<Vec<String>> = tree.self_and_descendants(sf_gating::GateTree::ROOT).unwrap_or_default().into_iter().filter_map(|k| tree.path(k).ok()).collect();
                 if on(Metric::PctOf) {
                     ui.horizontal(|ui| {
                         ui.label("% of");
-                        let shown = self.stats.of.as_ref().map_or("choose…".to_string(), |p| pop_label(p));
+                        let shown = app.stats.of.as_ref().map_or("choose…".to_string(), |p| pop_label(p));
                         egui::ComboBox::from_id_salt("stats_of").width(170.0).selected_text(shown).show_ui(ui, |ui| {
                             for p in &paths {
-                                ui.selectable_value(&mut self.stats.of, Some(p.clone()), pop_label(p));
+                                ui.selectable_value(&mut app.stats.of, Some(p.clone()), pop_label(p));
                             }
                         });
                     });
                 }
-                let n_hidden = self.stats.hidden.len();
+                let n_hidden = app.stats.hidden.len();
                 egui::CollapsingHeader::new(if n_hidden > 0 { format!("Populations ({n_hidden} left out)") } else { "Populations".to_string() }).id_salt("stats_pops").show(ui, |ui| {
                     theme::caption(ui, "Untick a population to leave it out of the table (by name, in every sample).");
                     egui::ScrollArea::vertical().id_salt("stats_pop_list").max_height(160.0).show(ui, |ui| {
                         for p in &paths {
                             let label = pop_label(p);
-                            let mut keep = !self.stats.hidden.contains(&label);
+                            let mut keep = !app.stats.hidden.contains(&label);
                             if ui.checkbox(&mut keep, &label).changed() {
                                 if keep {
-                                    self.stats.hidden.remove(&label);
+                                    app.stats.hidden.remove(&label);
                                 } else {
-                                    self.stats.hidden.insert(label);
+                                    app.stats.hidden.insert(label);
                                 }
                             }
                         }
                     });
                 });
                 ui.horizontal(|ui| {
-                    let has = self.stats.metrics.iter().any(|(m, _)| matches!(m, Metric::Percentile(_)));
+                    let has = app.stats.metrics.iter().any(|(m, _)| matches!(m, Metric::Percentile(_)));
                     let mut add = has;
                     ui.checkbox(&mut add, "Percentile");
-                    ui.add(egui::DragValue::new(&mut self.stats.percentile).range(0.0..=100.0).speed(0.5));
+                    ui.add(egui::DragValue::new(&mut app.stats.percentile).range(0.0..=100.0).speed(0.5));
                     if add && !has {
-                        self.stats.metrics.push((Metric::Percentile(self.stats.percentile), true));
+                        app.stats.metrics.push((Metric::Percentile(app.stats.percentile), true));
                     }
                     if !add && has {
-                        self.stats.metrics.retain(|(m, _)| !matches!(m, Metric::Percentile(_)));
+                        app.stats.metrics.retain(|(m, _)| !matches!(m, Metric::Percentile(_)));
                     }
-                    for (m, _) in self.stats.metrics.iter_mut() {
+                    for (m, _) in app.stats.metrics.iter_mut() {
                         if let Metric::Percentile(p) = m {
-                            *p = self.stats.percentile;
+                            *p = app.stats.percentile;
                         }
                     }
                 });
                 ui.add_space(10.0);
-                if ui.add(egui::Button::new(RichText::new("Compute").strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(220.0, 32.0))).clicked() {
-                    self.compute_statistics();
+                if ui.add(egui::Button::new(RichText::new("Compute").strong()).fill(theme::accent_dim()).min_size(egui::vec2(220.0, 32.0))).clicked() {
+                    app.compute_statistics();
                 }
             });
         });
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
+        });
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             let Some(t) = &self.stats.table else {
-                ui.centered_and_justified(|ui| ui.label(RichText::new("Choose samples and statistics, then press Compute.").color(theme::MUTED)));
+                ui.centered_and_justified(|ui| ui.label(RichText::new("Choose samples and statistics, then press Compute.").color(theme::muted())));
                 return;
             };
             ui.horizontal(|ui| {
@@ -223,7 +225,7 @@ impl App {
                 }
             });
             if !t.notes.is_empty() {
-                egui::CollapsingHeader::new(RichText::new(format!("⚠ {} note(s)", t.notes.len())).color(theme::WARN)).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new(format!("⚠ {} note(s)", t.notes.len())).color(theme::warn())).show(ui, |ui| {
                     for n in t.notes.iter().take(50) {
                         theme::caption(ui, n);
                     }

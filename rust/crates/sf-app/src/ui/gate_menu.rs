@@ -274,7 +274,7 @@ impl App {
         let si = w.sample;
         if let Some((at, Some(node))) = target {
             let (name, gate) = (self.session.tree(si).name(node).unwrap_or("gate").to_string(), self.session.gate_of(si, node));
-            ui.label(RichText::new(&name).strong().color(theme::MUTED));
+            ui.label(RichText::new(&name).strong().color(theme::muted()));
             ui.separator();
             if ui.button("Open in new window").clicked() {
                 ui.close_menu();
@@ -317,7 +317,7 @@ impl App {
             ui.menu_button("Apply gate → group", |ui| self.apply_group_menu(ui, si, node));
             if let Some(o) = self.session.gate_owner(si, node) {
                 ui.separator();
-                ui.label(RichText::new(format!("Owned by {}{}", o.group, if o.edited { " — edited here" } else { "" })).size(12.0).color(if o.edited { theme::WARN } else { theme::MUTED }));
+                ui.label(RichText::new(format!("Owned by {}{}", o.group, if o.edited { " — edited here" } else { "" })).size(12.0).color(if o.edited { theme::warn() } else { theme::muted() }));
                 if ui.add_enabled(o.edited, egui::Button::new("Update group from this gate")).on_hover_text("Make this version the group's and give it to every member").clicked() {
                     ui.close_menu();
                     self.status = match self.session.update_group_from(si, node) {
@@ -505,11 +505,11 @@ impl App {
             theme::section(ui, "2 · Gating path");
             theme::caption(ui, "A few one-marker cuts in sequence that best reproduce the population. Coarser than the classifier, but ordinary gates: readable, adjustable on the plot, and something a methods section can state.");
             if dlg.path.is_empty() {
-                ui.label(RichText::new("No single-marker cut reproduces this population any better than taking everything. Use the classifier, or check with “What is this population?” whether it is a distinct population at all.").color(theme::WARN));
+                ui.label(RichText::new("No single-marker cut reproduces this population any better than taking everything. Use the classifier, or check with “What is this population?” whether it is a distinct population at all.").color(theme::warn()));
             } else {
                 egui::Grid::new("carry_path").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
                     for h in ["Step", "Cut", "At (raw units)", "Finds", "Purity"] {
-                        ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(h).size(11.0).color(theme::muted()));
                     }
                     ui.end_row();
                     for (k, s) in dlg.path.iter().enumerate() {
@@ -529,7 +529,7 @@ impl App {
             if let Some(r) = &dlg.result {
                 ui.add_space(8.0);
                 ui.separator();
-                ui.label(RichText::new(r).color(if r.contains("weak") || r.starts_with("Could not") { theme::WARN } else { theme::GOOD }));
+                ui.label(RichText::new(r).color(if r.contains("weak") || r.starts_with("Could not") { theme::warn() } else { theme::good() }));
             }
         });
         if classify {
@@ -576,28 +576,28 @@ impl App {
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 egui::Grid::new("describe_grid").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
                     for h in ["Marker", "", "Median inside", "Median outside", "Higher in"] {
-                        ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(h).size(11.0).color(theme::muted()));
                     }
                     ui.end_row();
                     for m in &d.markers {
                         let call = m.call();
                         ui.label(self.session.channel_label(&m.channel));
-                        ui.label(RichText::new(call).strong().color(if call == "+" { theme::GOOD } else { theme::WARN }));
+                        ui.label(RichText::new(call).strong().color(if call == "+" { theme::good() } else { theme::warn() }));
                         ui.label(RichText::new(format!("{:.0}", m.inside)).monospace());
                         ui.label(RichText::new(format!("{:.0}", m.outside)).monospace());
                         let (r, _) = ui.allocate_exact_size(egui::vec2(120.0, 12.0), egui::Sense::hover());
-                        ui.painter().rect_filled(r, 2.0, theme::PANEL_2);
+                        ui.painter().rect_filled(r, 2.0, theme::panel_2());
                         let mid = r.center().x;
                         let x = r.left() + m.auc as f32 * r.width();
-                        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(mid.min(x), r.top()), egui::pos2(mid.max(x), r.bottom())), 2.0, if call.is_empty() { theme::MUTED } else if call == "+" { theme::GOOD } else { theme::WARN });
-                        ui.painter().text(egui::pos2(r.right() + 6.0, r.center().y), egui::Align2::LEFT_CENTER, format!("{:.0} %", 100.0 * m.auc), egui::FontId::proportional(11.0), theme::TEXT);
+                        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(mid.min(x), r.top()), egui::pos2(mid.max(x), r.bottom())), 2.0, if call.is_empty() { theme::muted() } else if call == "+" { theme::good() } else { theme::warn() });
+                        ui.painter().text(egui::pos2(r.right() + 6.0, r.center().y), egui::Align2::LEFT_CENTER, format!("{:.0} %", 100.0 * m.auc), egui::FontId::proportional(11.0), theme::text());
                         ui.end_row();
                     }
                 });
             });
             ui.add_space(6.0);
             if suggested.is_empty() {
-                ui.label(RichText::new("No marker clearly sets this population apart from the rest of its parent. It may be a region of a continuous cloud and not a distinct population.").color(theme::WARN));
+                ui.label(RichText::new("No marker clearly sets this population apart from the rest of its parent. It may be a region of a continuous cloud and not a distinct population.").color(theme::warn()));
             } else {
                 ui.horizontal(|ui| {
                     ui.label("Suggested name:");
@@ -853,7 +853,7 @@ impl App {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     egui::Grid::new("kw_grid").striped(true).num_columns(2).show(ui, |ui| {
                         for (k, v) in &kws {
-                            ui.label(RichText::new(k).monospace().color(theme::MUTED));
+                            ui.label(RichText::new(k).monospace().color(theme::muted()));
                             ui.label(v);
                             ui.end_row();
                         }
@@ -881,7 +881,7 @@ impl App {
                     Some(g) => {
                         egui::Grid::new("gh_grid").num_columns(2).show(ui, |ui| {
                             let mut row = |a: &str, b: String| {
-                                ui.label(RichText::new(a).color(theme::MUTED));
+                                ui.label(RichText::new(a).color(theme::muted()));
                                 ui.label(b);
                                 ui.end_row();
                             };
@@ -1146,7 +1146,7 @@ impl App {
                         self.gx.open = true;
                     }
                     ui.add_space(6.0);
-                    ui.label(RichText::new("From a keyword").size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("From a keyword").size(12.0).color(theme::muted()));
                     egui::ComboBox::from_id_salt("grp_kw").width(190.0).selected_text(if mgr.keyword.is_empty() { "Choose keyword…".to_string() } else { mgr.keyword.clone() }).show_ui(ui, |ui| {
                         for k in &keywords {
                             ui.selectable_value(&mut mgr.keyword, k.clone(), k);

@@ -131,45 +131,46 @@ impl App {
     pub(super) fn spectral(&mut self, ui: &mut egui::Ui) {
         let n = self.session.samples().len();
         if n == 0 {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Load single-stain controls, an unstained tube and your samples first.").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Load single-stain controls, an unstained tube and your samples first.").color(theme::muted())));
             return;
         }
         if self.spec.roles.len() != n {
             self.spectral_guess_roles();
         }
         self.spec.unmix_sel.resize(n, true);
-        egui::SidePanel::left("spec_cfg").resizable(false).exact_width(330.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
+        self.dock(ui, super::docks::Side::Left, 330.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(RichText::new("Spectral unmixing").strong().size(16.0));
                 theme::caption(ui, "Each single-stain control gives one fluorochrome's spectrum across the detectors. Unmixing then solves every event for the abundance of each fluorochrome.");
                 theme::section(ui, "Controls");
                 if ui.small_button("Guess from file names").clicked() {
-                    self.spectral_guess_roles();
+                    app.spectral_guess_roles();
                 }
                 egui::ScrollArea::vertical().id_salt("spec_roles").max_height(260.0).show(ui, |ui| {
                     for i in 0..n {
-                        let name = self.session.samples()[i].name.clone();
+                        let name = app.session.samples()[i].name.clone();
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(name.trim_end_matches(".fcs")).size(12.0));
                         });
                         ui.horizontal(|ui| {
-                            let kind = match &self.spec.roles[i] {
+                            let kind = match &app.spec.roles[i] {
                                 Assign::None => "—",
                                 Assign::Single(_) => "Single stain",
                                 Assign::Unstained => "Unstained",
                             };
                             egui::ComboBox::from_id_salt(("role", i)).width(110.0).selected_text(kind).show_ui(ui, |ui| {
-                                if ui.selectable_label(self.spec.roles[i] == Assign::None, "—").clicked() {
-                                    self.spec.roles[i] = Assign::None;
+                                if ui.selectable_label(app.spec.roles[i] == Assign::None, "—").clicked() {
+                                    app.spec.roles[i] = Assign::None;
                                 }
-                                if ui.selectable_label(matches!(self.spec.roles[i], Assign::Single(_)), "Single stain").clicked() && !matches!(self.spec.roles[i], Assign::Single(_)) {
-                                    self.spec.roles[i] = Assign::Single(String::new());
+                                if ui.selectable_label(matches!(app.spec.roles[i], Assign::Single(_)), "Single stain").clicked() && !matches!(app.spec.roles[i], Assign::Single(_)) {
+                                    app.spec.roles[i] = Assign::Single(String::new());
                                 }
-                                if ui.selectable_label(self.spec.roles[i] == Assign::Unstained, "Unstained").clicked() {
-                                    self.spec.roles[i] = Assign::Unstained;
+                                if ui.selectable_label(app.spec.roles[i] == Assign::Unstained, "Unstained").clicked() {
+                                    app.spec.roles[i] = Assign::Unstained;
                                 }
                             });
-                            if let Assign::Single(l) = &mut self.spec.roles[i] {
+                            if let Assign::Single(l) = &mut app.spec.roles[i] {
                                 ui.add(egui::TextEdit::singleline(l).hint_text("fluorochrome").desired_width(110.0));
                             }
                         });
@@ -178,78 +179,79 @@ impl App {
                 theme::section(ui, "Autofluorescence");
                 ui.horizontal(|ui| {
                     ui.label("library clusters");
-                    ui.add(egui::DragValue::new(&mut self.spec.af_k).range(0..=12));
+                    ui.add(egui::DragValue::new(&mut app.spec.af_k).range(0..=12));
                 });
                 theme::caption(ui, "Clusters the unstained tube into typical autofluorescence spectra (0 = off). Each cell is then unmixed with its best-fitting one.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("Signatures from");
-                    egui::ComboBox::from_id_salt("sig_method").width(250.0).selected_text(self.spec.sig.label()).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("sig_method").width(250.0).selected_text(app.spec.sig.label()).show_ui(ui, |ui| {
                         for m in SigMethod::ALL {
-                            ui.selectable_value(&mut self.spec.sig, m, m.label());
+                            ui.selectable_value(&mut app.spec.sig, m, m.label());
                         }
                     });
                 });
                 theme::caption(ui, "After building, the Crosstalk % column shows how cleanly each control unmixes; build with another method and compare.");
-                if ui.add(egui::Button::new(RichText::new("Build signatures").strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(290.0, 32.0))).clicked() {
-                    self.run_busy("Building signatures…", |app| {
+                if ui.add(egui::Button::new(RichText::new("Build signatures").strong()).fill(theme::accent_dim()).min_size(egui::vec2(290.0, 32.0))).clicked() {
+                    app.run_busy("Building signatures…", |app| {
                         if let Err(e) = app.spectral_build() {
                             app.status = format!("Cannot build signatures: {e}");
                         }
                     });
                 }
-                if self.spec.model.is_some() {
+                if app.spec.model.is_some() {
                     theme::section(ui, "Unmix");
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.spec.method, Method::Wls, "Weighted (WLS)");
-                        ui.radio_value(&mut self.spec.method, Method::Ols, "Ordinary (OLS)");
-                        ui.radio_value(&mut self.spec.method, Method::Nnls, "Non-negative (NNLS)");
+                        ui.radio_value(&mut app.spec.method, Method::Wls, "Weighted (WLS)");
+                        ui.radio_value(&mut app.spec.method, Method::Ols, "Ordinary (OLS)");
+                        ui.radio_value(&mut app.spec.method, Method::Nnls, "Non-negative (NNLS)");
                     });
-                    theme::caption(ui, match self.spec.method {
+                    theme::caption(ui, match app.spec.method {
                         Method::Ols => "Equal weight on every detector; biased where noise grows with brightness.",
                         Method::Wls => "Down-weights bright detectors, whose noise is larger (the usual choice).",
                         Method::Nnls => "Weighted, and no fluorochrome can come out below zero. Slower on large files.",
                     });
                     theme::caption(ui, "The method changes the unmixed values of the samples (see Last unmixing and the Unmix- channels), not the signature charts on the right: those describe the controls.");
-                    let (has_lib, af_ok, f, d) = self.spec.model.as_ref().map_or((false, false, 0, 0), |m| (m.af_library.is_some(), m.af_possible(), m.f(), m.d()));
-                    ui.add_enabled(af_ok, egui::Checkbox::new(&mut self.spec.use_af, "Per-cell autofluorescence"));
+                    let (has_lib, af_ok, f, d) = app.spec.model.as_ref().map_or((false, false, 0, 0), |m| (m.af_library.is_some(), m.af_possible(), m.f(), m.d()));
+                    ui.add_enabled(af_ok, egui::Checkbox::new(&mut app.spec.use_af, "Per-cell autofluorescence"));
                     if has_lib && !af_ok {
-                        ui.label(RichText::new(format!("Not available here: autofluorescence is one more unknown per cell, and {f} fluorochromes already use all {d} detectors. The unstained tube is still subtracted from every signature.")).size(11.0).color(theme::WARN));
+                        ui.label(RichText::new(format!("Not available here: autofluorescence is one more unknown per cell, and {f} fluorochromes already use all {d} detectors. The unstained tube is still subtracted from every signature.")).size(11.0).color(theme::warn()));
                     }
                     ui.horizontal(|ui| {
                         if ui.small_button("All").clicked() {
-                            self.spec.unmix_sel.iter_mut().for_each(|s| *s = true);
+                            app.spec.unmix_sel.iter_mut().for_each(|s| *s = true);
                         }
                         if ui.small_button("None").clicked() {
-                            self.spec.unmix_sel.iter_mut().for_each(|s| *s = false);
+                            app.spec.unmix_sel.iter_mut().for_each(|s| *s = false);
                         }
                     });
                     egui::ScrollArea::vertical().id_salt("spec_unmix").max_height(150.0).show(ui, |ui| {
                         for i in 0..n {
-                            let nm = self.session.samples()[i].name.clone();
-                            let tag = if self.session.sample(i).unmixed { " ✔" } else { "" };
-                            ui.checkbox(&mut self.spec.unmix_sel[i], format!("{nm}{tag}"));
+                            let nm = app.session.samples()[i].name.clone();
+                            let tag = if app.session.sample(i).unmixed { " ✔" } else { "" };
+                            ui.checkbox(&mut app.spec.unmix_sel[i], format!("{nm}{tag}"));
                         }
                     });
                     if ui.add(egui::Button::new(RichText::new("Unmix selected samples").strong()).min_size(egui::vec2(290.0, 30.0))).clicked() {
-                        let sel: Vec<usize> = (0..n).filter(|&i| self.spec.unmix_sel[i]).collect();
-                        self.run_busy(format!("Unmixing {} sample(s)…", sel.len()), move |app| app.spectral_unmix(&sel));
+                        let sel: Vec<usize> = (0..n).filter(|&i| app.spec.unmix_sel[i]).collect();
+                        app.run_busy(format!("Unmixing {} sample(s)…", sel.len()), move |app| app.spectral_unmix(&sel));
                     }
                     if ui.button("Remove unmixed channels from selected").clicked() {
                         for i in 0..n {
-                            if self.spec.unmix_sel[i] {
-                                self.session.clear_unmixed(i);
+                            if app.spec.unmix_sel[i] {
+                                app.session.clear_unmixed(i);
                             }
                         }
-                        self.status = "Unmixed channels removed.".into();
+                        app.status = "Unmixed channels removed.".into();
                     }
                 }
             });
         });
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::same(16.0))).show_inside(ui, |ui| {
+        });
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(16.0))).show_inside(ui, |ui| {
             let mut show_plot: Option<usize> = None;
             let Some(m) = &self.spec.model else {
-                ui.centered_and_justified(|ui| ui.label(RichText::new("Assign the controls, then press “Build signatures”.").color(theme::MUTED).size(15.0)));
+                ui.centered_and_justified(|ui| ui.label(RichText::new("Assign the controls, then press “Build signatures”.").color(theme::muted()).size(15.0)));
                 return;
             };
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -258,17 +260,17 @@ impl App {
                 let (w, h) = (ui.available_width().min(760.0), 230.0);
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
                 let p = ui.painter_at(rect);
-                p.rect_filled(rect, 8.0, theme::PANEL_2);
+                p.rect_filled(rect, 8.0, theme::panel_2());
                 let plot = Rect::from_min_max(Pos2::new(rect.left() + 36.0, rect.top() + 12.0), Pos2::new(rect.right() - 14.0, rect.bottom() - 40.0));
                 for q in 0..=4 {
                     let y = plot.bottom() - plot.height() * q as f32 / 4.0;
-                    p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(0.5_f32, Color32::from_gray(60)));
-                    p.text(Pos2::new(plot.left() - 5.0, y), Align2::RIGHT_CENTER, format!("{:.2}", q as f32 / 4.0), FontId::proportional(10.0), theme::MUTED);
+                    p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(0.5_f32, if theme::is_dark() { Color32::from_gray(60) } else { theme::plot_axis() }));
+                    p.text(Pos2::new(plot.left() - 5.0, y), Align2::RIGHT_CENTER, format!("{:.2}", q as f32 / 4.0), FontId::proportional(10.0), theme::muted());
                 }
                 let d = m.d();
                 let xpos = |j: usize| plot.left() + plot.width() * (j as f32 + 0.5) / d as f32;
                 for (j, det) in m.detectors.iter().enumerate() {
-                    p.text(Pos2::new(xpos(j), plot.bottom() + 6.0), Align2::CENTER_TOP, crate::session::short_name(det), FontId::proportional(if d > 12 { 8.0 } else { 10.0 }), theme::MUTED);
+                    p.text(Pos2::new(xpos(j), plot.bottom() + 6.0), Align2::CENTER_TOP, crate::session::short_name(det), FontId::proportional(if d > 12 { 8.0 } else { 10.0 }), theme::muted());
                 }
                 for f in 0..m.f() {
                     let pts: Vec<Pos2> = (0..d).map(|j| Pos2::new(xpos(j), plot.bottom() - plot.height() * m.m[f * d + j].clamp(0.0, 1.05) as f32)).collect();
@@ -286,39 +288,39 @@ impl App {
                 ui.add_space(10.0);
                 ui.label(RichText::new("Signature quality").strong());
                 let cond = m.qc.condition;
-                let verdict = if !cond.is_finite() { ("cannot be unmixed (a signature is explained by the others)", theme::GATE_RED) } else if cond > 30.0 { ("poorly conditioned: noise will be amplified", theme::WARN) } else { ("well conditioned", theme::GOOD) };
+                let verdict = if !cond.is_finite() { ("cannot be unmixed (a signature is explained by the others)", theme::GATE_RED) } else if cond > 30.0 { ("poorly conditioned: noise will be amplified", theme::warn()) } else { ("well conditioned", theme::good()) };
                 ui.horizontal(|ui| {
                     ui.label(format!("condition number {}", if cond.is_finite() { format!("{cond:.2}") } else { "∞".into() }));
                     ui.label(RichText::new(verdict.0).color(verdict.1));
                 });
                 let bad = m.collinear(2.0);
                 if !bad.is_empty() {
-                    ui.label(RichText::new(format!("⚠ similar to others (collinearity ≥ 2): {}", bad.iter().map(|(f, c)| format!("{f} ({})", if c.is_finite() { format!("{c:.1}") } else { "∞".into() })).collect::<Vec<_>>().join(", "))).color(theme::WARN));
+                    ui.label(RichText::new(format!("⚠ similar to others (collinearity ≥ 2): {}", bad.iter().map(|(f, c)| format!("{f} ({})", if c.is_finite() { format!("{c:.1}") } else { "∞".into() })).collect::<Vec<_>>().join(", "))).color(theme::warn()));
                 }
                 egui::Grid::new("cos").spacing([3.0, 3.0]).show(ui, |ui| {
                     ui.label("");
                     for f in &m.fluors {
-                        ui.label(RichText::new(f).size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(f).size(11.0).color(theme::muted()));
                     }
-                    ui.label(RichText::new("collinearity").size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new("collinearity").size(11.0).color(theme::muted()));
                     ui.end_row();
                     let f = m.f();
                     for a in 0..f {
-                        ui.label(RichText::new(&m.fluors[a]).size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(&m.fluors[a]).size(11.0).color(theme::muted()));
                         for b in 0..f {
                             let v = m.qc.cosine[a * f + b];
                             let col = if a == b { Color32::from_gray(50) } else { Color32::from_rgba_unmultiplied(214, 39, 40, (v.clamp(0.0, 1.0) * 220.0) as u8) };
                             egui::Frame::none().fill(col).rounding(4.0).inner_margin(egui::Margin::symmetric(6.0, 3.0)).show(ui, |ui| ui.label(RichText::new(format!("{v:.2}")).monospace().size(11.0)));
                         }
                         let c = m.qc.collinearity[a];
-                        ui.label(RichText::new(if c.is_finite() { format!("{c:.2}") } else { "∞".into() }).monospace().size(11.0).color(if c < 2.0 { theme::GOOD } else { theme::WARN }));
+                        ui.label(RichText::new(if c.is_finite() { format!("{c:.2}") } else { "∞".into() }).monospace().size(11.0).color(if c < 2.0 { theme::good() } else { theme::warn() }));
                         ui.end_row();
                     }
                 });
                 ui.add_space(8.0);
                 egui::Grid::new("siginfo").spacing([14.0, 3.0]).show(ui, |ui| {
                     for h in ["Fluorochrome", "Control", "Peak detector", "Positive", "Negative", "Saturated", "Crosstalk %", "Signature from"] {
-                        ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(h).size(11.0).color(theme::muted()));
                     }
                     ui.end_row();
                     for i in &m.infos {
@@ -329,11 +331,11 @@ impl App {
                         ui.label(format!("{}", i.n_neg));
                         ui.label(format!("{}", i.n_saturated));
                         match i.crosstalk {
-                            Some(c) => ui.label(RichText::new(format!("{c:.1}")).monospace().color(if c < 10.0 { theme::GOOD } else if c < 25.0 { theme::TEXT } else { theme::WARN })),
+                            Some(c) => ui.label(RichText::new(format!("{c:.1}")).monospace().color(if c < 10.0 { theme::good() } else if c < 25.0 { theme::text() } else { theme::warn() })),
                             None => ui.label("—"),
                         }
                         .on_hover_text("Unmixing this control with the finished model: among its brightest tenth, the largest amount of any other fluorochrome as a percentage of its own. A single-stain control should show almost none; compare the signature methods by this number.");
-                        ui.label(RichText::new(i.method).size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(i.method).size(11.0).color(theme::muted()));
                         ui.end_row();
                     }
                 });
@@ -346,7 +348,7 @@ impl App {
                     ui.add_space(6.0);
                     egui::CollapsingHeader::new(format!("Signature similarity ({} pair(s) ≥ 0.90)", pairs.len())).default_open(!pairs.is_empty()).show(ui, |ui| {
                         for (i, k, c) in pairs.iter().take(8) {
-                            ui.label(RichText::new(format!("{} ~ {}: {c:.3}", m.fluors[*i], m.fluors[*k])).color(if *c >= 0.98 { theme::GATE_RED } else { theme::WARN }));
+                            ui.label(RichText::new(format!("{} ~ {}: {c:.3}", m.fluors[*i], m.fluors[*k])).color(if *c >= 0.98 { theme::GATE_RED } else { theme::warn() }));
                         }
                         super::comp_wizard_view::matrix_table(ui, "spec_cos", &m.fluors, &cos, 1.0, [0, 150, 200], "Cosine similarity of the signatures: values near 1 mean two fluorochromes look alike and unmixing will struggle to separate them.");
                     });
@@ -356,7 +358,7 @@ impl App {
                     ui.label(format!("Autofluorescence library: {} spectra from the unstained tube (cluster sizes {:?})", lib.len() / m.d(), counts));
                 }
                 for r in &m.rejected {
-                    ui.label(RichText::new(format!("✕ {r}")).color(theme::WARN).size(12.0));
+                    ui.label(RichText::new(format!("✕ {r}")).color(theme::warn()).size(12.0));
                 }
                 if !self.spec.log.is_empty() {
                     ui.add_space(8.0);

@@ -165,14 +165,16 @@ impl App {
         }
     }
 
-    fn cmp_shell(&mut self, ui: &mut egui::Ui, id: &str, panel: impl FnOnce(&mut Self, &mut egui::Ui), body: impl FnOnce(&mut Self, &mut egui::Ui)) {
+    fn cmp_shell(&mut self, ui: &mut egui::Ui, _id: &str, panel: impl FnOnce(&mut Self, &mut egui::Ui), body: impl FnOnce(&mut Self, &mut egui::Ui)) {
         if self.session.samples().is_empty() {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first.").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first.").color(theme::muted())));
             return;
         }
         self.cmp_sync();
-        egui::SidePanel::left(format!("{id}_cfg")).resizable(false).exact_width(320.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| panel(self, ui));
+        self.dock(ui, super::docks::Side::Left, 320.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| panel(app, ui));
+        });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| body(self, ui));
@@ -210,7 +212,7 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut self.cmp.groups[i]).desired_width(70.0).hint_text("group"));
                     if !with_check {
                         let v = self.cmp.values.get(i).copied().flatten();
-                        ui.add_sized([70.0, 16.0], egui::Label::new(RichText::new(v.map_or("—".to_string(), |v| format!("{v:.4}"))).monospace().size(11.0).color(theme::MUTED)));
+                        ui.add_sized([70.0, 16.0], egui::Label::new(RichText::new(v.map_or("—".to_string(), |v| format!("{v:.4}"))).monospace().size(11.0).color(theme::muted())));
                     }
                     ui.label(RichText::new(name.trim_end_matches(".fcs")).size(12.0));
                 });
@@ -256,13 +258,13 @@ impl App {
                     theme::caption(ui, "The i-th sample of the first group is paired with the i-th of the second, in the order the samples are listed.");
                 }
                 ui.add_space(8.0);
-                if ui.add(egui::Button::new(RichText::new("Compare").strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(280.0, 32.0))).clicked() {
+                if ui.add(egui::Button::new(RichText::new("Compare").strong()).fill(theme::accent_dim()).min_size(egui::vec2(280.0, 32.0))).clicked() {
                     app.run_comparison();
                 }
             },
             |app, ui| {
                 let Some((label, c)) = app.cmp.result.as_ref() else {
-                    ui.label(RichText::new("Assign samples to groups and press Compare.").color(theme::MUTED));
+                    ui.label(RichText::new("Assign samples to groups and press Compare.").color(theme::muted()));
                     return;
                 };
                 ui.label(RichText::new(label).strong());
@@ -283,22 +285,22 @@ impl App {
                         painter.circle_filled(frame.to_screen(cx + jitter, *v), 4.0, colour);
                     }
                     let (a, b) = (frame.to_screen(cx - 0.3, g.median), frame.to_screen(cx + 0.3, g.median));
-                    painter.line_segment([a, b], egui::Stroke::new(2.0_f32, Color32::WHITE));
-                    painter.text(Pos2::new(frame.to_screen(cx, lo - pad).x, rect.bottom() - 2.0), Align2::CENTER_BOTTOM, format!("{} (n={})", g.name, g.n), FontId::proportional(11.0), theme::TEXT);
+                    painter.line_segment([a, b], egui::Stroke::new(2.0_f32, theme::plot_ink()));
+                    painter.text(Pos2::new(frame.to_screen(cx, lo - pad).x, rect.bottom() - 2.0), Align2::CENTER_BOTTOM, format!("{} (n={})", g.name, g.n), FontId::proportional(11.0), theme::text());
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    egui::Frame::none().fill(theme::PANEL_2).rounding(8.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
+                    egui::Frame::none().fill(theme::panel_2()).rounding(8.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&c.test).size(12.0).color(theme::MUTED));
+                            ui.label(RichText::new(&c.test).size(12.0).color(theme::muted()));
                             ui.label(RichText::new(format!("p = {:.4}   {}", c.p, c.stars)).strong().size(22.0));
-                            ui.label(RichText::new(format!("{} p-value", c.method)).size(11.0).color(theme::MUTED));
+                            ui.label(RichText::new(format!("{} p-value", c.method)).size(11.0).color(theme::muted()));
                         });
                     });
                 });
                 if !c.dropped.is_empty() {
                     let d: Vec<String> = c.dropped.iter().map(|(g, n)| format!("{g}: {n}")).collect();
-                    ui.label(RichText::new(format!("Left out because the value could not be computed (non-finite or missing population): {}", d.join(", "))).color(theme::WARN));
+                    ui.label(RichText::new(format!("Left out because the value could not be computed (non-finite or missing population): {}", d.join(", "))).color(theme::warn()));
                 }
                 if !c.posthoc.is_empty() {
                     ui.add_space(6.0);
@@ -315,7 +317,7 @@ impl App {
                 ui.add_space(6.0);
                 egui::Grid::new("grp_tbl").num_columns(3).spacing([24.0, 4.0]).show(ui, |ui| {
                     for h in ["Group", "n", "Median"] {
-                        ui.label(RichText::new(h).color(theme::MUTED));
+                        ui.label(RichText::new(h).color(theme::muted()));
                     }
                     ui.end_row();
                     for g in &c.groups {
@@ -374,13 +376,13 @@ impl App {
                 theme::caption(ui, "Tick the samples to use. A group name is optional; without one each sample is its own curve.");
                 app.cmp_group_table(ui, true);
                 ui.add_space(8.0);
-                if ui.add(egui::Button::new(RichText::new("Plot kinetics").strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(280.0, 32.0))).clicked() {
+                if ui.add(egui::Button::new(RichText::new("Plot kinetics").strong()).fill(theme::accent_dim()).min_size(egui::vec2(280.0, 32.0))).clicked() {
                     app.run_kinetics();
                 }
             },
             |app, ui| {
                 let Some(run) = app.cmp.k_result.as_ref() else {
-                    ui.label(RichText::new("Choose the channel and press Plot kinetics.").color(theme::MUTED));
+                    ui.label(RichText::new("Choose the channel and press Plot kinetics.").color(theme::muted()));
                     return;
                 };
                 ui.label(RichText::new(format!("{} against time", run.channel)).strong());
@@ -431,12 +433,12 @@ impl App {
                 }
                 if !run.skipped.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(RichText::new(format!("{} sample(s) not used:", run.skipped.len())).color(theme::WARN));
+                    ui.label(RichText::new(format!("{} sample(s) not used:", run.skipped.len())).color(theme::warn()));
                     for s in &run.skipped {
-                        ui.label(RichText::new(s).size(12.0).color(theme::WARN));
+                        ui.label(RichText::new(s).size(12.0).color(theme::warn()));
                     }
                 }
-                ui.label(RichText::new("Gaps are bins with no events; the curve is broken there rather than drawn as zero.").size(11.0).color(theme::MUTED));
+                ui.label(RichText::new("Gaps are bins with no events; the curve is broken there rather than drawn as zero.").size(11.0).color(theme::muted()));
             },
         );
     }

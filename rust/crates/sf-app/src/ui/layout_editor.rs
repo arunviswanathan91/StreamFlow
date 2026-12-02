@@ -180,8 +180,10 @@ impl App {
     // ---- screen --------------------------------------------------------------------------------------------------
 
     pub(super) fn editor_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::SidePanel::left("led_cfg").resizable(false).exact_width(330.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.editor_panel(ui, ctx));
+        self.dock(ui, super::docks::Side::Left, 330.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.editor_panel(ui, ctx));
+        });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| self.editor_canvas(ui, ctx));
     }
@@ -286,7 +288,7 @@ impl App {
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.add(egui::Button::new(RichText::new("Run batch").strong()).fill(theme::ACCENT_DIM)).clicked() {
+            if ui.add(egui::Button::new(RichText::new("Run batch").strong()).fill(theme::accent_dim())).clicked() {
                 if let Err(e) = self.editor_run_batch(Some(ctx)) {
                     self.status = e;
                 } else {
@@ -308,7 +310,7 @@ impl App {
         self.page_image_row(ui, &pages, cur, &stem);
         self.lay.ed.batch = pages;
         if !self.lay.ed.notes.is_empty() {
-            ui.label(RichText::new(format!("{} problem(s):", self.lay.ed.notes.len())).color(theme::WARN).size(12.0));
+            ui.label(RichText::new(format!("{} problem(s):", self.lay.ed.notes.len())).color(theme::warn()).size(12.0));
             egui::ScrollArea::vertical().id_salt("led_notes").max_height(110.0).show(ui, |ui| {
                 for n in &self.lay.ed.notes {
                     theme::caption(ui, n.clone());
@@ -388,7 +390,7 @@ impl App {
             ui.checkbox(&mut t.show_fmo, "FMO");
             ui.checkbox(&mut t.legend, "Legend");
         });
-        ui.label(RichText::new("Title").size(11.5).color(theme::MUTED));
+        ui.label(RichText::new("Title").size(11.5).color(theme::muted()));
         ui.add(egui::TextEdit::singleline(&mut t.title).desired_width(290.0));
         theme::section(ui, "Layers");
         let mut remove: Option<usize> = None;
@@ -465,14 +467,14 @@ impl App {
         if let Some(Sel::Tile(id)) = self.lay.ed.selected {
             if let Some(t) = doc_tiles.iter().find(|t| t.id == id) {
                 let r = Rect::from_min_size(to_screen(t.x, t.y), egui::vec2(t.w * scale, t.h * scale));
-                painter.rect_stroke(r, 0.0, Stroke::new(1.5_f32, theme::ACCENT));
-                painter.rect_filled(Rect::from_center_size(r.right_bottom(), egui::vec2(9.0, 9.0)), 1.0, theme::ACCENT);
+                painter.rect_stroke(r, 0.0, Stroke::new(1.5_f32, theme::accent()));
+                painter.rect_filled(Rect::from_center_size(r.right_bottom(), egui::vec2(9.0, 9.0)), 1.0, theme::accent());
             }
         }
         if let Some(Sel::Text(id)) = self.lay.ed.selected {
             if let Some(t) = self.lay.ed.doc.texts.iter().find(|t| t.id == id) {
                 let w = crate::figure::text_width(&t.text, t.size, t.bold).max(20.0);
-                painter.rect_stroke(Rect::from_min_size(to_screen(t.x, t.y), egui::vec2(w * scale, t.size * 1.2 * scale)).expand(2.0), 0.0, Stroke::new(1.2_f32, theme::ACCENT));
+                painter.rect_stroke(Rect::from_min_size(to_screen(t.x, t.y), egui::vec2(w * scale, t.size * 1.2 * scale)).expand(2.0), 0.0, Stroke::new(1.2_f32, theme::accent()));
             }
         }
         // dropping a sample: highlight the tile it would join, or the page it would create a tile on
@@ -562,7 +564,7 @@ impl App {
                 }
             }
             None => {
-                ui.label(RichText::new("Drop a sample here to make a plot").color(theme::MUTED));
+                ui.label(RichText::new("Drop a sample here to make a plot").color(theme::muted()));
             }
         });
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !ctx.wants_keyboard_input() {

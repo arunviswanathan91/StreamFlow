@@ -359,7 +359,7 @@ impl App {
         let table = self.ana_gate_table(kind);
         let have = table.iter().any(|(_, r)| r.iter().any(|v| v.is_some()));
         ui.horizontal(|ui| {
-            if ui.add(egui::Button::new(RichText::new(if have { "Update the gates from this result" } else { "Make gates on all samples" }).strong()).fill(theme::ACCENT_DIM)).clicked() {
+            if ui.add(egui::Button::new(RichText::new(if have { "Update the gates from this result" } else { "Make gates on all samples" }).strong()).fill(theme::accent_dim())).clicked() {
                 self.status = match self.ana_make_gates(kind) {
                     Ok(m) => m,
                     Err(e) => format!("Could not make the gates: {e}"),
@@ -373,9 +373,9 @@ impl App {
         let names = Self::ana_gate_names(kind);
         let mut open: Option<usize> = None;
         egui::Grid::new(("ana_gate_table", kind as u8)).striped(true).spacing([16.0, 3.0]).show(ui, |ui| {
-            ui.label(RichText::new("Sample").size(11.0).color(theme::MUTED));
+            ui.label(RichText::new("Sample").size(11.0).color(theme::muted()));
             for n in names {
-                ui.label(RichText::new(format!("{n} %")).size(11.0).color(theme::MUTED));
+                ui.label(RichText::new(format!("{n} %")).size(11.0).color(theme::muted()));
             }
             ui.label("");
             ui.end_row();
@@ -535,7 +535,7 @@ impl App {
             }
         }
         ui.add_space(10.0);
-        if ui.add(egui::Button::new(RichText::new("Run").strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(260.0, 32.0))).clicked() {
+        if ui.add(egui::Button::new(RichText::new("Run").strong()).fill(theme::accent_dim()).min_size(egui::vec2(260.0, 32.0))).clicked() {
             match kind {
                 Kind::Cycle => self.run_cell_cycle(),
                 Kind::Prolif => self.run_proliferation(),
@@ -546,12 +546,14 @@ impl App {
 
     fn ana_frame(&mut self, ui: &mut egui::Ui, kind: Kind, body: impl FnOnce(&mut Self, &mut egui::Ui)) {
         if self.session.samples().is_empty() {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Load a sample first.").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Load a sample first.").color(theme::muted())));
             return;
         }
         self.ana_sync();
-        egui::SidePanel::left(format!("ana_cfg_{}", kind as u8)).resizable(false).exact_width(300.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.ana_panel(ui, kind));
+        self.dock(ui, super::docks::Side::Left, 300.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.ana_panel(ui, kind));
+        });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| body(self, ui));
@@ -561,7 +563,7 @@ impl App {
     pub(super) fn cell_cycle_screen(&mut self, ui: &mut egui::Ui) {
         self.ana_frame(ui, Kind::Cycle, |app, ui| {
             let Some((label, r)) = app.ana.cycle.as_ref() else {
-                ui.label(RichText::new("Pick the DNA channel and press Run.").color(theme::MUTED));
+                ui.label(RichText::new("Pick the DNA channel and press Run.").color(theme::muted()));
                 return;
             };
             ui.label(RichText::new(format!("{label} · {} events fitted", r.n)).strong());
@@ -587,7 +589,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(format!("G0/G1 peak {:.0} · G2/M peak {:.0} · R² {:.4} · RMSE {:.2}", r.mu_g1, r.mu_g2, r.r2, r.rmse));
             if r.r2 < 0.8 {
-                ui.label(RichText::new(format!("Poor fit (R² {:.2}). This histogram does not look like a DNA-content distribution with a G0/G1 and a G2/M peak, so the phase percentages are not reliable. Check the channel, gate single cells first, or place the G0/G1 peak by hand.", r.r2)).color(theme::WARN));
+                ui.label(RichText::new(format!("Poor fit (R² {:.2}). This histogram does not look like a DNA-content distribution with a G0/G1 and a G2/M peak, so the phase percentages are not reliable. Check the channel, gate single cells first, or place the G0/G1 peak by hand.", r.r2)).color(theme::warn()));
             }
             if ui.button("Copy results").clicked() {
                 let t = format!("sample\t{label}\nG0/G1 %\t{:.2}\nS %\t{:.2}\nG2/M %\t{:.2}\nCV G0/G1 %\t{:.2}\nCV G2/M %\t{:.2}\nR2\t{:.4}\nevents\t{}\n", r.g1_pct, r.s_pct, r.g2_pct, r.cv_g1, r.cv_g2, r.r2, r.n);
@@ -600,7 +602,7 @@ impl App {
     pub(super) fn proliferation_screen(&mut self, ui: &mut egui::Ui) {
         self.ana_frame(ui, Kind::Prolif, |app, ui| {
             let Some((label, r)) = app.ana.prolif.as_ref() else {
-                ui.label(RichText::new("Pick the dye channel and press Run.").color(theme::MUTED));
+                ui.label(RichText::new("Pick the dye channel and press Run.").color(theme::muted()));
                 return;
             };
             ui.label(RichText::new(format!("{label} · {} events fitted", r.n)).strong());
@@ -613,7 +615,7 @@ impl App {
             for (k, c) in r.curves.iter().enumerate() {
                 frame.line(ui, &r.x, c, GEN[k % GEN.len()], 1.5);
             }
-            ui.label(RichText::new("log10 of the dye signal; generation 0 (undivided) is the brightest peak on the right.").size(11.0).color(theme::MUTED));
+            ui.label(RichText::new("log10 of the dye signal; generation 0 (undivided) is the brightest peak on the right.").size(11.0).color(theme::muted()));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 big_number(ui, "Division index", format!("{:.2}", r.di));
@@ -623,7 +625,7 @@ impl App {
             ui.add_space(8.0);
             egui::Grid::new("gen_tbl").num_columns(3).spacing([24.0, 4.0]).show(ui, |ui| {
                 for h in ["Generation", "Cells", "% of cells"] {
-                    ui.label(RichText::new(h).color(theme::MUTED));
+                    ui.label(RichText::new(h).color(theme::muted()));
                 }
                 ui.end_row();
                 for g in &r.generations {
@@ -649,7 +651,7 @@ impl App {
             let cof = app.ana.cofactor;
             let (a_ch, p_ch) = (app.ana.annexin_channel.clone(), app.ana.pi_channel.clone());
             let Some((label, r, pts)) = app.ana.apop.as_ref() else {
-                ui.label(RichText::new("Pick the two channels and press Run.").color(theme::MUTED));
+                ui.label(RichText::new("Pick the two channels and press Run.").color(theme::muted()));
                 return;
             };
             ui.label(RichText::new(format!("{label} · {} events", r.n)).strong());
@@ -677,8 +679,8 @@ impl App {
                 };
                 painter.circle_filled(frame.to_screen(tf(*x), tf(*y)), 1.3, c);
             }
-            frame.vline(ui, tx, Color32::from_gray(200), "");
-            frame.hline(ui, ty, Color32::from_gray(200));
+            frame.vline(ui, tx, theme::plot_ink(), "");
+            frame.hline(ui, ty, theme::plot_ink());
             let q = r.quadrants;
             for (txt, fx, fy) in [("Necrotic", 0.12, 0.08), ("Late apoptotic", 0.88, 0.08), ("Live", 0.12, 0.88), ("Early apoptotic", 0.88, 0.88)] {
                 let pct = match txt {
@@ -687,9 +689,9 @@ impl App {
                     "Live" => q.live,
                     _ => q.early,
                 };
-                painter.text(Pos2::new(rect.left() + fx * rect.width(), rect.top() + fy * rect.height()), Align2::CENTER_CENTER, format!("{txt}\n{pct:.1}%"), FontId::proportional(12.0), Color32::WHITE);
+                painter.text(Pos2::new(rect.left() + fx * rect.width(), rect.top() + fy * rect.height()), Align2::CENTER_CENTER, format!("{txt}\n{pct:.1}%"), FontId::proportional(12.0), theme::plot_ink());
             }
-            ui.label(RichText::new(format!("x: {a_ch}   y: {p_ch}   (arcsinh display, {} of {} events drawn)", pts.len(), r.n)).size(11.0).color(theme::MUTED));
+            ui.label(RichText::new(format!("x: {a_ch}   y: {p_ch}   (arcsinh display, {} of {} events drawn)", pts.len(), r.n)).size(11.0).color(theme::muted()));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 phase_card(ui, "Live", q.live, G1, None);
@@ -699,9 +701,9 @@ impl App {
             });
             ui.add_space(6.0);
             ui.label(format!("Thresholds (raw units): {a_ch} {:.1} · {p_ch} {:.1}", r.annexin_threshold, r.pi_threshold));
-            ui.label(RichText::new(format!("{a_ch}: {} · {p_ch}: {}", r.annexin_basis.label(), r.pi_basis.label())).size(11.0).color(theme::MUTED));
+            ui.label(RichText::new(format!("{a_ch}: {} · {p_ch}: {}", r.annexin_basis.label(), r.pi_basis.label())).size(11.0).color(theme::muted()));
             if r.annexin_basis.is_doubtful() || r.pi_basis.is_doubtful() {
-                ui.label(RichText::new("At least one threshold is an automatic guess with weak support (the populations overlap, or there is only one). The percentages on that axis are not reliable: choose a negative control under 'Thresholds from', or move the gates by hand after making them.").color(theme::WARN));
+                ui.label(RichText::new("At least one threshold is an automatic guess with weak support (the populations overlap, or there is only one). The percentages on that axis are not reliable: choose a negative control under 'Thresholds from', or move the gates by hand after making them.").color(theme::warn()));
             }
             if ui.button("Copy results").clicked() {
                 let t = format!("sample\t{label}\nlive %\t{:.2}\nearly apoptotic %\t{:.2}\nlate apoptotic %\t{:.2}\nnecrotic %\t{:.2}\nannexin threshold\t{:.4}\t{}\nviability threshold\t{:.4}\t{}\nevents\t{}\n", q.live, q.early, q.late, q.necrotic, r.annexin_threshold, r.annexin_basis.label(), r.pi_threshold, r.pi_basis.label(), r.n);
@@ -713,21 +715,21 @@ impl App {
 }
 
 fn big_number(ui: &mut egui::Ui, label: &str, value: String) {
-    egui::Frame::none().fill(theme::PANEL_2).rounding(8.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
+    egui::Frame::none().fill(theme::panel_2()).rounding(8.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(label).size(11.0).color(theme::MUTED));
+            ui.label(RichText::new(label).size(11.0).color(theme::muted()));
             ui.label(RichText::new(value).strong().size(22.0));
         });
     });
 }
 
 fn phase_card(ui: &mut egui::Ui, name: &str, pct: f64, colour: Color32, cv: Option<f64>) {
-    egui::Frame::none().fill(theme::PANEL_2).rounding(8.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
+    egui::Frame::none().fill(theme::panel_2()).rounding(8.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
         ui.vertical(|ui| {
             ui.label(RichText::new(format!("● {name}")).size(12.0).color(colour));
             ui.label(RichText::new(format!("{pct:.1}%")).strong().size(22.0));
             if let Some(cv) = cv {
-                ui.label(RichText::new(format!("CV {cv:.1}%")).size(11.0).color(theme::MUTED));
+                ui.label(RichText::new(format!("CV {cv:.1}%")).size(11.0).color(theme::muted()));
             }
         });
     });
@@ -748,7 +750,7 @@ pub(super) fn plot_area(ui: &mut egui::Ui, height: f32) -> Rect {
         }
     });
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, height), Sense::hover());
-    ui.painter().rect_filled(rect, 6.0, theme::INPUT);
+    ui.painter().rect_filled(rect, 6.0, theme::input());
     if let Some(dest) = asked {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(super::PLOT_CAPTURE), std::sync::Arc::new(std::sync::Mutex::new(Some((rect, dest))))));
     }
@@ -776,17 +778,17 @@ impl Frame {
     }
     pub(super) fn draw_axes(&self, ui: &egui::Ui) {
         let p = ui.painter();
-        let grid = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20));
+        let grid = Stroke::new(1.0_f32, theme::plot_grid());
         for k in 0..=4 {
             let f = k as f32 / 4.0;
             let (y, x) = (self.rect.bottom() - f * self.rect.height(), self.rect.left() + f * self.rect.width());
             p.line_segment([Pos2::new(self.rect.left(), y), Pos2::new(self.rect.right(), y)], grid);
-            p.text(Pos2::new(self.rect.left() - 4.0, y), Align2::RIGHT_CENTER, short(self.y0 + (self.y1 - self.y0) * f as f64), FontId::proportional(10.0), theme::MUTED);
+            p.text(Pos2::new(self.rect.left() - 4.0, y), Align2::RIGHT_CENTER, short(self.y0 + (self.y1 - self.y0) * f as f64), FontId::proportional(10.0), theme::muted());
             if self.x_ticks {
-                p.text(Pos2::new(x, self.rect.bottom() + 3.0), Align2::CENTER_TOP, short(self.x0 + (self.x1 - self.x0) * f as f64), FontId::proportional(10.0), theme::MUTED);
+                p.text(Pos2::new(x, self.rect.bottom() + 3.0), Align2::CENTER_TOP, short(self.x0 + (self.x1 - self.x0) * f as f64), FontId::proportional(10.0), theme::muted());
             }
         }
-        p.rect_stroke(self.rect, 0.0, Stroke::new(1.0_f32, Color32::from_gray(70)));
+        p.rect_stroke(self.rect, 0.0, Stroke::new(1.0_f32, theme::plot_axis()));
     }
     pub(super) fn bars(&self, ui: &egui::Ui, x: &[f64], y: &[f64], colour: Color32) {
         let p = ui.painter_at(self.rect);

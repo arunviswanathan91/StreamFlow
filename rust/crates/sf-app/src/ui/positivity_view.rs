@@ -26,7 +26,7 @@ fn role_colour(r: Role) -> Color32 {
         Role::SingleStain => C_SINGLE,
         Role::Unstained => C_UNSTAINED,
         Role::Fmo => C_FMO,
-        Role::Ignore => theme::MUTED,
+        Role::Ignore => theme::muted(),
     }
 }
 
@@ -167,7 +167,7 @@ impl App {
                         egui::Grid::new("pos_roles").num_columns(2).striped(true).show(ui, |ui| {
                             for (i, name) in names.iter().enumerate() {
                                 let role = &mut self.disc.pos.roles[i];
-                                ui.label(RichText::new(name).size(12.0).color(if *role == Role::Ignore { theme::MUTED } else { theme::TEXT })).on_hover_text(name);
+                                ui.label(RichText::new(name).size(12.0).color(if *role == Role::Ignore { theme::muted() } else { theme::text() })).on_hover_text(name);
                                 egui::ComboBox::from_id_salt(("pos_role", i)).width(110.0).selected_text(RichText::new(role.label()).color(role_colour(*role))).show_ui(ui, |ui| {
                                     for r in Role::ALL {
                                         ui.selectable_value(role, r, r.label());
@@ -184,7 +184,7 @@ impl App {
                     let p = &mut self.disc.pos;
                     let sets: Vec<&[f64]> = p.traces.iter().map(|t| t.values.as_slice()).chain(std::iter::once(pooled.as_slice())).collect();
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().clamp(420.0, 620.0), 300.0), Sense::click_and_drag());
-                    ui.painter().rect_filled(rect, 6.0, theme::INPUT);
+                    ui.painter().rect_filled(rect, 6.0, theme::input());
                     if let Some((lo, hi, curves)) = positivity::curves(&sets, 128) {
                         let f = Frame::new(rect, lo, hi, 0.0, 1.05);
                         p.plot_rect = Some(f.rect);
@@ -248,7 +248,7 @@ impl App {
                         ui.label("Threshold");
                         let raw_now = input.request.transform.invert(p.value);
                         let changed = ui.add(egui::DragValue::new(&mut p.value).speed(0.01).max_decimals(4)).on_hover_text("In the map's units (the x axis)").changed();
-                        ui.label(RichText::new(format!("= {raw_now:.0} raw")).size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(format!("= {raw_now:.0} raw")).size(11.0).color(theme::muted()));
                         if changed {
                             p.basis = match positivity::negative_reference(&p.traces) {
                                 Some(n) => format!("typed, checked against {}", n.source),
@@ -295,21 +295,21 @@ impl App {
                             ui.label(RichText::new(format!("{:.2} % above", positivity::percent_above(&t.values, p.value))).monospace());
                             ui.end_row();
                         }
-                        ui.label(RichText::new("Pooled samples of the map").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Pooled samples of the map").size(12.0).color(theme::muted()));
                         ui.label(RichText::new(format!("{:.2} % above", positivity::percent_above(&pooled, p.value))).monospace());
                         ui.end_row();
                     });
                     theme::caption(ui, format!("Rests on: {}", p.basis));
                     for e in &p.errors {
-                        ui.label(RichText::new(e).size(11.0).color(theme::WARN));
+                        ui.label(RichText::new(e).size(11.0).color(theme::warn()));
                     }
                     let has_neg = positivity::negative_reference(&p.traces).is_some();
                     if !has_neg {
-                        ui.label(RichText::new("Mark an unstained or FMO control: without one this would not be a control-derived threshold.").color(theme::WARN));
+                        ui.label(RichText::new("Mark an unstained or FMO control: without one this would not be a control-derived threshold.").color(theme::warn()));
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        apply = ui.add_enabled(has_neg && p.value.is_finite(), egui::Button::new(RichText::new("Use this threshold").strong()).fill(theme::ACCENT_DIM)).clicked();
+                        apply = ui.add_enabled(has_neg && p.value.is_finite(), egui::Button::new(RichText::new("Use this threshold").strong()).fill(theme::accent_dim())).clicked();
                         cancel = ui.button("Cancel").clicked();
                     });
                 });

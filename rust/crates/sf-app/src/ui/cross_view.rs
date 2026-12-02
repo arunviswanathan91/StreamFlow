@@ -75,17 +75,17 @@ fn heat_table(ui: &mut egui::Ui, id: &str, rows: &[String], cols: &[String], val
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter_at(rect);
         for (c, name) in col_labels.iter().enumerate() {
-            p.text(Pos2::new(rect.left() + lw + cw * (c as f32 + 0.5), rect.top() + hh - 4.0), Align2::CENTER_BOTTOM, name, FontId::proportional(10.5), theme::MUTED);
+            p.text(Pos2::new(rect.left() + lw + cw * (c as f32 + 0.5), rect.top() + hh - 4.0), Align2::CENTER_BOTTOM, name, FontId::proportional(10.5), theme::muted());
         }
         for (r, name) in row_labels.iter().enumerate() {
             let y = rect.top() + hh + rh * r as f32;
-            p.text(Pos2::new(rect.left() + 4.0, y + rh / 2.0), Align2::LEFT_CENTER, name, FontId::proportional(12.0), theme::TEXT);
+            p.text(Pos2::new(rect.left() + 4.0, y + rh / 2.0), Align2::LEFT_CENTER, name, FontId::proportional(12.0), theme::text());
             for c in 0..cols.len() {
                 let cell = egui::Rect::from_min_size(Pos2::new(rect.left() + lw + cw * c as f32, y), egui::vec2(cw - 2.0, rh - 2.0));
                 let v = values[r][c];
                 if v.is_nan() {
                     p.rect_filled(cell, 2.0, Color32::from_rgb(0x20, 0x2E, 0x3E));
-                    p.text(cell.center(), Align2::CENTER_CENTER, "—", FontId::proportional(11.0), theme::MUTED);
+                    p.text(cell.center(), Align2::CENTER_CENTER, "—", FontId::proportional(11.0), theme::muted());
                 } else {
                     let zz = z[r][c];
                     p.rect_filled(cell, 2.0, heat(zz));
@@ -179,29 +179,31 @@ impl App {
 
     pub(super) fn cross_sample_screen(&mut self, ui: &mut egui::Ui) {
         if self.session.samples().is_empty() {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples with gated populations first.").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples with gated populations first.").color(theme::muted())));
             return;
         }
         self.xs_sync();
-        egui::SidePanel::left("xs_cfg").resizable(false).exact_width(280.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
+        self.dock(ui, super::docks::Side::Left, 280.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
             ui.label(RichText::new("Cross-sample").strong().size(16.0));
             theme::caption(ui, "How each gated population varies from sample to sample: a frequency matrix, a consistency check, a radar and per-channel MFI drift.");
             theme::section(ui, "Samples");
-            self.xs_samples_panel(ui);
+            app.xs_samples_panel(ui);
             egui::ScrollArea::vertical().id_salt("xs_samples").max_height(380.0).show(ui, |ui| {
-                let labels = short_all(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+                let labels = short_all(&app.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
                 for i in 0..labels.len() {
-                    ui.checkbox(&mut self.xs.sel[i], labels[i].clone());
+                    ui.checkbox(&mut app.xs.sel[i], labels[i].clone());
                 }
             });
             ui.add_space(8.0);
-            if ui.add(egui::Button::new(RichText::new("Compute").strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(250.0, 32.0))).clicked() {
-                self.run_cross_sample();
+            if ui.add(egui::Button::new(RichText::new("Compute").strong()).fill(theme::accent_dim()).min_size(egui::vec2(250.0, 32.0))).clicked() {
+                app.run_cross_sample();
             }
+        });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             let Some(m) = self.xs.matrix.clone() else {
-                ui.label(RichText::new("Tick the samples and press Compute.").color(theme::MUTED));
+                ui.label(RichText::new("Tick the samples and press Compute.").color(theme::muted()));
                 return;
             };
             ui.horizontal(|ui| {
@@ -225,7 +227,7 @@ impl App {
                     egui::ScrollArea::vertical().id_salt("xs_cons").auto_shrink([false, false]).show(ui, |ui| {
                         egui::Grid::new("cons").num_columns(6).spacing([22.0, 5.0]).striped(true).show(ui, |ui| {
                             for h in ["Population", "Samples", "Mean %", "SD", "CV %", ""] {
-                                ui.label(RichText::new(h).color(theme::MUTED));
+                                ui.label(RichText::new(h).color(theme::muted()));
                             }
                             ui.end_row();
                             for c in rows {
@@ -235,7 +237,7 @@ impl App {
                                 ui.label(format!("{:.2}", c.sd));
                                 ui.label(format!("{:.1}", c.cv));
                                 if c.consistent {
-                                    ui.label(RichText::new("consistent").color(theme::GOOD));
+                                    ui.label(RichText::new("consistent").color(theme::good()));
                                 } else {
                                     ui.label(RichText::new("⚠ inconsistent").color(theme::GATE_RED).strong());
                                 }
@@ -246,7 +248,7 @@ impl App {
                 }
                 Tab::Radar => match cross_sample::radar(&m, 12) {
                     None => {
-                        ui.label(RichText::new("A radar needs at least three populations across the selected samples.").color(theme::MUTED));
+                        ui.label(RichText::new("A radar needs at least three populations across the selected samples.").color(theme::muted()));
                     }
                     Some(r) => {
                         theme::caption(ui, "One polygon per sample; each axis is scaled so its largest value across samples reaches the rim (first 12 populations).");
@@ -258,7 +260,7 @@ impl App {
                             let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * ai as f32 / k as f32;
                             c + egui::vec2(rad * f * a.cos(), rad * f * a.sin())
                         };
-                        let grid = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30));
+                        let grid = Stroke::new(1.0_f32, theme::plot_grid());
                         for ring in 1..=4 {
                             let pts: Vec<Pos2> = (0..k).map(|ai| at(ai, ring as f32 / 4.0)).collect();
                             p.add(Shape::closed_line(pts, grid));
@@ -266,7 +268,7 @@ impl App {
                         for ai in 0..k {
                             p.line_segment([c, at(ai, 1.0)], grid);
                             let lp = at(ai, 1.12);
-                            p.text(lp, Align2::CENTER_CENTER, short(&pop_label(&r.axes[ai])), FontId::proportional(10.5), theme::TEXT);
+                            p.text(lp, Align2::CENTER_CENTER, short(&pop_label(&r.axes[ai])), FontId::proportional(10.5), theme::text());
                         }
                         for (si, fr) in r.fractions.iter().enumerate() {
                             let col = GEN[si % GEN.len()];
@@ -311,49 +313,51 @@ impl App {
 
     pub(super) fn classifier_screen(&mut self, ui: &mut egui::Ui) {
         if self.session.samples().is_empty() {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples with gated populations first.").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples with gated populations first.").color(theme::muted())));
             return;
         }
         self.xs_sync();
-        egui::SidePanel::left("cls_cfg").resizable(false).exact_width(320.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
+        self.dock(ui, super::docks::Side::Left, 320.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(RichText::new("Classifier").strong().size(16.0));
                 theme::caption(ui, "Each sample becomes a vector of population frequencies. PCA shows how the samples relate; with two or more groups a Random Forest reports how well the groups can be told apart and which populations do it.");
                 theme::section(ui, "Samples and groups");
                 theme::caption(ui, "Group names are shared with Stats Comparison. A sample without a group is plotted but not used to train the forest.");
-                self.xs_samples_panel(ui);
+                app.xs_samples_panel(ui);
                 egui::ScrollArea::vertical().id_salt("cls_samples").max_height(300.0).show(ui, |ui| {
-                    let labels = short_all(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+                    let labels = short_all(&app.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
                     for i in 0..labels.len() {
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.xs.sel[i], "");
-                            ui.add(egui::TextEdit::singleline(&mut self.cmp.groups[i]).desired_width(70.0).hint_text("group"));
+                            ui.checkbox(&mut app.xs.sel[i], "");
+                            ui.add(egui::TextEdit::singleline(&mut app.cmp.groups[i]).desired_width(70.0).hint_text("group"));
                             ui.label(RichText::new(&labels[i]).size(12.0));
                         });
                     }
                 });
-                if let Some(m) = self.xs.matrix.clone() {
+                if let Some(m) = app.xs.matrix.clone() {
                     theme::section(ui, "Populations used as features");
-                    self.xs.use_pop.resize(m.populations.len(), true);
+                    app.xs.use_pop.resize(m.populations.len(), true);
                     egui::ScrollArea::vertical().id_salt("cls_pops").max_height(160.0).show(ui, |ui| {
                         for (i, p) in m.populations.iter().enumerate() {
-                            ui.checkbox(&mut self.xs.use_pop[i], pop_label(p));
+                            ui.checkbox(&mut app.xs.use_pop[i], pop_label(p));
                         }
                     });
                 }
                 ui.horizontal(|ui| {
                     ui.label("seed");
-                    ui.add(egui::DragValue::new(&mut self.xs.seed));
+                    ui.add(egui::DragValue::new(&mut app.xs.seed));
                 });
                 ui.add_space(8.0);
-                if ui.add(egui::Button::new(RichText::new("Run classifier").strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(280.0, 32.0))).clicked() {
-                    self.run_classifier();
+                if ui.add(egui::Button::new(RichText::new("Run classifier").strong()).fill(theme::accent_dim()).min_size(egui::vec2(280.0, 32.0))).clicked() {
+                    app.run_classifier();
                 }
             });
         });
+        });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             let Some(r) = self.xs.class.clone() else {
-                ui.label(RichText::new("Assign groups (optional) and press Run classifier.").color(theme::MUTED));
+                ui.label(RichText::new("Assign groups (optional) and press Run classifier.").color(theme::muted()));
                 return;
             };
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -381,8 +385,8 @@ impl App {
                     let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
                     let end = frame.to_screen(cx + lx * span, cy + ly * span);
                     let o = frame.to_screen(cx, cy);
-                    p.line_segment([o, end], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 60)));
-                    p.text(end, Align2::LEFT_BOTTOM, short(&r.feature_names[j]), FontId::proportional(10.0), theme::MUTED);
+                    p.line_segment([o, end], Stroke::new(1.0_f32, theme::plot_ink_soft()));
+                    p.text(end, Align2::LEFT_BOTTOM, short(&r.feature_names[j]), FontId::proportional(10.0), theme::muted());
                 }
                 let short_labels = short_all(&r.sample_names);
                 for (i, s) in r.scores.iter().enumerate() {
@@ -393,7 +397,7 @@ impl App {
                     let at = frame.to_screen(s[0], s.get(1).copied().unwrap_or(0.0));
                     p.circle_filled(at, 5.0, col);
                     if r.scores.len() <= 12 {
-                        p.text(at + egui::vec2(6.0, -6.0), Align2::LEFT_BOTTOM, &short_labels[i], FontId::proportional(10.0), theme::TEXT);
+                        p.text(at + egui::vec2(6.0, -6.0), Align2::LEFT_BOTTOM, &short_labels[i], FontId::proportional(10.0), theme::text());
                     }
                 }
                 ui.horizontal(|ui| {
@@ -408,7 +412,7 @@ impl App {
                 egui::CollapsingHeader::new("Top loadings (the populations that drive PC1 and PC2)").id_salt("cls_loadings").show(ui, |ui| {
                     egui::Grid::new("cls_load_grid").striped(true).num_columns(3).show(ui, |ui| {
                         for h in ["Population", "PC1", "PC2"] {
-                            ui.label(RichText::new(h).size(11.0).color(theme::MUTED));
+                            ui.label(RichText::new(h).size(11.0).color(theme::muted()));
                         }
                         ui.end_row();
                         for &j in &r.top_loading {
@@ -437,8 +441,8 @@ impl App {
                             ui.add_sized([220.0, 16.0], egui::Label::new(RichText::new(name).size(12.0)));
                             let w = (240.0 * (v / top).clamp(0.0, 1.0)) as f32;
                             let (rr, _) = ui.allocate_exact_size(egui::vec2(w.max(1.0), 12.0), Sense::hover());
-                            ui.painter().rect_filled(rr, 2.0, theme::ACCENT);
-                            ui.label(RichText::new(format!("{v:.3}")).size(11.0).color(theme::MUTED));
+                            ui.painter().rect_filled(rr, 2.0, theme::accent());
+                            ui.label(RichText::new(format!("{v:.3}")).size(11.0).color(theme::muted()));
                         });
                     }
                 }

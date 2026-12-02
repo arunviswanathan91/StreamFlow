@@ -45,7 +45,7 @@ impl App {
     pub(super) fn scatter3d_screen(&mut self, ui: &mut egui::Ui) {
         let n = self.session.samples().len();
         if n == 0 {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first (File ▸ Load FCS…).").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first (File ▸ Load FCS…).").color(theme::muted())));
             return;
         }
         if self.s3d.sample >= n {
@@ -60,45 +60,47 @@ impl App {
                 self.s3d.chans[k] = c;
             }
         }
-        egui::SidePanel::left("s3d_cfg").resizable(false).exact_width(270.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
+        self.dock(ui, super::docks::Side::Left, 270.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
             ui.label(RichText::new("3D scatter").strong().size(16.0));
             theme::caption(ui, "Three channels of one population. Drag to turn, scroll to zoom. Colour follows Z.");
             theme::section(ui, "Sample");
-            let name = self.session.samples()[self.s3d.sample].name.clone();
+            let name = app.session.samples()[app.s3d.sample].name.clone();
             egui::ComboBox::from_id_salt("s3d_sample").width(230.0).selected_text(name).show_ui(ui, |ui| {
                 for i in 0..n {
-                    let nm = self.session.samples()[i].name.clone();
-                    ui.selectable_value(&mut self.s3d.sample, i, nm);
+                    let nm = app.session.samples()[i].name.clone();
+                    ui.selectable_value(&mut app.s3d.sample, i, nm);
                 }
             });
             theme::section(ui, "Population");
-            let tree = self.session.tree(self.s3d.sample).clone();
+            let tree = app.session.tree(app.s3d.sample).clone();
             let paths: Vec<Vec<String>> = tree.self_and_descendants(sf_gating::GateTree::ROOT).unwrap_or_default().into_iter().filter_map(|k| tree.path(k).ok()).collect();
-            egui::ComboBox::from_id_salt("s3d_pop").width(230.0).selected_text(pop_label(&self.s3d.path)).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("s3d_pop").width(230.0).selected_text(pop_label(&app.s3d.path)).show_ui(ui, |ui| {
                 for p in &paths {
-                    ui.selectable_value(&mut self.s3d.path, p.clone(), pop_label(p));
+                    ui.selectable_value(&mut app.s3d.path, p.clone(), pop_label(p));
                 }
             });
             theme::section(ui, "Channels");
             for (k, axis) in ["X", "Y", "Z (colour)"].iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(*axis);
-                    egui::ComboBox::from_id_salt(("s3d_ch", k)).width(170.0).selected_text(self.session.channel_label(&self.s3d.chans[k])).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt(("s3d_ch", k)).width(170.0).selected_text(app.session.channel_label(&app.s3d.chans[k])).show_ui(ui, |ui| {
                         for c in &chans {
-                            ui.selectable_value(&mut self.s3d.chans[k], c.clone(), self.session.channel_label(c));
+                            ui.selectable_value(&mut app.s3d.chans[k], c.clone(), app.session.channel_label(c));
                         }
                     });
                 });
             }
             theme::section(ui, "View");
-            ui.add(egui::Slider::new(&mut self.s3d.max_points, 2_000..=100_000).logarithmic(true).text("events drawn"));
+            ui.add(egui::Slider::new(&mut app.s3d.max_points, 2_000..=100_000).logarithmic(true).text("events drawn"));
             if ui.button("Front view").clicked() {
-                self.s3d.yaw = 0.0;
-                self.s3d.pitch = 0.0;
+                app.s3d.yaw = 0.0;
+                app.s3d.pitch = 0.0;
             }
             theme::caption(ui, "Each channel is on the scale a graph window gives it (logicle for fluorescence) and scaled to its 0.5–99.5 % range. Large populations are thinned evenly.");
         });
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
+        });
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             let side = ui.available_width().min(ui.available_height() - 30.0).max(200.0);
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), Sense::click_and_drag());
             self.s3d.rect = Some(rect);
@@ -158,7 +160,7 @@ impl App {
                 painter.line_segment([a, b], Stroke::new(1.5_f32, Color32::from_gray(90)));
                 painter.text(b, Align2::CENTER_CENTER, &labels[k], FontId::proportional(12.0), Color32::from_gray(40));
             }
-            ui.label(RichText::new(format!("{} of {} events drawn", cl.pts.len(), cl.total)).size(11.0).color(theme::MUTED));
+            ui.label(RichText::new(format!("{} of {} events drawn", cl.pts.len(), cl.total)).size(11.0).color(theme::muted()));
         });
     }
 }

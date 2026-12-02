@@ -176,7 +176,7 @@ pub(super) fn channel_list(ui: &mut egui::Ui, chan: &mut String, channels: &[Str
             continue;
         }
         if shown > 1 {
-            ui.label(RichText::new(format!("{title}  ({})", list.len())).size(10.5).strong().color(if *title != "Measured" && *title != "Compensated" { theme::ACCENT } else { theme::MUTED }));
+            ui.label(RichText::new(format!("{title}  ({})", list.len())).size(10.5).strong().color(if *title != "Measured" && *title != "Compensated" { theme::accent() } else { theme::muted() }));
         }
         for c in list {
             ui.selectable_value(chan, (*c).clone(), shown_as(c));
@@ -187,7 +187,7 @@ pub(super) fn channel_list(ui: &mut egui::Ui, chan: &mut String, channels: &[Str
 /// Channel + scale pickers for one axis. Returns true when anything changed.
 /// `histogram`, when given, adds a "Histogram" entry above the channels and is set when it is picked.
 #[allow(clippy::too_many_arguments)]
-fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[String], labels: &[String], ranges: &[f64], chan: &mut String, scale: &mut ScaleSpec, width: f32, histogram: Option<&mut bool>) -> bool {
+pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[String], labels: &[String], ranges: &[f64], chan: &mut String, scale: &mut ScaleSpec, width: f32, histogram: Option<&mut bool>) -> bool {
     let (before_c, before_s) = (chan.clone(), scale.clone());
     let shown = channels.iter().position(|c| c == chan).and_then(|i| labels.get(i)).cloned().unwrap_or_else(|| chan.clone());
     egui::ComboBox::from_id_salt((id, "chan")).width(width).truncate().selected_text(shown).show_ui(ui, |ui| {
@@ -269,7 +269,7 @@ fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[String], labels
                     }
                 }
                 _ => {
-                    ui.label(RichText::new("Linear axes have no parameters.").color(theme::MUTED));
+                    ui.label(RichText::new("Linear axes have no parameters.").color(theme::muted()));
                 }
             }
         })
@@ -280,31 +280,36 @@ fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[String], labels
 }
 
 impl App {
-    pub(super) fn graph_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64) {
+    /// One graph: with `chrome` (a detached window) its own toolbar, path and key hints; without (a tile of the graph
+    /// area) only the plot, its axes and its compare strip — the toolbar row, the tile header and the Inspector
+    /// carry the rest.
+    pub(super) fn graph_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, chrome: bool) {
         let Some(w) = self.session.window(id).cloned() else { return };
         self.graph_shortcuts(ctx, id, &w);
         let w = self.session.window(id).cloned().unwrap_or(w);
 
-        egui::TopBottomPanel::top(egui::Id::new(("g_tools", id))).resizable(false).exact_height(78.0).frame(egui::Frame::none().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_inside(ui, |ui| self.graph_toolbar(ui, id, &w));
-        egui::TopBottomPanel::top(egui::Id::new(("g_crumb", id))).frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::symmetric(12.0, 4.0))).show_inside(ui, |ui| self.breadcrumb(ui, id, &w));
-        egui::TopBottomPanel::bottom(egui::Id::new(("g_hint", id))).frame(egui::Frame::none().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10.0, 3.0))).show_inside(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new("P polygon · R rectangle · E ellipse · I interval · Q quadrant · N pointer · Del remove gate · Ctrl+Z / Ctrl+Y undo / redo · ← → sample · wheel zoom · drag a gate or its handles to move or resize it · drag empty space to pan").size(11.0).color(theme::MUTED)).truncate());
+        if chrome {
+        egui::TopBottomPanel::top(egui::Id::new(("g_tools", id))).resizable(false).exact_height(78.0).frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_inside(ui, |ui| self.graph_toolbar(ui, id, &w));
+        egui::TopBottomPanel::top(egui::Id::new(("g_crumb", id))).frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::symmetric(12.0, 4.0))).show_inside(ui, |ui| self.breadcrumb(ui, id, &w));
+        egui::TopBottomPanel::bottom(egui::Id::new(("g_hint", id))).frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(10.0, 3.0))).show_inside(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new("P polygon · R rectangle · E ellipse · I interval · Q quadrant · N pointer · Del remove gate · Ctrl+Z / Ctrl+Y undo / redo · ← → sample · wheel zoom · drag a gate or its handles to move or resize it · drag empty space to pan").size(11.0).color(theme::muted())).truncate());
         });
+        }
         let strip_open = self.ws.graphs.get(&id).map_or(false, |g| g.strip_open);
-        egui::TopBottomPanel::bottom(egui::Id::new(("g_strip", id))).resizable(false).exact_height(236.0).frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_animated_inside(ui, strip_open, |ui| self.compare_strip(ui, ctx, id, &w));
-        let open = self.ws.options_open;
+        egui::TopBottomPanel::bottom(egui::Id::new(("g_strip", id))).resizable(false).exact_height(236.0).frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_animated_inside(ui, strip_open, |ui| self.compare_strip(ui, ctx, id, &w));
+        let open = self.ws.options_open && chrome;
         if open {
             // floats over the right edge instead of taking width from the plot, so showing it never reshapes the graph
             let r = ui.available_rect_before_wrap();
             let width = 250.0;
             egui::Area::new(egui::Id::new(("g_opts", id))).order(egui::Order::Middle).fixed_pos(Pos2::new((r.right() - width - 24.0).max(r.left()), r.top() + 6.0)).show(ui.ctx(), |ui| {
-                egui::Frame::none().fill(theme::PANEL_2).rounding(8.0).stroke(Stroke::new(1.0_f32, Color32::from_gray(70))).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+                egui::Frame::none().fill(theme::panel_2()).rounding(8.0).stroke(Stroke::new(1.0_f32, Color32::from_gray(70))).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
                     ui.set_width(width);
                     egui::ScrollArea::vertical().id_salt(("g_opts_scroll", id)).max_height((r.height() - 36.0).max(160.0)).show(ui, |ui| self.graph_options(ui, id, &w));
                 });
             });
         }
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::same(8.0))).show_inside(ui, |ui| self.graph_canvas(ui, ctx, id));
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(8.0))).show_inside(ui, |ui| self.graph_canvas(ui, ctx, id, chrome));
     }
 
     fn graph_shortcuts(&mut self, ctx: &egui::Context, id: u64, w: &GraphWindow) {
@@ -425,7 +430,7 @@ impl App {
         self.status = format!("Showing {cx} against {cy}.");
     }
 
-    fn hop_sample(&mut self, id: u64, sample: usize) {
+    pub(super) fn hop_sample(&mut self, id: u64, sample: usize) {
         match self.session.retarget_window(id, sample) {
             Ok(()) => {
                 if let Some(g) = self.ws.graphs.get_mut(&id) {
@@ -557,10 +562,10 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             for (i, (name, node)) in crumbs.iter().enumerate() {
                 if i > 0 {
-                    ui.label(RichText::new("›").color(theme::MUTED));
+                    ui.label(RichText::new("›").color(theme::muted()));
                 }
                 let last = i + 1 == crumbs.len();
-                let r = ui.add(egui::Label::new(RichText::new(name).size(12.5).color(if last { theme::ACCENT } else { theme::TEXT })).sense(Sense::click()));
+                let r = ui.add(egui::Label::new(RichText::new(name).size(12.5).color(if last { theme::accent() } else { theme::text() })).sense(Sense::click()));
                 if !last && r.on_hover_text("Open this population").clicked() {
                     go = Some(*node);
                 }
@@ -578,7 +583,7 @@ impl App {
         }
     }
 
-    fn graph_options(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
+    pub(super) fn graph_options(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
         {
             ui.label(RichText::new("Plot options").strong().size(15.0));
             ui.add_space(4.0);
@@ -617,7 +622,7 @@ impl App {
                 };
                 egui::Grid::new(("g_pop", id)).num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
                     for (k, v) in rows {
-                        ui.label(RichText::new(k).color(theme::MUTED).size(12.0));
+                        ui.label(RichText::new(k).color(theme::muted()).size(12.0));
                         ui.label(RichText::new(v).monospace().size(12.0));
                         ui.end_row();
                     }
@@ -632,7 +637,7 @@ impl App {
                             }
                             if let Ok(t) = scale.build() {
                                 let (mut a, mut b) = (t.inverse(*lo), t.inverse(*hi));
-                                ui.label(RichText::new(format!("{label} range (data units)")).size(12.0).color(theme::MUTED));
+                                ui.label(RichText::new(format!("{label} range (data units)")).size(12.0).color(theme::muted()));
                                 let speed = ((b - a).abs() / 200.0).max(1e-9);
                                 ui.horizontal(|ui| {
                                     let ra = ui.add(egui::DragValue::new(&mut a).speed(speed));
@@ -681,7 +686,7 @@ impl App {
                 let below: Vec<Vec<String>> = tree.self_and_descendants(w.node).unwrap_or_default().into_iter().filter(|&k| k != w.node).filter_map(|k| tree.path(k).ok()).collect();
                 if let Some(g) = self.ws.graphs.get_mut(&id) {
                     if below.is_empty() {
-                        ui.label(RichText::new("No population below this one.").size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new("No population below this one.").size(11.0).color(theme::muted()));
                     } else {
                         let shown = g.backgate.as_ref().map_or("none".to_string(), |p| p[base.len().min(p.len())..].join(" ▸ "));
                         egui::ComboBox::from_id_salt(("backgate", id)).width(180.0).selected_text(shown).show_ui(ui, |ui| {
@@ -696,9 +701,9 @@ impl App {
                         });
                         if g.backgate.is_some() {
                             if w.kind == PlotKind::Histogram {
-                                ui.label(RichText::new("Backgating is drawn on two-parameter plots.").size(11.0).color(theme::WARN));
+                                ui.label(RichText::new("Backgating is drawn on two-parameter plots.").size(11.0).color(theme::warn()));
                             } else if g.backgate.as_ref().is_some_and(|p| tree.find(&p.iter().map(String::as_str).collect::<Vec<_>>()).is_none()) {
-                                ui.label(RichText::new("This sample has no such population.").size(11.0).color(theme::WARN));
+                                ui.label(RichText::new("This sample has no such population.").size(11.0).color(theme::warn()));
                             } else {
                                 theme::caption(ui, format!("{} of its events inside the view", g.bg_shown));
                             }
@@ -760,7 +765,7 @@ impl App {
         }
     }
 
-    fn graph_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64) {
+    fn graph_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, axis_selectors: bool) {
         let Some(w) = self.session.window(id).cloned() else { return };
         let (channels, ranges) = {
             let s = self.session.sample(w.sample);
@@ -778,9 +783,10 @@ impl App {
         let mut changed = false;
         let (mut to_hist, mut to_2d) = (false, false);
         let (mut nx, mut ny, mut xs, mut ys) = (w.x_chan.clone(), w.y_chan.clone(), w.x_scale.clone(), w.y_scale.clone());
-        egui::SidePanel::left("g_y").exact_width(124.0).resizable(false).frame(egui::Frame::none()).show_inside(ui, |ui| {
+        if axis_selectors {
+        egui::SidePanel::left(egui::Id::new(("g_y", id))).exact_width(124.0).resizable(false).frame(egui::Frame::none()).show_inside(ui, |ui| {
             ui.add_space(6.0);
-            ui.label(RichText::new("Y axis").size(11.0).strong().color(theme::MUTED));
+            ui.label(RichText::new("Y axis").size(11.0).strong().color(theme::muted()));
             if hist {
                 let mut pick = String::new();
                 egui::ComboBox::from_id_salt(("y", id, "chan_hist")).width(116.0).selected_text("Histogram").show_ui(ui, |ui| {
@@ -802,9 +808,9 @@ impl App {
             }
         });
         // ---- X axis row
-        egui::TopBottomPanel::bottom("g_x").frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(4.0, 6.0))).show_inside(ui, |ui| {
+        egui::TopBottomPanel::bottom(egui::Id::new(("g_x", id))).frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(4.0, 6.0))).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("X axis").size(11.0).strong().color(theme::MUTED));
+                ui.label(RichText::new("X axis").size(11.0).strong().color(theme::muted()));
                 let x_shown = channels.iter().position(|c| *c == nx).map_or_else(|| nx.clone(), |i| labels[i].clone());
                 egui::ComboBox::from_id_salt(("x", id, "chan")).width(190.0).truncate().selected_text(x_shown).show_ui(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| channel_list(ui, &mut nx, &channels, &labels));
@@ -820,6 +826,7 @@ impl App {
                 changed |= c2;
             });
         });
+        }
         if changed {
             if let Some(win) = self.session.window_mut(id) {
                 win.x_chan = nx;
@@ -860,7 +867,7 @@ impl App {
             g.refit = false;
         }
         let Some(range) = self.ws.graphs[&id].range.filter(|r| r.is_valid()) else {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("This population has no events on these axes.").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("This population has no events on these axes.").color(theme::muted())));
             return;
         };
 
@@ -937,7 +944,7 @@ impl App {
             let text = if hist { format!("{}: {:.0}", w.x_chan, tx) } else { format!("{}: {:.0}    {}: {:.0}", w.x_chan, tx, w.y_chan, ty) };
             painter.text(Pos2::new(plot.right() - 6.0, plot.top() + 4.0), Align2::RIGHT_TOP, text, FontId::proportional(11.0), Color32::from_gray(70));
             if w.tool == Tool::Quadrant {
-                let s = Stroke::new(1.2_f32, theme::ACCENT);
+                let s = Stroke::new(1.2_f32, theme::accent());
                 painter.line_segment([Pos2::new(pos.x, plot.top()), Pos2::new(pos.x, plot.bottom())], s);
                 painter.line_segment([Pos2::new(plot.left(), pos.y), Pos2::new(plot.right(), pos.y)], s);
             }
@@ -1080,7 +1087,7 @@ impl App {
     }
 
     /// The graph window's Export menu: this plot as PDF / SVG (vector), or as the pixels shown (PNG / clipboard).
-    fn export_menu(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
+    pub(super) fn export_menu(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
         let stem = format!("{}_{}_{}", w.x_chan, w.y_chan, self.session.sample(w.sample).name.trim_end_matches(".fcs")).replace(['/', '\\', ':', ' '], "_");
         if ui.button("Plot as PDF…").on_hover_text("Vector graphics with live text; the current view, gates and FMO lines").clicked() {
             ui.close_menu();
@@ -1271,7 +1278,7 @@ impl App {
                 for si in 0..n {
                     let node = if refs.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(si).find(&refs) };
                     let current = si == w.sample;
-                    egui::Frame::none().fill(theme::PANEL_2).rounding(8.0).stroke(Stroke::new(if current { 2.0_f32 } else { 0.0_f32 }, theme::ACCENT)).inner_margin(egui::Margin::same(6.0)).show(ui, |ui| {
+                    egui::Frame::none().fill(theme::panel_2()).rounding(8.0).stroke(Stroke::new(if current { 2.0_f32 } else { 0.0_f32 }, theme::accent())).inner_margin(egui::Margin::same(6.0)).show(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.set_width(200.0);
                             ui.label(RichText::new(&names[si]).size(11.5).strong());
@@ -1837,7 +1844,7 @@ pub(super) fn gate_on_axes(g: &Gate, w: &GraphWindow) -> bool {
     }
 }
 
-fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan: &mut String, scale: &mut ScaleSpec, ranges: &[f64], channels: &[String]) -> bool {
+pub(super) fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan: &mut String, scale: &mut ScaleSpec, ranges: &[f64], channels: &[String]) -> bool {
     let before = scale.clone();
     let range = channels.first().map_or(262_144.0, |_| ranges.iter().cloned().fold(0.0, f64::max).max(262_144.0));
     egui::ComboBox::from_id_salt((id, "scale")).width(86.0).selected_text(scale_name(scale)).show_ui(ui, |ui| {
@@ -1894,7 +1901,7 @@ fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan: &mut Stri
                 }
             }
             _ => {
-                ui.label(RichText::new("Linear axes have no parameters.").color(theme::MUTED));
+                ui.label(RichText::new("Linear axes have no parameters.").color(theme::muted()));
             }
         }
     });
@@ -1955,7 +1962,7 @@ fn draw_axes(p: &egui::Painter, map: &Mapper, w: &GraphWindow, hist: bool, curve
     let lab = |l: &str| if sci { crate::axis::sci_label(l) } else { l.to_string() };
     let axis = Stroke::new(1.0_f32, Color32::from_gray(150));
     let grid = Stroke::new(if show_grid { 0.5_f32 } else { 0.0 }, if show_grid { Color32::from_gray(228) } else { Color32::TRANSPARENT });
-    let text = theme::TEXT;
+    let text = theme::text();
     let r = map.rect;
     let font = FontId::proportional(10.5);
     let xticks = ticks(&w.x_scale, map.range.x0, map.range.x1);

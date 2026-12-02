@@ -308,11 +308,11 @@ impl App {
 
     pub(super) fn layout_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.session.samples().is_empty() {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first.").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Load samples first.").color(theme::muted())));
             return;
         }
         self.lay_sync();
-        egui::TopBottomPanel::top("lay_tabs").frame(egui::Frame::none().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(12.0, 6.0))).show_inside(ui, |ui| {
+        egui::TopBottomPanel::top("lay_tabs").frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(12.0, 6.0))).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 for (t, l) in [(LayTab::Grid, "Grid of plots"), (LayTab::Editor, "Layout editor")] {
                     if theme::toggle(ui, self.lay.tab == t, l).clicked() {
@@ -325,12 +325,14 @@ impl App {
             self.editor_screen(ui, ctx);
             return;
         }
-        egui::SidePanel::left("lay_cfg").resizable(false).exact_width(330.0).frame(egui::Frame::none().fill(theme::PANEL_2).inner_margin(egui::Margin::same(12.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.layout_panel(ui));
+        self.dock(ui, super::docks::Side::Left, 330.0, |app, ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.layout_panel(ui));
+        });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             if self.lay.pages.is_empty() {
-                ui.label(RichText::new("Choose the population, axes and samples, then press Build layout.").color(theme::MUTED));
+                ui.label(RichText::new("Choose the population, axes and samples, then press Build layout.").color(theme::muted()));
                 return;
             }
             self.lay_textures(ctx);
@@ -360,7 +362,7 @@ impl App {
         ui.label(RichText::new("Layout").strong().size(16.0));
         theme::caption(ui, "One plot per sample, the same population on the same axes with one shared view, laid out on pages and saved as a PDF.");
         ui.add_space(4.0);
-        if ui.add(egui::Button::new(RichText::new("Build layout").strong()).fill(theme::ACCENT_DIM).min_size(egui::vec2(290.0, 32.0))).clicked() {
+        if ui.add(egui::Button::new(RichText::new("Build layout").strong()).fill(theme::accent_dim()).min_size(egui::vec2(290.0, 32.0))).clicked() {
             if let Err(e) = self.build_layout() {
                 self.status = e;
             }
@@ -389,7 +391,7 @@ impl App {
         self.lay.pages = pages;
         if !self.lay.notes.is_empty() {
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("{} plot(s) could not be drawn:", self.lay.notes.len())).color(theme::WARN).size(12.0));
+            ui.label(RichText::new(format!("{} plot(s) could not be drawn:", self.lay.notes.len())).color(theme::warn()).size(12.0));
             for n in &self.lay.notes {
                 theme::caption(ui, n.clone());
             }
@@ -451,7 +453,7 @@ impl App {
         ui.checkbox(&mut self.lay.spec.order_down, "Fill down the columns first");
         theme::section(ui, "Text");
         for (label, field) in [("Title", 0), ("Under each plot", 1), ("Footer", 2)] {
-            ui.label(RichText::new(label).size(11.5).color(theme::MUTED));
+            ui.label(RichText::new(label).size(11.5).color(theme::muted()));
             let text = match field {
                 0 => &mut self.lay.spec.title,
                 1 => &mut self.lay.spec.caption,

@@ -1,0 +1,468 @@
+//! The Workstation's graph area: every open graph at once in a grid (or one at a time in tabs), each with a header
+//! that names its population, its count and % of parent, and maximise / close buttons. The active graph (the one
+//! last clicked) takes the tools of the toolbar row, the Inspector on the right and the keyboard shortcuts. Also the
+//! Inspector and the statistics table docks.
+
+use super::icons::{self, Icon};
+use super::workstation::Tab;
+use super::{theme, App};
+use crate::density::PlotKind;
+use crate::drawing::Tool;
+use eframe::egui::{self, Align, Layout, Rect, RichText, Sense, Stroke, Vec2};
+use sf_gating::GateTree;
+
+/// How the graph area arranges the open graphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphLayout {
+    /// As many columns and rows as the open graphs need.
+    Auto,
+    Grid(usize, usize),
+    /// One graph at a time with a tab per graph.
+    Tabs,
+}
+
+impl GraphLayout {
+    pub const ALL: [(GraphLayout, Icon, &'static str); 7] = [
+        (GraphLayout::Auto, Icon::Fit, "Fit every open graph"),
+        (GraphLayout::Grid(1, 1), Icon::LayoutN1, "One graph"),
+        (GraphLayout::Grid(2, 1), Icon::LayoutN2, "Two side by side"),
+        (GraphLayout::Grid(2, 2), Icon::LayoutN4, "2 × 2"),
+        (GraphLayout::Grid(3, 2), Icon::LayoutN6, "3 × 2"),
+        (GraphLayout::Grid(3, 3), Icon::LayoutN9, "3 × 3"),
+        (GraphLayout::Tabs, Icon::LayoutTabs, "Tabs: one graph at a time"),
+    ];
+    /// Columns and rows for `n` graphs.
+    pub fn cells(self, n: usize) -> (usize, usize) {
+        match self {
+            GraphLayout::Grid(c, r) => (c, r),
+            GraphLayout::Tabs => (1, 1),
+            GraphLayout::Auto => match n {
+                0 | 1 => (1, 1),
+                2 => (2, 1),
+                3 | 4 => (2, 2),
+                5 | 6 => (3, 2),
+                _ => (3, ((n + 2) / 3).max(1)),
+            },
+        }
+    }
+}
+
+impl App {
+    /// The graph area (everything right of the populations panel).
+    pub(super) fn graph_area(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let ids: Vec<u64> = self.session.windows.iter().map(|w| w.id).filter(|id| !self.ws.detached.contains(id)).collect();
+        if self.ws.maxed.is_some_and(|m| !ids.contains(&m)) {
+            self.ws.maxed = None;
+        }
+        // ---- the bar above the graphs: overview, count, layout
+        egui::Frame::none().fill(theme::panel_2()).inner_margin(egui::Margin::symmetric(8.0, 3.0)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.selectable_label(self.ws.tab == Tab::Overview, RichText::new("Overview").size(12.5)).on_hover_text("Every sample at a glance").clicked() {
+                    self.ws.tab = Tab::Overview;
+                }
+                let n = ids.len();
+                if ui.selectable_label(self.ws.tab != Tab::Overview, RichText::new(format!("Graphs ({n})")).size(12.5)).clicked() {
+                    if let Some(&id) = ids.last() {
+                        self.ws.tab = Tab::Graph(id);
+                    }
+                }
+                let det = self.ws.detached.len();
+                if det > 0 {
+                    theme::caption(ui, format!("{det} in their own window"));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (l, icon, tip) in GraphLayout::ALL.iter().rev() {
+                        if icons::button(ui, *icon, 24.0, self.ws.layout == *l, tip).clicked() {
+                            self.ws.layout = *l;
+                            self.ws.maxed = None;
+                        }
+                    }
+                    ui.label(RichText::new("Layout").size(11.5).color(theme::muted()));
+                });
+            });
+        });
+        theme::rule(ui);
+        if self.ws.tab == Tab::Overview || ids.is_empty() {
+            self.overview(ui, ctx);
+            return;
+        }
+        let shown: Vec<u64> = if let Some(m) = self.ws.maxed {
+            vec![m]
+        } else if self.ws.layout == GraphLayout::Tabs {
+            self.tab_strip(ui);
+            match self.ws.tab {
+                Tab::Graph(id) if ids.contains(&id) => vec![id],
+                _ => ids.last().copied().into_iter().collect(),
+            }
+        } else {
+            ids.clone()
+        };
+        let (cols, rows) = if shown.len() == 1 { (1, 1) } else { self.ws.layout.cells(shown.len()) };
+        let area = ui.available_rect_before_wrap();
+        let gap = 6.0;
+        let pad = 6.0;
+        let inner = area.shrink(pad);
+        let cell_w = ((inner.width() - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+        // fixed grids page through the graphs vertically; Auto always fits
+        let fit_rows = if self.ws.layout == GraphLayout::Auto || shown.len() == 1 { rows } else { rows.max(1) };
+        let cell_h = ((inner.height() - gap * (fit_rows as f32 - 1.0)) / fit_rows as f32).max(220.0);
+        let total_rows = shown.len().div_ceil(cols);
+        let content_h = total_rows as f32 * cell_h + (total_rows.saturating_sub(1)) as f32 * gap;
+        egui::ScrollArea::vertical().id_salt("graph_grid").auto_shrink([false, false]).show(ui, |ui| {
+            let origin = ui.cursor().min + Vec2::splat(pad);
+            ui.allocate_space(Vec2::new(inner.width(), content_h + pad));
+            for (k, id) in shown.iter().enumerate() {
+                let (c, r) = (k % cols, k / cols);
+                let rect = Rect::from_min_size(origin + Vec2::new(c as f32 * (cell_w + gap), r as f32 * (cell_h + gap)), Vec2::new(cell_w, cell_h));
+                self.graph_tile(ui, ctx, *id, rect);
+            }
+        });
+        // a header dragged onto another graph's header swaps the two
+        if let Some((from, to)) = self.ws.drop.take() {
+            let (a, b) = (self.session.windows.iter().position(|w| w.id == from), self.session.windows.iter().position(|w| w.id == to));
+            if let (Some(a), Some(b)) = (a, b) {
+                self.session.windows.swap(a, b);
+                self.status = "Graphs rearranged.".into();
+            }
+        }
+    }
+
+    fn graph_tile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, rect: Rect) {
+        let Some(w) = self.session.window(id).cloned() else { return };
+        let active = self.ws.tab == Tab::Graph(id);
+        // a press anywhere in the tile makes it the active graph (before its contents see the click)
+        if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) && !active {
+            self.ws.tab = Tab::Graph(id);
+        }
+        let p = ui.painter();
+        p.rect_filled(rect, 5.0, theme::panel_2());
+        let head_h = 28.0;
+        let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), head_h));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(Vec2::new(6.0, 2.0))).layout(Layout::left_to_right(Align::Center)).id_salt(("tile_head", id)));
+        self.tile_header(&mut child, id, &w);
+        let body = Rect::from_min_max(egui::pos2(rect.left() + 1.0, head.bottom()), egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0));
+        let mut gui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("tile_body", id)));
+        gui.set_clip_rect(body.intersect(ui.clip_rect()));
+        self.graph_view(&mut gui, ctx, id, false);
+        // header drag: swap with the graph it is dropped on
+        let head_resp = ui.interact(head, egui::Id::new(("tile_drag", id)), Sense::click_and_drag());
+        if head_resp.double_clicked() {
+            self.ws.maxed = if self.ws.maxed == Some(id) { None } else { Some(id) };
+        }
+        if head_resp.drag_started() {
+            self.ws.dragging = Some(id);
+        }
+        if let Some(from) = self.ws.dragging {
+            if from != id && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p)) {
+                ui.painter().rect_stroke(rect, 5.0, Stroke::new(2.0_f32, theme::accent()));
+                if ui.input(|i| i.pointer.any_released()) {
+                    self.ws.drop = Some((from, id));
+                }
+            }
+        }
+        if head_resp.drag_stopped() {
+            self.ws.dragging = None;
+        }
+        let border = if active { Stroke::new(2.0_f32, theme::accent()) } else { Stroke::new(1.0_f32, theme::line()) };
+        ui.painter().rect_stroke(rect, 5.0, border);
+    }
+
+    fn tile_header(&mut self, ui: &mut egui::Ui, id: u64, w: &crate::session::GraphWindow) {
+        let crumbs = self.session.breadcrumb(w.sample, w.node);
+        let name = crumbs.last().map(|c| c.0.clone()).unwrap_or_else(|| "All Events".into());
+        let count = self.session.count(w.sample, w.node);
+        let parent = self.session.tree(w.sample).parent(w.node).ok().flatten();
+        let pct = match parent {
+            Some(p) => {
+                let pc = self.session.count(w.sample, p).max(1);
+                format!("{:.1}% of parent", 100.0 * count as f64 / pc as f64)
+            }
+            None => "100.0% of sample".into(),
+        };
+        let mut close = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icons::close_button(ui, "Close this graph").clicked() {
+                close = true;
+            }
+            let maxed = self.ws.maxed == Some(id);
+            if icons::button(ui, if maxed { Icon::Restore } else { Icon::Maximize }, 22.0, false, if maxed { "Restore the layout (Esc)" } else { "Maximise (double-click the header)" }).clicked() {
+                self.ws.maxed = if maxed { None } else { Some(id) };
+            }
+            ui.label(RichText::new(format!("{} · {pct}", super::shell::thousands(count))).size(12.0));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new(&name).strong().size(12.5));
+                let sample = self.session.samples()[w.sample].name.trim_end_matches(".fcs").to_string();
+                let up: Vec<String> = crumbs.iter().rev().skip(1).map(|c| c.0.clone()).collect::<Vec<_>>().into_iter().rev().collect();
+                let path = if up.is_empty() { sample.clone() } else { format!("{sample} · {}", up.join(" ▸ ")) };
+                let r = ui.add(egui::Label::new(RichText::new(path).size(11.5).color(theme::muted())).truncate().sense(Sense::click()));
+                if let Some(p) = parent {
+                    if r.on_hover_text("Open the parent population").clicked() {
+                        if let Err(e) = self.open_tab(w.sample, p) {
+                            self.status = e;
+                        }
+                    }
+                }
+            });
+        });
+        if close {
+            self.session.remember_view(id);
+            self.session.close_window(id);
+        }
+    }
+
+    /// The Workstation's part of the toolbar row: the tools of the active graph.
+    pub(super) fn ws_tools(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.active_graph() else {
+            ui.label(RichText::new(if self.session.samples().is_empty() { "Load FCS files to begin (File ▸ Load FCS files…, Ctrl+O)." } else { "Double-click a population to open it in a graph." }).color(theme::muted()));
+            return;
+        };
+        let Some(w) = self.session.window(id).cloned() else { return };
+        // sample
+        let (prev, next) = (self.step_sample(w.sample, -1), self.step_sample(w.sample, 1));
+        if ui.add_enabled_ui(prev.is_some(), |ui| icons::button(ui, Icon::ChevronLeft, 26.0, false, "Previous sample (←)")).inner.clicked() {
+            self.hop_sample(id, prev.unwrap());
+        }
+        let n = self.session.samples().len();
+        let mut pick = w.sample;
+        egui::ComboBox::from_id_salt("tb_sample").width(200.0).truncate().selected_text(self.session.samples()[w.sample].name.clone()).show_ui(ui, |ui| {
+            for i in 0..n {
+                let nm = self.session.samples()[i].name.clone();
+                ui.selectable_value(&mut pick, i, nm);
+            }
+        });
+        if pick != w.sample {
+            self.hop_sample(id, pick);
+        }
+        if ui.add_enabled_ui(next.is_some(), |ui| icons::button(ui, Icon::ChevronRight, 26.0, false, "Next sample (→)")).inner.clicked() {
+            self.hop_sample(id, next.unwrap());
+        }
+        ui.separator();
+        // gate tools
+        for (t, icon, key) in [(Tool::Pointer, Icon::Pointer, "N"), (Tool::Polygon, Icon::Polygon, "P"), (Tool::Rectangle, Icon::Rectangle, "R"), (Tool::Ellipse, Icon::Ellipse, "E"), (Tool::Interval, Icon::Interval, "I"), (Tool::Quadrant, Icon::Quadrant, "Q")] {
+            let usable = w.kind != PlotKind::Histogram || matches!(t, Tool::Interval | Tool::Pointer);
+            let r = ui.add_enabled_ui(usable, |ui| icons::button(ui, icon, 28.0, w.tool == t, &format!("{} ({key})", t.label()))).inner;
+            if r.clicked() {
+                if let Some(win) = self.session.window_mut(id) {
+                    win.tool = t;
+                    win.drawing.cancel();
+                }
+            }
+        }
+        ui.separator();
+        if ui.add_enabled_ui(self.session.can_undo(w.sample), |ui| icons::button(ui, Icon::Undo, 28.0, false, "Undo (Ctrl+Z)")).inner.clicked() {
+            self.do_undo(w.sample);
+        }
+        if ui.add_enabled_ui(self.session.can_redo(w.sample), |ui| icons::button(ui, Icon::Redo, 28.0, false, "Redo (Ctrl+Y)")).inner.clicked() {
+            self.do_redo(w.sample);
+        }
+        ui.separator();
+        self.draw_target_combo(ui);
+        ui.separator();
+        let mut kind = w.kind;
+        egui::ComboBox::from_id_salt("tb_kind").width(104.0).selected_text(w.kind.label()).show_ui(ui, |ui| {
+            for k in PlotKind::ALL {
+                ui.selectable_value(&mut kind, k, k.label());
+            }
+        });
+        if kind != w.kind {
+            self.set_plot_kind(id, kind);
+        }
+        if icons::button(ui, Icon::Fit, 28.0, false, "Fit the view to the population").clicked() {
+            self.refit_window(id);
+        }
+        let fmo = self.session.fmo(&w.x_chan).is_some() || (w.kind != PlotKind::Histogram && self.session.fmo(&w.y_chan).is_some());
+        if icons::button(ui, Icon::Fmo, 28.0, fmo, if fmo { "Clear the FMO reference" } else { "Set this population as the FMO reference" }).clicked() {
+            self.toggle_fmo_public(id);
+        }
+        let strip = self.ws.graphs.get(&id).is_some_and(|g| g.strip_open);
+        if icons::button(ui, Icon::Compare, 28.0, strip, "Compare: this population across every sample").clicked() {
+            self.set_strip_open(id, !strip);
+        }
+        if icons::button(ui, Icon::Detach, 28.0, false, "Detach into its own window").clicked() {
+            self.ws.detached.insert(id);
+        }
+        ui.menu_button("Axes", |ui| {
+            let hist = w.kind == PlotKind::Histogram;
+            if ui.add_enabled(!hist, egui::Button::new("Transpose axes").shortcut_text("Alt+T")).clicked() {
+                ui.close_menu();
+                self.axis_action(id, true, 0);
+            }
+            for (label, key, x, d) in [("Next X parameter", "Alt+→", true, 1), ("Previous X parameter", "Alt+←", true, -1), ("Next Y parameter", "Alt+↓", false, 1), ("Previous Y parameter", "Alt+↑", false, -1)] {
+                if ui.add_enabled(x || !hist, egui::Button::new(label).shortcut_text(key)).clicked() {
+                    ui.close_menu();
+                    self.axis_action(id, x, d);
+                }
+            }
+        });
+        ui.menu_button("Export", |ui| self.export_menu(ui, id, &w));
+    }
+
+    /// The Inspector (right dock): the active graph and its plot options.
+    pub(super) fn inspector(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.active_graph() else {
+            egui::Frame::none().inner_margin(10.0).show(ui, |ui| theme::caption(ui, "Click a graph to see its settings here."));
+            return;
+        };
+        let Some(w) = self.session.window(id).cloned() else { return };
+        egui::ScrollArea::vertical().id_salt("inspector").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+                theme::section(ui, "Active graph");
+                egui::Grid::new("insp").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Sample").color(theme::muted()));
+                    ui.label(self.session.samples()[w.sample].name.trim_end_matches(".fcs"));
+                    ui.end_row();
+                    ui.label(RichText::new("Population").color(theme::muted()));
+                    let path: Vec<String> = self.session.breadcrumb(w.sample, w.node).into_iter().map(|c| c.0).collect();
+                    ui.add(egui::Label::new(path.join(" ▸ ")).wrap());
+                    ui.end_row();
+                    ui.label(RichText::new("Plot").color(theme::muted()));
+                    ui.label(w.kind.label());
+                    ui.end_row();
+                    ui.label(RichText::new("X").color(theme::muted()));
+                    ui.label(self.session.channel_label(&w.x_chan));
+                    ui.end_row();
+                    if w.kind != PlotKind::Histogram {
+                        ui.label(RichText::new("Y").color(theme::muted()));
+                        ui.label(self.session.channel_label(&w.y_chan));
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(6.0);
+                theme::section(ui, "Axes");
+                self.axes_editor(ui, id);
+                ui.add_space(6.0);
+                self.graph_options(ui, id, &w);
+            });
+        });
+    }
+
+    /// The bottom dock: every population of the current tree as rows, every sample as columns.
+    pub(super) fn stats_dock(&mut self, ui: &mut egui::Ui) {
+        let n = self.session.samples().len();
+        if n == 0 {
+            return;
+        }
+        let si = self.ws.tree_sample.min(n - 1);
+        let nodes = self.session.tree(si).self_and_descendants(GateTree::ROOT).unwrap_or_default();
+        let paths: Vec<Vec<String>> = nodes.iter().map(|&k| self.session.tree(si).path(k).unwrap_or_default()).collect();
+        let mut copy = false;
+        egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::caption(ui, format!("Events and % of parent · the populations of {} in every sample", self.session.samples()[si].name.trim_end_matches(".fcs")));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    copy = icons::button(ui, Icon::Copy, 24.0, false, "Copy the table (tab-separated)").clicked();
+                });
+            });
+        });
+        let mut rows: Vec<(String, usize, Vec<Option<(usize, f64)>>)> = Vec::new();
+        for path in &paths {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            let mut cells = Vec::with_capacity(n);
+            for s in 0..n {
+                let node = if refs.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(s).find(&refs) };
+                cells.push(node.map(|k| {
+                    let c = self.session.count(s, k);
+                    let par = self.session.tree(s).parent(k).ok().flatten().map_or(c, |p| self.session.count(s, p));
+                    (c, if par > 0 { 100.0 * c as f64 / par as f64 } else { 0.0 })
+                }));
+            }
+            rows.push((path.last().cloned().unwrap_or_else(|| "All Events".into()), path.len(), cells));
+        }
+        if copy {
+            let mut t = String::from("Population");
+            for s in self.session.samples() {
+                let nm = s.name.trim_end_matches(".fcs");
+                t += &format!("\t{nm} events\t{nm} % parent");
+            }
+            t.push('\n');
+            for (p, (name, _, cells)) in paths.iter().zip(&rows) {
+                t += &if p.is_empty() { name.clone() } else { p.join(" > ") };
+                for c in cells {
+                    match c {
+                        Some((c, pc)) => t += &format!("\t{c}\t{pc:.2}"),
+                        None => t += "\t\t",
+                    }
+                }
+                t.push('\n');
+            }
+            ui.ctx().copy_text(t);
+            self.status = "Statistics table copied (tab-separated).".into();
+        }
+        egui::ScrollArea::both().id_salt("stats_dock").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("stats_dock_grid").striped(true).spacing([16.0, 3.0]).show(ui, |ui| {
+                ui.label(RichText::new("Population").size(11.5).color(theme::muted()));
+                for s in self.session.samples() {
+                    ui.label(RichText::new(s.name.trim_end_matches(".fcs")).size(11.5).color(theme::muted()));
+                    ui.label("");
+                }
+                ui.end_row();
+                for (name, depth, cells) in &rows {
+                    ui.label(format!("{}{name}", "    ".repeat(*depth)));
+                    for c in cells {
+                        match c {
+                            Some((c, pc)) => {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(super::shell::thousands(*c)).monospace()));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(format!("{pc:.1}%")).monospace().color(theme::muted())));
+                            }
+                            None => {
+                                ui.label("—");
+                                ui.label("");
+                            }
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+}
+
+impl App {
+    /// The active graph's axes, edited from the Inspector (a tile has no axis selectors of its own). Changes are
+    /// applied exactly as the graph's own selectors apply them.
+    fn axes_editor(&mut self, ui: &mut egui::Ui, id: u64) {
+        let Some(w) = self.session.window(id).cloned() else { return };
+        let (channels, ranges) = {
+            let s = self.session.sample(w.sample);
+            (s.channels.clone(), s.ranges.clone())
+        };
+        let labels: Vec<String> = channels.iter().map(|c| self.session.channel_label(c)).collect();
+        let hist = w.kind == PlotKind::Histogram;
+        let (mut nx, mut ny, mut xs, mut ys) = (w.x_chan.clone(), w.y_chan.clone(), w.x_scale.clone(), w.y_scale.clone());
+        let (mut changed, mut to_hist) = (false, false);
+        ui.label(RichText::new("X").color(theme::muted()));
+        changed |= super::graph::axis_controls(ui, ("ix", id), &channels, &labels, &ranges, &mut nx, &mut xs, 230.0, None);
+        ui.label(RichText::new(if hist { "Y (a histogram has none; pick a channel for a two-parameter plot)" } else { "Y" }).color(theme::muted()));
+        if hist {
+            let mut pick = String::new();
+            egui::ComboBox::from_id_salt(("iy_hist", id)).width(230.0).selected_text("Histogram").show_ui(ui, |ui| {
+                for (c, l) in channels.iter().zip(&labels) {
+                    ui.selectable_value(&mut pick, c.clone(), l);
+                }
+            });
+            if !pick.is_empty() {
+                let r = channels.iter().position(|c| *c == pick).map_or(262_144.0, |i| ranges[i]);
+                ys = crate::session::default_scale(&pick, r);
+                ny = pick;
+                changed = true;
+                let back = self.ws.graphs.get(&id).and_then(|g| g.last_2d).unwrap_or(PlotKind::Pseudocolor);
+                self.set_plot_kind(id, back);
+            }
+        } else {
+            changed |= super::graph::axis_controls(ui, ("iy", id), &channels, &labels, &ranges, &mut ny, &mut ys, 230.0, Some(&mut to_hist));
+        }
+        if changed {
+            if let Some(win) = self.session.window_mut(id) {
+                win.x_chan = nx;
+                win.y_chan = ny;
+                win.x_scale = xs;
+                win.y_scale = ys;
+                win.drawing.cancel();
+            }
+            self.refit_window(id);
+        }
+        if to_hist {
+            self.set_plot_kind(id, PlotKind::Histogram);
+        }
+    }
+}
