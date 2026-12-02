@@ -769,6 +769,28 @@ fn scatter_channels_can_be_chosen_as_markers_and_min_max_scaling_is_offered() {
 }
 
 #[test]
+fn bayesian_and_flowgrid_clustering_run_from_the_screen_and_say_what_they_decided() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::Clustering);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 1000;
+    for (method, word) in [(embed::ClusterMethod::Bayesian, "offered components"), (embed::ClusterMethod::FlowGrid, "noise")] {
+        app.disc.cluster_method = method;
+        app.disc.k = 4;
+        app.disc.clus = None;
+        app.disc_run_clustering();
+        wait_for(&mut app, &ctx, "the clustering", |a| a.disc.clus.is_some());
+        settle(&mut app, &ctx);
+        let c = app.disc.clus.as_ref().unwrap();
+        assert_eq!(c.actual, method);
+        assert!(c.n_clusters >= 3, "{method:?}: {} clusters", c.n_clusters);
+        assert!(app.status.contains(word), "{method:?}: {}", app.status);
+        assert_eq!(c.confidence.is_some(), method == embed::ClusterMethod::Bayesian);
+    }
+}
+
+#[test]
 fn clustering_screen_shows_the_heat_map_and_pools_on_its_own() {
     let ctx = egui::Context::default();
     let mut app = marker_app();

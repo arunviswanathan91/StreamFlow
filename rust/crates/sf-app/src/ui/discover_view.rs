@@ -278,7 +278,7 @@ impl App {
                 self.disc.cluster_job = None;
                 match r {
                     Ok(c) => {
-                        self.status = format!("{} made {} clusters. Separation {:.2} ({}).", c.actual.label(), c.n_clusters, c.separation, embed::separation_verdict(c.separation));
+                        self.status = format!("{} made {} clusters. Separation {:.2} ({}).{}", c.actual.label(), c.n_clusters, c.separation, embed::separation_verdict(c.separation), c.notes.iter().map(|n| format!(" {n}.")).collect::<String>());
                         self.disc.picked = vec![false; c.n_clusters];
                         self.disc.clus = Some(c);
                         self.disc.cmp.inside = None; // tested on the previous clusters
@@ -593,6 +593,16 @@ impl App {
             let sep = self.disc.clus.as_ref().unwrap().separation;
             ui.label(RichText::new(format!("Separation {sep:.2} — {}", embed::separation_verdict(sep))).size(11.0).color(if sep < 0.15 { theme::warn() } else if sep < 0.35 { theme::text() } else { theme::good() }))
                 .on_hover_text("Mean silhouette of a subsample, in the space the clusters were found in. k-means and FlowSOM always return the number of clusters asked for, whether or not the data has that many groups; this says how real they are. Colour the map by Sample to see whether a cluster is just one tube.");
+            // what the method decided or left out (FlowGrid's noise, the Bayesian mixture's empty components)
+            let (notes, conf) = { let c = self.disc.clus.as_ref().unwrap(); (c.notes.clone(), c.confidence.clone()) };
+            for n in &notes {
+                ui.label(RichText::new(n).size(11.0).color(theme::muted()));
+            }
+            if let Some(conf) = conf.filter(|c| !c.is_empty()) {
+                let low = conf.iter().filter(|&&p| p < 0.8).count();
+                ui.label(RichText::new(format!("Assignment confidence: median {:.2}; {:.1} % of events below 0.8", sf_core::stats::median(&conf), 100.0 * low as f64 / conf.len() as f64)).size(11.0).color(if low * 10 > conf.len() { theme::warn() } else { theme::muted() }))
+                    .on_hover_text("The Bayesian mixture gives every event the probability of belonging to its cluster. Many events below 0.8 means clusters overlap: those events sit between populations.");
+            }
             egui::ScrollArea::vertical().id_salt("clus_list").max_height(230.0).show(ui, |ui| {
                 for c in 0..n_clusters {
                     ui.horizontal(|ui| {
