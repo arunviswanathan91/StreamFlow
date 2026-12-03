@@ -7,8 +7,14 @@
 //! transformed columns from raw events. FlowJo also saves a population `count` for every node, which is
 //! kept in [`WspSample::flowjo_counts`] so an import can be checked against FlowJo's own numbers.
 //!
-//! Unsupported constructs (ellipses, quadrants, Boolean nodes, `fasinh` axes, ...) are never guessed:
-//! the affected population and its subtree are skipped and named in the warnings.
+//! Ellipses are converted to 128-point polygons as FlowJo itself does (FlowJo stores an ellipse as its two foci
+//! and four edge points in a 256 x 256 display space); the conversion follows FlowKit's `WSPEllipsoidGate`
+//! (FlowKit, BSD-3-Clause, Copyright (c) 2018 Scott White). Boolean nodes (`AndNode`, `OrNode`, `NotNode`) become
+//! Boolean populations once the populations they name exist.
+//!
+//! Unsupported constructs (`fasinh` axes, an ellipse on an axis without a transform, a Boolean naming a population
+//! that is not there, ...) are never guessed: the affected population and its subtree are skipped and named in the
+//! warnings.
 
 use crate::{EdgeRule, Gate, GateTree, NodeId};
 use sf_core::compensation::{Compensation, Mode};
@@ -167,6 +173,56 @@ fn dim_name(d: &Element) -> Option<String> {
     d.child("fcs-dimension").and_then(|f| f.attr("name")).map(str::to_string)
 }
 
+/// The points of a FlowJo ellipse (foci and the 4 edge points, in its 0..256 display bins) as a closed polygon of
+/// `n` points in the axes' 0..1 transformed fraction. After FlowKit's `convert_to_polygon_gate`: the ellipse is
+/// rotated so its foci lie on the x axis; the semi-major axis is the larger extent of the first major / minor edge
+/// point; the semi-minor axis comes from the foci (FlowJo's stored minor point is unreliable).
+pub fn ellipse_polygon(foci: [(f64, f64); 2], edges: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)>, String> {
+    if edges.len() < 4 {
+        return Err("a FlowJo ellipse needs 4 edge points".into());
+    }
+    let f = [(foci[0].0 / 256.0, foci[0].1 / 256.0), (foci[1].0 / 256.0, foci[1].1 / 256.0)];
+    let c = ((f[0].0 + f[1].0) / 2.0, (f[0].1 + f[1].1) / 2.0);
+    let (dx, dy) = (f[1].0 - f[0].0, f[1].1 - f[0].1);
+    let theta = if dx == 0.0 && dy == 0.0 { 0.0 } else if dx == 0.0 { std::f64::consts::FRAC_PI_2 } else { (dy / dx).atan() };
+    let (cs, sn) = (theta.cos(), theta.sin());
+    // a point times [[cos, -sin], [sin, cos]]: a rotation by -theta about the centre
+    let rot = |p: (f64, f64)| {
+        let (x, y) = (p.0 - c.0, p.1 - c.1);
+        (x * cs + y * sn, -x * sn + y * cs)
+    };
+    let focus = rot(f[0]);
+    let (r1, r3) = (rot((edges[0].0 / 256.0, edges[0].1 / 256.0)), rot((edges[2].0 / 256.0, edges[2].1 / 256.0)));
+    let (r1, r3) = ((r1.0.abs(), r1.1.abs()), (r3.0.abs(), r3.1.abs()));
+    let argmax = |p: (f64, f64)| if p.1 > p.0 { 1 } else { 0 };
+    let (p1, p3) = (argmax(r1), argmax(r3));
+    if p1 == p3 {
+        return Err("cannot tell the major axis of the ellipse".into());
+    }
+    let (v1, v3) = (if p1 == 0 { r1.0 } else { r1.1 }, if p3 == 0 { r3.0 } else { r3.1 });
+    let a = v1.max(v3);
+    let b = (focus.0 * focus.0 - a * a).abs().sqrt();
+    if !(a > 0.0) {
+        return Err("the ellipse has no size".into());
+    }
+    Ok((0..n)
+        .map(|i| {
+            let t = std::f64::consts::TAU * i as f64 / n as f64;
+            let (x, y) = if p1 == 0 { (a * t.cos(), b * t.sin()) } else { (b * t.cos(), a * t.sin()) };
+            // back: a rotation by +theta, then the centre
+            (x * cs - y * sn + c.0, x * sn + y * cs + c.1)
+        })
+        .collect())
+}
+
+fn vertex(v: &Element) -> Result<(f64, f64), String> {
+    let c: Vec<f64> = v.children_named("coordinate").map(|c| c.attr("value").and_then(num).ok_or("bad vertex coordinate")).collect::<Result<_, _>>()?;
+    match c.as_slice() {
+        [x, y] => Ok((*x, *y)),
+        _ => Err("vertex needs 2 coordinates".into()),
+    }
+}
+
 /// Convert one FlowJo `<Gate>` element into a gate in transformed space.
 fn convert_gate(g: &Element, ctx: &mut Ctx) -> Result<Gate, String> {
     let shape = g.children.iter().find(|c| c.name.ends_with("Gate")).ok_or("no gate shape")?;
@@ -228,8 +284,52 @@ fn convert_gate(g: &Element, ctx: &mut Ctx) -> Result<Gate, String> {
             }
             Ok(gate)
         }
+        "EllipsoidGate" => {
+            if dims.len() != 2 {
+                return Err(format!("ellipse needs 2 dimensions (got {})", dims.len()));
+            }
+            let names = [dim_name(&dims[0]).ok_or("ellipse dimension without a name")?, dim_name(&dims[1]).ok_or("ellipse dimension without a name")?];
+            // the display scale of each axis: 0..1 of its transform (0..4096 for FlowJo's biex)
+            let mut scale = [1.0; 2];
+            for (k, n) in names.iter().enumerate() {
+                if ctx.xf(n)?.is_none() {
+                    return Err(format!("ellipse on '{n}', an axis without a transform: its display scale is unknown"));
+                }
+                if matches!(ctx.transforms.get(n), Some(TransformSpec::Biex { .. })) {
+                    scale[k] = 4096.0;
+                }
+            }
+            let foci: Vec<(f64, f64)> = shape.child("foci").ok_or("ellipse without foci")?.children_named("vertex").map(vertex).collect::<Result<_, _>>()?;
+            let edges: Vec<(f64, f64)> = shape.child("edge").ok_or("ellipse without edge points")?.children_named("vertex").map(vertex).collect::<Result<_, _>>()?;
+            if foci.len() < 2 {
+                return Err("ellipse needs 2 foci".into());
+            }
+            let pts: Vec<(f64, f64)> = ellipse_polygon([foci[0], foci[1]], &edges, 128)?.into_iter().map(|(x, y)| (x * scale[0], y * scale[1])).collect();
+            let mut gate = Gate::polygon(&names[0], &names[1], &pts).map_err(|e| e.to_string())?;
+            if shape.attr("eventsInside") == Some("0") {
+                gate = gate.inverted();
+            }
+            Ok(gate)
+        }
         other => Err(format!("{other} is not supported")),
     }
+}
+
+/// A FlowJo Boolean node's operands: the populations named in its `Dependents` (paths from the top, `/`-separated).
+fn boolean_operands(el: &Element, tree: &GateTree) -> Result<Option<Vec<NodeId>>, String> {
+    let deps: Vec<String> = el.child("Dependents").map(|d| d.children_named("Dependent").filter_map(|x| x.attr("name").map(str::to_string)).collect()).unwrap_or_default();
+    if deps.is_empty() {
+        return Err("Boolean node without dependents".into());
+    }
+    let mut ids = Vec::new();
+    for d in &deps {
+        let path: Vec<&str> = d.split('/').filter(|p| !p.is_empty()).collect();
+        match tree.find(&path) {
+            Some(n) => ids.push(n),
+            None => return Ok(None), // not imported (yet)
+        }
+    }
+    Ok(Some(ids))
 }
 
 /// Walk a `SampleNode`/`Population` subtree iteratively (depth must never matter).
@@ -241,9 +341,16 @@ fn import_tree(sample_node: &Element, ctx: &mut Ctx, warnings: &mut Vec<String>)
         counts.insert(GateTree::ROOT, c);
     }
     let mut stack: Vec<(&Element, NodeId)> = vec![(sample_node, GateTree::ROOT)];
+    // Boolean nodes wait until every population they name is in the tree
+    let mut pending: Vec<(&Element, NodeId)> = Vec::new();
+    loop {
     while let Some((node, id)) = stack.pop() {
         let Some(subs) = node.child("Subpopulations") else { continue };
         for child in &subs.children {
+            if matches!(child.name.as_str(), "AndNode" | "OrNode" | "NotNode") {
+                pending.push((child, id));
+                continue;
+            }
             if child.name != "Population" {
                 warnings.push(format!("'{}': {} nodes are not supported (skipped with their subtree)", child.attr("name").unwrap_or("?"), child.name));
                 continue;
@@ -273,6 +380,44 @@ fn import_tree(sample_node: &Element, ctx: &mut Ctx, warnings: &mut Vec<String>)
                 Err(e) => warnings.push(format!("population '{name}': {e} (skipped with its subtree)")),
             }
         }
+    }
+    let mut waiting = Vec::new();
+    let mut progressed = false;
+    for (el, parent) in std::mem::take(&mut pending) {
+        let name = el.attr("name").unwrap_or("").to_string();
+        match boolean_operands(el, &tree) {
+            Ok(Some(ids)) => {
+                let r = match el.name.as_str() {
+                    "AndNode" => tree.add_and(parent, &name, &ids),
+                    "OrNode" => tree.add_or(parent, &name, &ids),
+                    _ if ids.len() == 1 => tree.add_not(parent, &name, ids[0]),
+                    _ => {
+                        warnings.push(format!("'{name}': a NotNode names {} populations (skipped with its subtree)", ids.len()));
+                        continue;
+                    }
+                };
+                match r {
+                    Ok(nid) => {
+                        if let Some(c) = el.attr("count").and_then(|c| c.parse::<u64>().ok()) {
+                            counts.insert(nid, c);
+                        }
+                        stack.push((el, nid));
+                        progressed = true;
+                    }
+                    Err(e) => warnings.push(format!("'{name}': {e} (skipped with its subtree)")),
+                }
+            }
+            Ok(None) => waiting.push((el, parent)),
+            Err(e) => warnings.push(format!("'{name}': {e} (skipped with its subtree)")),
+        }
+    }
+    pending = waiting;
+    if stack.is_empty() && (!progressed || pending.is_empty()) {
+        for (el, _) in &pending {
+            warnings.push(format!("'{}': {} names a population that was not imported (skipped with its subtree)", el.attr("name").unwrap_or("?"), el.name));
+        }
+        break;
+    }
     }
     (tree, counts, auto)
 }
