@@ -3,10 +3,16 @@
 //! Events are returned as stored, with one exception: the `Time` parameter is multiplied by `$TIMESTEP`, so
 //! it is in seconds. FlowJo does this (in a real workspace its Time axis range equals stored Time x
 //! `$TIMESTEP` for all 39 samples) and so does FlowKit; without it Time gates imported from FlowJo are off by
-//! the factor 1 / `$TIMESTEP`, typically 100. There is no `$PnE` log decoding and no `$PnG` gain (FlowKit
-//! applies both; no file seen so far needs them). Integer data are masked to the parameter's `$PnR` range
-//! (the next power of two), as the specification requires. Errors carry a real message; nothing falls back
-//! silently.
+//! the factor 1 / `$TIMESTEP`, typically 100. Integer data are masked to the parameter's `$PnR` range (the next
+//! power of two), as the specification requires.
+//!
+//! Log-amplified integer channels (`$PnE` = "decades,log0" with decades > 0, e.g. a FACSCalibur's 4-decade 0..1023
+//! channels) are decoded to linear values, 10^(decades * x / $PnR) * log0 (log0 = 0 read as 1, as the FCS standard
+//! says), the way FlowIO / FlowKit do; the parameter then reports the decoded range and `$PnE` 0,0, so a file
+//! written back is not decoded twice (the original keyword stays in `text`). Float data are never decoded: FCS 3.1
+//! requires `$PnE` 0,0 for them. `$PnG` gain is not applied: FlowKit divides by it, but BD files carry gain 0.01 on
+//! Time only, and dividing would undo the `$TIMESTEP` seconds that FlowJo shows; every other channel of every file
+//! seen (100 files) has gain 1. Errors carry a real message; nothing falls back silently.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -166,6 +172,23 @@ impl Fcs {
                 let np = params.len();
                 // multiplied in double precision, then stored: the same value FlowKit has, rounded once
                 events.iter_mut().skip(t).step_by(np).for_each(|v| *v = (*v as f64 * step) as f32);
+            }
+        }
+        // log-amplified integer channels back to linear values
+        let mut params = params;
+        if dtype == "I" {
+            let np = params.len();
+            for (j, p) in params.iter_mut().enumerate() {
+                let mut f = p.exponent.split(',').map(|v| v.trim().parse::<f64>().ok());
+                if let (Some(Some(decades)), Some(Some(log0))) = (f.next(), f.next()) {
+                    if decades > 0.0 && p.range > 0.0 && decades.is_finite() {
+                        let log0 = if log0 > 0.0 { log0 } else { 1.0 };
+                        let r = p.range;
+                        events.iter_mut().skip(j).step_by(np).for_each(|v| *v = (10f64.powf(decades * *v as f64 / r) * log0) as f32);
+                        p.range = 10f64.powf(decades) * log0;
+                        p.exponent = "0,0".into();
+                    }
+                }
             }
         }
         Ok(Fcs { version, text, params, n_events, events })
@@ -329,6 +352,31 @@ mod tests {
         out.extend(t);
         out.extend(data);
         out
+    }
+
+    #[test]
+    fn log_amplified_integer_channels_are_decoded_to_linear_values() {
+        // 16-bit integers, $PnR 1024; channel 2 is 4-decade log ("4,1"): 0 -> 1, 512 -> 100, 1023 -> ~9910
+        let vals: [u16; 6] = [7, 0, 8, 512, 9, 1023];
+        let data: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let plain = make("I", "1,2", 16, 1024, data, 2, 3);
+        let (from, to) = (b"$P2E/0,0/".as_slice(), b"$P2E/4,1/".as_slice());
+        let at = plain.windows(from.len()).position(|w| w == from).expect("the keyword is in TEXT");
+        let mut logged = plain.clone();
+        logged[at..at + to.len()].copy_from_slice(to);
+        let f = Fcs::parse(&logged).unwrap();
+        let c2 = f.column("CH2").unwrap();
+        assert!((c2[0] - 1.0).abs() < 1e-6 && (c2[1] - 100.0).abs() < 1e-3 && (c2[2] - 10f64.powf(4.0 * 1023.0 / 1024.0)).abs() < 0.01, "{c2:?}");
+        assert_eq!(f.column("CH1").unwrap(), vec![7.0, 8.0, 9.0], "a linear channel is untouched");
+        assert_eq!((f.params[1].range, f.params[1].exponent.as_str()), (10_000.0, "0,0"), "the decoded range, and no second decoding");
+        assert_eq!(f.text.get("$P2E").map(String::as_str), Some("4,1"), "the file's own keyword is kept");
+        // float data are never decoded, whatever $PnE says
+        let fv: [f32; 2] = [512.0, 3.0];
+        let fdata: Vec<u8> = fv.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut ffile = make("F", "1,2,3,4", 32, 1024, fdata, 2, 1);
+        let at = ffile.windows(from.len()).position(|w| w == from).unwrap();
+        ffile[at..at + to.len()].copy_from_slice(to);
+        assert_eq!(Fcs::parse(&ffile).unwrap().column("CH2").unwrap(), vec![3.0]);
     }
 
     #[test]
