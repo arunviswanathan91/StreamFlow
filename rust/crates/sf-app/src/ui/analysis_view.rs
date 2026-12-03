@@ -226,6 +226,21 @@ impl App {
         }
     }
 
+    /// Recompute the apoptosis quadrants at thresholds placed by hand (raw units), on all events.
+    pub fn apoptosis_set_thresholds(&mut self, annexin: f64, viability: f64) {
+        let (a_ch, p_ch) = (self.ana.annexin_channel.clone(), self.ana.pi_channel.clone());
+        let Some((label, _, pts)) = self.ana.apop.clone() else { return };
+        let res = self.ana_values(&a_ch).and_then(|a| self.ana_values(&p_ch).map(|p| (a, p))).and_then(|(a, p)| sf_core::analysis::apoptosis_at(&a, &p, (annexin, viability), (sf_core::analysis::ThresholdBasis::Manual, sf_core::analysis::ThresholdBasis::Manual)));
+        match res {
+            Ok(r) => {
+                let q = r.quadrants;
+                self.status = format!("Apoptosis at thresholds set by hand ({a_ch} {annexin:.0}, {p_ch} {viability:.0}): live {:.1}%, early {:.1}%, late {:.1}%, necrotic {:.1}%.", q.live, q.early, q.late, q.necrotic);
+                self.ana.apop = Some((label, r, pts));
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
     /// The population the analysis runs on, in sample `si` (`None` when that sample has no such population).
     fn ana_node(&self, si: usize) -> Option<sf_gating::NodeId> {
         if self.ana.restrict.is_empty() {
@@ -667,10 +682,44 @@ impl App {
             }
             let frame = Frame::new(rect, x0, x1.max(x0 + 1e-9), y0, y1.max(y0 + 1e-9));
             frame.draw_axes(ui);
-            let (tx, ty) = (tf(r.annexin_threshold), tf(r.pi_threshold));
+            let (mut tx, mut ty) = (tf(r.annexin_threshold), tf(r.pi_threshold));
+            // the two threshold lines can be dragged; percentages are recomputed on all events on release
+            let resp = ui.interact(frame.rect, ui.id().with("apop_drag"), egui::Sense::drag());
+            let drag_id = ui.id().with("apop_which");
+            if resp.drag_started() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let (sx, sy) = (frame.to_screen(tx, ty).x, frame.to_screen(tx, ty).y);
+                    let which = if (p.x - sx).abs() <= 7.0 { Some(true) } else if (p.y - sy).abs() <= 7.0 { Some(false) } else { None };
+                    ui.data_mut(|d| d.insert_temp(drag_id, which));
+                }
+            }
+            let which: Option<bool> = ui.data(|d| d.get_temp(drag_id)).flatten();
+            let mut released = None;
+            if let (Some(on_x), Some(p)) = (which, resp.interact_pointer_pos()) {
+                let (dx, dy) = frame.to_data(p);
+                if on_x {
+                    tx = dx;
+                } else {
+                    ty = dy;
+                }
+                if resp.drag_stopped() {
+                    released = Some((tx, ty));
+                    ui.data_mut(|d| d.insert_temp::<Option<bool>>(drag_id, None));
+                }
+            }
+            if let Some(h) = resp.hover_pos() {
+                let s = frame.to_screen(tx, ty);
+                if (h.x - s.x).abs() <= 7.0 {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                } else if (h.y - s.y).abs() <= 7.0 {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+            }
             let painter = ui.painter_at(rect);
+            let inv = |t: f64| if cof > 0.0 { cof * t.sinh() } else { t };
+            let (ra, rp) = (inv(tx), inv(ty));
             for (x, y) in pts {
-                let (a, b) = (*x >= r.annexin_threshold, *y >= r.pi_threshold);
+                let (a, b) = (*x >= ra, *y >= rp);
                 let c = match (a, b) {
                     (false, false) => Color32::from_rgba_unmultiplied(0x4C, 0xAF, 0x50, 110),
                     (true, false) => Color32::from_rgba_unmultiplied(0xF5, 0xA6, 0x23, 110),
@@ -704,6 +753,10 @@ impl App {
             ui.label(RichText::new(format!("{a_ch}: {} · {p_ch}: {}", r.annexin_basis.label(), r.pi_basis.label())).size(11.0).color(theme::muted()));
             if r.annexin_basis.is_doubtful() || r.pi_basis.is_doubtful() {
                 ui.label(RichText::new("At least one threshold is an automatic guess with weak support (the populations overlap, or there is only one). The percentages on that axis are not reliable: choose a negative control under 'Thresholds from', or move the gates by hand after making them.").color(theme::warn()));
+            }
+            if let Some((nx, ny)) = released {
+                app.apoptosis_set_thresholds(inv(nx), inv(ny));
+                return;
             }
             if ui.button("Copy results").clicked() {
                 let t = format!("sample\t{label}\nlive %\t{:.2}\nearly apoptotic %\t{:.2}\nlate apoptotic %\t{:.2}\nnecrotic %\t{:.2}\nannexin threshold\t{:.4}\t{}\nviability threshold\t{:.4}\t{}\nevents\t{}\n", q.live, q.early, q.late, q.necrotic, r.annexin_threshold, r.annexin_basis.label(), r.pi_threshold, r.pi_basis.label(), r.n);
@@ -771,6 +824,13 @@ impl Frame {
     pub(super) fn new(outer: Rect, x0: f64, x1: f64, y0: f64, y1: f64) -> Frame {
         Frame { rect: Rect::from_min_max(Pos2::new(outer.left() + 46.0, outer.top() + 10.0), Pos2::new(outer.right() - 12.0, outer.bottom() - 24.0)), x0, x1, y0, y1, x_ticks: true }
     }
+    /// The data position of a screen point (the inverse of [`Frame::to_screen`]).
+    pub(super) fn to_data(&self, p: Pos2) -> (f64, f64) {
+        let fx = ((p.x - self.rect.left()) / self.rect.width()) as f64;
+        let fy = ((self.rect.bottom() - p.y) / self.rect.height()) as f64;
+        (self.x0 + fx * (self.x1 - self.x0), self.y0 + fy * (self.y1 - self.y0))
+    }
+
     pub(super) fn to_screen(&self, x: f64, y: f64) -> Pos2 {
         let fx = ((x - self.x0) / (self.x1 - self.x0)) as f32;
         let fy = ((y - self.y0) / (self.y1 - self.y0)) as f32;

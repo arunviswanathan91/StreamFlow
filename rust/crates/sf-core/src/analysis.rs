@@ -336,6 +336,8 @@ pub enum ThresholdBasis {
     /// Automatic: one population only; the threshold is this sample's 95th percentile, so about 5 % of its
     /// events are "positive" by construction.
     Percentile,
+    /// Placed by hand (a line dragged on the plot).
+    Manual,
 }
 
 impl ThresholdBasis {
@@ -345,6 +347,7 @@ impl ThresholdBasis {
             ThresholdBasis::Valley => "automatic: valley between two populations",
             ThresholdBasis::WeakValley => "automatic: weak valley (the populations overlap, or there is only one)",
             ThresholdBasis::Percentile => "automatic: 95th percentile (one population)",
+            ThresholdBasis::Manual => "set by hand",
         }
     }
     /// Not taken from a control and not a clear valley: the percentages need checking before use.

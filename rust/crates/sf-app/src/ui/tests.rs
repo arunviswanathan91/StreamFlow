@@ -4440,3 +4440,20 @@ fn the_panel_check_opens_from_the_samples_menu_text_and_agents_get_the_same_repo
     settle(&mut app, &ctx); // the window renders
     assert_eq!(app.dlg.panel.as_deref(), Some(r.text.as_str()));
 }
+
+#[test]
+fn apoptosis_thresholds_set_by_hand_recount_every_event_and_say_so() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let r = app.run_tool("run_apoptosis", &j(r#"{"annexin_channel":"CD3-A","viability_channel":"CD4-A"}"#));
+    assert!(!r.is_error, "{}", r.text);
+    settle(&mut app, &ctx); // the screen with the draggable lines renders
+    app.apoptosis_set_thresholds(5000.0, 8000.0);
+    let (_, res, _) = app.ana.apop.clone().unwrap();
+    let late = rows(&app).iter().filter(|r| r[2] >= 5000.0 && r[3] >= 8000.0).count();
+    assert_eq!(res.counts[2], late, "late apoptotic counted on all events at the new thresholds");
+    assert_eq!(res.annexin_basis, sf_core::analysis::ThresholdBasis::Manual);
+    assert!(!res.annexin_basis.is_doubtful(), "a threshold placed by a person is not flagged as a weak guess");
+    assert!(app.status.contains("set by hand"));
+    settle(&mut app, &ctx);
+}
