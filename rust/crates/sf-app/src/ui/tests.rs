@@ -4648,3 +4648,46 @@ fn the_bisector_splits_a_population_in_two_with_one_click() {
     let below = rows(&app).iter().filter(|r| r[2] < 5000.0).count();
     assert!(!r.is_error && r.text.contains(&format!("{} events", super::assistant_tools::fmt_count_for_tests(below))), "{} (expected {below} below)", r.text);
 }
+
+#[test]
+fn a_flowjo_workspace_written_by_the_app_reads_back_to_the_same_counts() {
+    let dir = sf_fcs::test_assets().join("workspace files/ARUN COCULTURE 29102024");
+    let wsp = dir.join("31-Oct-2024.wsp");
+    if !wsp.is_file() {
+        eprintln!("SKIPPED: fixture workspace not found");
+        return;
+    }
+    let mut a = App::new();
+    crate::cli::load_inputs(&mut a, &[wsp]).unwrap();
+    // add what FlowJo's file has none of: a Boolean, an ellipse, a quadrant and a bisector (on sample 0)
+    a.run_tool("create_boolean", &j(r#"{"sample":0,"populations":[["Singlets","P1","CD8-"]],"op":"not","parent":["Singlets","P1"],"name":"Not CD8-"}"#));
+    a.run_tool("create_gate", &j(r#"{"sample":0,"parent":["Singlets"],"name":"Blob","type":"ellipse","x_channel":"FSC-A","y_channel":"SSC-A","x_min":40000,"x_max":120000,"y_min":10000,"y_max":60000}"#));
+    a.run_tool("create_gate", &j(r#"{"sample":0,"parent":["Singlets","P1"],"type":"quadrant","x_channel":"Comp-PE-Cy7-A","y_channel":"SSC-A","x":500,"y":30000}"#));
+    a.run_tool("create_gate", &j(r#"{"sample":0,"parent":["Singlets","P1"],"type":"bisector","x_channel":"Comp-APC-A","x":200}"#));
+    let n = a.session.samples().len();
+    let counts = |app: &mut App, si: usize| -> Vec<(Vec<String>, usize)> {
+        let t = app.session.tree(si).clone();
+        t.self_and_descendants(GateTree::ROOT).unwrap().into_iter().filter(|&k| k != GateTree::ROOT).map(|k| (t.path(k).unwrap(), app.session.count(si, k))).collect()
+    };
+    let before: Vec<_> = (0..n).map(|si| counts(&mut a, si)).collect();
+    let out = std::env::temp_dir().join(format!("sf-export-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&out).unwrap();
+    let msg = a.export_flowjo_workspace(&out.join("export.wsp")).unwrap();
+    assert!(!msg.contains("Not written"), "{msg}");
+    // a fresh app with the same files, then the exported workspace
+    let mut b = App::new();
+    let files: Vec<std::path::PathBuf> = (0..n).map(|i| dir.join(&a.session.sample(i).name)).collect();
+    b.load_files(&files);
+    let rep = b.session.import_wsp(&std::fs::read_to_string(out.join("export.wsp")).unwrap(), &out).unwrap();
+    assert_eq!(rep.imported.len(), n, "{:?}", rep.skipped);
+    for si in 0..n {
+        let after = counts(&mut b, si);
+        for (path, c) in &before[si] {
+            let got = after.iter().find(|(p, _)| p == path).map(|x| x.1).unwrap_or_else(|| panic!("sample {si}: {path:?} missing after the round trip; warnings {:?}", rep.warnings));
+            // the ellipse travels as a 64-point polygon: an event on its rim may change side
+            let tol = if path.last().map_or(false, |l| l == "Blob") { (*c / 100).max(2) } else { 0 };
+            assert!(got.abs_diff(*c) <= tol, "sample {si} {path:?}: {got} after, {c} before");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&out);
+}

@@ -24,9 +24,21 @@ pub use crate::sample::LoadedSample;
 
 mod groups;
 pub mod template;
+pub mod wsp_export;
 pub use groups::{Applied, DrawTarget, GateOwner, Group, GroupDelete, ALL_SAMPLES};
 
 /// A short display name for a channel: `Comp-BV421-A` -> `BV421`, `FITC-A` -> `FITC`.
+/// A Boolean expression with its population references moved through `map` (`None` when one was not carried over).
+fn remap_expr(e: &sf_gating::BoolExpr, map: &HashMap<NodeId, NodeId>) -> Option<sf_gating::BoolExpr> {
+    use sf_gating::BoolExpr as B;
+    Some(match e {
+        B::Ref(n) => B::Ref(*map.get(n)?),
+        B::And(v) => B::And(v.iter().map(|x| remap_expr(x, map)).collect::<Option<_>>()?),
+        B::Or(v) => B::Or(v.iter().map(|x| remap_expr(x, map)).collect::<Option<_>>()?),
+        B::Not(x) => B::Not(Box::new(remap_expr(x, map)?)),
+    })
+}
+
 pub fn short_name(channel: &str) -> String {
     let c = channel.strip_prefix(crate::sample::COMP_PREFIX).unwrap_or(channel);
     c.strip_suffix("-A").or_else(|| c.strip_suffix("-H")).or_else(|| c.strip_suffix("-W")).unwrap_or(c).to_string()
@@ -1278,10 +1290,12 @@ impl Session {
         let mut diff_sum = 0.0;
         for ws in wsamples {
             let label = ws.file_name.clone().unwrap_or_else(|| ws.name.clone());
-            let idx = match self.samples.iter().position(|s| s.name.eq_ignore_ascii_case(&label) || s.name.eq_ignore_ascii_case(&ws.name)) {
+            // a "+" in FlowJo's URI may have become a space in the file's name on disk (as FlowKit reads it)
+            let spaced = label.replace('+', " ");
+            let idx = match self.samples.iter().position(|s| s.name.eq_ignore_ascii_case(&label) || s.name.eq_ignore_ascii_case(&ws.name) || s.name.eq_ignore_ascii_case(&spaced)) {
                 Some(i) => i,
                 None => {
-                    let p = dir.join(&label);
+                    let p = if dir.join(&label).is_file() { dir.join(&label) } else { dir.join(&spaced) };
                     if p.is_file() {
                         match self.load_fcs(&p) {
                             Ok(i) => {
@@ -1314,12 +1328,22 @@ impl Session {
             let mut map: HashMap<NodeId, NodeId> = HashMap::new();
             map.insert(GateTree::ROOT, GateTree::ROOT);
             for &n in order.iter().skip(1) {
-                let NodeKind::Gate(g) = ws.tree.kind(n).map_err(|e| e.to_string())? else { continue };
-                let scale = |chan: &str| ws.transforms.get(chan).cloned().unwrap_or(ScaleSpec::Identity);
-                let (xs, ys) = (scale(&g.x_chan), g.y_chan.as_deref().map_or(ScaleSpec::Identity, scale));
-                let parent = ws.tree.parent(n).map_err(|e| e.to_string())?.and_then(|p| map.get(&p).copied()).unwrap_or(GateTree::ROOT);
+                // a node whose parent was not carried over is not carried over either (never re-hung under the root)
+                let Some(parent) = ws.tree.parent(n).map_err(|e| e.to_string())?.and_then(|p| map.get(&p).copied()) else { continue };
                 let name = ws.tree.name(n).map_err(|e| e.to_string())?.to_string();
-                let nid = tree.add_gate(parent, &name, g.clone().with_scales(xs, ys)).map_err(|e| e.to_string())?;
+                let nid = match ws.tree.kind(n).map_err(|e| e.to_string())? {
+                    NodeKind::Gate(g) => {
+                        let scale = |chan: &str| ws.transforms.get(chan).cloned().unwrap_or(ScaleSpec::Identity);
+                        let (xs, ys) = (scale(&g.x_chan), g.y_chan.as_deref().map_or(ScaleSpec::Identity, scale));
+                        tree.add_gate(parent, &name, g.clone().with_scales(xs, ys)).map_err(|e| e.to_string())?
+                    }
+                    // FlowJo's Boolean nodes: the same expression over the carried-over populations
+                    NodeKind::Boolean(e) => match remap_expr(e, &map) {
+                        Some(e) => tree.add_boolean(parent, &name, e).map_err(|e| e.to_string())?,
+                        None => continue,
+                    },
+                    _ => continue,
+                };
                 map.insert(n, nid);
             }
             rep.populations += map.len() - 1;

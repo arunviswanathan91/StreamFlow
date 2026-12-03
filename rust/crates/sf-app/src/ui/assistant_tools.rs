@@ -126,6 +126,7 @@ impl App {
                 self.apply_gating_template(&text_path(input).ok_or("'path' is required")?, &samples, input.get("compensation").and_then(Json::as_bool).unwrap_or(true))
             })()
             .map(ToolOutput::ok),
+            "export_flowjo_workspace" => text_path(input).ok_or_else(|| "'path' is required".to_string()).and_then(|p| self.export_flowjo_workspace(&p)).map(ToolOutput::ok),
             "check_panel" => self.sample_arg(input).map(|si| ToolOutput::ok(self.panel_report(si))),
             "screenshot" => Err("there is no window to take a picture of (headless session); use view_plot".into()),
             other => Err(format!("unknown command '{other}'; the commands are: {}", crate::assist::tools::names().join(", "))),

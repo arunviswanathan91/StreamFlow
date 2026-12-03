@@ -19,6 +19,16 @@ pub struct Step {
 }
 
 impl App {
+    /// Write every sample's gating as a FlowJo workspace (.wsp).
+    pub fn export_flowjo_workspace(&mut self, path: &std::path::Path) -> Result<String, String> {
+        if self.session.samples().is_empty() {
+            return Err("No samples are loaded.".into());
+        }
+        let (xml, notes) = self.session.to_wsp();
+        std::fs::write(path, xml).map_err(|e| format!("could not save {}: {e}", path.display()))?;
+        Ok(format!("Wrote a FlowJo workspace for {} sample(s) to {}{}", self.session.samples().len(), path.display(), if notes.is_empty() { ".".to_string() } else { format!(". Not written ({}): {}", notes.len(), notes.join("; ")) }))
+    }
+
     /// Save a sample's gating tree as a template file.
     pub fn save_gating_template(&self, si: usize, path: &std::path::Path) -> Result<String, String> {
         let doc = crate::session::template::template_json(&self.session, si);

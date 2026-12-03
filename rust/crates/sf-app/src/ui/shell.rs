@@ -108,6 +108,12 @@ impl App {
                         ui.close_menu();
                         self.request(workspace_file::Pending::Open, ctx);
                     }
+                    if item(ui, !self.session.samples().is_empty(), "Export FlowJo workspace (.wsp)…", "") {
+                        ui.close_menu();
+                        if let Some(p) = rfd::FileDialog::new().add_filter("FlowJo workspace", &["wsp"]).set_file_name("streamflow.wsp").save_file() {
+                            self.status = self.export_flowjo_workspace(&p).unwrap_or_else(|e| e);
+                        }
+                    }
                     if item(ui, true, "Import FlowJo workspace (.wsp)…", "") {
                         ui.close_menu();
                         self.import_flowjo();
