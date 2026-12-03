@@ -4535,3 +4535,39 @@ fn exported_plots_take_a_text_size_and_keep_the_labels_inside_the_figure() {
     set.text = 1.5;
     assert_eq!(plot_export::Settings::from_json(&set.to_json()).unwrap().text, 1.5);
 }
+
+#[test]
+fn the_gating_strategy_figure_follows_the_tree_and_keeps_every_label_on_the_page() {
+    use crate::figure::Item;
+    let mut app = app_with_sample();
+    app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":20000,"x_max":180000,"y_min":0,"y_max":90000}"#));
+    // two gates on the same axes under Cells, one reaching far beyond the data (its corner is off the view)
+    app.run_tool("create_gate", &j(r#"{"parent":["Cells"],"name":"CD3+","type":"rectangle","x_channel":"CD3-A","y_channel":"CD4-A","x_min":5000,"x_max":900000,"y_min":-900000,"y_max":900000}"#));
+    app.run_tool("create_gate", &j(r#"{"parent":["Cells"],"name":"CD3-","type":"rectangle","x_channel":"CD3-A","y_channel":"CD4-A","x_min":-900000,"x_max":5000,"y_min":-900000,"y_max":900000}"#));
+    app.run_tool("create_gate", &j(r#"{"parent":["Cells","CD3+"],"name":"Bright","type":"interval","x_channel":"CD4-A","x_min":10000,"x_max":30000}"#));
+    let steps = app.strategy_steps(0);
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert_eq!((steps[0].parent.len(), steps[1].gates.clone(), steps[2].y.is_none()), (0, vec!["CD3+".to_string(), "CD3-".to_string()], true));
+    let fig = app.strategy_figure(0, 4, 200.0).unwrap();
+    // every text, gate names included, lies inside the page
+    let mut names = Vec::new();
+    // a text inside a clipped region (the plot frame) must lie inside that region, or it is cut away
+    fn walk(items: &[Item], names: &mut Vec<String>, b: (f32, f32, f32, f32)) {
+        for i in items {
+            match i {
+                Item::Text(t) => {
+                    assert!(t.x >= b.0 - 0.01 && t.x <= b.2 + 0.01 && t.y >= b.1 - 0.01 && t.y <= b.3 + 0.01, "{:?} at {},{} outside {b:?}", t.text, t.x, t.y);
+                    names.push(t.text.clone());
+                }
+                Item::Clip { x, y, w, h, items } => walk(items, names, (*x, *y, x + w, y + h)),
+                _ => {}
+            }
+        }
+    }
+    walk(&fig.items, &mut names, (0.0, 0.0, fig.width, fig.height));
+    for n in ["CD3+", "CD3-", "Bright", "1. All Events", "3. CD3+"] {
+        assert!(names.iter().any(|t| t == n), "{n} missing from {names:?}");
+    }
+    let r = app.run_tool("gating_strategy", &j("{}"));
+    assert!(!r.is_error && r.png.is_some() && r.text.contains("3 step(s)"), "{}", r.text);
+}

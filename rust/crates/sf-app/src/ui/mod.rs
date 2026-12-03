@@ -27,6 +27,7 @@ mod export_view;
 mod graph;
 mod modules;
 mod spectral_view;
+mod strategy;
 mod stats_view;
 mod theme;
 pub mod icons;

@@ -249,12 +249,29 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
     }
 
     // ---- gates and FMO lines
+    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new(); // label blocks already drawn: x0, y0, x1, y1
     for pg in &spec.gates {
         let (items, anchor) = gate_items(&pg.gate, &fr, hist);
         clipped.extend(items);
         if let (Some(label), Some((ax, ay))) = (&pg.label, anchor) {
-            for (i, ln) in label.lines().enumerate() {
-                clipped.push(Item::Text(Text::new(ax + 2.0 + pg.label_offset.0 * fr.w, ay - 2.0 + pg.label_offset.1 * fr.h - (label.lines().count() - 1 - i) as f32 * 7.6 * k, ln.to_string(), 6.6 * k).align(Align::Left, VAlign::Bottom).color(GATE_TEXT)));
+            // the label block stays inside the frame: a gate reaching past the view (or one drawn at its edge) would
+            // otherwise have its name clipped away
+            let lines: Vec<&str> = label.lines().collect();
+            let (lh, bw) = (7.6 * k, lines.iter().map(|l| text_width(l, 6.6 * k, false)).fold(0.0, f32::max));
+            let x = (ax + 2.0 + pg.label_offset.0 * fr.w).clamp(fr.l + 2.0, (fr.l + fr.w - bw - 2.0).max(fr.l + 2.0));
+            let bh = lines.len() as f32 * lh;
+            let mut bottom = (ay - 2.0 + pg.label_offset.1 * fr.h).clamp(fr.t + bh + 1.0, fr.t + fr.h - 2.0);
+            // two gates meeting at one corner put their names on top of each other: move this one below
+            for _ in 0..placed.len() {
+                let hit = placed.iter().find(|r| x < r.2 && x + bw > r.0 && bottom - bh < r.3 && bottom > r.1);
+                match hit {
+                    Some(r) if r.3 + bh + 2.0 <= fr.t + fr.h - 2.0 => bottom = r.3 + bh + 2.0,
+                    _ => break,
+                }
+            }
+            placed.push((x, bottom - bh, x + bw, bottom));
+            for (i, ln) in lines.iter().enumerate() {
+                clipped.push(Item::Text(Text::new(x, bottom - (lines.len() - 1 - i) as f32 * lh, ln.to_string(), 6.6 * k).align(Align::Left, VAlign::Bottom).color(GATE_TEXT)));
             }
         }
     }

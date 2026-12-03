@@ -37,6 +37,10 @@ fn path_arg(input: &Json, key: &str) -> R<Vec<String>> {
     }
 }
 
+fn text_path(input: &Json) -> Option<std::path::PathBuf> {
+    text(input, "path").map(std::path::PathBuf::from)
+}
+
 fn path_text(p: &[String]) -> String {
     if p.is_empty() {
         "All Events".into()
@@ -110,6 +114,7 @@ impl App {
             "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
             "create_boolean" => self.t_boolean(input).map(ToolOutput::ok),
             "fcs_diagnostics" => self.sample_arg(input).map(|si| ToolOutput::ok(crate::fcs_diag::report(self.session.sample(si), crate::fcs_diag::median_events(self.session.samples())))),
+            "gating_strategy" => self.t_strategy(input),
             "check_panel" => self.sample_arg(input).map(|si| ToolOutput::ok(self.panel_report(si))),
             "screenshot" => Err("there is no window to take a picture of (headless session); use view_plot".into()),
             other => Err(format!("unknown command '{other}'; the commands are: {}", crate::assist::tools::names().join(", "))),
@@ -726,6 +731,23 @@ impl App {
         self.node_at(si, &parent)?;
         let samples: Vec<usize> = if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) { (0..self.session.samples().len()).collect() } else { vec![si] };
         self.make_boolean(&samples, &parent, op, &pops, text(input, "name"), input.get("include_all_negative").and_then(Json::as_bool).unwrap_or(false))
+    }
+
+    fn t_strategy(&mut self, input: &Json) -> R<ToolOutput> {
+        let si = self.sample_arg(input)?;
+        let steps = self.strategy_steps(si);
+        let fig = self.strategy_figure(si, 4, 200.0)?;
+        let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 90.0, false)?, 90.0)?;
+        let mut text = format!("Gating strategy of sample {si}, {} step(s):
+", steps.len());
+        for (i, s) in steps.iter().enumerate() {
+            text.push_str(&format!("  {}. {} on {}{}: {}
+", i + 1, path_text(&s.parent), s.x.0, s.y.as_ref().map(|y| format!(" × {}", y.0)).unwrap_or_default(), s.gates.join(", ")));
+        }
+        if let Some(p) = text_path(input) {
+            text.push_str(&self.save_strategy(si, &p)?);
+        }
+        Ok(ToolOutput { text: text.trim_end().to_string(), png: Some(png), is_error: false })
     }
 
     fn t_undo(&mut self, input: &Json) -> R<String> {

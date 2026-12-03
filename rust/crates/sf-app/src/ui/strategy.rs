@@ -1,0 +1,117 @@
+//! The gating strategy figure, made automatically from a sample's tree: one panel per gating step, in the order the
+//! gates were drawn (parents before children), each showing the parent population on the axes its gates were drawn
+//! on, with those gates, their names and percentages. The figure a methods section or a supplement needs.
+
+use super::App;
+use crate::density::{PlotKind, PlotStyle};
+use crate::figure::{Align, Figure, Item, Text, VAlign};
+use crate::layout::{collect, BatchRequest, View};
+use crate::plot_figure::{plot_figure, PlotSpec};
+use sf_gating::{GateKind, GateTree, NodeId, NodeKind};
+
+/// One panel: the parent population and the axes (channels and scales) of the gates drawn under it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub parent: Vec<String>,
+    pub x: (String, sf_core::scale::ScaleSpec),
+    pub y: Option<(String, sf_core::scale::ScaleSpec)>,
+    pub gates: Vec<String>,
+}
+
+impl App {
+    /// The gating steps of a sample, depth first: one per (parent, axes) that has gates.
+    pub fn strategy_steps(&self, si: usize) -> Vec<Step> {
+        let t = self.session.tree(si);
+        let mut out: Vec<Step> = Vec::new();
+        let mut stack: Vec<NodeId> = vec![GateTree::ROOT];
+        while let Some(n) = stack.pop() {
+            let kids = t.children(n).map(|c| c.to_vec()).unwrap_or_default();
+            stack.extend(kids.iter().rev());
+            let parent = t.path(n).unwrap_or_default();
+            for k in kids {
+                let Ok(NodeKind::Gate(g)) = t.kind(k) else { continue };
+                if matches!(g.kind, GateKind::Indexed(_)) {
+                    continue;
+                }
+                let x = (g.x_chan.clone(), g.x_scale.clone());
+                let y = g.y_chan.clone().map(|c| (c, g.y_scale.clone()));
+                let name = t.name(k).unwrap_or("?").to_string();
+                match out.iter_mut().find(|s| s.parent == parent && s.x == x && s.y == y) {
+                    Some(s) => s.gates.push(name),
+                    None => out.push(Step { parent: parent.clone(), x, y, gates: vec![name] }),
+                }
+            }
+        }
+        out
+    }
+
+    /// The figure: panels of `panel` points square, `cols` to a row, numbered in gating order.
+    pub fn strategy_figure(&mut self, si: usize, cols: usize, panel: f32) -> Result<Figure, String> {
+        let steps = self.strategy_steps(si);
+        if steps.is_empty() {
+            return Err(format!("sample {si} has no gates yet"));
+        }
+        let cols = cols.clamp(1, 6).min(steps.len());
+        let rows = steps.len().div_ceil(cols);
+        let (gap, head) = (10.0_f32, 30.0_f32);
+        let mut fig = Figure::new(gap + cols as f32 * (panel + gap), head + rows as f32 * (panel + gap));
+        let name = self.session.sample(si).name.trim_end_matches(".fcs").to_string();
+        fig.push(Item::Text(Text::new(gap, 14.0, format!("Gating strategy · {name}"), 11.0).align(Align::Left, VAlign::Middle).bold().color([30, 30, 30, 255])));
+        fig.push(Item::Text(Text::new(gap, 25.0, format!("{} step(s); each panel shows the parent population on the axes of the gates drawn on it", steps.len()), 7.0).align(Align::Left, VAlign::Middle).color([110, 110, 110, 255])));
+        for (i, st) in steps.iter().enumerate() {
+            let hist = st.y.is_none();
+            let (yc, ys) = st.y.clone().unwrap_or_else(|| st.x.clone());
+            let req = BatchRequest {
+                population: st.parent.clone(),
+                x_chan: st.x.0.clone(),
+                y_chan: yc,
+                x_scale: st.x.1.clone(),
+                y_scale: ys,
+                kind: if hist { PlotKind::Histogram } else { PlotKind::Pseudocolor },
+                style: PlotStyle::default(),
+                samples: vec![si],
+                view: View::FitAll,
+                show_gates: true,
+                show_fmo: false,
+            };
+            let (common, cells) = collect(&mut self.session, &req)?;
+            let cell = &cells[0];
+            let Some(pts) = cell.points.as_ref() else { continue };
+            let parent = if st.parent.is_empty() { "All Events".to_string() } else { st.parent.last().unwrap().clone() };
+            let sub = plot_figure(&PlotSpec {
+                width: panel,
+                height: panel,
+                captions: vec![format!("{}. {parent}", i + 1), format!("→ {}", st.gates.join(", "))],
+                points: pts,
+                layers: vec![],
+                legend: false,
+                style: common.style.clone(),
+                range: common.range,
+                kind: common.kind,
+                x_chan: common.x_title.clone(),
+                y_chan: common.y_title.clone(),
+                x_scale: common.x_scale.clone(),
+                y_scale: common.y_scale.clone(),
+                gates: cell.gates.clone(),
+                fmo: vec![],
+                footer: Some(format!("{} events", cell.events)),
+                text_scale: 1.0,
+            });
+            fig.place(sub, gap + (i % cols) as f32 * (panel + gap), head + (i / cols) as f32 * (panel + gap));
+        }
+        Ok(fig)
+    }
+
+    /// Save the figure as PDF, SVG or PNG (by the extension).
+    pub fn save_strategy(&mut self, si: usize, path: &std::path::Path) -> Result<String, String> {
+        let fig = self.strategy_figure(si, 4, 200.0)?;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let bytes = match ext.as_str() {
+            "svg" => crate::figure::to_svg(&fig).into_bytes(),
+            "png" => crate::raster::to_png(&crate::raster::rasterize(&fig, 300.0, false)?, 300.0)?,
+            _ => crate::figure::to_pdf(&[fig], "StreamFLOW gating strategy"),
+        };
+        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(format!("Saved the gating strategy to {}", path.display()))
+    }
+}
