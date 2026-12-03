@@ -1,0 +1,156 @@
+//! StreamFLOW for AI agents. The app does not talk to any AI itself; it offers its commands so that an agent (Claude
+//! Desktop, Claude Code, or any other client of the Model Context Protocol) can use it, like a person using the menus.
+//!
+//! One command registry ([`tools`], run by `ui::assistant_tools` against the real `App`), reached three ways:
+//!
+//! * **MCP, bridged to the open window**: `streamflow mcp` is started by the AI client and forwards each call to the
+//!   running app over a loopback socket guarded by a random token ([`bridge`]). The user watches the agent work and
+//!   can undo anything it does.
+//! * **MCP, headless**: `streamflow mcp --headless [files]` runs the same commands on an app with no window.
+//! * **Command line**: `streamflow run files.fcs --cmd create_gate --params '{...}' --out workspace.sfw` (`crate::cli`).
+//!
+//! The agent never computes a number itself: every count and statistic it reports comes from a command.
+
+pub mod bridge;
+pub mod mcp;
+pub mod tools;
+
+use sf_core::json::Json;
+use std::sync::{mpsc, Arc, Mutex};
+
+/// What a command hands back: text, and optionally a PNG the agent can look at.
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub text: String,
+    pub png: Option<Vec<u8>>,
+    pub is_error: bool,
+}
+
+impl ToolOutput {
+    pub fn ok(text: impl Into<String>) -> ToolOutput {
+        ToolOutput { text: text.into(), png: None, is_error: false }
+    }
+    pub fn err(text: impl Into<String>) -> ToolOutput {
+        ToolOutput { text: text.into(), png: None, is_error: true }
+    }
+}
+
+/// One command waiting for the UI thread.
+pub struct Request {
+    pub tool: String,
+    pub input: Json,
+    pub reply: mpsc::Sender<ToolOutput>,
+}
+
+/// The sending side, held by the bridge's connection threads. A call blocks its thread until the UI thread has run
+/// the command.
+#[derive(Clone)]
+pub struct Hub {
+    tx: mpsc::Sender<Request>,
+    wake: Arc<Mutex<Option<eframe::egui::Context>>>,
+}
+
+impl Hub {
+    pub fn call(&self, tool: &str, input: Json) -> ToolOutput {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Request { tool: tool.to_string(), input, reply: tx }).is_err() {
+            return ToolOutput::err("StreamFLOW is closing");
+        }
+        if let Some(ctx) = self.wake.lock().ok().and_then(|g| g.clone()) {
+            ctx.request_repaint();
+        }
+        rx.recv().unwrap_or_else(|_| ToolOutput::err("StreamFLOW closed before the command finished"))
+    }
+}
+
+/// The receiving side, owned by the app.
+pub struct Inbox {
+    rx: mpsc::Receiver<Request>,
+    wake: Arc<Mutex<Option<eframe::egui::Context>>>,
+}
+
+impl Inbox {
+    /// Remember the UI context so connection threads can wake an idle window.
+    pub fn set_context(&self, ctx: &eframe::egui::Context) {
+        if let Ok(mut g) = self.wake.lock() {
+            if g.is_none() {
+                *g = Some(ctx.clone());
+            }
+        }
+    }
+    pub fn try_next(&self) -> Option<Request> {
+        self.rx.try_recv().ok()
+    }
+}
+
+pub fn channel() -> (Hub, Inbox) {
+    let (tx, rx) = mpsc::channel();
+    let wake = Arc::new(Mutex::new(None));
+    (Hub { tx, wake: wake.clone() }, Inbox { rx, wake })
+}
+
+/// Standard base64 (RFC 4648, with padding), for PNGs in MCP messages.
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Where the link file and the setting live: `%APPDATA%/StreamFLOW` (or `~/.config/streamflow`). Never a workspace.
+pub fn user_dir() -> Option<std::path::PathBuf> {
+    if let Some(d) = std::env::var_os("STREAMFLOW_USER_DIR") {
+        return Some(d.into());
+    }
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("StreamFLOW")).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config").join("streamflow")))
+}
+
+/// Whether AI clients may drive the open window (`agents.json` in [`user_dir`]; on unless switched off).
+pub fn link_enabled() -> bool {
+    user_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("agents.json")).ok())
+        .and_then(|t| Json::parse(&t).ok())
+        .and_then(|d| d.get("link").and_then(Json::as_bool))
+        .unwrap_or(true)
+}
+
+pub fn set_link_enabled(on: bool) -> Result<(), String> {
+    let dir = user_dir().ok_or("no user folder (APPDATA) to keep the setting in")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(dir.join("agents.json"), Json::obj().with("link", Json::Bool(on)).write()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_rfc_examples() {
+        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(i.as_bytes()), o);
+        }
+        assert_eq!(base64(&[0xff, 0xfe, 0x00]), "//4A");
+    }
+
+    #[test]
+    fn a_call_waits_for_the_ui_thread_and_gets_its_answer() {
+        let (hub, inbox) = channel();
+        let h = std::thread::spawn(move || hub.call("echo", Json::Str("hi".into())));
+        let req = loop {
+            if let Some(r) = inbox.try_next() {
+                break r;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(req.tool, "echo");
+        req.reply.send(ToolOutput::ok("done")).unwrap();
+        assert_eq!(h.join().unwrap().text, "done");
+    }
+}

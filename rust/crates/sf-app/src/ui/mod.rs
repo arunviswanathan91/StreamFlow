@@ -3,6 +3,8 @@
 
 mod comp_view;
 mod analysis_view;
+mod assistant_tools;
+mod assistant_view;
 mod activity;
 mod comp_wizard_view;
 mod compare_view;
@@ -167,6 +169,8 @@ pub struct App {
     pub file: workspace_file::FileState,
     shot: Option<Shot>,
     capture: Option<Capture>,
+    /// The AI assistant: its panel, chat, settings and the Claude Desktop link.
+    pub ai: assistant_view::State,
 }
 
 /// A request to save this app's own rendering as a PNG and quit (for documentation and checks); it only ever
@@ -221,6 +225,7 @@ impl App {
             file: Default::default(),
             shot: None,
             capture: None,
+            ai: assistant_view::State::default(),
         }
     }
 
@@ -233,6 +238,11 @@ impl App {
 
     pub fn request_screenshot(&mut self, path: std::path::PathBuf, wait_frames: u32) {
         self.shot = Some(Shot { path, wait_frames, requested: false });
+    }
+
+    /// The status line's text (what the last action reported).
+    pub fn status_text(&self) -> &str {
+        &self.status
     }
 
     pub fn set_status(&mut self, s: impl Into<String>) {
@@ -398,6 +408,7 @@ impl App {
             self.themed = Some(dark);
         }
         self.record_activity();
+        self.assistant_frame(ctx);
         self.dock_shortcuts(ctx);
         self.shortcuts(ctx);
         self.menu_bar(ctx);
@@ -407,6 +418,7 @@ impl App {
             self.module_bar(ctx);
         }
         self.shortcuts_window(ctx);
+        self.assistant_panel(ctx);
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| match self.module {
             Module::Workstation => self.workstation(ui, ctx),
             Module::Compensation => self.compensation(ui),

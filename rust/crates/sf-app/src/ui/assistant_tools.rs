@@ -1,0 +1,726 @@
+//! The assistant's tools, run on the UI thread against the real app: the same session calls a click makes, so a gate
+//! the assistant draws is an ordinary gate (Ctrl+Z undoes it, it saves with the workspace, it shows in the tree).
+//! Every number in an answer is computed here; the model only reads it.
+
+use super::App;
+use crate::assist::ToolOutput;
+use crate::density::{PlotKind, PlotStyle};
+use crate::layout::{collect, BatchRequest, View};
+use crate::plot_figure::{plot_figure, PlotSpec};
+use crate::session::default_scale;
+use crate::stats_table::{node_stat, Metric};
+use sf_core::json::Json;
+use sf_core::scale::ScaleSpec;
+use sf_gating::{Gate, GateKind, GateTree, NodeId, NodeKind};
+
+type R<T> = Result<T, String>;
+
+fn num(input: &Json, key: &str) -> Option<f64> {
+    input.get(key).and_then(Json::as_f64).filter(|v| v.is_finite())
+}
+
+fn need(input: &Json, key: &str) -> R<f64> {
+    num(input, key).ok_or_else(|| format!("'{key}' is required (a number)"))
+}
+
+fn text<'a>(input: &'a Json, key: &str) -> Option<&'a str> {
+    input.get(key).and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// A population path: an array of names (a string is read as one name, or as "A/B" when it has slashes).
+fn path_arg(input: &Json, key: &str) -> R<Vec<String>> {
+    match input.get(key) {
+        None | Some(Json::Null) => Ok(vec![]),
+        Some(Json::Arr(a)) => a.iter().map(|v| v.as_str().map(|s| s.trim().to_string()).ok_or_else(|| format!("'{key}' must be a list of population names"))).collect::<R<Vec<_>>>().map(|v| v.into_iter().filter(|s| !s.is_empty() && s != "All Events").collect()),
+        Some(Json::Str(s)) => Ok(s.split('/').map(str::trim).filter(|s| !s.is_empty() && *s != "All Events").map(str::to_string).collect()),
+        _ => Err(format!("'{key}' must be a list of population names")),
+    }
+}
+
+fn path_text(p: &[String]) -> String {
+    if p.is_empty() {
+        "All Events".into()
+    } else {
+        p.join(" > ")
+    }
+}
+
+fn fmt_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A raw value as a person would write it on an axis.
+fn fmt_val(v: f64) -> String {
+    if v.abs() >= 1000.0 {
+        format!("{v:.0}")
+    } else if v.abs() >= 10.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.3}")
+    }
+}
+
+fn describe_gate(g: &Gate) -> String {
+    let kind = match g.kind {
+        GateKind::Rectangle => "rectangle",
+        GateKind::Interval => "interval",
+        GateKind::Ellipse => "ellipse",
+        GateKind::Polygon => "polygon",
+        GateKind::Quadrant(_) => "quadrant",
+        GateKind::Indexed(_) => "event list",
+    };
+    let axes = match &g.y_chan {
+        Some(y) => format!("{} × {y}", g.x_chan),
+        None => g.x_chan.clone(),
+    };
+    format!("{kind}{} on {axes}", if g.invert { " (excluding)" } else { "" })
+}
+
+impl App {
+    /// Run one assistant tool. `ask_user` is not handled here (the panel holds it until the user answers).
+    pub fn run_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
+        let r = match name {
+            "get_overview" => self.t_overview().map(ToolOutput::ok),
+            "get_gating_tree" => self.t_tree(input).map(ToolOutput::ok),
+            "view_plot" => self.t_view(input),
+            "channel_summary" => self.t_channels(input).map(ToolOutput::ok),
+            "create_gate" => self.t_create(input).map(ToolOutput::ok),
+            "edit_gate" => self.t_edit(input).map(ToolOutput::ok),
+            "rename_population" => self.t_rename(input).map(ToolOutput::ok),
+            "delete_population" => self.t_delete(input).map(ToolOutput::ok),
+            "apply_to_samples" => self.t_apply(input).map(ToolOutput::ok),
+            "population_stats" => self.t_stats(input).map(ToolOutput::ok),
+            "open_in_app" => self.t_open(input).map(ToolOutput::ok),
+            "undo" => self.t_undo(input).map(ToolOutput::ok),
+            "open_files" => self.t_open_files(input).map(ToolOutput::ok),
+            "open_workspace" => self.t_open_workspace(input).map(ToolOutput::ok),
+            "save_workspace" => self.t_save_workspace(input).map(ToolOutput::ok),
+            "export_statistics" => self.t_export_stats(input).map(ToolOutput::ok),
+            "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
+            "screenshot" => Err("there is no window to take a picture of (headless session); use view_plot".into()),
+            other => Err(format!("unknown command '{other}'; the commands are: {}", crate::assist::tools::names().join(", "))),
+        };
+        r.unwrap_or_else(ToolOutput::err)
+    }
+
+    fn need_samples(&self) -> R<()> {
+        if self.session.samples().is_empty() {
+            Err("No samples are loaded. Ask the user to open FCS files (File > Open) or a workspace first.".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn sample_arg(&self, input: &Json) -> R<usize> {
+        self.need_samples()?;
+        let n = self.session.samples().len();
+        match num(input, "sample") {
+            None => Ok(self.ws.tree_sample.min(n - 1)),
+            Some(v) if v >= 0.0 && (v as usize) < n && v.fract() == 0.0 => Ok(v as usize),
+            Some(v) => Err(format!("sample {v} does not exist; samples are numbered 0 to {}", n - 1)),
+        }
+    }
+
+    fn node_at(&self, sample: usize, path: &[String]) -> R<NodeId> {
+        if path.is_empty() {
+            return Ok(GateTree::ROOT);
+        }
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        if let Some(n) = self.session.tree(sample).find(&refs) {
+            return Ok(n);
+        }
+        // say where the path stops matching and what is there instead
+        let t = self.session.tree(sample);
+        let mut at = GateTree::ROOT;
+        for (i, name) in path.iter().enumerate() {
+            let kids = t.children(at).map(|c| c.to_vec()).unwrap_or_default();
+            match kids.iter().find(|&&k| t.name(k).ok() == Some(name.as_str())) {
+                Some(&k) => at = k,
+                None => {
+                    let names: Vec<String> = kids.iter().filter_map(|&k| t.name(k).ok().map(|s| format!("\"{s}\""))).collect();
+                    return Err(format!(
+                        "sample {sample} has no population \"{name}\" under {}; there: {}",
+                        path_text(&path[..i]),
+                        if names.is_empty() { "nothing".into() } else { names.join(", ") }
+                    ));
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    /// A channel by its name or its marker (`CD3` finds `FL1-A :: CD3`), case-insensitively.
+    fn channel_arg(&self, sample: usize, name: &str) -> R<String> {
+        let s = self.session.sample(sample);
+        if s.channels.iter().any(|c| c == name) {
+            return Ok(name.to_string());
+        }
+        let low = name.to_ascii_lowercase();
+        if let Some(c) = s.channels.iter().find(|c| c.to_ascii_lowercase() == low) {
+            return Ok(c.clone());
+        }
+        let by_marker: Vec<&String> = s.channels.iter().filter(|c| self.session.marker(c).map_or(false, |m| m.to_ascii_lowercase() == low)).collect();
+        match by_marker.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(format!("no channel or marker \"{name}\"; channels: {}", s.channels.iter().map(|c| self.session.channel_label(c)).collect::<Vec<_>>().join(", "))),
+            many => Err(format!("\"{name}\" is the marker of several channels: {}", many.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "))),
+        }
+    }
+
+    fn scale_of(&self, sample: usize, chan: &str) -> ScaleSpec {
+        let s = self.session.sample(sample);
+        let range = s.channels.iter().position(|c| c == chan).map_or(262_144.0, |i| s.ranges[i]);
+        default_scale(chan, range)
+    }
+
+    fn pct_of_parent(&mut self, sample: usize, node: NodeId) -> (usize, f64) {
+        let c = self.session.count(sample, node);
+        let parent = self.session.tree(sample).parent(node).ok().flatten().map(|p| self.session.count(sample, p)).unwrap_or(self.session.sample(sample).n_events).max(1);
+        (c, 100.0 * c as f64 / parent as f64)
+    }
+
+    // ---- reading ---------------------------------------------------------------------------------
+
+    fn t_overview(&mut self) -> R<String> {
+        self.need_samples()?;
+        let mut out = format!("{} sample(s):\n", self.session.samples().len());
+        for i in 0..self.session.samples().len() {
+            let s = self.session.sample(i);
+            let groups = self.session.groups_of(i).into_iter().filter(|g| g != crate::session::ALL_SAMPLES).collect::<Vec<_>>();
+            out.push_str(&format!(
+                "  {i}: {} - {} events{}{}{}\n",
+                s.name,
+                fmt_count(s.n_events),
+                if s.comp.is_some() { ", compensated" } else { "" },
+                if s.unmixed { ", unmixed" } else { "" },
+                if groups.is_empty() { String::new() } else { format!(", groups: {}", groups.join(", ")) }
+            ));
+        }
+        let s0 = self.ws.tree_sample.min(self.session.samples().len() - 1);
+        let (chs, ranges) = (self.session.sample(s0).channels.clone(), self.session.sample(s0).ranges.clone());
+        out.push_str(&format!("Channels (sample {s0}; name, marker, scale used for plots and gates):\n"));
+        for (i, c) in chs.iter().enumerate() {
+            let scale = match default_scale(c, ranges[i]) {
+                ScaleSpec::Identity => "linear",
+                _ => "logicle",
+            };
+            out.push_str(&format!("  {c}{} - {scale}, range {}\n", self.session.marker(c).map(|m| format!(" ({m})")).unwrap_or_default(), fmt_val(ranges[i])));
+        }
+        if !self.session.fmo_all().is_empty() {
+            out.push_str("FMO / control thresholds set: ");
+            out.push_str(&self.session.fmo_all().iter().map(|(c, f)| format!("{c} at {}", fmt_val(f.level))).collect::<Vec<_>>().join("; "));
+            out.push('\n');
+        }
+        out.push_str(&format!("The app is showing the {} module", self.module.label()));
+        if let super::workstation::Tab::Graph(id) = self.ws.tab {
+            if let Some(w) = self.session.window(id) {
+                let p = self.session.tree(w.sample).path(w.node).unwrap_or_default();
+                out.push_str(&format!(", plot of sample {} {} on {} × {}", w.sample, path_text(&p), w.x_chan, w.y_chan));
+            }
+        }
+        out.push('.');
+        Ok(out)
+    }
+
+    fn t_tree(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let nodes = self.session.tree(si).self_and_descendants(GateTree::ROOT).map_err(|e| e.to_string())?;
+        let mut out = format!("Sample {si} ({}), {} events:\n", self.session.sample(si).name, fmt_count(self.session.sample(si).n_events));
+        if nodes.len() == 1 {
+            out.push_str("  (no gates yet)\n");
+        }
+        // depth-first, parents before children, siblings in the order they were made
+        let mut stack = vec![GateTree::ROOT];
+        while let Some(n) = stack.pop() {
+            let kids = self.session.tree(si).children(n).map(|c| c.to_vec()).unwrap_or_default();
+            stack.extend(kids.iter().rev());
+            if n == GateTree::ROOT {
+                continue;
+            }
+            let depth = self.session.tree(si).depth(n).unwrap_or(1);
+            let name = self.session.tree(si).name(n).unwrap_or("?").to_string();
+            let what = match self.session.tree(si).kind(n) {
+                Ok(NodeKind::Gate(g)) => describe_gate(g),
+                Ok(_) => "boolean combination".into(),
+                Err(_) => String::new(),
+            };
+            let (c, pct) = self.pct_of_parent(si, n);
+            out.push_str(&format!("{}- {name}: {} events, {pct:.2}% of parent [{what}]\n", "  ".repeat(depth), fmt_count(c)));
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    fn t_view(&mut self, input: &Json) -> R<ToolOutput> {
+        let si = self.sample_arg(input)?;
+        let path = path_arg(input, "population")?;
+        self.node_at(si, &path)?; // a clear error when the population is missing
+        let x = self.channel_arg(si, text(input, "x_channel").ok_or("'x_channel' is required")?)?;
+        let y = match text(input, "y_channel") {
+            Some(y) => Some(self.channel_arg(si, y)?),
+            None => None,
+        };
+        let hist = y.is_none();
+        let yc = y.clone().unwrap_or_else(|| x.clone());
+        let (xs, ys) = (self.scale_of(si, &x), self.scale_of(si, &yc));
+        let req = BatchRequest {
+            population: path.clone(),
+            x_chan: x.clone(),
+            y_chan: yc.clone(),
+            x_scale: xs.clone(),
+            y_scale: ys,
+            kind: if hist { PlotKind::Histogram } else { PlotKind::Pseudocolor },
+            style: PlotStyle::default(),
+            samples: vec![si],
+            view: View::FitAll,
+            show_gates: input.get("show_gates").and_then(Json::as_bool).unwrap_or(true),
+            show_fmo: true,
+        };
+        let (common, cells) = collect(&mut self.session, &req)?;
+        let cell = &cells[0];
+        let pts = cell.points.as_ref().ok_or_else(|| cell.note.clone().unwrap_or_else(|| "nothing to plot".into()))?;
+        let fig = plot_figure(&PlotSpec {
+            width: 420.0,
+            height: 380.0,
+            captions: vec![format!("Sample {si}: {}", cell.sample.trim_end_matches(".fcs")), path_text(&path)],
+            points: pts,
+            layers: vec![],
+            legend: false,
+            style: common.style.clone(),
+            range: common.range,
+            kind: common.kind,
+            x_chan: common.x_title.clone(),
+            y_chan: common.y_title.clone(),
+            x_scale: common.x_scale.clone(),
+            y_scale: common.y_scale.clone(),
+            gates: cell.gates.clone(),
+            fmo: common.fmo.clone(),
+            footer: Some(format!("{} events", fmt_count(cell.events))),
+        });
+        let dpi = 130.0;
+        let png = crate::raster::to_png(&crate::raster::rasterize(&fig, dpi, false)?, dpi)?;
+        let gates = if cell.gates.is_empty() { "no gates drawn on these axes".to_string() } else { format!("gates shown: {}", cell.gates.iter().filter_map(|g| g.label.clone()).map(|l| l.replace('\n', " ")).collect::<Vec<_>>().join(", ")) };
+        let scale = |s: &ScaleSpec| if s.is_identity() { "linear" } else { "logicle" };
+        let mut t = format!("Sample {si}, {}: {} events ({:.2}% of parent). ", path_text(&path), fmt_count(cell.events), cell.parent_pct);
+        if hist {
+            t.push_str(&format!("Histogram of {x} ({} axis). ", scale(&xs)));
+        } else {
+            t.push_str(&format!("{x} ({} axis) × {yc} ({} axis). ", scale(&xs), scale(&req.y_scale)));
+        }
+        t.push_str(&gates);
+        self.status = format!("Assistant looked at sample {si} {} ({x}{})", path_text(&path), y.map(|y| format!(" × {y}")).unwrap_or_default());
+        Ok(ToolOutput { text: t, png: Some(png), is_error: false })
+    }
+
+    fn t_channels(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let path = path_arg(input, "population")?;
+        let node = self.node_at(si, &path)?;
+        let chans = input.get("channels").and_then(Json::as_arr).ok_or("'channels' is required (a list)")?;
+        let mut out = format!("Sample {si}, {} ({} events):\n", path_text(&path), fmt_count(self.session.count(si, node)));
+        for c in chans {
+            let name = self.channel_arg(si, c.as_str().unwrap_or(""))?;
+            let v: Vec<f64> = self.session.population_values(si, node, &name)?.into_iter().filter(|x| x.is_finite()).collect();
+            if v.is_empty() {
+                out.push_str(&format!("  {name}: no events\n"));
+                continue;
+            }
+            let p = |q: f64| fmt_val(sf_core::stats::percentile(&v, q));
+            // the valley is found on the plot's own scale (where populations separate), then given in data values
+            let scale = self.scale_of(si, &name);
+            let otsu = scale.build().ok().and_then(|t| {
+                let d: Vec<f64> = v.iter().map(|&x| t.forward(x)).collect();
+                sf_core::threshold::threshold(&d, sf_core::threshold::ThresholdMethod::Otsu).ok().map(|th| (t.inverse(th), 100.0 * sf_core::threshold::fraction_above(&d, th)))
+            });
+            out.push_str(&format!(
+                "  {name}{}: P0.5 {} | P5 {} | P25 {} | median {} | P75 {} | P95 {} | P99.5 {} | mean {}{}\n",
+                self.session.marker(&name).map(|m| format!(" ({m})")).unwrap_or_default(),
+                p(0.5),
+                p(5.0),
+                p(25.0),
+                p(50.0),
+                p(75.0),
+                p(95.0),
+                p(99.5),
+                fmt_val(sf_core::stats::mean(&v)),
+                otsu.map(|(t, f)| format!(" | Otsu valley {} ({f:.1}% above)", fmt_val(t))).unwrap_or_default()
+            ));
+            if let Some(f) = self.session.fmo(&name) {
+                let above = 100.0 * v.iter().filter(|&&x| x > f.level).count() as f64 / v.len() as f64;
+                out.push_str(&format!("    control threshold {} ({}): {above:.1}% above\n", fmt_val(f.level), f.source));
+            }
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    fn t_stats(&mut self, input: &Json) -> R<String> {
+        self.need_samples()?;
+        let n = self.session.samples().len();
+        let samples: Vec<usize> = match input.get("samples").and_then(Json::as_arr) {
+            Some(a) if !a.is_empty() => a.iter().map(|v| v.as_f64().filter(|&x| x >= 0.0 && (x as usize) < n).map(|x| x as usize).ok_or(format!("samples are numbered 0 to {}", n - 1))).collect::<R<_>>()?,
+            _ => (0..n).collect(),
+        };
+        let pops: Vec<Vec<String>> = match input.get("populations").and_then(Json::as_arr) {
+            Some(a) if !a.is_empty() => a.iter().map(|p| path_arg(&Json::obj().with("p", p.clone()), "p")).collect::<R<_>>()?,
+            _ => return Err("'populations' is required: a list of population paths".into()),
+        };
+        let metrics: Vec<Metric> = input
+            .get("metrics")
+            .and_then(Json::as_arr)
+            .ok_or("'metrics' is required")?
+            .iter()
+            .map(|m| parse_metric(m.as_str().unwrap_or("")))
+            .collect::<R<_>>()?;
+        let chan_names: Vec<String> = input.get("channels").and_then(Json::as_arr).map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        if metrics.iter().any(|m| m.needs_channel()) && chan_names.is_empty() {
+            return Err("a channel metric needs 'channels'".into());
+        }
+        let mut cols: Vec<(Metric, Option<String>)> = Vec::new();
+        for &m in &metrics {
+            if m.needs_channel() {
+                for c in &chan_names {
+                    cols.push((m, Some(self.channel_arg(samples[0], c)?)));
+                }
+            } else {
+                cols.push((m, None));
+            }
+        }
+        let mut out = format!("sample\tpopulation\t{}\n", cols.iter().map(|(m, c)| match c {
+            Some(c) => format!("{} {c}", m.label()),
+            None => m.label(),
+        }).collect::<Vec<_>>().join("\t"));
+        for &si in &samples {
+            for p in &pops {
+                let refs: Vec<&str> = p.iter().map(String::as_str).collect();
+                let node = if p.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(si).find(&refs) };
+                let cells: Vec<String> = match node {
+                    None => cols.iter().map(|_| "absent".to_string()).collect(),
+                    Some(node) => cols.iter().map(|(m, c)| node_stat(&mut self.session, si, node, *m, c.as_deref().unwrap_or("")).map_or("-".into(), |v| if matches!(m, Metric::Count) { fmt_count(v as usize) } else { format!("{v:.4}") })).collect(),
+                };
+                out.push_str(&format!("{}\t{}\t{}\n", self.session.sample(si).name, path_text(p), cells.join("\t")));
+            }
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    // ---- changing ---------------------------------------------------------------------------------
+
+    /// The gate a tool's coordinates describe, in the display space of the channels' scales.
+    fn gate_from(&self, si: usize, kind: &str, x: &str, y: Option<&str>, input: &Json) -> R<Gate> {
+        let xs = self.scale_of(si, x);
+        let tx = xs.build()?;
+        let fx = |v: f64| tx.forward(v);
+        let need_y = || y.ok_or_else(|| format!("a {kind} gate needs 'y_channel'"));
+        let g = match kind {
+            "interval" => Gate::interval(x, fx(need(input, "x_min")?), fx(need(input, "x_max")?)).map_err(|e| e.to_string())?.with_scales(xs.clone(), ScaleSpec::Identity),
+            "rectangle" | "ellipse" | "polygon" | "quadrant" => {
+                let yc = need_y()?;
+                let ys = self.scale_of(si, yc);
+                let ty = ys.build()?;
+                let fy = |v: f64| ty.forward(v);
+                let g = match kind {
+                    "rectangle" => {
+                        let (a, b, c, d) = (fx(need(input, "x_min")?), fx(need(input, "x_max")?), fy(need(input, "y_min")?), fy(need(input, "y_max")?));
+                        Gate::rectangle(x, yc, a.min(b), a.max(b), c.min(d), c.max(d))
+                    }
+                    "ellipse" => {
+                        let (a, b, c, d) = (fx(need(input, "x_min")?), fx(need(input, "x_max")?), fy(need(input, "y_min")?), fy(need(input, "y_max")?));
+                        let angle = num(input, "angle_degrees").unwrap_or(0.0).to_radians();
+                        Gate::ellipse(x, yc, (a + b) / 2.0, (c + d) / 2.0, (b - a).abs() / 2.0, (d - c).abs() / 2.0, angle)
+                    }
+                    "polygon" => {
+                        let v = input.get("vertices").and_then(Json::as_arr).ok_or("a polygon needs 'vertices': [[x, y], ...]")?;
+                        let pts: Vec<(f64, f64)> = v
+                            .iter()
+                            .map(|p| match p.as_arr() {
+                                Some([a, b]) => a.as_f64().zip(b.as_f64()).map(|(a, b)| (fx(a), fy(b))).ok_or("each vertex is [x, y] numbers".to_string()),
+                                _ => Err("each vertex is [x, y]".to_string()),
+                            })
+                            .collect::<R<_>>()?;
+                        Gate::polygon(x, yc, &pts)
+                    }
+                    _ => unreachable!(),
+                }
+                .map_err(|e| e.to_string())?;
+                g.with_scales(xs.clone(), ys)
+            }
+            other => return Err(format!("unknown gate type '{other}' (rectangle, interval, ellipse, polygon, quadrant)")),
+        };
+        Ok(g)
+    }
+
+    fn t_create(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let parent_path = path_arg(input, "parent")?;
+        let parent = self.node_at(si, &parent_path)?;
+        let kind = text(input, "type").ok_or("'type' is required")?.to_ascii_lowercase();
+        let x = self.channel_arg(si, text(input, "x_channel").ok_or("'x_channel' is required")?)?;
+        let y = match text(input, "y_channel") {
+            Some(y) => Some(self.channel_arg(si, y)?),
+            None => None,
+        };
+        let made: Vec<NodeId> = if kind == "quadrant" {
+            let yc = y.clone().ok_or("a quadrant needs 'y_channel'")?;
+            let (xs, ys) = (self.scale_of(si, &x), self.scale_of(si, &yc));
+            let (cx, cy) = (xs.build()?.forward(need(input, "x")?), ys.build()?.forward(need(input, "y")?));
+            self.session.add_quadrants(si, parent, (&x, &xs), (&yc, &ys), cx, cy)?
+        } else {
+            let name = text(input, "name").ok_or("'name' is required")?.to_string();
+            let taken = self.session.tree(si).children(parent).map(|c| c.iter().any(|&k| self.session.tree(si).name(k).ok() == Some(name.as_str()))).unwrap_or(false);
+            if taken {
+                return Err(format!("\"{name}\" already exists under {}; choose another name, or use edit_gate to change it", path_text(&parent_path)));
+            }
+            let gate = self.gate_from(si, &kind, &x, y.as_deref(), input)?;
+            vec![self.session.paste_gate(si, parent, gate, &name)?]
+        };
+        let mut out = String::new();
+        for &n in &made {
+            let (c, pct) = self.pct_of_parent(si, n);
+            let name = self.session.tree(si).name(n).unwrap_or("?").to_string();
+            out.push_str(&format!("Created \"{name}\" on sample {si} under {}: {} events, {pct:.2}% of parent.\n", path_text(&parent_path), fmt_count(c)));
+            if c == 0 {
+                out.push_str("  Warning: the gate holds no events; check the coordinates against the plot.\n");
+            }
+        }
+        match text(input, "apply_to").unwrap_or("this_sample") {
+            "this_sample" => {}
+            target => {
+                for &n in &made {
+                    let p = self.session.tree(si).path(n).unwrap_or_default();
+                    out.push_str(&self.apply_node(si, n, &p, target, false)?);
+                    out.push('\n');
+                }
+            }
+        }
+        self.status = format!("Assistant drew a {kind} gate under {} on sample {si}. Ctrl+Z to undo.", path_text(&parent_path));
+        Ok(out.trim_end().to_string())
+    }
+
+    fn t_edit(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let path = path_arg(input, "population")?;
+        let node = self.node_at(si, &path)?;
+        let old = self.session.gate_of(si, node).ok_or("that population has no gate to edit (All Events or a boolean)")?;
+        let kind = match old.kind {
+            GateKind::Rectangle => "rectangle",
+            GateKind::Interval => "interval",
+            GateKind::Ellipse => "ellipse",
+            GateKind::Polygon => "polygon",
+            GateKind::Quadrant(_) => return Err("quadrant gates are moved together: delete the four quadrants and create the quadrant again".into()),
+            GateKind::Indexed(_) => return Err("an event-list population has no geometry to edit".into()),
+        };
+        let mut g = self.gate_from(si, kind, &old.x_chan.clone(), old.y_chan.clone().as_deref(), input)?;
+        // it keeps the scales it was drawn on when those differ from the defaults
+        if g.x_scale != old.x_scale || g.y_scale != old.y_scale && old.y_chan.is_some() {
+            return Err("this gate was drawn on a non-default axis scale; edit it in the app instead".into());
+        }
+        g.invert = old.invert;
+        g.edges = old.edges;
+        let before = self.session.count(si, node);
+        let after = self.session.edit_gate(si, node, g)?;
+        let (_, pct) = self.pct_of_parent(si, node);
+        self.status = format!("Assistant changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(&path));
+        Ok(format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent).", path_text(&path), fmt_count(before), fmt_count(after)))
+    }
+
+    fn t_rename(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let path = path_arg(input, "population")?;
+        let node = self.node_at(si, &path)?;
+        if node == GateTree::ROOT {
+            return Err("All Events cannot be renamed".into());
+        }
+        let new = text(input, "new_name").ok_or("'new_name' is required")?.to_string();
+        self.session.rename(si, node, &new)?;
+        self.status = format!("Assistant renamed '{}' to '{new}' on sample {si}.", path_text(&path));
+        Ok(format!("Renamed \"{}\" to \"{new}\" on sample {si}.", path_text(&path)))
+    }
+
+    fn t_delete(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let path = path_arg(input, "population")?;
+        let node = self.node_at(si, &path)?;
+        if node == GateTree::ROOT {
+            return Err("All Events cannot be deleted".into());
+        }
+        let removed = self.session.delete(si, node)?;
+        self.status = format!("Assistant deleted '{}' on sample {si}. Ctrl+Z to undo.", path_text(&path));
+        Ok(format!("Deleted \"{}\" from sample {si} ({removed} population(s) including those below it). Undo brings it back.", path_text(&path)))
+    }
+
+    fn apply_node(&mut self, si: usize, node: NodeId, path: &[String], target: &str, children: bool) -> R<String> {
+        let group = match target {
+            "all" | "all_samples" | "All Samples" => crate::session::ALL_SAMPLES.to_string(),
+            g if self.session.groups.iter().any(|x| x.name == g) => g.to_string(),
+            g => return Err(format!("no sample group \"{g}\"; groups: {}", self.session.groups.iter().map(|x| x.name.clone()).collect::<Vec<_>>().join(", "))),
+        };
+        let (n, skipped) = if children {
+            self.session.apply_subtree_to_group(si, node, &group)?
+        } else {
+            (self.session.apply_to_group(si, node, &group)?, vec![])
+        };
+        let mut out = format!("Applied \"{}\"{} to {n} sample(s) of {}.", path_text(path), if children { " and the gates below it" } else { "" }, if group == crate::session::ALL_SAMPLES { "all samples".to_string() } else { format!("group {group}") });
+        if !skipped.is_empty() {
+            out.push_str(&format!(" Not placed: {}.", skipped.join("; ")));
+        }
+        Ok(out)
+    }
+
+    fn t_apply(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let path = path_arg(input, "population")?;
+        let node = self.node_at(si, &path)?;
+        if node == GateTree::ROOT {
+            return Err("pick a gated population to apply".into());
+        }
+        let target = text(input, "target").unwrap_or("all_samples").to_string();
+        let out = self.apply_node(si, node, &path, &target, input.get("include_children").and_then(Json::as_bool).unwrap_or(false))?;
+        self.status = format!("Assistant: {out}");
+        Ok(out)
+    }
+
+    fn t_open(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let path = path_arg(input, "population")?;
+        let node = self.node_at(si, &path)?;
+        let x = match text(input, "x_channel") {
+            Some(c) => Some(self.channel_arg(si, c)?),
+            None => None,
+        };
+        let y = match text(input, "y_channel") {
+            Some(c) => Some(self.channel_arg(si, c)?),
+            None => None,
+        };
+        self.module = super::Module::Workstation;
+        let id = self.open_tab(si, node)?;
+        let (xs, ys) = (x.as_ref().map(|c| self.scale_of(si, c)), y.as_ref().map(|c| self.scale_of(si, c)));
+        if let Some(w) = self.session.window_mut(id) {
+            if let (Some(c), Some(s)) = (x, xs) {
+                w.x_chan = c;
+                w.x_scale = s;
+            }
+            if let (Some(c), Some(s)) = (y, ys) {
+                w.y_chan = c;
+                w.y_scale = s;
+            }
+        }
+        self.ws.tree_sample = si;
+        if let Some(g) = self.ws.graphs.get_mut(&id) {
+            g.range = None; // refit to the new axes
+        }
+        Ok(format!("Opened sample {si} {} in the app.", path_text(&path)))
+    }
+
+    // ---- files ----------------------------------------------------------------------------------------
+
+    fn t_open_files(&mut self, input: &Json) -> R<String> {
+        let paths: Vec<std::path::PathBuf> = input.get("paths").and_then(Json::as_arr).ok_or("'paths' is required (a list of file paths)")?.iter().filter_map(|p| p.as_str().map(std::path::PathBuf::from)).collect();
+        if paths.is_empty() {
+            return Err("give at least one path".into());
+        }
+        if let Some(missing) = paths.iter().find(|p| !p.is_file()) {
+            return Err(format!("no such file: {}", missing.display()));
+        }
+        let before = self.session.samples().len();
+        let (wsp, fcs): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("wsp")));
+        let mut notes = Vec::new();
+        if !fcs.is_empty() {
+            self.load_files(&fcs);
+            notes.push(self.status.clone());
+        }
+        for w in &wsp {
+            self.import_flowjo_path(w);
+            notes.push(self.status.clone());
+        }
+        let after = self.session.samples().len();
+        Ok(format!("{} Samples now: {after} (new: {}).", notes.join(" "), (before..after).map(|i| format!("{i} {}", self.session.sample(i).name)).collect::<Vec<_>>().join(", ")))
+    }
+
+    fn t_open_workspace(&mut self, input: &Json) -> R<String> {
+        let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required")?);
+        if self.has_unsaved_changes() {
+            return Err("the open workspace has unsaved changes; save them first (save_workspace) or ask the user".into());
+        }
+        let notes = self.open_workspace_path(&path)?;
+        let n = self.session.samples().len();
+        Ok(format!("Opened {}: {n} sample(s).{}", path.display(), if notes.is_empty() { String::new() } else { format!(" Notes: {}", notes.join("; ")) }))
+    }
+
+    fn t_save_workspace(&mut self, input: &Json) -> R<String> {
+        let path = match text(input, "path") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => self.file.path.clone().ok_or("this workspace has never been saved; give a 'path' ending in .sfw")?,
+        };
+        if path.extension().map_or(true, |e| !e.eq_ignore_ascii_case("sfw")) {
+            return Err("a StreamFLOW workspace file ends in .sfw".into());
+        }
+        self.write_workspace(&path)?;
+        Ok(format!("Saved the workspace to {}.", path.display()))
+    }
+
+    fn t_export_stats(&mut self, input: &Json) -> R<String> {
+        let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required")?);
+        let table = self.t_stats(input)?;
+        // the table is tab-separated text; a CSV quotes every cell that needs it
+        let csv: String = table
+            .lines()
+            .map(|l| l.split('\t').map(|c| if c.contains([',', '"', '\n']) { format!("\"{}\"", c.replace('"', "\"\"")) } else { c.replace(',', "") }).collect::<Vec<_>>().join(","))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, csv + "\n").map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        Ok(format!("Wrote {} row(s) to {}.", table.lines().count().saturating_sub(1), path.display()))
+    }
+
+    fn t_set_marker(&mut self, input: &Json) -> R<String> {
+        self.need_samples()?;
+        let chan = self.channel_arg(0, text(input, "channel").ok_or("'channel' is required")?)?;
+        let marker = input.get("marker").and_then(Json::as_str).unwrap_or("").trim().to_string();
+        self.session.set_marker(&chan, if marker.is_empty() { None } else { Some(&marker) });
+        Ok(if marker.is_empty() { format!("{chan} has no marker name now.") } else { format!("{chan} is now labelled {marker}.") })
+    }
+
+    fn t_undo(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        if !self.session.can_undo(si) {
+            return Err(format!("nothing to undo on sample {si}"));
+        }
+        self.do_undo(si);
+        Ok(format!("Undid the last change on sample {si}. {}", self.status))
+    }
+}
+
+pub fn parse_metric(m: &str) -> R<Metric> {
+    let k = m.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    Ok(match k.as_str() {
+        "count" => Metric::Count,
+        "pct_parent" | "%parent" | "percent_parent" | "freq_parent" => Metric::PctParent,
+        "pct_total" | "%total" | "percent_total" => Metric::PctTotal,
+        "pct_grandparent" => Metric::PctGrandparent,
+        "median" => Metric::Median,
+        "mean" => Metric::Mean,
+        "geomean" | "geo_mean" | "geometric_mean" => Metric::GeoMean,
+        "mode" => Metric::Mode,
+        "sd" => Metric::Sd,
+        "cv" => Metric::Cv,
+        "robust_cv" | "rcv" => Metric::RobustCv,
+        "robust_sd" | "rsd" => Metric::RobustSd,
+        "mad" => Metric::Mad,
+        "min" => Metric::Min,
+        "max" => Metric::Max,
+        p if p.starts_with('p') && p[1..].parse::<f64>().map_or(false, |v| (0.0..=100.0).contains(&v)) => Metric::Percentile(p[1..].parse().unwrap()),
+        _ => return Err(format!("unknown metric \"{m}\"; use count, pct_parent, pct_total, median, mean, geomean, sd, cv, robust_cv, robust_sd, mad, min, max or pNN")),
+    })
+}
+
+/// Counts as the tools print them (for tests).
+#[cfg(test)]
+pub fn fmt_count_for_tests(n: usize) -> String {
+    fmt_count(n)
+}

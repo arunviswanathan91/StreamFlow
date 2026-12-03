@@ -1,0 +1,243 @@
+//! The command line of the one `streamflow` executable, for agents and scripts:
+//!
+//! ```text
+//! streamflow mcp                         MCP server driving the open window (started by Claude Desktop / Code)
+//! streamflow mcp --headless [inputs]     MCP server on its own copy of the data, no window
+//! streamflow run [inputs] --cmd NAME [--params JSON] ... [--out result.sfw] [--plots DIR]
+//! streamflow commands [--json]           every command with its parameters
+//! ```
+//!
+//! Inputs are `.fcs` files, FlowJo `.wsp` workspaces or StreamFLOW `.sfw` workspaces. Every command is the same one
+//! the window runs (`ui::assistant_tools`), so a script gets the same gates and numbers as a click.
+
+use crate::assist::bridge::Reply;
+use crate::assist::{base64, mcp, tools};
+use crate::ui::App;
+use sf_core::json::Json;
+use std::path::PathBuf;
+
+const USAGE: &str = "StreamFLOW command line
+
+  streamflow mcp                       MCP server for an AI app, driving the open StreamFLOW window
+  streamflow mcp --headless [inputs]   MCP server with no window, on its own copy of the data
+  streamflow run [inputs] --cmd NAME [--params JSON] ... [--out result.sfw] [--plots DIR]
+                                       run commands in order and print what each returns
+  streamflow commands [--json]         list every command and its parameters
+
+inputs: .fcs files, FlowJo .wsp or StreamFLOW .sfw workspaces
+example:
+  streamflow run a.fcs b.fcs --cmd create_gate --params '{\"parent\":[],\"name\":\"Cells\",\"type\":\"rectangle\",\"x_channel\":\"FSC-A\",\"y_channel\":\"SSC-A\",\"x_min\":40000,\"x_max\":220000,\"y_min\":0,\"y_max\":150000,\"apply_to\":\"all_samples\"}' --cmd population_stats --params '{\"populations\":[[\"Cells\"]],\"metrics\":[\"count\",\"pct_parent\"]}' --out gated.sfw";
+
+/// When the GUI build is started from a terminal, print to that terminal (Windows gives a windowed program none).
+fn attach_console() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(process: u32) -> i32;
+            fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        // only when nothing is connected: a pipe from an agent or a redirect to a file is kept as it is
+        unsafe {
+            if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+}
+
+/// Load `.fcs`, `.wsp` and `.sfw` inputs into an app with no window. Returns what went wrong, if anything.
+pub fn load_inputs(app: &mut App, inputs: &[PathBuf]) -> Result<(), String> {
+    for p in inputs {
+        if !p.is_file() {
+            return Err(format!("no such file: {}", p.display()));
+        }
+    }
+    let ext = |p: &PathBuf| p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    for w in inputs.iter().filter(|p| ext(p) == "sfw") {
+        app.open_workspace_path(w).map_err(|e| format!("{}: {e}", w.display()))?;
+    }
+    let fcs: Vec<PathBuf> = inputs.iter().filter(|p| ext(p) != "sfw" && ext(p) != "wsp").cloned().collect();
+    if !fcs.is_empty() {
+        let before = app.session.samples().len();
+        app.load_files(&fcs);
+        if app.session.samples().len() - before != fcs.len() {
+            return Err(app.status_text().to_string());
+        }
+    }
+    for w in inputs.iter().filter(|p| ext(p) == "wsp") {
+        app.import_flowjo_path(w);
+    }
+    Ok(())
+}
+
+fn reply_of(out: crate::assist::ToolOutput) -> Reply {
+    Reply { text: out.text, png_b64: out.png.as_deref().map(base64), is_error: out.is_error }
+}
+
+/// `streamflow commands`: the registry as text or JSON.
+pub fn commands_text(json: bool) -> String {
+    if json {
+        return Json::Arr(tools::all()).write();
+    }
+    let mut out = String::new();
+    for t in tools::all() {
+        let name = t.get("name").and_then(Json::as_str).unwrap_or("");
+        out.push_str(&format!("{name}\n  {}\n", t.get("description").and_then(Json::as_str).unwrap_or("")));
+        let schema = t.get("input_schema");
+        let required: Vec<&str> = schema.and_then(|s| s.get("required")).and_then(Json::as_arr).map(|a| a.iter().filter_map(Json::as_str).collect()).unwrap_or_default();
+        if let Some(props) = schema.and_then(|s| s.get("properties")).and_then(Json::as_obj) {
+            for (k, v) in props {
+                let ty = v.get("type").and_then(Json::as_str).unwrap_or("");
+                out.push_str(&format!("    {k}: {ty}{}{}\n", if required.contains(&k.as_str()) { " (required)" } else { "" }, v.get("description").and_then(Json::as_str).map(|d| format!(" - {d}")).unwrap_or_default()));
+            }
+        }
+    }
+    out
+}
+
+/// `streamflow run`: the commands in order. Stops at the first error. Returns (printed text, exit code).
+pub fn run_commands(app: &mut App, cmds: &[(String, Json)], out: Option<&PathBuf>, plots: Option<&PathBuf>) -> (String, i32) {
+    let mut text = String::new();
+    for (i, (name, params)) in cmds.iter().enumerate() {
+        if tools::WINDOW_ONLY.contains(&name.as_str()) {
+            text.push_str(&format!("== {name} ==\nerror: needs the window; not available on the command line\n"));
+            return (text, 1);
+        }
+        let r = app.run_tool(name, params);
+        text.push_str(&format!("== {name} ==\n{}{}\n", if r.is_error { "error: " } else { "" }, r.text));
+        if let (Some(png), Some(dir)) = (&r.png, plots) {
+            let _ = std::fs::create_dir_all(dir);
+            let p = dir.join(format!("{:02}-{name}.png", i + 1));
+            match std::fs::write(&p, png) {
+                Ok(()) => text.push_str(&format!("(picture saved to {})\n", p.display())),
+                Err(e) => text.push_str(&format!("(could not save the picture: {e})\n")),
+            }
+        }
+        if r.is_error {
+            return (text, 1);
+        }
+    }
+    if let Some(o) = out {
+        match app.write_workspace(o) {
+            Ok(()) => text.push_str(&format!("Saved {}\n", o.display())),
+            Err(e) => {
+                text.push_str(&format!("error: {e}\n"));
+                return (text, 1);
+            }
+        }
+    }
+    (text, 0)
+}
+
+/// Parse `run`'s arguments: inputs, then `--cmd NAME [--params JSON]` pairs, `--out`, `--plots`.
+pub fn parse_run(args: &[String]) -> Result<(Vec<PathBuf>, Vec<(String, Json)>, Option<PathBuf>, Option<PathBuf>), String> {
+    let (mut inputs, mut cmds, mut out, mut plots) = (Vec::new(), Vec::<(String, Json)>::new(), None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--cmd" => cmds.push((it.next().ok_or("--cmd needs a command name")?.clone(), Json::obj())),
+            "--params" => {
+                let p = it.next().ok_or("--params needs JSON")?;
+                let last = cmds.last_mut().ok_or("--params must follow a --cmd")?;
+                last.1 = Json::parse(p).map_err(|e| format!("--params for {}: {e}", last.0))?;
+            }
+            "--out" => out = Some(PathBuf::from(it.next().ok_or("--out needs a path")?)),
+            "--plots" => plots = Some(PathBuf::from(it.next().ok_or("--plots needs a folder")?)),
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            s => inputs.push(PathBuf::from(s)),
+        }
+    }
+    if cmds.is_empty() && out.is_none() {
+        return Err("nothing to do: give at least one --cmd".into());
+    }
+    let names = tools::names();
+    if let Some((bad, _)) = cmds.iter().find(|(n, _)| !names.contains(n)) {
+        return Err(format!("unknown command '{bad}'; see `streamflow commands`"));
+    }
+    Ok((inputs, cmds, out, plots))
+}
+
+/// Handle a command-line subcommand; `None` means start the window as usual.
+pub fn dispatch(args: &[String]) -> Option<i32> {
+    let sub = args.get(1).map(String::as_str)?;
+    let rest = &args[2.min(args.len())..];
+    match sub {
+        // `--mcp` is the older spelling
+        "mcp" | "--mcp" => {
+            if rest.iter().any(|a| a == "--headless") {
+                let inputs: Vec<PathBuf> = rest.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect();
+                let mut app = App::new();
+                if let Err(e) = load_inputs(&mut app, &inputs) {
+                    eprintln!("{e}");
+                    return Some(2);
+                }
+                mcp::serve(true, &mut |name, input| Ok(reply_of(app.run_tool(name, input))));
+            } else {
+                mcp::run_bridged();
+            }
+            Some(0)
+        }
+        "run" => {
+            attach_console();
+            match parse_run(rest) {
+                Err(e) => {
+                    eprintln!("{e}\n\n{USAGE}");
+                    Some(2)
+                }
+                Ok((inputs, cmds, out, plots)) => {
+                    let mut app = App::new();
+                    if let Err(e) = load_inputs(&mut app, &inputs) {
+                        eprintln!("{e}");
+                        return Some(2);
+                    }
+                    let (text, code) = run_commands(&mut app, &cmds, out.as_ref(), plots.as_ref());
+                    print!("{text}");
+                    Some(code)
+                }
+            }
+        }
+        "commands" => {
+            attach_console();
+            print!("{}", commands_text(rest.iter().any(|a| a == "--json")));
+            Some(0)
+        }
+        "help" | "--help" | "-h" => {
+            attach_console();
+            println!("{USAGE}");
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn run_arguments_pair_each_command_with_its_parameters() {
+        let (inputs, cmds, out, plots) = parse_run(&s(&["a.fcs", "b.fcs", "--cmd", "get_overview", "--cmd", "get_gating_tree", "--params", "{\"sample\":1}", "--out", "x.sfw", "--plots", "p"])).unwrap();
+        assert_eq!(inputs, vec![PathBuf::from("a.fcs"), PathBuf::from("b.fcs")]);
+        assert_eq!(cmds[0], ("get_overview".to_string(), Json::obj()));
+        assert_eq!(cmds[1].1.get("sample").and_then(Json::as_f64), Some(1.0));
+        assert_eq!((out, plots), (Some(PathBuf::from("x.sfw")), Some(PathBuf::from("p"))));
+        assert!(parse_run(&s(&["--params", "{}"])).is_err(), "params before a command");
+        assert!(parse_run(&s(&["--cmd", "make_coffee"])).unwrap_err().contains("unknown command"));
+        assert!(parse_run(&s(&["--cmd", "undo", "--params", "{bad"])).is_err());
+        assert!(dispatch(&s(&["streamflow", "data.fcs"])).is_none(), "a file argument still opens the window");
+    }
+
+    #[test]
+    fn commands_are_listed_with_their_parameters() {
+        let t = commands_text(false);
+        assert!(t.contains("create_gate\n") && t.contains("    x_channel: string (required)"), "{t}");
+        assert!(Json::parse(&commands_text(true)).unwrap().as_arr().unwrap().len() >= 15);
+    }
+}

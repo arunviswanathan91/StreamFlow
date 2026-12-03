@@ -189,6 +189,10 @@ impl App {
                         ui.close_menu();
                         self.toggle_focus();
                     }
+                    if check(ui, self.ai.open, "Connect an AI agent", "F2") {
+                        ui.close_menu();
+                        self.ai.open = !self.ai.open;
+                    }
                     if check(ui, self.ws.options_open, "Plot options", "") {
                         ui.close_menu();
                         self.ws.options_open = !self.ws.options_open;

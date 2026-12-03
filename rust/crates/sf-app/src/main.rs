@@ -9,6 +9,11 @@ use std::path::PathBuf;
 fn main() -> eframe::Result<()> {
     // `streamflow [files]`: `.fcs` files are loaded, a `.wsp` FlowJo workspace is imported (its FCS files are
     // looked up next to it); the first population is then opened in a tab.
+    // `streamflow mcp | run | commands | help`: for AI agents and scripts (see sf_app::cli); no window opens
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(code) = sf_app::cli::dispatch(&argv) {
+        std::process::exit(code);
+    }
     let mut app = App::new();
     app.load_export_prefs();
     let (mut fcs, mut wsp) = (Vec::<PathBuf>::new(), Vec::<PathBuf>::new());

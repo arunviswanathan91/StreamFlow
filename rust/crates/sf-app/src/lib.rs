@@ -1,7 +1,9 @@
 //! StreamFLOW desktop application: testable logic (axes, density rendering, gate drawing, session state)
 //! plus the egui front end in `ui`.
 
+pub mod assist;
 pub mod axis;
+pub mod cli;
 pub mod carry;
 pub mod comp_auto;
 pub mod comp_check;

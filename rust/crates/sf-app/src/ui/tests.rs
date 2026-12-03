@@ -597,7 +597,8 @@ fn marker_app() -> App {
 }
 
 fn wait_for(app: &mut App, ctx: &egui::Context, what: &str, done: impl Fn(&App) -> bool) {
-    for _ in 0..600 {
+    // up to 2 minutes: a debug-build embedding shares the CPU with the rest of the suite (returns as soon as done)
+    for _ in 0..4800 {
         frame(app, ctx);
         if done(app) {
             return;
@@ -3970,4 +3971,170 @@ fn docks_fold_with_their_keys_graphs_share_the_area_and_a_header_double_click_ma
     app.set_theme(theme::Choice::Dark);
     settle(&mut app, &ctx);
     assert!(theme::is_dark());
+}
+
+// ---- the AI assistant's tools ---------------------------------------------------------------------------------
+
+fn j(s: &str) -> sf_core::json::Json {
+    sf_core::json::Json::parse(s).unwrap()
+}
+
+/// Events of sample 0 as (FSC-A, SSC-A, CD3-A, CD4-A).
+fn rows(app: &App) -> Vec<[f64; 4]> {
+    app.session.sample(0).events.chunks(4).map(|c| [c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64]).collect()
+}
+
+#[test]
+fn the_assistant_gates_reads_back_and_undoes_through_the_same_session_calls_as_a_click() {
+    let mut app = app_with_sample();
+    app.session.set_marker("CD3-A", Some("CD3"));
+    let ov = app.run_tool("get_overview", &j("{}"));
+    assert!(!ov.is_error && ov.text.contains("t.fcs - 3,000 events") && ov.text.contains("CD3-A (CD3) - logicle") && ov.text.contains("FSC-A - linear"), "{}", ov.text);
+
+    let out = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Big","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":100000,"x_max":200000,"y_min":0,"y_max":100000}"#));
+    let big = rows(&app).iter().filter(|r| r[0] >= 100_000.0 && r[0] < 200_000.0 && r[1] >= 0.0 && r[1] < 100_000.0).count();
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains(&format!("{} events", super::assistant_tools::fmt_count_for_tests(big))), "{} vs {big}", out.text);
+
+    // a channel found by its marker; the bounds are data values even though the axis is logicle
+    let out = app.run_tool("create_gate", &j(r#"{"parent":["Big"],"name":"CD3+","type":"interval","x_channel":"CD3","x_min":5000,"x_max":30000}"#));
+    assert!(!out.is_error, "{}", out.text);
+    let pos = rows(&app).iter().filter(|r| r[0] >= 100_000.0 && r[0] < 200_000.0 && r[1] < 100_000.0 && r[2] >= 5000.0 && r[2] < 30_000.0).count();
+    let node = app.session.tree(0).find(&["Big", "CD3+"]).unwrap();
+    let got = app.session.count(0, node);
+    assert!((got as i64 - pos as i64).abs() <= 1, "interval count {got} vs {pos} by hand (one event may sit on an edge after the logicle round trip)");
+
+    let tree = app.run_tool("get_gating_tree", &j(r#"{"sample":0}"#)).text;
+    assert!(tree.contains("  - Big:") && tree.contains("    - CD3+:") && tree.contains("[interval on CD3-A]"), "{tree}");
+
+    let st = app.run_tool("population_stats", &j(r#"{"populations":[["Big","CD3+"]],"metrics":["count","pct_parent","median"],"channels":["CD3"]}"#));
+    assert!(!st.is_error, "{}", st.text);
+    assert!(st.text.contains(&super::assistant_tools::fmt_count_for_tests(got)) && st.text.contains("Median CD3-A"), "{}", st.text);
+
+    let summary = app.run_tool("channel_summary", &j(r#"{"population":["Big"],"channels":["CD3-A","CD4"]}"#));
+    assert!(summary.is_error, "CD4 has no marker name here and is not a channel name: the error lists the channels");
+    let summary = app.run_tool("channel_summary", &j(r#"{"population":["Big"],"channels":["CD3-A","CD4-A"]}"#));
+    assert!(!summary.is_error && summary.text.contains("Otsu valley") && summary.text.contains("median"), "{}", summary.text);
+
+    let v = app.run_tool("view_plot", &j(r#"{"population":["Big"],"x_channel":"CD3-A","y_channel":"CD4-A"}"#));
+    assert!(!v.is_error, "{}", v.text);
+    let png = v.png.expect("a picture");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    let h = app.run_tool("view_plot", &j(r#"{"population":["Big"],"x_channel":"CD3-A"}"#));
+    assert!(!h.is_error && h.text.contains("Histogram of CD3-A") && h.text.contains("gates shown: CD3+"), "{}", h.text);
+
+    // mistakes come back as clear errors and change nothing
+    let dup = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":1}"#));
+    assert!(dup.is_error && dup.text.contains("already exists"));
+    let lost = app.run_tool("view_plot", &j(r#"{"population":["Small"],"x_channel":"FSC-A"}"#));
+    assert!(lost.is_error && lost.text.contains("there: \"Big\""), "{}", lost.text);
+
+    let e = app.run_tool("edit_gate", &j(r#"{"population":["Big"],"x_min":150000,"x_max":200000,"y_min":0,"y_max":100000}"#));
+    let smaller = rows(&app).iter().filter(|r| r[0] >= 150_000.0 && r[0] < 200_000.0 && r[1] < 100_000.0).count();
+    assert!(!e.is_error && e.text.contains(&format!("→ {}", super::assistant_tools::fmt_count_for_tests(smaller))), "{}", e.text);
+    assert!(app.session.tree(0).find(&["Big", "CD3+"]).is_some(), "the child survives an edit");
+
+    let u = app.run_tool("undo", &j("{}"));
+    assert!(!u.is_error);
+    let big_node = app.session.tree(0).find(&["Big"]).unwrap();
+    assert_eq!(app.session.count(0, big_node), big, "undo put the gate back where it was");
+
+    let q = app.run_tool("create_gate", &j(r#"{"parent":["Big"],"type":"quadrant","x_channel":"CD3-A","y_channel":"CD4-A","x":5000,"y":5000}"#));
+    assert!(!q.is_error && q.text.matches("Created").count() == 4, "{}", q.text);
+    let d = app.run_tool("delete_population", &j(r#"{"population":["Big"]}"#));
+    assert!(!d.is_error && app.session.tree(0).children(GateTree::ROOT).unwrap().is_empty());
+}
+
+#[test]
+fn a_gate_drawn_by_the_assistant_goes_to_the_other_samples_on_request() {
+    let mut app = app_with_sample();
+    let mut rng = Rng::new(5);
+    let events = (0..1000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, 1.0, 2.0]).collect();
+    app.session.add_sample(LoadedSample::synthetic("u.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    let out = app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"ellipse","x_channel":"FSC-A","y_channel":"SSC-A","x_min":50000,"x_max":150000,"y_min":20000,"y_max":80000,"apply_to":"all_samples"}"#));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("to 2 sample(s)") || out.text.contains("to 1 sample(s)"), "{}", out.text);
+    assert!(app.session.tree(1).find(&["Cells"]).is_some(), "sample 1 has the gate");
+    let st = app.run_tool("population_stats", &j(r#"{"populations":[["Cells"]],"metrics":["count"]}"#));
+    assert_eq!(st.text.lines().count(), 3, "a header and one row per sample: {}", st.text);
+    let bad = app.run_tool("apply_to_samples", &j(r#"{"population":["Cells"],"target":"Treated"}"#));
+    assert!(bad.is_error && bad.text.contains("no sample group"));
+}
+
+#[test]
+fn an_ai_app_reaches_the_open_window_through_the_local_link_and_its_work_is_listed() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":0,"x_max":100000,"y_min":0,"y_max":50000}"#));
+    let dir = std::env::temp_dir().join(format!("sf-link-{}", crate::assist::bridge::new_token()));
+    let server = crate::assist::bridge::Server::start_in(app.ai.hub(), Some(dir.clone())).unwrap();
+    let d2 = dir.clone();
+    let client = std::thread::spawn(move || {
+        let mut c = crate::assist::bridge::Client::connect(Some(d2)).unwrap();
+        let tree = c.call("get_gating_tree", &j("{}")).unwrap();
+        let plot = c.call("view_plot", &j(r#"{"population":["Cells"],"x_channel":"FSC-A","y_channel":"SSC-A"}"#)).unwrap();
+        let gate = c.call("create_gate", &j(r#"{"parent":["Cells"],"name":"Small","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":30000}"#)).unwrap();
+        (tree, plot, gate)
+    });
+    while !client.is_finished() {
+        frame(&mut app, &ctx); // the UI thread runs the commands between frames
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let (tree, plot, gate) = client.join().unwrap();
+    assert!(!tree.is_error && tree.text.contains("- Cells:"), "{}", tree.text);
+    assert!(plot.png_b64.map_or(false, |p| p.starts_with("iVBORw0KGgo")), "a base64 PNG");
+    assert!(!gate.is_error, "{}", gate.text);
+    assert!(app.session.tree(0).find(&["Cells", "Small"]).is_some(), "the agent's gate is in the window's own tree");
+    assert!(app.session.can_undo(0), "and the user can undo it");
+    let cmds: Vec<&str> = app.ai.activity.iter().map(|a| a.command.as_str()).collect();
+    assert_eq!(cmds, vec!["get_gating_tree", "view_plot", "create_gate"], "the panel lists what the agent did");
+    app.ai.open = true;
+    settle(&mut app, &ctx); // the panel renders with its activity list
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_script_runs_commands_headless_and_saves_a_workspace_the_window_can_open() {
+    let mut app = app_with_sample();
+    let dir = std::env::temp_dir().join(format!("sf-cli-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("gated.sfw");
+    let cmds = vec![
+        ("create_gate".to_string(), j(r#"{"parent":[],"name":"Cells","type":"polygon","x_channel":"FSC-A","y_channel":"SSC-A","vertices":[[20000,5000],[180000,5000],[180000,90000],[20000,90000]]}"#)),
+        ("set_marker".to_string(), j(r#"{"channel":"CD4-A","marker":"CD4"}"#)),
+        ("export_statistics".to_string(), sf_core::json::Json::parse(&format!(r#"{{"path":{},"populations":[["Cells"]],"metrics":["count","pct_parent","median"],"channels":["CD4"]}}"#, sf_core::json::Json::Str(dir.join("stats.csv").display().to_string()).write())).unwrap()),
+        ("view_plot".to_string(), j(r#"{"population":["Cells"],"x_channel":"CD4"}"#)),
+    ];
+    let (text, code) = crate::cli::run_commands(&mut app, &cmds, Some(&out), Some(&dir.join("plots")));
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("== create_gate ==") && text.contains("Saved"), "{text}");
+    let csv = std::fs::read_to_string(dir.join("stats.csv")).unwrap();
+    assert!(csv.starts_with("sample,population,Count,% of parent,Median CD4-A") && csv.contains("t.fcs,Cells,"), "{csv}");
+    assert!(std::fs::read_dir(dir.join("plots")).unwrap().count() == 1, "the plot picture was saved");
+    // the workspace opens again with the gate and the marker
+    let mut again = App::new();
+    again.session.add_sample(LoadedSample::synthetic("t.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], app.session.sample(0).events.clone()));
+    let doc = sf_core::json::Json::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    again.apply_workspace_document(&doc).unwrap();
+    assert!(again.session.tree(0).find(&["Cells"]).is_some());
+    // a failing command stops the run with exit code 1 and says why
+    let (text, code) = crate::cli::run_commands(&mut app, &[("view_plot".into(), j(r#"{"population":["Nope"],"x_channel":"FSC-A"}"#))], None, None);
+    assert_eq!(code, 1);
+    assert!(text.contains("error: sample 0 has no population \"Nope\""), "{text}");
+    let (_, code) = crate::cli::run_commands(&mut app, &[("screenshot".into(), j("{}"))], None, None);
+    assert_eq!(code, 1, "no window to photograph on the command line");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_cannot_open_another_workspace_over_unsaved_work() {
+    let mut app = app_with_sample();
+    app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":100000}"#));
+    let r = app.run_tool("open_workspace", &j(r#"{"path":"C:/nowhere/x.sfw"}"#));
+    assert!(r.is_error && r.text.contains("unsaved changes"), "{}", r.text);
+    let r = app.run_tool("save_workspace", &j("{}"));
+    assert!(r.is_error && r.text.contains("never been saved"), "{}", r.text);
+    let r = app.run_tool("open_files", &j(r#"{"paths":["C:/nowhere/a.fcs"]}"#));
+    assert!(r.is_error && r.text.contains("no such file"));
 }

@@ -690,6 +690,15 @@ impl Session {
     /// channels (`CD3+ CD4-` ...). All four are added together or none are.
     pub fn commit_quadrants(&mut self, id: u64, cx: f64, cy: f64) -> Result<Vec<NodeId>, String> {
         let w = self.window(id).ok_or("no such window")?.clone();
+        self.add_quadrants(w.sample, w.node, (&w.x_chan, &w.x_scale), (&w.y_chan, &w.y_scale), cx, cy)
+    }
+
+    /// Four quadrant populations under `parent`, crossing at `(cx, cy)` in the axes' display space. One undo step.
+    pub fn add_quadrants(&mut self, sample: usize, parent: NodeId, xa: (&str, &ScaleSpec), ya: (&str, &ScaleSpec), cx: f64, cy: f64) -> Result<Vec<NodeId>, String> {
+        if sample >= self.states.len() || !self.states[sample].tree.is_alive(parent) {
+            return Err("that population no longer exists".into());
+        }
+        let w = GraphWindow { id: 0, sample, node: parent, x_chan: xa.0.to_string(), y_chan: ya.0.to_string(), x_scale: xa.1.clone(), y_scale: ya.1.clone(), tool: Tool::Pointer, drawing: Drawing::default(), status: String::new(), kind: PlotKind::Pseudocolor };
         let (x, y) = (short_name(&w.x_chan), short_name(&w.y_chan));
         let specs = [(sf_gating::Quad::Q1, format!("{x}+ {y}+")), (sf_gating::Quad::Q2, format!("{x}- {y}+")), (sf_gating::Quad::Q3, format!("{x}- {y}-")), (sf_gating::Quad::Q4, format!("{x}+ {y}-"))];
         let existing: Vec<String> = self.states[w.sample].tree.children(w.node).map_err(|e| e.to_string())?.iter().filter_map(|&c| self.states[w.sample].tree.name(c).ok().map(str::to_string)).collect();
