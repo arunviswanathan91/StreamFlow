@@ -46,7 +46,6 @@ pub struct State {
     /// Colour chosen for a gate's outline on plots; absent = the window's gate colour.
     pub gate_colors: HashMap<(usize, NodeId), [u8; 3]>,
     /// Statistics shown under a gate's name on plots.
-    pub gate_stats: HashMap<(usize, NodeId), Vec<super::gate_menu::GateStat>>,
     pub stat_cache: HashMap<(usize, NodeId, String), (u64, Option<f64>)>,
     thumbs: HashMap<(usize, u64), (u64, TextureHandle)>,
     /// How the graph area arranges the open graphs.
@@ -84,7 +83,6 @@ impl Default for State {
             apply_children: true,
             gate_clip_below: Vec::new(),
             gate_colors: HashMap::new(),
-            gate_stats: HashMap::new(),
             stat_cache: HashMap::new(),
             thumbs: HashMap::new(),
         }
@@ -99,7 +97,6 @@ impl State {
         self.collapsed.clear();
         self.gate_colors.clear();
         self.cur_group = None;
-        self.gate_stats.clear();
         self.stat_cache.clear();
         self.rename = None;
         self.thumbs.clear();

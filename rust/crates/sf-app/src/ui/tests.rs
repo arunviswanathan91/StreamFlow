@@ -4357,3 +4357,30 @@ fn a_dragged_gate_label_stays_put_on_every_sample_is_saved_and_reaches_exports()
     let fig = app.window_figure(w, 400.0, 360.0).unwrap();
     assert!(fig.texts().iter().any(|t| t == "Cells"));
 }
+
+#[test]
+fn on_plot_statistics_follow_the_population_to_every_sample_and_are_saved() {
+    use crate::stats_table::Metric;
+    let mut app = app_with_sample();
+    let mut rng = Rng::new(11);
+    let events = (0..2000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (rng.next_f64() * 9000.0) as f32, 2.0]).collect();
+    app.session.add_sample(LoadedSample::synthetic("u.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":100000,"apply_to":"all_samples"}"#));
+    let (c0, c1) = (app.session.tree(0).find(&["Cells"]).unwrap(), app.session.tree(1).find(&["Cells"]).unwrap());
+    app.gate_add_stat(0, c0, Metric::Median, "CD3-A");
+    app.gate_add_stat(0, c0, Metric::Percentile(95.0), "CD3-A");
+    let l1 = app.gate_stat_lines(1, c1);
+    assert_eq!(l1.len(), 2, "chosen on sample 0, shown on sample 1: {l1:?}");
+    let p95 = crate::stats_table::node_stat(&mut app.session, 1, c1, Metric::Percentile(95.0), "CD3-A").unwrap();
+    assert!(l1[1].starts_with("P95 CD3-A: ") && l1[1].ends_with(&format!("{p95:.1}")), "{l1:?} vs {p95}");
+    let doc = app.session.to_workspace_json();
+    let mut s2 = crate::session::Session::new();
+    s2.add_sample(app.session.sample(0).clone());
+    s2.apply_workspace_json(&doc).unwrap();
+    assert_eq!(s2.gate_stats.get(&vec!["Cells".to_string()]).map(Vec::len), Some(2), "saved and read back");
+    app.gate_remove_stat(1, c1, 0);
+    assert_eq!(app.gate_stat_lines(0, c0).len(), 1, "removing it anywhere removes it everywhere");
+    for m in Metric::COMMON.iter().copied().chain([Metric::RobustSd, Metric::PctGrandparent, Metric::Percentile(2.5)]) {
+        assert_eq!(Metric::from_code(&m.code().unwrap()), Ok(m), "{m:?} round-trips");
+    }
+}

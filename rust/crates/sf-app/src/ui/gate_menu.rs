@@ -14,22 +14,7 @@ use sf_gating::{Gate, GateKind, GateTree, NodeId, NodeKind};
 /// Where a right-click happened in a plot: the data-space point, and the gate under it, if any.
 pub type MenuTarget = ((f64, f64), Option<NodeId>);
 
-/// A statistic shown under a gate's name on the plot.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GateStat {
-    pub metric: Metric,
-    pub channel: String,
-}
-
-impl GateStat {
-    pub fn label(&self) -> String {
-        if self.metric.needs_channel() {
-            format!("{} {}", self.metric.label(), self.channel)
-        } else {
-            self.metric.label()
-        }
-    }
-}
+pub use crate::stats_table::GateStat;
 
 /// Open dialogs of the right-click menus.
 #[derive(Default)]
@@ -37,6 +22,8 @@ pub struct Dialogs {
     pub color: Option<(usize, NodeId, [u8; 3])>,
     /// (sample, node, metric index into `STAT_CHOICES`, channel)
     pub stat: Option<(usize, NodeId, usize, String)>,
+    /// The percentile chosen in that dialog (0 means not set yet: 95 is used).
+    pub stat_pct: f64,
     pub subsample: Option<(usize, NodeId, usize)>,
     pub keywords: Option<usize>,
     pub history: Option<(usize, NodeId)>,
@@ -59,7 +46,22 @@ pub struct CarryDlg {
     pub result: Option<String>,
 }
 
-pub const STAT_CHOICES: [Metric; 13] = Metric::COMMON;
+pub const STAT_CHOICES: [Metric; 14] = [
+    Metric::Count,
+    Metric::PctParent,
+    Metric::PctTotal,
+    Metric::Median,
+    Metric::Mean,
+    Metric::GeoMean,
+    Metric::Mode,
+    Metric::Sd,
+    Metric::Cv,
+    Metric::RobustCv,
+    Metric::Mad,
+    Metric::Min,
+    Metric::Max,
+    Metric::Percentile(95.0),
+];
 
 fn gate_type_name(g: &Gate) -> &'static str {
     match g.kind {
@@ -187,23 +189,28 @@ impl App {
 
     pub fn gate_add_stat(&mut self, si: usize, node: NodeId, metric: Metric, channel: &str) {
         let s = GateStat { metric, channel: channel.to_string() };
-        let list = self.ws.gate_stats.entry((si, node)).or_default();
+        let Ok(path) = self.session.tree(si).path(node) else { return };
+        let list = self.session.gate_stats.entry(path).or_default();
         if !list.contains(&s) {
             list.push(s);
         }
     }
 
     pub fn gate_remove_stat(&mut self, si: usize, node: NodeId, i: usize) {
-        if let Some(l) = self.ws.gate_stats.get_mut(&(si, node)) {
+        let Ok(path) = self.session.tree(si).path(node) else { return };
+        if let Some(l) = self.session.gate_stats.get_mut(&path) {
             if i < l.len() {
                 l.remove(i);
+            }
+            if l.is_empty() {
+                self.session.gate_stats.remove(&path);
             }
         }
     }
 
     /// The text lines of the statistics chosen for a gate, computed once per edit of the sample.
     pub fn gate_stat_lines(&mut self, si: usize, node: NodeId) -> Vec<String> {
-        let Some(list) = self.ws.gate_stats.get(&(si, node)).cloned() else { return Vec::new() };
+        let Some(list) = self.session.tree(si).path(node).ok().and_then(|p| self.session.gate_stats.get(&p).cloned()) else { return Vec::new() };
         let version = self.session.version(si);
         list.iter()
             .map(|st| {
@@ -766,12 +773,22 @@ impl App {
             let channels = self.session.sample(si).channels.clone();
             let name = self.session.tree(si).name(node).unwrap_or("gate").to_string();
             egui::Window::new(format!("Statistics on '{name}'")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-                theme::caption(ui, "Shown under the gate's name on every plot of it.");
-                egui::ComboBox::from_id_salt("gs_metric").width(200.0).selected_text(STAT_CHOICES[mi].label()).show_ui(ui, |ui| {
+                theme::caption(ui, "Shown under the gate's name on every plot of it, in every sample; saved with the workspace.");
+                if self.dlg.stat_pct == 0.0 {
+                    self.dlg.stat_pct = 95.0;
+                }
+                let is_pct = matches!(STAT_CHOICES[mi], Metric::Percentile(_));
+                egui::ComboBox::from_id_salt("gs_metric").width(200.0).selected_text(if is_pct { "Percentile".to_string() } else { STAT_CHOICES[mi].label() }).show_ui(ui, |ui| {
                     for (i, m) in STAT_CHOICES.iter().enumerate() {
-                        ui.selectable_value(&mut mi, i, m.label());
+                        ui.selectable_value(&mut mi, i, if matches!(m, Metric::Percentile(_)) { "Percentile".to_string() } else { m.label() });
                     }
                 });
+                if matches!(STAT_CHOICES[mi], Metric::Percentile(_)) {
+                    ui.horizontal(|ui| {
+                        ui.label("Percentile");
+                        ui.add(egui::DragValue::new(&mut self.dlg.stat_pct).range(0.0..=100.0).speed(0.5).suffix(" %"));
+                    });
+                }
                 ui.add_enabled_ui(STAT_CHOICES[mi].needs_channel(), |ui| {
                     egui::ComboBox::from_id_salt("gs_chan").width(200.0).selected_text(ch.clone()).show_ui(ui, |ui| {
                         for c in &channels {
@@ -783,7 +800,7 @@ impl App {
                     add = true;
                 }
                 ui.separator();
-                let list = self.ws.gate_stats.get(&(si, node)).cloned().unwrap_or_default();
+                let list = self.session.tree(si).path(node).ok().and_then(|p| self.session.gate_stats.get(&p).cloned()).unwrap_or_default();
                 if list.is_empty() {
                     theme::caption(ui, "No statistics yet.");
                 }
@@ -801,7 +818,11 @@ impl App {
                 }
             });
             if add {
-                self.gate_add_stat(si, node, STAT_CHOICES[mi], &ch);
+                let m = match STAT_CHOICES[mi] {
+                    Metric::Percentile(_) => Metric::Percentile(self.dlg.stat_pct),
+                    m => m,
+                };
+                self.gate_add_stat(si, node, m, &ch);
             }
             self.dlg.stat = if open { Some((si, node, mi, ch)) } else { None };
         }

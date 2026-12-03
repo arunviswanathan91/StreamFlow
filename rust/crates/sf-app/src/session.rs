@@ -109,6 +109,8 @@ pub struct Session {
     /// width and height (so it lands alike on screen and in an export of any size), by population path (the same on
     /// every sample, as in FlowJo), saved with the workspace.
     pub label_offsets: BTreeMap<Vec<String>, (f32, f32)>,
+    /// The statistics shown under each population's gate name, by population path (every sample), saved.
+    pub gate_stats: BTreeMap<Vec<String>, Vec<crate::stats_table::GateStat>>,
     /// How the pooled map attached to the samples (`Map-1` / `Map-2`) was made, in words, for the methods text.
     pub map_info: Option<String>,
     /// The markers the map was made from and their arcsinh cofactor (0 = none): what a map population is learned on.
@@ -131,7 +133,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -1062,7 +1064,36 @@ impl Session {
                 .map(|(p, (dx, dy))| Json::obj().with("population", Json::Arr(p.iter().map(|n| Json::Str(n.clone())).collect())).with("dx", Json::num(*dx as f64)).with("dy", Json::num(*dy as f64)))
                 .collect(),
         );
-        Json::obj().with("format", Json::Str("streamflow-rust-1".into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
+        Json::obj().with("format", Json::Str("streamflow-rust-1".into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
+    }
+
+    fn gate_stats_json(&self) -> Json {
+        Json::Arr(
+            self.gate_stats
+                .iter()
+                .map(|(p, list)| {
+                    let stats = list.iter().filter_map(|g| g.metric.code().map(|c| Json::obj().with("metric", Json::Str(c)).with("channel", Json::Str(g.channel.clone())))).collect();
+                    Json::obj().with("population", Json::Arr(p.iter().map(|n| Json::Str(n.clone())).collect())).with("stats", Json::Arr(stats))
+                })
+                .collect(),
+        )
+    }
+
+    fn read_gate_stats(&mut self, doc: &Json) {
+        self.gate_stats.clear();
+        for e in doc.get("gate_stats").and_then(Json::as_arr).unwrap_or(&[]) {
+            let path: Vec<String> = e.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let list: Vec<crate::stats_table::GateStat> = e
+                .get("stats")
+                .and_then(Json::as_arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|s| Some(crate::stats_table::GateStat { metric: crate::stats_table::Metric::from_code(s.get("metric")?.as_str()?).ok()?, channel: s.get("channel").and_then(Json::as_str).unwrap_or("").to_string() }))
+                .collect();
+            if !path.is_empty() && !list.is_empty() {
+                self.gate_stats.insert(path, list);
+            }
+        }
     }
 
     /// Replace the gating trees of the currently loaded samples with those in a saved workspace (matched by
@@ -1124,6 +1155,7 @@ impl Session {
                 }
             }
         }
+        self.read_gate_stats(doc);
         self.label_offsets.clear();
         for l in doc.get("label_offsets").and_then(Json::as_arr).unwrap_or(&[]) {
             let path: Vec<String> = l.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default();

@@ -717,26 +717,7 @@ impl App {
 }
 
 pub fn parse_metric(m: &str) -> R<Metric> {
-    let k = m.trim().to_ascii_lowercase().replace(['-', ' '], "_");
-    Ok(match k.as_str() {
-        "count" => Metric::Count,
-        "pct_parent" | "%parent" | "percent_parent" | "freq_parent" => Metric::PctParent,
-        "pct_total" | "%total" | "percent_total" => Metric::PctTotal,
-        "pct_grandparent" => Metric::PctGrandparent,
-        "median" => Metric::Median,
-        "mean" => Metric::Mean,
-        "geomean" | "geo_mean" | "geometric_mean" => Metric::GeoMean,
-        "mode" => Metric::Mode,
-        "sd" => Metric::Sd,
-        "cv" => Metric::Cv,
-        "robust_cv" | "rcv" => Metric::RobustCv,
-        "robust_sd" | "rsd" => Metric::RobustSd,
-        "mad" => Metric::Mad,
-        "min" => Metric::Min,
-        "max" => Metric::Max,
-        p if p.starts_with('p') && p[1..].parse::<f64>().map_or(false, |v| (0.0..=100.0).contains(&v)) => Metric::Percentile(p[1..].parse().unwrap()),
-        _ => return Err(format!("unknown metric \"{m}\"; use count, pct_parent, pct_total, median, mean, geomean, sd, cv, robust_cv, robust_sd, mad, min, max or pNN")),
-    })
+    Metric::from_code(m)
 }
 
 /// Counts as the tools print them (for tests).

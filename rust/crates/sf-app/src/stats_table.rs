@@ -6,6 +6,73 @@ use crate::session::Session;
 use sf_core::stats;
 use sf_gating::GateTree;
 
+/// A statistic shown under a gate's name on the plot (chosen per population, saved with the workspace).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GateStat {
+    pub metric: Metric,
+    pub channel: String,
+}
+
+impl GateStat {
+    pub fn label(&self) -> String {
+        if self.metric.needs_channel() {
+            format!("{} {}", self.metric.label(), self.channel)
+        } else {
+            self.metric.label()
+        }
+    }
+}
+
+impl Metric {
+    /// A short name for files and agents (`median`, `pct_parent`, `p95`); `None` for the statistics that need
+    /// more than a channel (`PctOf`, `Correlation`).
+    pub fn code(self) -> Option<String> {
+        Some(match self {
+            Metric::Count => "count".into(),
+            Metric::PctParent => "pct_parent".into(),
+            Metric::PctTotal => "pct_total".into(),
+            Metric::PctGrandparent => "pct_grandparent".into(),
+            Metric::Median => "median".into(),
+            Metric::Mean => "mean".into(),
+            Metric::GeoMean => "geomean".into(),
+            Metric::Mode => "mode".into(),
+            Metric::Sd => "sd".into(),
+            Metric::Cv => "cv".into(),
+            Metric::RobustCv => "robust_cv".into(),
+            Metric::RobustSd => "robust_sd".into(),
+            Metric::Mad => "mad".into(),
+            Metric::Min => "min".into(),
+            Metric::Max => "max".into(),
+            Metric::Percentile(p) => format!("p{p}"),
+            Metric::PctOf | Metric::Correlation => return None,
+        })
+    }
+
+    /// Read a [`Metric::code`] (and a few spellings people use).
+    pub fn from_code(m: &str) -> Result<Metric, String> {
+        let k = m.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        Ok(match k.as_str() {
+            "count" => Metric::Count,
+            "pct_parent" | "%parent" | "percent_parent" | "freq_parent" => Metric::PctParent,
+            "pct_total" | "%total" | "percent_total" => Metric::PctTotal,
+            "pct_grandparent" => Metric::PctGrandparent,
+            "median" => Metric::Median,
+            "mean" => Metric::Mean,
+            "geomean" | "geo_mean" | "geometric_mean" => Metric::GeoMean,
+            "mode" => Metric::Mode,
+            "sd" => Metric::Sd,
+            "cv" => Metric::Cv,
+            "robust_cv" | "rcv" => Metric::RobustCv,
+            "robust_sd" | "rsd" => Metric::RobustSd,
+            "mad" => Metric::Mad,
+            "min" => Metric::Min,
+            "max" => Metric::Max,
+            p if p.starts_with('p') && p[1..].parse::<f64>().map_or(false, |v| (0.0..=100.0).contains(&v)) => Metric::Percentile(p[1..].parse().unwrap()),
+            _ => return Err(format!("unknown metric \"{m}\"; use count, pct_parent, pct_total, median, mean, geomean, sd, cv, robust_cv, robust_sd, mad, min, max or pNN")),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Metric {
     Count,
