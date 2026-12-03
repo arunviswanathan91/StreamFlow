@@ -2,9 +2,13 @@
 //! the file says about itself (acquisition keywords, the parameter table, every keyword).
 //!
 //! The verdict looks at what can go wrong without any gating:
-//! * the event count far from the other samples' median (the old app's rule: within 20 % passes, within 50 % warns);
+//! * the event count far below the other samples' median (the old app's rule: within 20 % passes, within 50 %
+//!   warns, beyond fails). Far ABOVE the median only warns: a stained tube recorded longer is not a defect, while
+//!   too few events point to a clog or a stopped acquisition. (The old rule failed both; on real data it put a red
+//!   dot on a multi-stain tube for having 2.6 times the events of its controls.)
 //! * very few events;
-//! * saturation: events piled at a channel's top value (the detector or the digitiser ran out of range).
+//! * saturation: events piled at a channel's top value (the detector or the digitiser ran out of range). A few
+//!   percent at the FSC maximum is common (large cells, aggregates), so this warns from 5 % and fails from 20 %.
 
 use crate::sample::LoadedSample;
 
@@ -63,11 +67,12 @@ pub fn saturated_fraction(s: &LoadedSample, c: usize) -> f64 {
 pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
     let mut f: Vec<(Status, String)> = Vec::new();
     if median_events > 0.0 {
-        let dev = (s.n_events as f64 - median_events).abs() / median_events;
-        if dev >= 0.5 {
-            f.push((Status::Fail, format!("{} events, {:.0} % from the median of the samples ({:.0})", s.n_events, 100.0 * dev, median_events)));
-        } else if dev >= 0.2 {
-            f.push((Status::Warn, format!("{} events, {:.0} % from the median of the samples ({:.0})", s.n_events, 100.0 * dev, median_events)));
+        let dev = (s.n_events as f64 - median_events) / median_events;
+        let text = format!("{} events, {:.0} % {} the median of the samples ({:.0})", s.n_events, 100.0 * dev.abs(), if dev < 0.0 { "below" } else { "above" }, median_events);
+        if dev <= -0.5 {
+            f.push((Status::Fail, text));
+        } else if dev <= -0.2 || dev >= 0.5 {
+            f.push((Status::Warn, text));
         }
     }
     if s.n_events < 1000 {
@@ -81,7 +86,7 @@ pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
         let sat = saturated_fraction(s, c);
         if sat >= 0.20 {
             f.push((Status::Fail, format!("{:.1} % of events saturated on {name}", 100.0 * sat)));
-        } else if sat >= 0.02 {
+        } else if sat >= 0.05 {
             f.push((Status::Warn, format!("{:.1} % of events saturated on {name}", 100.0 * sat)));
         }
     }
@@ -188,6 +193,9 @@ mod tests {
         assert_eq!(verdict(&sample(10_000, 0), 10_500.0).status, Status::Pass);
         assert_eq!(verdict(&sample(10_000, 0), 14_000.0).status, Status::Warn, "29 % below the median");
         assert_eq!(verdict(&sample(4_000, 0), 10_000.0).status, Status::Fail, "60 % below");
+        assert_eq!(verdict(&sample(26_000, 0), 10_000.0).status, Status::Warn, "many more events only warns");
+        assert_eq!(verdict(&sample(13_000, 0), 10_000.0).status, Status::Pass, "30 % above passes");
+        assert_eq!(verdict(&sample(10_000, 40), 10_000.0).status, Status::Pass, "2.5 % at the FSC maximum is ordinary");
         let sat = verdict(&sample(10_000, 10), 10_000.0);
         assert_eq!(sat.status, Status::Warn);
         assert!(sat.line().contains("10.0 % of events saturated on FSC-A"), "{}", sat.line());
