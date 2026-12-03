@@ -319,7 +319,7 @@ impl App {
             t.push_str(&format!("{x} ({} axis) × {yc} ({} axis). ", scale(&xs), scale(&req.y_scale)));
         }
         t.push_str(&gates);
-        self.status = format!("Assistant looked at sample {si} {} ({x}{})", path_text(&path), y.map(|y| format!(" × {y}")).unwrap_or_default());
+        self.status = format!("AI agent looked at sample {si} {} ({x}{})", path_text(&path), y.map(|y| format!(" × {y}")).unwrap_or_default());
         Ok(ToolOutput { text: t, png: Some(png), is_error: false })
     }
 
@@ -503,7 +503,7 @@ impl App {
                 }
             }
         }
-        self.status = format!("Assistant drew a {kind} gate under {} on sample {si}. Ctrl+Z to undo.", path_text(&parent_path));
+        self.status = format!("AI agent drew a {kind} gate under {} on sample {si}. Ctrl+Z to undo.", path_text(&parent_path));
         Ok(out.trim_end().to_string())
     }
 
@@ -530,7 +530,7 @@ impl App {
         let before = self.session.count(si, node);
         let after = self.session.edit_gate(si, node, g)?;
         let (_, pct) = self.pct_of_parent(si, node);
-        self.status = format!("Assistant changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(&path));
+        self.status = format!("AI agent changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(&path));
         Ok(format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent).", path_text(&path), fmt_count(before), fmt_count(after)))
     }
 
@@ -543,7 +543,7 @@ impl App {
         }
         let new = text(input, "new_name").ok_or("'new_name' is required")?.to_string();
         self.session.rename(si, node, &new)?;
-        self.status = format!("Assistant renamed '{}' to '{new}' on sample {si}.", path_text(&path));
+        self.status = format!("AI agent renamed '{}' to '{new}' on sample {si}.", path_text(&path));
         Ok(format!("Renamed \"{}\" to \"{new}\" on sample {si}.", path_text(&path)))
     }
 
@@ -555,7 +555,7 @@ impl App {
             return Err("All Events cannot be deleted".into());
         }
         let removed = self.session.delete(si, node)?;
-        self.status = format!("Assistant deleted '{}' on sample {si}. Ctrl+Z to undo.", path_text(&path));
+        self.status = format!("AI agent deleted '{}' on sample {si}. Ctrl+Z to undo.", path_text(&path));
         Ok(format!("Deleted \"{}\" from sample {si} ({removed} population(s) including those below it). Undo brings it back.", path_text(&path)))
     }
 
@@ -586,7 +586,7 @@ impl App {
         }
         let target = text(input, "target").unwrap_or("all_samples").to_string();
         let out = self.apply_node(si, node, &path, &target, input.get("include_children").and_then(Json::as_bool).unwrap_or(false))?;
-        self.status = format!("Assistant: {out}");
+        self.status = format!("AI agent: {out}");
         Ok(out)
     }
 

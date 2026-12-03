@@ -222,7 +222,7 @@ impl App {
                 out.push_str(&self.apply_matrix(&r.matrix, &samples, Mode::Standard));
             }
         }
-        self.status = format!("Agent computed a {0}×{0} compensation matrix from {1} control(s).", used.len(), controls.len());
+        self.status = format!("AI agent computed a {0}×{0} compensation matrix from {1} control(s).", used.len(), controls.len());
         Ok(out)
     }
 
@@ -235,7 +235,7 @@ impl App {
         }
         self.comp.matrix = Some(m.clone());
         let ok = samples.len() - failed.len();
-        self.status = format!("Agent applied a {0}×{0} compensation matrix to {ok} sample(s). Ctrl+Z does not undo compensation; apply another matrix or remove it.", m.detectors.len());
+        self.status = format!("AI agent applied a {0}×{0} compensation matrix to {ok} sample(s). Ctrl+Z does not undo compensation; apply another matrix or remove it.", m.detectors.len());
         format!("Applied to {ok} sample(s){}.", if failed.is_empty() { String::new() } else { format!("; not applied to {}", failed.join("; ")) })
     }
 
@@ -262,7 +262,7 @@ impl App {
                         None => failed.push(format!("{}: no matrix in the file", self.session.sample(i).name)),
                     }
                 }
-                self.status = format!("Agent applied each file's own matrix to {ok} sample(s).");
+                self.status = format!("AI agent applied each file's own matrix to {ok} sample(s).");
                 Ok(format!("Applied each file's own matrix to {ok} sample(s){}.", if failed.is_empty() { String::new() } else { format!("; not to {}", failed.join("; ")) }))
             }
             "custom" => {
@@ -320,7 +320,7 @@ impl App {
                 n += 1;
             }
         }
-        self.status = format!("Agent removed compensation from {n} sample(s).");
+        self.status = format!("AI agent removed compensation from {n} sample(s).");
         Ok(format!("Removed compensation from {n} sample(s)."))
     }
 
@@ -400,7 +400,7 @@ impl App {
             let yi = m.detectors.iter().position(|d| *d == y).unwrap();
             text.push_str(&format!("Picture: {x} (x) against {y} (y), left uncompensated, right compensated. Spillover {x} into {y} = {:.2} %, {y} into {x} = {:.2} %. After good compensation the single-stained population lies flat (horizontal), not tilted up (under) or down (over).", 100.0 * m.spill[xi * n + yi], 100.0 * m.spill[yi * n + xi]));
         }
-        self.status = format!("Agent checked the compensation of sample {si}.");
+        self.status = format!("AI agent checked the compensation of sample {si}.");
         Ok(ToolOutput { text, png, is_error: false })
     }
 

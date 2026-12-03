@@ -193,7 +193,7 @@ impl App {
         for (g, k) in &c.dropped {
             out.push_str(&format!("  {k} value(s) of {g} left out (population or channel missing)\n"));
         }
-        self.status = format!("Agent compared groups: {} p = {:.4}.", c.test, c.p);
+        self.status = format!("AI agent compared groups: {} p = {:.4}.", c.test, c.p);
         Ok(out.trim_end().to_string())
     }
 
