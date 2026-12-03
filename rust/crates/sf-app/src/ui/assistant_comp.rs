@@ -1,0 +1,413 @@
+//! Compensation commands for AI agents: read, find controls, compute, apply, fine-tune, remove, and check, with
+//! before/after pictures so the agent sees what a matrix does. The same calls the Compensation screen makes; a matrix
+//! an agent computes lands in that screen's editor, so the user sees it there too.
+
+use super::App;
+use crate::assist::ToolOutput;
+use crate::comp_auto::{detector_from_name, detector_from_signal, spillover_from_controls, Estimator};
+use crate::comp_check::{preview, residual, MAX_EVENTS, RESIDUAL_THRESHOLD};
+use crate::density::{PlotKind, PlotStyle, Range};
+use crate::figure::Figure;
+use crate::plot_figure::{plot_figure, PlotSpec};
+use crate::sample::{CompInfo, COMP_PREFIX};
+use sf_core::compensation::Mode;
+use sf_core::json::Json;
+
+type R<T> = Result<T, String>;
+
+/// The detectors a matrix can cover: area channels that are not scatter, time or already compensated.
+fn detectors(channels: &[String]) -> Vec<String> {
+    super::comp_view::fluor_detectors(channels)
+}
+
+/// A matrix as a percentage table: row = the dye's own detector, column = where it spills.
+pub fn matrix_table(m: &CompInfo) -> String {
+    let n = m.detectors.len();
+    let mut out = format!("spillover % (row spills into column), {n}×{n}:\n{:>12}", "");
+    for d in &m.detectors {
+        out.push_str(&format!(" {:>9}", short(d)));
+    }
+    out.push('\n');
+    for i in 0..n {
+        out.push_str(&format!("{:>12}", short(&m.detectors[i])));
+        for j in 0..n {
+            let v = 100.0 * m.spill[i * n + j];
+            out.push_str(&if i == j { format!(" {:>9}", "-") } else { format!(" {v:>9.2}") });
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn short(d: &str) -> String {
+    let s = d.trim_end_matches("-A");
+    if s.chars().count() > 9 {
+        s.chars().take(9).collect()
+    } else {
+        s.to_string()
+    }
+}
+
+fn samples_arg(app: &App, input: &Json) -> R<Vec<usize>> {
+    let n = app.session.samples().len();
+    match input.get("samples").and_then(Json::as_arr) {
+        Some(a) if !a.is_empty() => a.iter().map(|v| v.as_f64().filter(|&x| x >= 0.0 && (x as usize) < n && x.fract() == 0.0).map(|x| x as usize).ok_or(format!("samples are numbered 0 to {}", n.saturating_sub(1)))).collect(),
+        _ => Ok((0..n).collect()),
+    }
+}
+
+impl App {
+    pub(super) fn run_comp_tool(&mut self, name: &str, input: &Json) -> Option<ToolOutput> {
+        let r = match name {
+            "get_compensation" => self.c_get(input).map(ToolOutput::ok),
+            "find_single_stain_controls" => self.c_find().map(ToolOutput::ok),
+            "compute_compensation" => self.c_compute(input).map(ToolOutput::ok),
+            "apply_compensation" => self.c_apply(input).map(ToolOutput::ok),
+            "set_spillover" => self.c_set(input).map(ToolOutput::ok),
+            "remove_compensation" => self.c_remove(input).map(ToolOutput::ok),
+            "check_compensation" => self.c_check(input),
+            _ => return None,
+        };
+        Some(r.unwrap_or_else(ToolOutput::err))
+    }
+
+    fn comp_sample(&self, input: &Json) -> R<usize> {
+        if self.session.samples().is_empty() {
+            return Err("No samples are loaded.".into());
+        }
+        let n = self.session.samples().len();
+        match input.get("sample").and_then(Json::as_f64) {
+            Some(v) if v >= 0.0 && (v as usize) < n && v.fract() == 0.0 => Ok(v as usize),
+            Some(v) => Err(format!("sample {v} does not exist; samples are numbered 0 to {}", n - 1)),
+            None => Ok((0..n).find(|&i| self.session.sample(i).comp.is_some()).unwrap_or(0)),
+        }
+    }
+
+    fn c_get(&mut self, input: &Json) -> R<String> {
+        let si = self.comp_sample(input)?;
+        let mut out = String::from("Per sample:\n");
+        for i in 0..self.session.samples().len() {
+            let s = self.session.sample(i);
+            let embedded = match s.embedded_spillover() {
+                Some(Ok(m)) => format!("file has a {0}×{0} matrix", m.detectors.len()),
+                Some(Err(e)) => format!("file matrix unreadable ({e})"),
+                None => "no matrix in the file".into(),
+            };
+            let applied = s.comp.as_ref().map_or("not compensated".to_string(), |c| format!("compensated ({}, {} detectors)", c.source, c.detectors.len()));
+            out.push_str(&format!("  {i}: {} - {applied}; {embedded}\n", s.name));
+        }
+        let s = self.session.sample(si);
+        let (what, m) = match (&s.comp, s.embedded_spillover()) {
+            (Some(c), _) => ("applied", Some(c.clone())),
+            (None, Some(Ok(e))) => ("embedded in the file (not applied)", Some(e)),
+            _ => ("none", None),
+        };
+        match m {
+            Some(m) => out.push_str(&format!("Sample {si} matrix, {what}:\n{}", matrix_table(&m))),
+            None => out.push_str(&format!("Sample {si} has no matrix; detectors that can be compensated: {}\n", detectors(s.base_channels()).join(", "))),
+        }
+        if let Some(e) = &self.comp.matrix {
+            if s.comp.as_ref() != Some(e) {
+                out.push_str(&format!("The Compensation editor holds a different, unapplied {0}×{0} matrix ({1}).\n", e.detectors.len(), e.source));
+            }
+        }
+        out.push_str(&format!("Compensated values are the {COMP_PREFIX}<detector> channels."));
+        Ok(out)
+    }
+
+    fn c_find(&mut self) -> R<String> {
+        if self.session.samples().is_empty() {
+            return Err("No samples are loaded.".into());
+        }
+        let dets = detectors(self.session.sample(0).base_channels());
+        let mut out = format!("Detectors: {}\n", dets.join(", "));
+        for i in 0..self.session.samples().len() {
+            let s = self.session.sample(i);
+            let by_name = detector_from_name(&s.name, &dets);
+            let by_signal = detector_from_signal(s, &dets);
+            let looks_unstained = { let n = s.name.to_ascii_lowercase(); n.contains("unstain") || n.contains("blank") || n.contains("neg") };
+            let verdict = match (&by_name, &by_signal) {
+                (Some(a), Some(b)) if a == b => format!("control for {a} (name and signal agree)"),
+                (Some(a), Some(b)) => format!("named for {a}, but its brightest detector is {b}: check"),
+                (Some(a), None) => format!("named for {a}"),
+                (None, _) if looks_unstained => "unstained control".to_string(),
+                (None, Some(b)) => format!("not named as a control (brightest detector {b}); probably a stained sample"),
+                (None, None) => "no fluorescence detectors".into(),
+            };
+            out.push_str(&format!("  {i}: {} - {verdict}\n", s.name));
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    fn c_compute(&mut self, input: &Json) -> R<String> {
+        if self.session.samples().is_empty() {
+            return Err("No samples are loaded.".into());
+        }
+        let n = self.session.samples().len();
+        let dets = detectors(self.session.sample(0).base_channels());
+        let controls: Vec<(usize, String)> = match input.get("controls").and_then(Json::as_arr) {
+            Some(a) if !a.is_empty() => a
+                .iter()
+                .map(|c| {
+                    let s = c.get("sample").and_then(Json::as_f64).filter(|&v| v >= 0.0 && (v as usize) < n).ok_or("each control needs a valid 'sample'")? as usize;
+                    let d = c.get("detector").and_then(Json::as_str).ok_or("each control needs a 'detector'")?;
+                    let d = dets.iter().find(|x| x.eq_ignore_ascii_case(d)).cloned().ok_or_else(|| format!("'{d}' is not a detector; detectors: {}", dets.join(", ")))?;
+                    Ok((s, d))
+                })
+                .collect::<R<_>>()?,
+            _ => (0..n).filter_map(|i| detector_from_name(&self.session.sample(i).name, &dets).map(|d| (i, d))).collect(),
+        };
+        if controls.is_empty() {
+            return Err("no single-stain controls given or recognised by file name; use find_single_stain_controls and pass 'controls'".into());
+        }
+        let est = match input.get("method").and_then(Json::as_str).unwrap_or("medians") {
+            "slope" => Estimator::Slope,
+            "medians" => Estimator::Medians,
+            m => return Err(format!("unknown method '{m}' (medians or slope)")),
+        };
+        // only the detectors that have a control are compensated
+        let used: Vec<String> = dets.iter().filter(|d| controls.iter().any(|(_, c)| c == *d)).cloned().collect();
+        let refs: Vec<&crate::sample::LoadedSample> = (0..n).map(|i| self.session.sample(i)).collect();
+        let r = spillover_from_controls(&refs, &controls, &used, est)?;
+        let mut out = format!("Computed from {} control(s) with the {} method:\n{}", controls.len(), if est == Estimator::Slope { "slope" } else { "medians" }, matrix_table(&r.matrix));
+        if !r.notes.is_empty() {
+            out.push_str(&format!("Notes: {}\n", r.notes.join("; ")));
+        }
+        self.comp.use_matrix(r.matrix.clone(), r.notes.clone());
+        self.comp.for_sample = Some(controls[0].0);
+        match input.get("apply_to").and_then(Json::as_str).unwrap_or("none") {
+            "none" => out.push_str("It is in the Compensation editor, not applied. Check it with check_compensation (matrix \"editor\") on the controls, then apply_compensation."),
+            target => {
+                let samples: Vec<usize> = if target == "all_samples" || target == "all" { (0..n).collect() } else { self.session.member_indices(target) };
+                if samples.is_empty() {
+                    return Err(format!("no sample group \"{target}\""));
+                }
+                out.push_str(&self.apply_matrix(&r.matrix, &samples, Mode::Standard));
+            }
+        }
+        self.status = format!("Agent computed a {0}×{0} compensation matrix from {1} control(s).", used.len(), controls.len());
+        Ok(out)
+    }
+
+    fn apply_matrix(&mut self, m: &CompInfo, samples: &[usize], mode: Mode) -> String {
+        let mut failed = Vec::new();
+        for &i in samples {
+            if let Err(e) = self.session.set_compensation(i, m, mode) {
+                failed.push(format!("{}: {e}", self.session.sample(i).name));
+            }
+        }
+        self.comp.matrix = Some(m.clone());
+        let ok = samples.len() - failed.len();
+        self.status = format!("Agent applied a {0}×{0} compensation matrix to {ok} sample(s). Ctrl+Z does not undo compensation; apply another matrix or remove it.", m.detectors.len());
+        format!("Applied to {ok} sample(s){}.", if failed.is_empty() { String::new() } else { format!("; not applied to {}", failed.join("; ")) })
+    }
+
+    fn c_apply(&mut self, input: &Json) -> R<String> {
+        let samples = samples_arg(self, input)?;
+        if samples.is_empty() {
+            return Err("No samples are loaded.".into());
+        }
+        let mode = if input.get("non_negative").and_then(Json::as_bool).unwrap_or(false) { Mode::NonNegative } else { Mode::Standard };
+        match input.get("matrix").and_then(Json::as_str).unwrap_or("") {
+            "editor" => {
+                let m = self.comp.matrix.clone().ok_or("the Compensation editor holds no matrix; use compute_compensation or matrix \"custom\"")?;
+                Ok(self.apply_matrix(&m, &samples, mode))
+            }
+            "embedded" => {
+                let (mut ok, mut failed) = (0, Vec::new());
+                for &i in &samples {
+                    match self.session.sample(i).embedded_spillover() {
+                        Some(Ok(m)) => match self.session.set_compensation(i, &m, mode) {
+                            Ok(()) => ok += 1,
+                            Err(e) => failed.push(format!("{}: {e}", self.session.sample(i).name)),
+                        },
+                        Some(Err(e)) => failed.push(format!("{}: {e}", self.session.sample(i).name)),
+                        None => failed.push(format!("{}: no matrix in the file", self.session.sample(i).name)),
+                    }
+                }
+                self.status = format!("Agent applied each file's own matrix to {ok} sample(s).");
+                Ok(format!("Applied each file's own matrix to {ok} sample(s){}.", if failed.is_empty() { String::new() } else { format!("; not to {}", failed.join("; ")) }))
+            }
+            "custom" => {
+                let dets: Vec<String> = input.get("detectors").and_then(Json::as_arr).ok_or("a custom matrix needs 'detectors'")?.iter().filter_map(|d| d.as_str().map(str::to_string)).collect();
+                let rows = input.get("spillover").and_then(Json::as_arr).ok_or("a custom matrix needs 'spillover' (rows of fractions)")?;
+                let n = dets.len();
+                if n == 0 || rows.len() != n {
+                    return Err(format!("'spillover' needs {n} rows, one per detector"));
+                }
+                let mut spill = Vec::with_capacity(n * n);
+                for (i, row) in rows.iter().enumerate() {
+                    let r = row.as_arr().filter(|r| r.len() == n).ok_or(format!("row {i} needs {n} numbers"))?;
+                    for (j, v) in r.iter().enumerate() {
+                        let v = v.as_f64().filter(|v| v.is_finite()).ok_or(format!("row {i} column {j} is not a number"))?;
+                        spill.push(if i == j { 1.0 } else { v });
+                    }
+                }
+                if spill.iter().any(|v| v.abs() > 5.0) {
+                    return Err("spillover values are fractions (0.12 = 12 %); a value above 5 looks like a percentage".into());
+                }
+                let m = CompInfo { detectors: dets, spill, source: "set by an agent".into() };
+                Ok(self.apply_matrix(&m, &samples, mode))
+            }
+            other => Err(format!("matrix must be \"editor\", \"embedded\" or \"custom\", not \"{other}\"")),
+        }
+    }
+
+    fn c_set(&mut self, input: &Json) -> R<String> {
+        let si = self.comp_sample(input)?;
+        let mut m = self.session.sample(si).comp.clone().ok_or(format!("sample {si} is not compensated; apply a matrix first"))?;
+        let find = |k: &str| -> R<usize> {
+            let d = input.get(k).and_then(Json::as_str).ok_or(format!("'{k}' is required"))?;
+            m.detectors.iter().position(|x| x.eq_ignore_ascii_case(d)).ok_or_else(|| format!("'{d}' is not in the matrix ({})", m.detectors.join(", ")))
+        };
+        let (i, j) = (find("from")?, find("into")?);
+        if i == j {
+            return Err("a detector's spill into itself is always 100 %".into());
+        }
+        let pct = input.get("percent").and_then(Json::as_f64).filter(|v| v.is_finite() && v.abs() <= 500.0).ok_or("'percent' is required (e.g. 12.5)")?;
+        let n = m.detectors.len();
+        let old = 100.0 * m.spill[i * n + j];
+        let same: Vec<usize> = (0..self.session.samples().len()).filter(|&k| self.session.sample(k).comp.as_ref() == Some(&m)).collect();
+        m.spill[i * n + j] = pct / 100.0;
+        m.source = "edited".into();
+        let applied = self.apply_matrix(&m, &same, Mode::Standard);
+        Ok(format!("{} into {}: {old:.2} % → {pct:.2} %. {applied}", m.detectors[i], m.detectors[j]))
+    }
+
+    fn c_remove(&mut self, input: &Json) -> R<String> {
+        let samples = samples_arg(self, input)?;
+        let mut n = 0;
+        for &i in &samples {
+            if self.session.sample(i).comp.is_some() {
+                self.session.clear_compensation(i);
+                n += 1;
+            }
+        }
+        self.status = format!("Agent removed compensation from {n} sample(s).");
+        Ok(format!("Removed compensation from {n} sample(s)."))
+    }
+
+    fn c_check(&mut self, input: &Json) -> R<ToolOutput> {
+        let si = self.comp_sample(input)?;
+        let s = self.session.sample(si);
+        let which = input.get("matrix").and_then(Json::as_str);
+        let m = match which {
+            Some("applied") => s.comp.clone().ok_or(format!("sample {si} has no applied matrix"))?,
+            Some("editor") => self.comp.matrix.clone().ok_or("the Compensation editor holds no matrix")?,
+            Some("embedded") => s.embedded_spillover().ok_or(format!("sample {si}'s file has no matrix"))??,
+            Some(o) => return Err(format!("matrix must be applied, editor or embedded, not '{o}'")),
+            None => s.comp.clone().or_else(|| self.comp.matrix.clone()).or_else(|| s.embedded_spillover().and_then(Result::ok)).ok_or(format!("sample {si} has no matrix to check"))?,
+        };
+        let threshold = input.get("threshold").and_then(Json::as_f64).unwrap_or(RESIDUAL_THRESHOLD);
+        let res = residual(s, &m, Mode::Standard, threshold)?;
+        let mut text = format!("Sample {si} ({}), {} events, matrix: {}.\n", s.name, res.n, m.source);
+        // a single-stain control judges the matrix only through pairs with ITS dye's detector: correlation between two
+        // unstained detectors comes from dead or autofluorescent events bright in both, not from the matrix
+        let stained = input.get("control_detector").and_then(Json::as_str).and_then(|d| m.detectors.iter().find(|x| x.eq_ignore_ascii_case(d)).cloned()).or_else(|| detector_from_name(&s.name, &m.detectors));
+        let line = |f: &crate::comp_check::Flag| format!("  {} vs {}: r = {:+.2} ({})\n", res.detectors[f.a], res.detectors[f.b], f.r, f.verdict());
+        let (own, other): (Vec<_>, Vec<_>) = res.flagged.iter().partition(|f| stained.as_ref().map_or(true, |d| res.detectors[f.a] == *d || res.detectors[f.b] == *d));
+        match &stained {
+            Some(d) => {
+                text.push_str(&format!("This is a single-stain control for {d}: only pairs with {d} judge the matrix.\n"));
+                if own.is_empty() {
+                    text.push_str(&format!("No pair with {d} correlates beyond |r| = {threshold}: its spillover is removed.\n"));
+                } else {
+                    text.push_str(&format!("Pairs with {d} beyond |r| = {threshold} (r > 0: spill left, raise that spillover value; r < 0: too much removed, lower it):\n"));
+                    own.iter().take(15).for_each(|f| text.push_str(&line(f)));
+                }
+                if !other.is_empty() {
+                    text.push_str(&format!("{} pair(s) of unstained detectors also correlate (strongest {} vs {}, r = {:+.2}); in a single-stain control that comes from dead or autofluorescent events, not from the matrix.\n", other.len(), res.detectors[other[0].a], res.detectors[other[0].b], other[0].r));
+                }
+            }
+            None if res.flagged.is_empty() => text.push_str(&format!("No pair of detectors correlates beyond |r| = {threshold} after compensation.\n")),
+            None => {
+                text.push_str(&format!("Pairs beyond |r| = {threshold} after compensation (strongest first). This is not a single-stain control, so co-expressed markers and autofluorescent events correlate too: judge each pair on the picture, and prefer checking on the single-stain controls.\n"));
+                res.flagged.iter().take(15).for_each(|f| text.push_str(&line(f)));
+            }
+        }
+        // the picture: the pair asked for, else the worst flag (with the stained detector on x), else the largest spillover
+        let n = m.detectors.len();
+        let pick = |k: &str| input.get(k).and_then(Json::as_str).map(|d| m.detectors.iter().find(|x| x.eq_ignore_ascii_case(d) || format!("{COMP_PREFIX}{x}").eq_ignore_ascii_case(d)).cloned().ok_or_else(|| format!("'{d}' is not in the matrix ({})", m.detectors.join(", "))));
+        let (x, y) = match (pick("x_channel"), pick("y_channel")) {
+            (Some(x), Some(y)) => (x?, y?),
+            _ => match own.first() {
+                Some(f) => {
+                    let (a, b) = (res.detectors[f.a].clone(), res.detectors[f.b].clone());
+                    if stained.as_ref() == Some(&b) { (b, a) } else { (a, b) }
+                }
+                None if stained.is_some() => {
+                    // the stained detector against where it spills most
+                    let i = m.detectors.iter().position(|d| Some(d) == stained.as_ref()).unwrap();
+                    let j = (0..n).filter(|&j| j != i).max_by(|&a, &b| m.spill[i * n + a].abs().total_cmp(&m.spill[i * n + b].abs())).unwrap_or(i);
+                    (m.detectors[i].clone(), m.detectors[j].clone())
+                }
+                None => {
+                    let (mut best, mut at) = (-1.0, (0, 1.min(n - 1)));
+                    for i in 0..n {
+                        for j in 0..n {
+                            if i != j && m.spill[i * n + j].abs() > best {
+                                best = m.spill[i * n + j].abs();
+                                at = (i, j);
+                            }
+                        }
+                    }
+                    (m.detectors[at.0].clone(), m.detectors[at.1].clone())
+                }
+            },
+        };
+        let png = if x != y { Some(self.before_after_png(si, &m, &x, &y)?) } else { None };
+        if png.is_some() {
+            let xi = m.detectors.iter().position(|d| *d == x).unwrap();
+            let yi = m.detectors.iter().position(|d| *d == y).unwrap();
+            text.push_str(&format!("Picture: {x} (x) against {y} (y), left uncompensated, right compensated. Spillover {x} into {y} = {:.2} %, {y} into {x} = {:.2} %. After good compensation the single-stained population lies flat (horizontal), not tilted up (under) or down (over).", 100.0 * m.spill[xi * n + yi], 100.0 * m.spill[yi * n + xi]));
+        }
+        self.status = format!("Agent checked the compensation of sample {si}.");
+        Ok(ToolOutput { text, png, is_error: false })
+    }
+
+    /// Two plots side by side on the same logicle axes: raw and compensated.
+    fn before_after_png(&self, si: usize, m: &CompInfo, x: &str, y: &str) -> R<Vec<u8>> {
+        let s = self.session.sample(si);
+        let (raw, comp) = preview(s, m, Mode::Standard, x, y, MAX_EVENTS)?;
+        let range_of = |c: &str| s.channel_index(c).map_or(262_144.0, |i| s.ranges[i]);
+        let (xs, ys) = (crate::session::default_scale(&format!("{COMP_PREFIX}{x}"), range_of(x)), crate::session::default_scale(&format!("{COMP_PREFIX}{y}"), range_of(y)));
+        let (tx, ty) = (xs.build()?, ys.build()?);
+        let disp = |p: &[(f64, f64)]| -> Vec<(f64, f64)> { p.iter().map(|&(a, b)| (tx.forward(a), ty.forward(b))).filter(|p| p.0.is_finite() && p.1.is_finite()).collect() };
+        let (a, b) = (disp(&raw), disp(&comp));
+        let both: Vec<&(f64, f64)> = a.iter().chain(b.iter()).collect();
+        let xs_v: Vec<f64> = both.iter().map(|p| p.0).collect();
+        let ys_v: Vec<f64> = both.iter().map(|p| p.1).collect();
+        let pad = |lo: f64, hi: f64| {
+            let d = (hi - lo).max(1e-6) * 0.04;
+            (lo - d, hi + d)
+        };
+        let (x0, x1) = pad(sf_core::stats::percentile(&xs_v, 0.1), sf_core::stats::percentile(&xs_v, 99.9));
+        let (y0, y1) = pad(sf_core::stats::percentile(&ys_v, 0.1), sf_core::stats::percentile(&ys_v, 99.9));
+        let range = Range { x0, x1, y0, y1 };
+        let panel = |pts: &[(f64, f64)], title: &str| {
+            plot_figure(&PlotSpec {
+                width: 360.0,
+                height: 340.0,
+                captions: vec![format!("Sample {si}: {}", s.name.trim_end_matches(".fcs")), title.to_string()],
+                points: pts,
+                layers: vec![],
+                legend: false,
+                style: PlotStyle::default(),
+                range,
+                kind: PlotKind::Pseudocolor,
+                x_chan: self.session.channel_label(x),
+                y_chan: self.session.channel_label(y),
+                x_scale: xs.clone(),
+                y_scale: ys.clone(),
+                gates: vec![],
+                fmo: vec![],
+                footer: None,
+            })
+        };
+        let mut fig = Figure::new(730.0, 340.0);
+        fig.place(panel(&a, "uncompensated"), 0.0, 0.0);
+        fig.place(panel(&b, &format!("compensated ({})", m.source)), 370.0, 0.0);
+        let dpi = 120.0;
+        crate::raster::to_png(&crate::raster::rasterize(&fig, dpi, false)?, dpi)
+    }
+}

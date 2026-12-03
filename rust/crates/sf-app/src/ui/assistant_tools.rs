@@ -87,6 +87,9 @@ fn describe_gate(g: &Gate) -> String {
 impl App {
     /// Run one assistant tool. `ask_user` is not handled here (the panel holds it until the user answers).
     pub fn run_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
+        if let Some(out) = self.run_comp_tool(name, input) {
+            return out;
+        }
         let r = match name {
             "get_overview" => self.t_overview().map(ToolOutput::ok),
             "get_gating_tree" => self.t_tree(input).map(ToolOutput::ok),

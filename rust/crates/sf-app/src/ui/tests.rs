@@ -4138,3 +4138,66 @@ fn an_agent_cannot_open_another_workspace_over_unsaved_work() {
     let r = app.run_tool("open_files", &j(r#"{"paths":["C:/nowhere/a.fcs"]}"#));
     assert!(r.is_error && r.text.contains("no such file"));
 }
+
+/// Two single-stain controls and a stained sample with known spillover: FITC puts 15 % into PE, PE 4 % into FITC.
+fn comp_app() -> App {
+    let mut app = App::new();
+    let mut rng = Rng::new(21);
+    let mut make = |name: &str, fitc_on: bool, pe_on: bool| {
+        let ev: Vec<f32> = (0..6000)
+            .flat_map(|i| {
+                let pos = i % 2 == 0; // half the events stained, half negative
+                let f = if fitc_on && pos { 2000.0 + rng.next_f64() * 20_000.0 } else { rng.next_f64() * 200.0 };
+                let p = if pe_on && pos { 2000.0 + rng.next_f64() * 20_000.0 } else { rng.next_f64() * 200.0 };
+                [50_000.0 + rng.next_f64() as f32 * 1000.0, 20_000.0, (f + 0.04 * p) as f32, (p + 0.15 * f) as f32]
+            })
+            .collect();
+        LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "FITC-A", "PE-A"], vec![262_144.0; 4], ev)
+    };
+    let (a, b, c) = (make("fitc alone.fcs", true, false), make("pe alone.fcs", false, true), make("sample.fcs", true, true));
+    app.session.add_sample(a);
+    app.session.add_sample(b);
+    app.session.add_sample(c);
+    app
+}
+
+#[test]
+fn an_agent_computes_applies_checks_and_tunes_compensation_and_sees_it() {
+    let mut app = comp_app();
+    let found = app.run_tool("find_single_stain_controls", &j("{}")).text;
+    assert!(found.contains("0: fitc alone.fcs - control for FITC-A") && found.contains("1: pe alone.fcs - control for PE-A"), "{found}");
+    assert!(found.contains("2: sample.fcs - not named as a control"), "{found}");
+
+    let c = app.run_tool("compute_compensation", &j(r#"{"method":"medians"}"#));
+    assert!(!c.is_error, "{}", c.text);
+    let m = app.comp.matrix.clone().expect("the matrix is in the Compensation editor, for the user to see");
+    let (fi, pi) = (m.detectors.iter().position(|d| d == "FITC-A").unwrap(), m.detectors.iter().position(|d| d == "PE-A").unwrap());
+    let n = m.detectors.len();
+    assert!((m.spill[fi * n + pi] - 0.15).abs() < 0.01, "FITC into PE {} (true 0.15)", m.spill[fi * n + pi]);
+    assert!((m.spill[pi * n + fi] - 0.04).abs() < 0.01, "PE into FITC {} (true 0.04)", m.spill[pi * n + fi]);
+    assert!(app.session.sample(0).comp.is_none(), "computing does not apply");
+
+    let a = app.run_tool("apply_compensation", &j(r#"{"matrix":"editor"}"#));
+    assert!(a.text.contains("Applied to 3 sample(s)"), "{}", a.text);
+    assert!(app.session.sample(2).channels.iter().any(|c| c == "Comp-PE-A"));
+
+    let chk = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(!chk.is_error, "{}", chk.text);
+    assert!(chk.text.contains("single-stain control for FITC-A") && chk.text.contains("No pair with FITC-A correlates"), "{}", chk.text);
+    assert_eq!(&chk.png.expect("a before/after picture")[..4], b"\x89PNG");
+
+    // a deliberately wrong value shows up as under-compensation, and the agent can put it right
+    let t = app.run_tool("set_spillover", &j(r#"{"from":"FITC-A","into":"PE-A","percent":5}"#));
+    assert!(t.text.contains("15.") && t.text.contains("→ 5.00 %") && t.text.contains("Applied to 3 sample(s)"), "{}", t.text);
+    let bad = app.run_tool("check_compensation", &j(r#"{"sample":0}"#)).text;
+    assert!(bad.contains("FITC-A vs PE-A: r = +") && bad.contains("under-compensated"), "{bad}");
+    app.run_tool("set_spillover", &j(r#"{"from":"FITC-A","into":"PE-A","percent":15}"#));
+    assert!(app.run_tool("check_compensation", &j(r#"{"sample":0}"#)).text.contains("No pair with FITC-A correlates"));
+
+    let g = app.run_tool("get_compensation", &j("{}")).text;
+    assert!(g.contains("0: fitc alone.fcs - compensated (edited") && g.contains("15.00"), "{g}");
+    let custom = app.run_tool("apply_compensation", &j(r#"{"matrix":"custom","detectors":["FITC-A","PE-A"],"spillover":[[1,15],[4,1]]}"#));
+    assert!(custom.is_error && custom.text.contains("percentage"), "fractions, not percent: {}", custom.text);
+    let r = app.run_tool("remove_compensation", &j(r#"{"samples":[2]}"#));
+    assert!(r.text.contains("1 sample") && app.session.sample(2).comp.is_none() && app.session.sample(0).comp.is_some());
+}

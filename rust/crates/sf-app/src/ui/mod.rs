@@ -3,6 +3,7 @@
 
 mod comp_view;
 mod analysis_view;
+mod assistant_comp;
 mod assistant_tools;
 mod assistant_view;
 mod activity;
