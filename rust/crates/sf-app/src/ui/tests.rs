@@ -4512,3 +4512,26 @@ fn the_map_colours_by_every_rule_exports_with_a_legend_and_split_panels_can_be_h
     let one = app.split_map_figure(64).unwrap().texts().iter().filter(|t| t.contains("events)")).count();
     assert!(both >= 2 && one < both, "{both} panels, then {one}");
 }
+
+#[test]
+fn exported_plots_take_a_text_size_and_keep_the_labels_inside_the_figure() {
+    use crate::figure::Item;
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    let fig_at = |app: &mut App, k: f32| app.window_figure_with(w, 360.0, 312.0, &layout_view::FigOpts { gates: true, fmo: true, titles: true, footer: true, text: k }, crate::density::PlotStyle::default()).unwrap();
+    let size_of = |f: &crate::figure::Figure, label: &str| f.items.iter().find_map(|i| if let Item::Text(t) = i { (t.text == label).then_some(t.size) } else { None });
+    let (small, big) = (fig_at(&mut app, 1.0), fig_at(&mut app, 2.0));
+    let (a, b) = (size_of(&small, "FSC-A").unwrap(), size_of(&big, "FSC-A").unwrap());
+    assert!((b / a - 2.0).abs() < 1e-4, "the axis title doubles: {a} -> {b}");
+    // every label still lies inside the figure
+    for i in &big.items {
+        if let Item::Text(t) = i {
+            assert!(t.x >= 0.0 && t.x <= big.width && t.y >= 0.0 && t.y <= big.height, "{:?} outside {}x{}", t.text, big.width, big.height);
+        }
+    }
+    // the setting is kept with the export preferences
+    let mut set = plot_export::Settings::default();
+    set.text = 1.5;
+    assert_eq!(plot_export::Settings::from_json(&set.to_json()).unwrap().text, 1.5);
+}

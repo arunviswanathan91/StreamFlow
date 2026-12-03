@@ -328,6 +328,7 @@ impl App {
             gates: cell.gates.clone(),
             fmo: common.fmo.clone(),
             footer: Some(format!("{} events", fmt_count(cell.events))),
+            text_scale: 1.0,
         });
         let dpi = 130.0;
         let png = crate::raster::to_png(&crate::raster::rasterize(&fig, dpi, false)?, dpi)?;

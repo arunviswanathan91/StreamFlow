@@ -24,6 +24,8 @@ pub struct FigOpts {
     pub fmo: bool,
     pub titles: bool,
     pub footer: bool,
+    /// Text size factor (1 = 100 %).
+    pub text: f32,
 }
 
 pub struct State {
@@ -250,7 +252,7 @@ impl App {
     pub fn window_figure(&mut self, id: u64, width: f32, height: f32) -> Result<Figure, String> {
         let style = self.ws.graphs.get(&id).map(|g| g.plot.clone()).unwrap_or_default();
         let fmo = self.ws.graphs.get(&id).map_or(true, |g| g.style.fmo);
-        self.window_figure_with(id, width, height, &FigOpts { gates: true, fmo, titles: true, footer: true }, style)
+        self.window_figure_with(id, width, height, &FigOpts { gates: true, fmo, titles: true, footer: true, text: 1.0 }, style)
     }
 
     /// The same, with the export editor's choices: what to show and which plot style to use.
@@ -279,6 +281,7 @@ impl App {
             gates: cell.gates.clone(),
             fmo: common.fmo.clone(),
             footer: if opts.footer { Some(format!("{} events · {:.1}% of parent", cell.events, cell.parent_pct)) } else { None },
+            text_scale: opts.text,
         }))
     }
 

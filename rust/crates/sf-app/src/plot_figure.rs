@@ -64,6 +64,8 @@ pub struct PlotSpec<'a> {
     pub fmo: Vec<FmoLine>,
     /// Small text under the x-axis label (e.g. the event count).
     pub footer: Option<String>,
+    /// Text size as a factor of the standard (1 = 100 %): every label, and the margins and spacing they need.
+    pub text_scale: f32,
 }
 
 /// Pixel-per-point supersampling of the density image: crisp when printed, but bounded.
@@ -116,9 +118,10 @@ fn declutter(ticks: &[(bool, f64, f32, f32, &str)]) -> Vec<bool> {
 pub fn plot_figure(spec: &PlotSpec) -> Figure {
     let mut fig = Figure::new(spec.width, spec.height);
     let hist = spec.kind == PlotKind::Histogram;
-    let caption_h = spec.captions.len() as f32 * 10.5;
-    let footer_h = if spec.footer.is_some() { 11.0 } else { 0.0 };
-    let (l, r, b) = (46.0, 10.0, 34.0 + footer_h);
+    let k = spec.text_scale.clamp(0.5, 2.5);
+    let caption_h = spec.captions.len() as f32 * 10.5 * k;
+    let footer_h = if spec.footer.is_some() { 11.0 * k } else { 0.0 };
+    let (l, r, b) = (46.0 * k, 10.0, 34.0 * k + footer_h);
     let top = 4.0 + caption_h + if caption_h > 0.0 { 4.0 } else { 0.0 };
     let fr = Frame { l, t: top, w: (spec.width - l - r).max(20.0), h: (spec.height - top - b).max(20.0), range: spec.range };
     // adjunct histograms take a strip above and a strip to the right of the plot
@@ -126,7 +129,7 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
     let adjunct = spec.style.adjunct && !hist && spec.range.is_valid();
     let fr = if adjunct { Frame { l: fr.l, t: fr.t + ADJ + 3.0, w: (fr.w - ADJ - 3.0).max(20.0), h: (fr.h - ADJ - 3.0).max(20.0), range: fr.range } } else { fr };
     for (i, c) in spec.captions.iter().enumerate() {
-        let mut t = Text::new(4.0, 4.0 + i as f32 * 10.5, c.clone(), if i == 0 { 8.0 } else { 7.2 }).align(Align::Left, VAlign::Top).color(if i == 0 { INK } else { MUTED });
+        let mut t = Text::new(4.0, 4.0 + i as f32 * 10.5 * k, c.clone(), k * if i == 0 { 8.0 } else { 7.2 }).align(Align::Left, VAlign::Top).color(if i == 0 { INK } else { MUTED });
         if i == 0 {
             t = t.bold();
         }
@@ -153,7 +156,7 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
     if style.sci {
         x_ticks.iter_mut().for_each(|t| t.label = crate::axis::sci_label(&t.label));
     }
-    let x_show = declutter(&x_ticks.iter().map(|t| (t.major, t.pos, fr.x(t.pos), text_width(&t.label, 6.8, false) / 2.0, t.label.as_str())).collect::<Vec<_>>());
+    let x_show = declutter(&x_ticks.iter().map(|t| (t.major, t.pos, fr.x(t.pos), text_width(&t.label, 6.8 * k, false) / 2.0, t.label.as_str())).collect::<Vec<_>>());
     for (t, show) in x_ticks.into_iter().zip(x_show) {
         let x = fr.x(t.pos);
         if t.major {
@@ -162,7 +165,7 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
             }
             axes.push(line((x, fr.t + fr.h), (x, fr.t + fr.h + 3.0), AXIS, 0.6));
             if show {
-                axes.push(Item::Text(Text::new(x, fr.t + fr.h + 4.0, t.label, 6.8).align(Align::Center, VAlign::Top).color(INK)));
+                axes.push(Item::Text(Text::new(x, fr.t + fr.h + 4.0, t.label, 6.8 * k).align(Align::Center, VAlign::Top).color(INK)));
             }
         } else {
             axes.push(line((x, fr.t + fr.h), (x, fr.t + fr.h + 1.6), AXIS, 0.5));
@@ -182,7 +185,7 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
                 }
                 axes.push(line((fr.l - 3.0, y), (fr.l, y), AXIS, 0.6));
                 if show {
-                    axes.push(Item::Text(Text::new(fr.l - 4.5, y, t.label, 6.8).align(Align::Right, VAlign::Middle).color(INK)));
+                    axes.push(Item::Text(Text::new(fr.l - 4.5, y, t.label, 6.8 * k).align(Align::Right, VAlign::Middle).color(INK)));
                 }
             } else {
                 axes.push(line((fr.l - 1.6, y), (fr.l, y), AXIS, 0.5));
@@ -197,7 +200,7 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
             }
             axes.push(line((fr.l - 3.0, y), (fr.l, y), AXIS, 0.6));
             let label = if style.sci { crate::axis::sci_label(&label) } else { label };
-            axes.push(Item::Text(Text::new(fr.l - 4.5, y, label, 6.8).align(Align::Right, VAlign::Middle).color(INK)));
+            axes.push(Item::Text(Text::new(fr.l - 4.5, y, label, 6.8 * k).align(Align::Right, VAlign::Middle).color(INK)));
         }
     }
 
@@ -251,7 +254,7 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
         clipped.extend(items);
         if let (Some(label), Some((ax, ay))) = (&pg.label, anchor) {
             for (i, ln) in label.lines().enumerate() {
-                clipped.push(Item::Text(Text::new(ax + 2.0 + pg.label_offset.0 * fr.w, ay - 2.0 + pg.label_offset.1 * fr.h - (label.lines().count() - 1 - i) as f32 * 7.6, ln.to_string(), 6.6).align(Align::Left, VAlign::Bottom).color(GATE_TEXT)));
+                clipped.push(Item::Text(Text::new(ax + 2.0 + pg.label_offset.0 * fr.w, ay - 2.0 + pg.label_offset.1 * fr.h - (label.lines().count() - 1 - i) as f32 * 7.6 * k, ln.to_string(), 6.6 * k).align(Align::Left, VAlign::Bottom).color(GATE_TEXT)));
             }
         }
     }
@@ -261,13 +264,13 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
             let x = fr.x(f.pos);
             if x >= fr.l && x <= fr.l + fr.w {
                 clipped.push(Item::Line { a: (x, fr.t), b: (x, fr.t + fr.h), stroke: st });
-                clipped.push(Item::Text(Text::new(x + 2.0, fr.t + 2.0, "FMO", 6.2).align(Align::Left, VAlign::Top).color(FMO)));
+                clipped.push(Item::Text(Text::new(x + 2.0, fr.t + 2.0, "FMO", 6.2 * k).align(Align::Left, VAlign::Top).color(FMO)));
             }
         } else if !hist {
             let y = fr.y(f.pos);
             if y >= fr.t && y <= fr.t + fr.h {
                 clipped.push(Item::Line { a: (fr.l, y), b: (fr.l + fr.w, y), stroke: st });
-                clipped.push(Item::Text(Text::new(fr.l + 2.0, y - 1.5, "FMO", 6.2).align(Align::Left, VAlign::Bottom).color(FMO)));
+                clipped.push(Item::Text(Text::new(fr.l + 2.0, y - 1.5, "FMO", 6.2 * k).align(Align::Left, VAlign::Bottom).color(FMO)));
             }
         }
     }
@@ -284,19 +287,19 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
         for (i, l) in spec.layers.iter().enumerate() {
             let y = by + 3.0 + i as f32 * 9.0;
             fig.push(Item::Rect { x: bx + 3.0, y: y + 0.5, w: 7.0, h: 5.0, fill: Some(l.color), stroke: None });
-            let mut t = Text::new(bx + 13.0, y + 3.0, l.label.clone(), 6.6).align(Align::Left, VAlign::Middle).color(INK);
+            let mut t = Text::new(bx + 13.0, y + 3.0, l.label.clone(), 6.6 * k).align(Align::Left, VAlign::Middle).color(INK);
             if l.control {
                 t = t.italic();
             }
             fig.push(Item::Text(t));
         }
     }
-    fig.push(Item::Text(Text::new(fr.l + fr.w / 2.0, fr.t + fr.h + 15.0, spec.x_chan.clone(), 8.0).align(Align::Center, VAlign::Top).color(INK)));
+    fig.push(Item::Text(Text::new(fr.l + fr.w / 2.0, fr.t + fr.h + 15.0 * k, spec.x_chan.clone(), 8.0 * k).align(Align::Center, VAlign::Top).color(INK)));
     if hist {
         let label = curves.first().map_or("count", |c| c.y_label);
-        fig.push(Item::Text(Text::new(10.0, fr.t + fr.h / 2.0, label, 8.0).align(Align::Center, VAlign::Middle).color(MUTED).vertical()));
+        fig.push(Item::Text(Text::new(10.0 * k, fr.t + fr.h / 2.0, label, 8.0 * k).align(Align::Center, VAlign::Middle).color(MUTED).vertical()));
     } else {
-        fig.push(Item::Text(Text::new(10.0, fr.t + fr.h / 2.0, spec.y_chan.clone(), 8.0).align(Align::Center, VAlign::Middle).color(INK).vertical()));
+        fig.push(Item::Text(Text::new(10.0 * k, fr.t + fr.h / 2.0, spec.y_chan.clone(), 8.0 * k).align(Align::Center, VAlign::Middle).color(INK).vertical()));
     }
     if adjunct {
         // the X and Y distributions of the first layer, along the top and the right-hand edge
@@ -323,7 +326,7 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
         }
     }
     if let Some(f) = &spec.footer {
-        fig.push(Item::Text(Text::new(fr.l + fr.w / 2.0, spec.height - 3.0, f.clone(), 7.0).align(Align::Center, VAlign::Bottom).color(MUTED)));
+        fig.push(Item::Text(Text::new(fr.l + fr.w / 2.0, spec.height - 3.0, f.clone(), 7.0 * k).align(Align::Center, VAlign::Bottom).color(MUTED)));
     }
     fig
 }
@@ -398,6 +401,7 @@ pub(crate) mod tests_support {
             gates: vec![],
             fmo: vec![],
             footer: Some("3,000 events".into()),
+            text_scale: 1.0,
         }
     }
 }
@@ -431,6 +435,7 @@ mod tests {
             gates: vec![],
             fmo: vec![],
             footer: Some("12,345 events".into()),
+            text_scale: 1.0,
         }
     }
 

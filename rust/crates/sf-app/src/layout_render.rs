@@ -265,6 +265,7 @@ pub fn render_page(session: &mut Session, doc: &LayoutDoc, unit: Option<&Unit>, 
             gates,
             fmo,
             footer: if empty { None } else { Some(format!("{events} events · {parent_pct:.1}% of parent")) },
+            text_scale: 1.0,
         };
         let mut f = plot_figure(&spec);
         if empty {

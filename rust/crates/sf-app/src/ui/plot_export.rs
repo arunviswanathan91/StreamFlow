@@ -84,12 +84,14 @@ pub struct Settings {
     pub fmo: bool,
     pub titles: bool,
     pub footer: bool,
+    /// Text size factor of the exported plot (1 = 100 %).
+    pub text: f32,
     pub style: PlotStyle,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { format: Format::Png, unit: Unit::Inch, width_pt: 360.0, height_pt: 312.0, lock_aspect: true, dpi: 300.0, transparent: false, gates: true, fmo: true, titles: true, footer: true, style: PlotStyle::default() }
+        Settings { format: Format::Png, unit: Unit::Inch, width_pt: 360.0, height_pt: 312.0, lock_aspect: true, dpi: 300.0, transparent: false, gates: true, fmo: true, titles: true, footer: true, text: 1.0, style: PlotStyle::default() }
     }
 }
 
@@ -121,6 +123,7 @@ impl Settings {
             .with("fmo", Json::Bool(self.fmo))
             .with("titles", Json::Bool(self.titles))
             .with("footer", Json::Bool(self.footer))
+            .with("text", Json::num(self.text as f64))
             .with("style", crate::layout_doc::style_to_json(&self.style))
     }
 
@@ -145,6 +148,7 @@ impl Settings {
             fmo: flag("fmo", d.fmo),
             titles: flag("titles", d.titles),
             footer: flag("footer", d.footer),
+            text: num("text", d.text).clamp(0.5, 2.5),
             style,
         })
     }
@@ -274,7 +278,7 @@ impl App {
 
     /// The figure for the current settings (cached until something that changes it is edited).
     pub fn export_figure(&mut self, id: u64, set: &Settings) -> Result<Figure, String> {
-        self.window_figure_with(id, set.width_pt, set.height_pt, &crate::ui::layout_view::FigOpts { gates: set.gates, fmo: set.fmo, titles: set.titles, footer: set.footer }, set.style.clone())
+        self.window_figure_with(id, set.width_pt, set.height_pt, &crate::ui::layout_view::FigOpts { gates: set.gates, fmo: set.fmo, titles: set.titles, footer: set.footer, text: set.text }, set.style.clone())
     }
 
     pub(crate) fn plot_export_window(&mut self, ctx: &egui::Context) {
@@ -354,6 +358,13 @@ impl App {
                     ui.checkbox(&mut set.titles, "Sample and population titles");
                     ui.checkbox(&mut set.footer, "Event count under the axis");
                     ui.checkbox(&mut set.style.grid, "Grid lines");
+                    ui.horizontal(|ui| {
+                        ui.label("Text size");
+                        let mut pct = (set.text * 100.0).round();
+                        if ui.add(egui::Slider::new(&mut pct, 50.0..=250.0).suffix(" %").step_by(5.0)).on_hover_text("Every label on the plot: axis titles, tick numbers, gate names, titles. The plot keeps its size; the margins grow with the text.").changed() {
+                            set.text = pct / 100.0;
+                        }
+                    });
                     egui::CollapsingHeader::new("Plot style").default_open(false).show(ui, |ui| {
                         super::plot_style_ui::plot_style_controls(ui, kind, &mut set.style, "pe_style");
                     });

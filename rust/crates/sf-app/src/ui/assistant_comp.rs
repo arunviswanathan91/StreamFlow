@@ -440,6 +440,7 @@ impl App {
                 gates: vec![],
                 fmo: vec![],
                 footer: None,
+                text_scale: 1.0,
             })
         };
         let mut fig = Figure::new(730.0, 340.0);
