@@ -14,6 +14,8 @@ pub struct State {
     /// Per sample: the detector it is a single-stain control for.
     controls: Vec<Option<String>>,
     slope: bool,
+    /// Quick compute on this population of each control (empty = all events).
+    pub(super) quick_pop: Vec<String>,
     pub(super) notes: Vec<String>,
     /// The matrix being edited (not applied until the user says so).
     pub(super) matrix: Option<CompInfo>,
@@ -55,7 +57,23 @@ impl App {
             self.comp.controls = (0..n).map(|i| detector_from_name(&self.session.samples()[i].name, &dets)).collect();
         }
         let controls: Vec<(usize, String)> = (0..n).filter_map(|i| self.comp.controls[i].clone().map(|d| (i, d))).collect();
-        let refs: Vec<&crate::sample::LoadedSample> = (0..n).map(|i| self.session.sample(i)).collect();
+        // on a population of each control when one is chosen (cells, not debris, on both sides of the estimate)
+        let path = self.comp.quick_pop.clone();
+        let mut gated: Vec<Option<crate::sample::LoadedSample>> = Vec::with_capacity(n);
+        for i in 0..n {
+            gated.push(if controls.iter().any(|(c, _)| *c == i) {
+                match self.population_copy(i, &path) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        self.status = format!("Cannot compute: {e}");
+                        return false;
+                    }
+                }
+            } else {
+                None
+            });
+        }
+        let refs: Vec<&crate::sample::LoadedSample> = (0..n).map(|i| gated[i].as_ref().unwrap_or_else(|| self.session.sample(i))).collect();
         let est = if self.comp.slope { Estimator::Slope } else { Estimator::Medians };
         match spillover_from_controls(&refs, &controls, &dets, est) {
             Ok(r) => {
@@ -188,6 +206,34 @@ impl App {
                             });
                         }
                     });
+                    // the populations every control has (drawn once and applied to all samples, e.g. a scatter gate)
+                    let ctrl_idx: Vec<usize> = (0..n).filter(|&i| app.comp.controls[i].is_some()).collect();
+                    let first = ctrl_idx.first().copied().unwrap_or(0);
+                    let paths: Vec<Vec<String>> = {
+                        let t = app.session.tree(first);
+                        t.self_and_descendants(sf_gating::GateTree::ROOT).unwrap_or_default().into_iter().filter(|&k| k != sf_gating::GateTree::ROOT).filter_map(|k| t.path(k).ok()).collect()
+                    };
+                    let usable: Vec<Vec<String>> = paths.into_iter().filter(|p| { let r: Vec<&str> = p.iter().map(String::as_str).collect(); ctrl_idx.iter().all(|&i| app.session.tree(i).find(&r).is_some()) }).collect();
+                    if !app.comp.quick_pop.is_empty() && !usable.contains(&app.comp.quick_pop) {
+                        app.comp.quick_pop.clear();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Compute on");
+                        let cur = if app.comp.quick_pop.is_empty() { "All events".to_string() } else { app.comp.quick_pop.join(" > ") };
+                        egui::ComboBox::from_id_salt("comp_quick_pop").width(170.0).selected_text(cur).show_ui(ui, |ui| {
+                            if ui.selectable_label(app.comp.quick_pop.is_empty(), "All events").clicked() {
+                                app.comp.quick_pop.clear();
+                            }
+                            for p in &usable {
+                                if ui.selectable_label(app.comp.quick_pop == *p, p.join(" > ")).clicked() {
+                                    app.comp.quick_pop = p.clone();
+                                }
+                            }
+                        });
+                    });
+                    if app.comp.quick_pop.is_empty() {
+                        theme::caption(ui, "Tip: gate the cells (FSC-A × SSC-A) on one control, apply it to all samples and compute on it: debris counted as negatives inflates the spillover.");
+                    }
                     ui.radio_value(&mut app.comp.slope, false, Estimator::Medians.label());
                     ui.radio_value(&mut app.comp.slope, true, Estimator::Slope.label());
                     if ui.add(egui::Button::new("Compute matrix").min_size(egui::vec2(240.0, 26.0))).clicked() {

@@ -4207,3 +4207,22 @@ fn an_agent_computes_applies_checks_and_tunes_compensation_and_sees_it() {
     let r = app.run_tool("remove_compensation", &j(r#"{"samples":[2]}"#));
     assert!(r.text.contains("1 sample") && app.session.sample(2).comp.is_none() && app.session.sample(0).comp.is_some());
 }
+
+#[test]
+fn the_compensation_screen_computes_on_the_gated_cells_and_renders_the_choice() {
+    let ctx = egui::Context::default();
+    let mut app = comp_app();
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":50000,"x_max":50500,"apply_to":"all_samples"}"#));
+    let cells = app.session.count(0, app.session.tree(0).find(&["Cells"]).unwrap());
+    assert!(cells > 1000 && cells < 6000, "about half the events: {cells}");
+    app.set_module(Module::Compensation);
+    settle(&mut app, &ctx); // the screen with the population choice renders
+    app.comp.quick_pop = vec!["Cells".into()];
+    assert!(app.compensation_from_controls(), "{}", app.status);
+    assert!(app.comp.notes.iter().any(|n| n.contains(&format!("of {cells} events"))), "computed on the {cells} gated events: {:?}", app.comp.notes);
+    let m = app.comp.matrix.clone().unwrap();
+    let n = m.detectors.len();
+    let (fi, pi) = (m.detectors.iter().position(|d| d == "FITC-A").unwrap(), m.detectors.iter().position(|d| d == "PE-A").unwrap());
+    assert!((m.spill[fi * n + pi] - 0.15).abs() < 0.015, "{}", m.spill[fi * n + pi]);
+    settle(&mut app, &ctx);
+}

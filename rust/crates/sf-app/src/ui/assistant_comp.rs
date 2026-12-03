@@ -85,6 +85,15 @@ impl App {
             Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
             _ => return Ok(None),
         };
+        self.population_copy(si, &path)
+    }
+
+    /// A sample's raw detector values for the events of one population, as a sample of its own (`None` for an
+    /// empty path, i.e. All Events). Used to compute and check compensation on the cells, without the debris.
+    pub(super) fn population_copy(&mut self, si: usize, path: &[String]) -> R<Option<LoadedSample>> {
+        if path.is_empty() {
+            return Ok(None);
+        }
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
         let node = self.session.tree(si).find(&refs).ok_or_else(|| format!("sample {si} ({}) has no population {}", self.session.sample(si).name, path.join(" > ")))?;
         let rows = self.session.evaluation(si)?.masks.get(node).and_then(|m| m.as_ref()).ok_or("that population has no events")?.indices();
