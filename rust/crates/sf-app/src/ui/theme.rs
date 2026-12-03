@@ -111,10 +111,31 @@ impl Choice {
 }
 
 // the theme in effect, read by every colour function: 0 = dark, 1 = light
+#[cfg(not(test))]
 static CURRENT: AtomicU8 = AtomicU8::new(0);
+// tests run many apps on parallel threads: each keeps its own theme, so one test switching to light cannot be
+// undone by another test's first frame in between
+#[cfg(test)]
+thread_local! {
+    static CURRENT: AtomicU8 = const { AtomicU8::new(0) };
+}
+
+fn current() -> u8 {
+    #[cfg(not(test))]
+    return CURRENT.load(Ordering::Relaxed);
+    #[cfg(test)]
+    return CURRENT.with(|c| c.load(Ordering::Relaxed));
+}
+
+fn set_current(v: u8) {
+    #[cfg(not(test))]
+    CURRENT.store(v, Ordering::Relaxed);
+    #[cfg(test)]
+    CURRENT.with(|c| c.store(v, Ordering::Relaxed));
+}
 
 pub fn palette() -> &'static Palette {
-    if CURRENT.load(Ordering::Relaxed) == 1 {
+    if current() == 1 {
         &LIGHT
     } else {
         &DARK
@@ -227,7 +248,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         add_symbol_font(ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("sf_fonts"), true));
     }
-    CURRENT.store(if dark { 0 } else { 1 }, Ordering::Relaxed);
+    set_current(if dark { 0 } else { 1 });
     let p = palette();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = p.canvas;
