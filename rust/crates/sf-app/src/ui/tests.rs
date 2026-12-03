@@ -433,6 +433,41 @@ fn keyboard_shortcuts_select_tools_undo_redo_and_delete_a_gate() {
 }
 
 #[test]
+fn ctrl_c_and_ctrl_v_copy_a_gate_with_its_children_to_another_sample() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let mut rng = Rng::new(9);
+    let events = (0..2000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, 1.0, 2.0]).collect();
+    app.session.add_sample(LoadedSample::synthetic("u.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    let (w, _) = ready_tab(&mut app, &ctx);
+    let g = app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 1e5, y0: 0.0, y1: 5e4 }, "Cells").unwrap();
+    app.session.paste_gate(0, g, Gate::rectangle("FSC-A", "SSC-A", 0.0, 5e4, 0.0, 5e4).unwrap(), "Small").unwrap();
+    app.session.selected = Some((0, g));
+    settle(&mut app, &ctx);
+    pointer(&mut app, &ctx, vec![egui::Event::Copy]);
+    let (clip, name) = app.ws.gate_clip.clone().expect("Ctrl+C copied the selected gate");
+    assert_eq!(name, "Cells");
+    assert!(matches!(clip.kind, GateKind::Rectangle));
+    assert_eq!(app.ws.gate_clip_below.len(), 1, "the gate below it goes with it");
+    // to the second sample, then paste
+    pointer(&mut app, &ctx, vec![key(egui::Key::ArrowRight, false, false)]);
+    assert_eq!(app.session.window(w).unwrap().sample, 1);
+    // the drawn gate went to every sample (the default), so the paste sits beside it as "Cells (2)", never over it
+    assert!(app.session.tree(1).find(&["Cells", "Small"]).is_none(), "the child was only on sample 1");
+    pointer(&mut app, &ctx, vec![egui::Event::Paste("StreamFLOW gate: Cells".into())]);
+    let t = app.session.tree(1).clone();
+    let pasted = t.find(&["Cells (2)"]).expect("pasted under All Events of sample 2");
+    assert!(t.find(&["Cells (2)", "Small"]).is_some(), "with its child; status: {}", app.status);
+    let drawn = t.find(&["Cells"]).unwrap();
+    assert_eq!(app.session.count(1, pasted), app.session.count(1, drawn), "the same gate");
+    pointer(&mut app, &ctx, vec![egui::Event::Paste("x".into())]);
+    assert!(app.session.tree(1).find(&["Cells (3)"]).is_some());
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert!(app.session.tree(1).find(&["Cells (3)"]).is_none(), "Ctrl+Z undoes a paste");
+    assert!(app.session.tree(1).find(&["Cells (2)", "Small"]).is_some(), "one Ctrl+Z took back one whole paste, child included, and nothing more");
+}
+
+#[test]
 fn arrow_keys_hop_between_samples_keeping_the_population_path() {
     let ctx = egui::Context::default();
     let mut app = app_with_sample();

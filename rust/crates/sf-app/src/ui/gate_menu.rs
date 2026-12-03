@@ -124,6 +124,7 @@ impl App {
                         _ => missed += 1,
                     }
                 }
+                self.session.squash_undo(si, 1 + pasted); // one Ctrl+Z takes the whole paste back
                 let c = self.session.count(si, n);
                 format!("Pasted '{name}' ({c} events){}{}. Ctrl+Z to undo.", if pasted > 0 { format!(" with {pasted} gate(s) below it") } else { String::new() }, if missed > 0 { format!("; {missed} could not be placed") } else { String::new() })
             }

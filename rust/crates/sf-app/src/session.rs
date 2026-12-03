@@ -421,6 +421,15 @@ impl Session {
         self.states[sample].undo.pop();
     }
 
+    /// Fold the last `steps` undo steps of a sample into one (the earliest of them stays: the state before them all),
+    /// for an action made of several edits, like pasting a gate with the gates below it.
+    pub fn squash_undo(&mut self, sample: usize, steps: usize) {
+        let u = &mut self.states[sample].undo;
+        if steps > 1 && u.len() >= steps {
+            u.truncate(u.len() - (steps - 1));
+        }
+    }
+
     pub fn can_undo(&self, sample: usize) -> bool {
         self.states.get(sample).map_or(false, |s| !s.undo.is_empty())
     }

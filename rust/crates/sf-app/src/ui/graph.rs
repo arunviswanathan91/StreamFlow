@@ -292,7 +292,7 @@ impl App {
         egui::TopBottomPanel::top(egui::Id::new(("g_tools", id))).resizable(false).exact_height(78.0).frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_inside(ui, |ui| self.graph_toolbar(ui, id, &w));
         egui::TopBottomPanel::top(egui::Id::new(("g_crumb", id))).frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::symmetric(12.0, 4.0))).show_inside(ui, |ui| self.breadcrumb(ui, id, &w));
         egui::TopBottomPanel::bottom(egui::Id::new(("g_hint", id))).frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(10.0, 3.0))).show_inside(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new("P polygon · R rectangle · E ellipse · I interval · Q quadrant · N pointer · Del remove gate · Ctrl+Z / Ctrl+Y undo / redo · ← → sample · wheel zoom · drag a gate or its handles to move or resize it · drag empty space to pan").size(11.0).color(theme::muted())).truncate());
+            ui.add(egui::Label::new(RichText::new("P polygon · R rectangle · E ellipse · I interval · Q quadrant · N pointer · Del remove gate · Ctrl+C / Ctrl+V copy / paste gate · Ctrl+Z / Ctrl+Y undo / redo · ← → sample · wheel zoom · drag a gate or its handles to move or resize it · drag empty space to pan").size(11.0).color(theme::muted())).truncate());
         });
         }
         let strip_open = self.ws.graphs.get(&id).map_or(false, |g| g.strip_open);
@@ -365,13 +365,29 @@ impl App {
                 self.hop_sample(id, p);
             }
         }
+        let selected_child = self.session.selected.filter(|&(s, n)| s == w.sample && self.session.tree(s).parent(n).ok().flatten() == Some(w.node)).map(|(_, n)| n);
         if del {
-            if let Some((s, n)) = self.session.selected {
-                let is_child = s == w.sample && self.session.tree(s).parent(n).ok().flatten() == Some(w.node);
-                if is_child {
-                    self.gate_delete(s, n);
+            if let Some(n) = selected_child {
+                self.gate_delete(w.sample, n);
+            }
+        }
+        // Ctrl+C / Ctrl+V reach egui as Copy / Paste events, not as keys. Copy takes the selected gate on this plot, or the
+        // plotted population's own gate; paste puts the copied gate (and the gates below it) under the plotted population.
+        let (copy, paste) = ctx.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::Copy)), i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))));
+        if copy {
+            let node = selected_child.unwrap_or(w.node);
+            if node == GateTree::ROOT {
+                self.status = "Select a gate on this plot to copy it (click its outline or name).".into();
+            } else {
+                self.gate_copy(w.sample, node);
+                if let Some((_, name)) = &self.ws.gate_clip {
+                    // winit only sends Ctrl+V on when the clipboard holds text, so leave a line there
+                    ctx.copy_text(format!("StreamFLOW gate: {name}"));
                 }
             }
+        }
+        if paste && self.ws.gate_clip.is_some() {
+            self.gate_paste(w.sample, w.node);
         }
     }
 
