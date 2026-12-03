@@ -111,6 +111,28 @@ impl Drawing {
         })
     }
 
+    /// The shape as it would be if finished now (for the live count while drawing); `None` before it has an area.
+    pub fn preview(&self, tool: Tool) -> Option<Shape> {
+        match tool {
+            Tool::Polygon => {
+                let mut v = self.pts.clone();
+                if let Some(h) = self.hover {
+                    v.push(h);
+                }
+                (v.len() >= 3).then_some(Shape::Polygon(v))
+            }
+            Tool::Rectangle | Tool::Ellipse | Tool::Interval if self.dragging && self.pts.len() == 2 => {
+                let (a, b) = (self.pts[0], self.pts[1]);
+                match tool {
+                    Tool::Rectangle => Some(Shape::Rect { x0: a.0.min(b.0), x1: a.0.max(b.0), y0: a.1.min(b.1), y1: a.1.max(b.1) }),
+                    Tool::Ellipse => Some(Shape::Ellipse { cx: (a.0 + b.0) / 2.0, cy: (a.1 + b.1) / 2.0, rx: (a.0 - b.0).abs() / 2.0, ry: (a.1 - b.1).abs() / 2.0 }),
+                    _ => Some(Shape::Interval { x0: a.0.min(b.0), x1: a.0.max(b.0) }),
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Finish a polygon (double-click or Enter). Needs at least three distinct vertices.
     pub fn finish_polygon(&mut self) -> Option<Shape> {
         let mut v: Vec<(f64, f64)> = Vec::new();

@@ -978,6 +978,16 @@ impl App {
         }
         self.draw_intercept(&painter, &map, &w, id);
         draw_in_progress(&painter, &map, &w.drawing, w.tool);
+        // the live count: how many of the shown events the gate would hold if it were finished now
+        if let Some((n, pct, approx)) = self.live_count(id, &w) {
+            if let Some(h) = w.drawing.hover() {
+                let at = map.to_screen(h) + egui::vec2(14.0, -14.0);
+                let text = format!("{}{} events · {:.1}%", if approx { "≈" } else { "" }, n, pct);
+                let r = painter.text(at, Align2::LEFT_BOTTOM, &text, FontId::proportional(12.0), Color32::TRANSPARENT);
+                painter.rect_filled(r.expand(3.0), 3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 230));
+                painter.text(at, Align2::LEFT_BOTTOM, text, FontId::proportional(12.0), Color32::from_rgb(10, 90, 200));
+            }
+        }
 
         // ---- zoom & pan
         let hovered_in_plot = resp.hover_pos().filter(|p| plot.contains(*p));
@@ -1293,6 +1303,27 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Events inside the gate being drawn: (count, % of the shown population, estimated from a sample?).
+    pub fn live_count(&self, id: u64, w: &GraphWindow) -> Option<(usize, f64, bool)> {
+        let shape = w.drawing.preview(w.tool)?;
+        let gate = crate::drawing::to_gate(&shape, &w.x_chan, &w.y_chan, &w.x_scale, &w.y_scale).ok()?;
+        let pts = &self.ws.graphs.get(&id)?.pts.as_ref()?.1;
+        if pts.is_empty() {
+            return None;
+        }
+        // very large populations: an even sample keeps drawing smooth (the count then says ≈)
+        let step = (pts.len() / 200_000).max(1);
+        let (mut inside, mut seen) = (0usize, 0usize);
+        for p in pts.iter().step_by(step) {
+            seen += 1;
+            if gate.contains(p.0, p.1) {
+                inside += 1;
+            }
+        }
+        let frac = inside as f64 / seen as f64;
+        Some(((frac * pts.len() as f64).round() as usize, 100.0 * frac, step > 1))
     }
 
     /// Valleys and density of the points shown in the current view, recomputed when either changes.

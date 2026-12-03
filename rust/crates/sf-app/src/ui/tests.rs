@@ -4596,3 +4596,28 @@ fn a_gating_template_from_a_flowjo_workspace_reproduces_its_counts_on_the_bare_f
     assert_eq!(got, want, "the template reproduces FlowJo's counts on the bare file");
     let _ = std::fs::remove_file(&tpl);
 }
+
+#[test]
+fn the_count_inside_a_gate_shows_while_it_is_being_drawn() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, plot) = ready_tab(&mut app, &ctx);
+    app.session.window_mut(w).unwrap().tool = Tool::Rectangle;
+    settle(&mut app, &ctx);
+    let map = Mapper { rect: plot, range: app.ws.graphs[&w].range.unwrap() };
+    let (a, mid) = (map.to_screen((0.0, 50_000.0)), map.to_screen((100_000.0, 0.0)));
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(a)]);
+    pointer(&mut app, &ctx, vec![button(a, true)]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new((a.x + mid.x) / 2.0, (a.y + mid.y) / 2.0))]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(mid)]);
+    let win = app.session.window(w).unwrap().clone();
+    let (n, pct, approx) = app.live_count(w, &win).expect("a live count while the button is down");
+    let corner = win.drawing.points()[1];
+    let by_hand = rows(&app).iter().filter(|r| r[0] < corner.0 && r[1] < 50_000.0 && r[1] >= corner.1.max(0.0) && r[0] >= 0.0).count();
+    assert!(!approx);
+    assert!((n as i64 - by_hand as i64).abs() <= 30, "live {n} vs {by_hand} by hand (the corner is where the pointer is)");
+    assert!((pct - 100.0 * n as f64 / 3000.0).abs() < 1e-9);
+    pointer(&mut app, &ctx, vec![button(mid, false)]);
+    settle(&mut app, &ctx);
+    assert!(app.live_count(w, &app.session.window(w).unwrap().clone()).is_none(), "nothing being drawn, no count");
+}
