@@ -3,6 +3,7 @@
 
 mod comp_view;
 mod analysis_view;
+mod assistant_analysis;
 mod assistant_comp;
 mod boolean_view;
 mod assistant_tools;

@@ -4261,3 +4261,31 @@ fn boolean_populations_and_combination_gates_split_the_parent_exactly() {
     app.bool_dlg.open = true;
     settle(&mut app, &ctx);
 }
+
+#[test]
+fn an_agent_runs_apoptosis_against_a_control_groups_samples_and_compares_them() {
+    let dir = sf_fcs::test_assets().join("fcs/dual stain");
+    let files: Vec<std::path::PathBuf> = ["Unstained.fcs", "dual-stain-pe-fitc.fcs", "annexin alone.fcs", "pe alone.fcs"].iter().map(|f| dir.join(f)).collect();
+    if !files.iter().all(|f| f.is_file()) {
+        eprintln!("SKIPPED: dual stain fixtures not found");
+        return;
+    }
+    let mut app = App::new();
+    crate::cli::load_inputs(&mut app, &files).unwrap();
+    let with = app.run_tool("run_apoptosis", &j(r#"{"sample":1,"annexin_channel":"FITC-A","viability_channel":"PE-A","control_sample":0}"#));
+    assert!(!with.is_error && with.text.contains("(Control)") && !with.text.contains("Warning"), "{}", with.text);
+    assert_eq!(app.module(), Module::Apoptosis, "the screen shows the result");
+    let (_, r, _) = app.ana.apop.clone().unwrap();
+    let q = r.quadrants;
+    assert!((q.live + q.early + q.late + q.necrotic - 100.0).abs() < 1e-6);
+    assert!(q.live > 70.0, "with the unstained tube as control most cells are live: {}", with.text);
+    let without = app.run_tool("run_apoptosis", &j(r#"{"sample":1,"annexin_channel":"FITC-A","viability_channel":"PE-A"}"#));
+    assert!(without.text.contains("Warning: a threshold is an automatic guess"), "an unreliable result says so: {}", without.text);
+    let g = app.run_tool("create_sample_group", &j(r#"{"name":"Stained","samples":[1,2]}"#));
+    assert!(!g.is_error, "{}", g.text);
+    app.run_tool("create_sample_group", &j(r#"{"name":"Other","samples":[0,3]}"#));
+    let c = app.run_tool("compare_groups", &j(r#"{"groups":["Stained","Other"],"metric":"median","channel":"FITC-A"}"#));
+    assert!(!c.is_error && c.text.contains("Mann-Whitney") && c.text.contains("sample 2 annexin alone.fcs"), "{}", c.text);
+    assert!(app.run_tool("show_module", &j(r#"{"module":"stats"}"#)).text.contains("Stats Comparison"));
+    assert!(app.run_tool("run_cell_cycle", &j(r#"{"channel":"Nope"}"#)).is_error);
+}
