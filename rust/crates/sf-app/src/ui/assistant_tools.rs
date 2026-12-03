@@ -508,7 +508,11 @@ impl App {
             Some(y) => Some(self.channel_arg(si, y)?),
             None => None,
         };
-        let made: Vec<NodeId> = if kind == "quadrant" {
+        let made: Vec<NodeId> = if kind == "bisector" {
+            let xs = self.scale_of(si, &x);
+            let cx = xs.build()?.forward(need(input, "x")?);
+            self.session.add_bisector(si, parent, &x, &xs, cx)?
+        } else if kind == "quadrant" {
             let yc = y.clone().ok_or("a quadrant needs 'y_channel'")?;
             let (xs, ys) = (self.scale_of(si, &x), self.scale_of(si, &yc));
             let (cx, cy) = (xs.build()?.forward(need(input, "x")?), ys.build()?.forward(need(input, "y")?));

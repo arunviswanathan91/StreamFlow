@@ -230,8 +230,8 @@ impl App {
                         ui.label(RichText::new("Open a population in the Workstation first.").color(theme::muted()));
                         return;
                     };
-                    for (t, key) in [(Tool::Pointer, "N"), (Tool::Polygon, "P"), (Tool::Rectangle, "R"), (Tool::Ellipse, "E"), (Tool::Interval, "I"), (Tool::Quadrant, "Q")] {
-                        let usable = w.kind != PlotKind::Histogram || matches!(t, Tool::Interval | Tool::Pointer);
+                    for (t, key) in [(Tool::Pointer, "N"), (Tool::Polygon, "P"), (Tool::Rectangle, "R"), (Tool::Ellipse, "E"), (Tool::Interval, "I"), (Tool::Quadrant, "Q"), (Tool::Bisector, "B")] {
+                        let usable = w.kind != PlotKind::Histogram || matches!(t, Tool::Interval | Tool::Pointer | Tool::Bisector);
                         let b = egui::Button::new(format!("{}  {}", if w.tool == t { "●" } else { "    " }, t.label())).shortcut_text(key).min_size(Vec2::new(230.0, 0.0));
                         if ui.add_enabled(usable, b).clicked() {
                             ui.close_menu();

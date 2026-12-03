@@ -336,7 +336,7 @@ impl App {
             let tool_key = if i.modifiers.command || i.modifiers.alt {
                 None
             } else {
-                [(egui::Key::P, Tool::Polygon), (egui::Key::R, Tool::Rectangle), (egui::Key::E, Tool::Ellipse), (egui::Key::I, Tool::Interval), (egui::Key::Q, Tool::Quadrant), (egui::Key::N, Tool::Pointer)]
+                [(egui::Key::P, Tool::Polygon), (egui::Key::R, Tool::Rectangle), (egui::Key::E, Tool::Ellipse), (egui::Key::I, Tool::Interval), (egui::Key::Q, Tool::Quadrant), (egui::Key::B, Tool::Bisector), (egui::Key::N, Tool::Pointer)]
                     .into_iter()
                     .find(|(k, _)| i.key_pressed(*k))
                     .map(|(_, t)| t)
@@ -1037,6 +1037,9 @@ impl App {
                 painter.line_segment([Pos2::new(pos.x, plot.top()), Pos2::new(pos.x, plot.bottom())], s);
                 painter.line_segment([Pos2::new(plot.left(), pos.y), Pos2::new(plot.right(), pos.y)], s);
             }
+            if w.tool == Tool::Bisector {
+                painter.line_segment([Pos2::new(pos.x, plot.top()), Pos2::new(pos.x, plot.bottom())], Stroke::new(1.2_f32, theme::accent()));
+            }
         }
 
         // ---- right-click: the gate under the pointer, or the plot itself
@@ -1072,6 +1075,7 @@ impl App {
         let pointer = resp.interact_pointer_pos().filter(|p| plot.contains(*p)).map(|p| snapper(map.to_data(p)));
         let mut finished: Option<Shape> = None;
         let mut quadrant_at: Option<(f64, f64)> = None;
+        let mut bisect_at: Option<f64> = None;
         let mut clicked_gate: Option<(Option<NodeId>, bool)> = None;
         if let Some(win) = self.session.window_mut(id) {
             match win.tool {
@@ -1086,6 +1090,11 @@ impl App {
                 Tool::Quadrant => {
                     if resp.clicked() {
                         quadrant_at = pointer;
+                    }
+                }
+                Tool::Bisector => {
+                    if resp.clicked() {
+                        bisect_at = pointer.map(|p| p.0);
                     }
                 }
                 Tool::Polygon => {
@@ -1136,6 +1145,21 @@ impl App {
         if w.tool == Tool::Polygon && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             if let Some(win) = self.session.window_mut(id) {
                 finished = win.drawing.finish_polygon();
+            }
+        }
+        if let Some(cx) = bisect_at {
+            self.status = match self.session.add_bisector(w.sample, w.node, &w.x_chan, &w.x_scale, cx) {
+                Ok(ids) => {
+                    if let Some(win) = self.session.window_mut(id) {
+                        win.tool = Tool::Pointer;
+                    }
+                    let c: Vec<usize> = ids.iter().map(|&n| self.session.count(w.sample, n)).collect();
+                    format!("Split {} into {} - ({}) and + ({}). Ctrl+Z to undo.", w.x_chan, crate::session::short_name(&w.x_chan), c[0], c[1])
+                }
+                Err(e) => format!("Could not add the bisector: {e}"),
+            };
+            if let Some(g) = self.ws.graphs.get_mut(&id) {
+                g.key = 0;
             }
         }
         if let Some((cx, cy)) = quadrant_at {

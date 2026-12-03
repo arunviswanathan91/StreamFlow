@@ -12,10 +12,12 @@ pub enum Tool {
     Ellipse,
     Interval,
     Quadrant,
+    /// One click splits the population on the X axis into a "-" and a "+" population (FlowJo's bisector).
+    Bisector,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 6] = [Tool::Pointer, Tool::Polygon, Tool::Rectangle, Tool::Ellipse, Tool::Interval, Tool::Quadrant];
+    pub const ALL: [Tool; 7] = [Tool::Pointer, Tool::Polygon, Tool::Rectangle, Tool::Ellipse, Tool::Interval, Tool::Quadrant, Tool::Bisector];
     pub fn label(self) -> &'static str {
         match self {
             Tool::Pointer => "Pointer",
@@ -24,6 +26,7 @@ impl Tool {
             Tool::Ellipse => "Ellipse",
             Tool::Interval => "Interval",
             Tool::Quadrant => "Quadrant",
+            Tool::Bisector => "Bisector",
         }
     }
 }

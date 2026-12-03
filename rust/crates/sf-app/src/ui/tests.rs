@@ -4621,3 +4621,30 @@ fn the_count_inside_a_gate_shows_while_it_is_being_drawn() {
     settle(&mut app, &ctx);
     assert!(app.live_count(w, &app.session.window(w).unwrap().clone()).is_none(), "nothing being drawn, no count");
 }
+
+#[test]
+fn the_bisector_splits_a_population_in_two_with_one_click() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, plot) = ready_tab(&mut app, &ctx);
+    pointer(&mut app, &ctx, vec![key(egui::Key::B, false, false)]);
+    assert_eq!(app.session.window(w).unwrap().tool, Tool::Bisector);
+    let at = egui::pos2(plot.center().x, plot.center().y);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    pointer(&mut app, &ctx, vec![button(at, true)]);
+    pointer(&mut app, &ctx, vec![button(at, false)]);
+    settle(&mut app, &ctx);
+    let kids = children(&app);
+    assert_eq!(kids.len(), 2, "status: {}", app.status);
+    let names: Vec<String> = kids.iter().map(|&k| app.session.tree(0).name(k).unwrap().to_string()).collect();
+    assert!(names[0].ends_with('-') && names[1].ends_with('+'), "{names:?}");
+    let total: usize = kids.iter().map(|&k| app.session.count(0, k)).sum();
+    assert_eq!(total, 3000, "the two halves hold every event");
+    assert_eq!(app.session.window(w).unwrap().tool, Tool::Pointer);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert!(children(&app).is_empty(), "one Ctrl+Z takes both back");
+    // agents: the same split by value
+    let r = app.run_tool("create_gate", &j(r#"{"parent":[],"type":"bisector","x_channel":"CD3-A","x":5000}"#));
+    let below = rows(&app).iter().filter(|r| r[2] < 5000.0).count();
+    assert!(!r.is_error && r.text.contains(&format!("{} events", super::assistant_tools::fmt_count_for_tests(below))), "{} (expected {below} below)", r.text);
+}

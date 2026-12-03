@@ -759,6 +759,40 @@ impl Session {
         self.add_quadrants(w.sample, w.node, (&w.x_chan, &w.x_scale), (&w.y_chan, &w.y_scale), cx, cy)
     }
 
+    /// FlowJo's bisector: a "-" and a "+" population under `parent`, split on `chan` at `cx` (display space of
+    /// `scale`). Together they hold every event of the parent. One undo step.
+    pub fn add_bisector(&mut self, sample: usize, parent: NodeId, chan: &str, scale: &ScaleSpec, cx: f64) -> Result<Vec<NodeId>, String> {
+        if sample >= self.states.len() || !self.states[sample].tree.is_alive(parent) {
+            return Err("that population no longer exists".into());
+        }
+        let s = short_name(chan);
+        let names = [format!("{s}-"), format!("{s}+")];
+        let t = &self.states[sample].tree;
+        if let Some(n) = names.iter().find(|n| t.children(parent).map_or(false, |c| c.iter().any(|&k| t.name(k).ok() == Some(n.as_str())))) {
+            return Err(format!("'{n}' already exists at this level"));
+        }
+        let open = 1e300;
+        let gates = [sf_gating::Gate::interval(chan, -open, cx), sf_gating::Gate::interval(chan, cx, open)];
+        self.snapshot(sample);
+        let mut ids = Vec::new();
+        for (name, g) in names.iter().zip(gates) {
+            let g = g.map_err(|e| e.to_string())?.with_scales(scale.clone(), ScaleSpec::Identity);
+            match self.states[sample].tree.add_gate(parent, name, g) {
+                Ok(n) => ids.push(n),
+                Err(e) => {
+                    self.undo(sample);
+                    self.states[sample].redo.clear();
+                    return Err(e.to_string());
+                }
+            }
+        }
+        self.touch(sample);
+        for &n in &ids {
+            self.apply_new_gate(sample, n);
+        }
+        Ok(ids)
+    }
+
     /// Four quadrant populations under `parent`, crossing at `(cx, cy)` in the axes' display space. One undo step.
     pub fn add_quadrants(&mut self, sample: usize, parent: NodeId, xa: (&str, &ScaleSpec), ya: (&str, &ScaleSpec), cx: f64, cy: f64) -> Result<Vec<NodeId>, String> {
         if sample >= self.states.len() || !self.states[sample].tree.is_alive(parent) {
@@ -1700,7 +1734,7 @@ mod navigation_and_plot_tests {
         assert_eq!(d.release(Tool::Quadrant, (3.0, 4.0)), Some(Shape::Quadrant { cx: 3.0, cy: 4.0 }));
         let e = crate::drawing::to_gate(&Shape::Quadrant { cx: 0.0, cy: 0.0 }, "X", "Y", &ScaleSpec::Identity, &ScaleSpec::Identity);
         assert!(e.is_err());
-        assert_eq!(Tool::ALL.len(), 6);
+        assert_eq!(Tool::ALL.len(), 7, "the six drawing tools and the bisector");
     }
 
     #[test]
