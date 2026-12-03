@@ -59,6 +59,14 @@ struct SampleState {
     redo: Vec<Snap>,
 }
 
+/// The operation of a Boolean population.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolOp {
+    And,
+    Or,
+    Not,
+}
+
 #[derive(Debug, Clone)]
 pub struct GraphWindow {
     pub id: u64,
@@ -528,6 +536,57 @@ impl Session {
         let now = !g.invert;
         self.edit_gate(sample, node, g.inverted())?;
         Ok(now)
+    }
+
+    /// A Boolean population under `parent`: AND / OR of `ids`, or NOT of one. One undo step. Its name must be new.
+    pub fn add_boolean(&mut self, sample: usize, parent: NodeId, name: &str, op: BoolOp, ids: &[NodeId]) -> Result<NodeId, String> {
+        let t = &self.states[sample].tree;
+        if !t.is_alive(parent) {
+            return Err("that population no longer exists".into());
+        }
+        if t.children(parent).map_err(|e| e.to_string())?.iter().any(|&c| t.name(c).ok() == Some(name)) {
+            return Err(format!("'{name}' already exists at this level"));
+        }
+        if op == BoolOp::Not && ids.len() != 1 || ids.is_empty() {
+            return Err(if op == BoolOp::Not { "NOT takes exactly one population".into() } else { "choose at least two populations".into() });
+        }
+        self.snapshot(sample);
+        let r = match op {
+            BoolOp::And => self.states[sample].tree.add_and(parent, name, ids),
+            BoolOp::Or => self.states[sample].tree.add_or(parent, name, ids),
+            BoolOp::Not => self.states[sample].tree.add_not(parent, name, ids[0]),
+        };
+        match r {
+            Ok(n) => {
+                self.touch(sample);
+                Ok(n)
+            }
+            Err(e) => {
+                self.discard_snapshot(sample);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// FlowJo's "Create Combination Gates": one AND population per +/- pattern of `ids` under `parent` (e.g. the
+    /// 2^3 cytokine combinations of IFNg, TNF, IL-2). One undo step.
+    pub fn add_combinations(&mut self, sample: usize, parent: NodeId, ids: &[NodeId], include_all_negative: bool) -> Result<Vec<NodeId>, String> {
+        if !self.states[sample].tree.is_alive(parent) {
+            return Err("that population no longer exists".into());
+        }
+        self.snapshot(sample);
+        match self.states[sample].tree.add_combination_gates(parent, ids, include_all_negative) {
+            Ok(v) => {
+                self.touch(sample);
+                Ok(v)
+            }
+            Err(e) => {
+                // all or none: some combinations may already be in the tree, so put it back exactly as it was
+                self.undo(sample);
+                self.states[sample].redo.clear();
+                Err(e.to_string())
+            }
+        }
     }
 
     /// Add a copy of `gate` under `parent` of `sample` (the pasted gate keeps its channels and scales). One undo step.

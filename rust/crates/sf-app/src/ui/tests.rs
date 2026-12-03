@@ -4226,3 +4226,38 @@ fn the_compensation_screen_computes_on_the_gated_cells_and_renders_the_choice() 
     assert!((m.spill[fi * n + pi] - 0.15).abs() < 0.015, "{}", m.spill[fi * n + pi]);
     settle(&mut app, &ctx);
 }
+
+#[test]
+fn boolean_populations_and_combination_gates_split_the_parent_exactly() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.run_tool("create_gate", &j(r#"{"parent":[],"name":"CD3+","type":"interval","x_channel":"CD3-A","x_min":5000,"x_max":30000}"#));
+    app.run_tool("create_gate", &j(r#"{"parent":[],"name":"CD4+","type":"interval","x_channel":"CD4-A","x_min":8000,"x_max":30000}"#));
+    let both = rows(&app).iter().filter(|r| r[2] >= 5000.0 && r[3] >= 8000.0).count();
+    let and = app.run_tool("create_boolean", &j(r#"{"populations":[["CD3+"],["CD4+"]],"op":"and"}"#));
+    assert!(!and.is_error && and.text.contains(&format!("\"CD3+ & CD4+\" {both} events")), "{} (expected {both})", and.text);
+    // combinations whose first name is taken: refused, and nothing is left half made
+    let before = app.session.tree(0).children(GateTree::ROOT).unwrap().len();
+    let clash = app.run_tool("create_boolean", &j(r#"{"populations":[["CD3+"],["CD4+"]],"op":"combinations","include_all_negative":true}"#));
+    assert!(clash.is_error && clash.text.contains("already has a population"), "{}", clash.text);
+    assert_eq!(app.session.tree(0).children(GateTree::ROOT).unwrap().len(), before);
+    app.run_tool("undo", &j("{}")); // the AND population goes
+    let combos = app.run_tool("create_boolean", &j(r#"{"populations":[["CD3+"],["CD4+"]],"op":"combinations","include_all_negative":true}"#));
+    assert!(!combos.is_error, "{}", combos.text);
+    let t = app.session.tree(0).clone();
+    let kids = t.children(GateTree::ROOT).unwrap().to_vec();
+    let combo: Vec<usize> = kids.iter().filter(|&&k| t.name(k).unwrap().contains('&')).copied().collect();
+    assert_eq!(combo.len(), 4);
+    assert_eq!(combo.iter().map(|&k| app.session.count(0, k)).sum::<usize>(), 3000, "the four +/- combinations split All Events exactly");
+    assert_eq!(app.session.count(0, t.find(&["CD3+ & CD4+"]).unwrap()), both);
+    let not = app.run_tool("create_boolean", &j(r#"{"populations":[["CD3+"]],"op":"not"}"#));
+    let neg = rows(&app).iter().filter(|r| !(r[2] >= 5000.0 && r[2] < 30000.0)).count();
+    assert!(not.text.contains(&format!("\"NOT CD3+\" {neg} events")), "{}", not.text);
+    assert!(app.run_tool("create_boolean", &j(r#"{"populations":[["CD3+"]],"op":"and"}"#)).is_error, "AND needs two");
+    // the tree shows them, undo takes the last one back, the dialog renders
+    assert!(app.run_tool("get_gating_tree", &j("{}")).text.contains("[boolean combination]"));
+    app.run_tool("undo", &j("{}"));
+    assert!(app.session.tree(0).find(&["NOT CD3+"]).is_none());
+    app.bool_dlg.open = true;
+    settle(&mut app, &ctx);
+}

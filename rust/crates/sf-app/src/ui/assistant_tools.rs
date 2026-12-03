@@ -108,6 +108,7 @@ impl App {
             "save_workspace" => self.t_save_workspace(input).map(ToolOutput::ok),
             "export_statistics" => self.t_export_stats(input).map(ToolOutput::ok),
             "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
+            "create_boolean" => self.t_boolean(input).map(ToolOutput::ok),
             "screenshot" => Err("there is no window to take a picture of (headless session); use view_plot".into()),
             other => Err(format!("unknown command '{other}'; the commands are: {}", crate::assist::tools::names().join(", "))),
         };
@@ -687,6 +688,22 @@ impl App {
         let marker = input.get("marker").and_then(Json::as_str).unwrap_or("").trim().to_string();
         self.session.set_marker(&chan, if marker.is_empty() { None } else { Some(&marker) });
         Ok(if marker.is_empty() { format!("{chan} has no marker name now.") } else { format!("{chan} is now labelled {marker}.") })
+    }
+
+    fn t_boolean(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let op = text(input, "op").and_then(super::boolean_view::Op::parse).ok_or("'op' must be and, or, not or combinations")?;
+        let pops: Vec<Vec<String>> = input.get("populations").and_then(Json::as_arr).ok_or("'populations' is required: a list of population paths")?.iter().map(|p| path_arg(&Json::obj().with("p", p.clone()), "p")).collect::<R<_>>()?;
+        for p in &pops {
+            self.node_at(si, p)?; // a clear error naming what is there instead
+        }
+        let parent = match input.get("parent") {
+            Some(_) => path_arg(input, "parent")?,
+            None => super::boolean_view::default_parent(&pops),
+        };
+        self.node_at(si, &parent)?;
+        let samples: Vec<usize> = if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) { (0..self.session.samples().len()).collect() } else { vec![si] };
+        self.make_boolean(&samples, &parent, op, &pops, text(input, "name"), input.get("include_all_negative").and_then(Json::as_bool).unwrap_or(false))
     }
 
     fn t_undo(&mut self, input: &Json) -> R<String> {

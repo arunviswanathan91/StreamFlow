@@ -205,6 +205,11 @@ impl App {
                 });
 
                 ui.menu_button("Gate", |ui| {
+                    if item(ui, !self.session.samples().is_empty(), "Boolean population (AND, OR, NOT, combinations)…", "") {
+                        ui.close_menu();
+                        self.bool_dlg.open = true;
+                    }
+                    ui.separator();
                     let Some((id, w)) = active.zip(w.clone()) else {
                         ui.label(RichText::new("Open a population in the Workstation first.").color(theme::muted()));
                         return;

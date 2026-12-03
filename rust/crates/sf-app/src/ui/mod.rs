@@ -4,6 +4,7 @@
 mod comp_view;
 mod analysis_view;
 mod assistant_comp;
+mod boolean_view;
 mod assistant_tools;
 mod assistant_view;
 mod activity;
@@ -172,6 +173,8 @@ pub struct App {
     capture: Option<Capture>,
     /// The AI assistant: its panel, chat, settings and the Claude Desktop link.
     pub ai: assistant_view::State,
+    /// Gate > Boolean population dialog.
+    pub(crate) bool_dlg: boolean_view::State,
 }
 
 /// A request to save this app's own rendering as a PNG and quit (for documentation and checks); it only ever
@@ -227,6 +230,7 @@ impl App {
             shot: None,
             capture: None,
             ai: assistant_view::State::default(),
+            bool_dlg: boolean_view::State::default(),
         }
     }
 
@@ -420,6 +424,7 @@ impl App {
         }
         self.shortcuts_window(ctx);
         self.assistant_panel(ctx);
+        self.boolean_window(ctx);
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| match self.module {
             Module::Workstation => self.workstation(ui, ctx),
             Module::Compensation => self.compensation(ui),
