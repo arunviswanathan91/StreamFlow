@@ -5,6 +5,10 @@ polygon edge (and on 3 of those our export matches FlowJo's own saved count wher
 
 usage: python check_wsp_export_flowkit.py <flowjo.wsp> <exported.wsp> <folder with the FCS files>
 """
+import sys
+
+import flowkit as fk
+
 orig, ours, fcs = sys.argv[1], sys.argv[2], sys.argv[3]
 norm = lambda s: s.replace('+', ' ')
 def counts(path, ids=None):
