@@ -4168,6 +4168,12 @@ fn an_agent_computes_applies_checks_and_tunes_compensation_and_sees_it() {
     assert!(found.contains("0: fitc alone.fcs - control for FITC-A") && found.contains("1: pe alone.fcs - control for PE-A"), "{found}");
     assert!(found.contains("2: sample.fcs - not named as a control"), "{found}");
 
+    // computed on a gated population (here the cells: every event) it gives the same matrix
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":40000,"x_max":60000,"apply_to":"all_samples"}"#));
+    let g = app.run_tool("compute_compensation", &j(r#"{"method":"medians","population":["Cells"]}"#));
+    assert!(!g.is_error && g.text.contains("on Cells"), "{}", g.text);
+    let missing = app.run_tool("compute_compensation", &j(r#"{"population":["Lymphocytes"]}"#));
+    assert!(missing.is_error && missing.text.contains("no population Lymphocytes"), "{}", missing.text);
     let c = app.run_tool("compute_compensation", &j(r#"{"method":"medians"}"#));
     assert!(!c.is_error, "{}", c.text);
     let m = app.comp.matrix.clone().expect("the matrix is in the Compensation editor, for the user to see");

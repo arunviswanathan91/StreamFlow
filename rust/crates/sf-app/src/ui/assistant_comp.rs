@@ -9,7 +9,7 @@ use crate::comp_check::{preview, residual, MAX_EVENTS, RESIDUAL_THRESHOLD};
 use crate::density::{PlotKind, PlotStyle, Range};
 use crate::figure::Figure;
 use crate::plot_figure::{plot_figure, PlotSpec};
-use crate::sample::{CompInfo, COMP_PREFIX};
+use crate::sample::{CompInfo, LoadedSample, COMP_PREFIX};
 use sf_core::compensation::Mode;
 use sf_core::json::Json;
 
@@ -48,6 +48,13 @@ fn short(d: &str) -> String {
     }
 }
 
+fn population_note(input: &Json) -> String {
+    match input.get("population").and_then(Json::as_arr) {
+        Some(a) if !a.is_empty() => format!("on {}", a.iter().filter_map(Json::as_str).collect::<Vec<_>>().join(" > ")),
+        _ => "on all events (gate the cells first and pass 'population' for a cleaner estimate)".into(),
+    }
+}
+
 fn samples_arg(app: &App, input: &Json) -> R<Vec<usize>> {
     let n = app.session.samples().len();
     match input.get("samples").and_then(Json::as_arr) {
@@ -69,6 +76,25 @@ impl App {
             _ => return None,
         };
         Some(r.unwrap_or_else(ToolOutput::err))
+    }
+
+    /// The sample's raw detector values for the events of `input.population`, as a sample of its own
+    /// (`None` when no population is given, or it is All Events).
+    fn gated_copy(&mut self, si: usize, input: &Json) -> R<Option<LoadedSample>> {
+        let path: Vec<String> = match input.get("population").and_then(Json::as_arr) {
+            Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            _ => return Ok(None),
+        };
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let node = self.session.tree(si).find(&refs).ok_or_else(|| format!("sample {si} ({}) has no population {}", self.session.sample(si).name, path.join(" > ")))?;
+        let rows = self.session.evaluation(si)?.masks.get(node).and_then(|m| m.as_ref()).ok_or("that population has no events")?.indices();
+        let s = self.session.sample(si);
+        let (d, nb) = (s.channels.len(), s.n_base);
+        let names: Vec<&str> = s.channels[..nb].iter().map(String::as_str).collect();
+        let ev: Vec<f32> = rows.iter().flat_map(|&r| s.events[r * d..r * d + nb].iter().copied()).collect();
+        let mut g = LoadedSample::synthetic(&s.name, &names, s.ranges[..nb].to_vec(), ev);
+        g.labels = s.labels[..nb].to_vec();
+        Ok(Some(g))
     }
 
     fn comp_sample(&self, input: &Json) -> R<usize> {
@@ -167,9 +193,11 @@ impl App {
         };
         // only the detectors that have a control are compensated
         let used: Vec<String> = dets.iter().filter(|d| controls.iter().any(|(_, c)| c == *d)).cloned().collect();
-        let refs: Vec<&crate::sample::LoadedSample> = (0..n).map(|i| self.session.sample(i)).collect();
+        // with a population, each control is cut to those events first (stained and unstained cells of the same kind)
+        let gated: Vec<Option<LoadedSample>> = (0..n).map(|i| if controls.iter().any(|(c, _)| *c == i) { self.gated_copy(i, input) } else { Ok(None) }).collect::<R<_>>()?;
+        let refs: Vec<&LoadedSample> = (0..n).map(|i| gated[i].as_ref().unwrap_or_else(|| self.session.sample(i))).collect();
         let r = spillover_from_controls(&refs, &controls, &used, est)?;
-        let mut out = format!("Computed from {} control(s) with the {} method:\n{}", controls.len(), if est == Estimator::Slope { "slope" } else { "medians" }, matrix_table(&r.matrix));
+        let mut out = format!("Computed from {} control(s) with the {} method, {}:\n{}", controls.len(), if est == Estimator::Slope { "slope" } else { "medians" }, population_note(input), matrix_table(&r.matrix));
         if !r.notes.is_empty() {
             out.push_str(&format!("Notes: {}\n", r.notes.join("; ")));
         }
@@ -299,8 +327,10 @@ impl App {
             None => s.comp.clone().or_else(|| self.comp.matrix.clone()).or_else(|| s.embedded_spillover().and_then(Result::ok)).ok_or(format!("sample {si} has no matrix to check"))?,
         };
         let threshold = input.get("threshold").and_then(Json::as_f64).unwrap_or(RESIDUAL_THRESHOLD);
+        let gated = self.gated_copy(si, input)?;
+        let s: &LoadedSample = gated.as_ref().unwrap_or_else(|| self.session.sample(si));
         let res = residual(s, &m, Mode::Standard, threshold)?;
-        let mut text = format!("Sample {si} ({}), {} events, matrix: {}.\n", s.name, res.n, m.source);
+        let mut text = format!("Sample {si} ({}), {}, {} events, matrix: {}.\n", s.name, population_note(input), res.n, m.source);
         // a single-stain control judges the matrix only through pairs with ITS dye's detector: correlation between two
         // unstained detectors comes from dead or autofluorescent events bright in both, not from the matrix
         let stained = input.get("control_detector").and_then(Json::as_str).and_then(|d| m.detectors.iter().find(|x| x.eq_ignore_ascii_case(d)).cloned()).or_else(|| detector_from_name(&s.name, &m.detectors));
@@ -355,7 +385,7 @@ impl App {
                 }
             },
         };
-        let png = if x != y { Some(self.before_after_png(si, &m, &x, &y)?) } else { None };
+        let png = if x != y { Some(self.before_after_png(si, s, &m, &x, &y)?) } else { None };
         if png.is_some() {
             let xi = m.detectors.iter().position(|d| *d == x).unwrap();
             let yi = m.detectors.iter().position(|d| *d == y).unwrap();
@@ -366,8 +396,7 @@ impl App {
     }
 
     /// Two plots side by side on the same logicle axes: raw and compensated.
-    fn before_after_png(&self, si: usize, m: &CompInfo, x: &str, y: &str) -> R<Vec<u8>> {
-        let s = self.session.sample(si);
+    fn before_after_png(&self, si: usize, s: &LoadedSample, m: &CompInfo, x: &str, y: &str) -> R<Vec<u8>> {
         let (raw, comp) = preview(s, m, Mode::Standard, x, y, MAX_EVENTS)?;
         let range_of = |c: &str| s.channel_index(c).map_or(262_144.0, |i| s.ranges[i]);
         let (xs, ys) = (crate::session::default_scale(&format!("{COMP_PREFIX}{x}"), range_of(x)), crate::session::default_scale(&format!("{COMP_PREFIX}{y}"), range_of(y)));
