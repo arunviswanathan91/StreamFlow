@@ -310,6 +310,11 @@ impl App {
                 ui.close_menu();
                 self.dlg.history = Some((si, node));
             }
+            let path = self.session.tree(si).path(node).unwrap_or_default();
+            if self.session.label_offsets.contains_key(&path) && ui.button("Put the label back").clicked() {
+                ui.close_menu();
+                self.session.label_offsets.remove(&path);
+            }
             ui.separator();
             if ui.button("Copy gate").clicked() {
                 ui.close_menu();

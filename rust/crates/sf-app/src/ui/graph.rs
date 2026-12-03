@@ -78,6 +78,8 @@ pub struct GraphUi {
     pub intercept: Option<(f64, f64)>,
     /// Dragging an intercept line: `true` = the vertical (X) one.
     pub intercept_drag: Option<bool>,
+    /// Dragging a gate's label: the population path and its offset when the drag began.
+    pub label_drag: Option<(Vec<String>, (f32, f32))>,
     /// Dragging a quadrant gate's crosshair (or one of its two lines).
     pub quad_drag: Option<QuadDrag>,
     /// The compare strip under the plot is open.
@@ -136,7 +138,7 @@ pub struct EditDrag {
 
 impl GraphUi {
     pub fn new() -> GraphUi {
-        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, intercept: None, intercept_drag: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0 }
+        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, intercept: None, intercept_drag: None, label_drag: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0 }
     }
 }
 
@@ -970,7 +972,7 @@ impl App {
                 }
             }
         }
-        if w.tool == Tool::Pointer && resp.dragged() && self.ws.graphs[&id].edit.is_none() && self.ws.graphs[&id].fmo_drag.is_none() && self.ws.graphs[&id].intercept_drag.is_none() && self.ws.graphs[&id].quad_drag.is_none() {
+        if w.tool == Tool::Pointer && resp.dragged() && self.ws.graphs[&id].edit.is_none() && self.ws.graphs[&id].fmo_drag.is_none() && self.ws.graphs[&id].intercept_drag.is_none() && self.ws.graphs[&id].label_drag.is_none() && self.ws.graphs[&id].quad_drag.is_none() {
             let d = resp.drag_delta();
             let (dx, dy) = ((d.x / plot.width()) as f64 * (range.x1 - range.x0), (d.y / plot.height()) as f64 * (range.y1 - range.y0));
             if let Some(r) = self.ws.graphs.get_mut(&id).unwrap().range.as_mut() {
@@ -1546,7 +1548,27 @@ impl App {
         let (plot, range) = (map.rect, map.range);
         let tol = (7.0 / plot.width() as f64 * (range.x1 - range.x0), 7.0 / plot.height() as f64 * (range.y1 - range.y0));
         let y_mid = (range.y0 + range.y1) / 2.0;
-        // an intercept line, then an FMO line, is grabbed before any gate
+        // a gate's label is grabbed first (it sits on top), then an intercept line, then an FMO line, then a gate
+        if resp.drag_started() {
+            if let Some(node) = ctx.input(|i| i.pointer.press_origin()).and_then(|o| self.gate_label_at(id, o)) {
+                if let Ok(path) = self.session.tree(w.sample).path(node) {
+                    let start = self.session.label_offsets.get(&path).copied().unwrap_or((0.0, 0.0));
+                    self.ws.graphs.get_mut(&id).unwrap().label_drag = Some((path, start));
+                }
+            }
+        }
+        if let Some((path, start)) = self.ws.graphs.get(&id).and_then(|g| g.label_drag.clone()) {
+            if resp.dragged() {
+                let total = ctx.input(|i| i.pointer.press_origin().zip(i.pointer.interact_pos()).map(|(a, b)| b - a)).unwrap_or_default();
+                self.session.label_offsets.insert(path.clone(), (start.0 + total.x / plot.width().max(1.0), start.1 + total.y / plot.height().max(1.0)));
+                ctx.request_repaint();
+            }
+            if resp.drag_stopped() {
+                self.ws.graphs.get_mut(&id).unwrap().label_drag = None;
+                self.status = format!("Moved the label of {} (on every sample). Right-click it to put it back.", path.join(" > "));
+            }
+            return;
+        }
         if resp.drag_started() {
             if let Some(o) = ctx.input(|i| i.pointer.press_origin()).filter(|p| plot.contains(*p)) {
                 if let Some(is_x) = self.intercept_hit(id, w, map, o) {
@@ -1983,7 +2005,8 @@ impl App {
                         text.push('\n');
                         text.push_str(&line);
                     }
-                    let r = painter.text(a + egui::vec2(3.0, -3.0), Align2::LEFT_BOTTOM, text, FontId::proportional(11.0), Color32::from_rgb(120, 15, 15));
+                    let off = self.session.tree(w.sample).path(k).ok().and_then(|p| self.session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
+                    let r = painter.text(a + egui::vec2(3.0 + off.0 * map.rect.width(), -3.0 + off.1 * map.rect.height()), Align2::LEFT_BOTTOM, text, FontId::proportional(11.0), Color32::from_rgb(120, 15, 15));
                     label_rects.push((k, r.expand(2.0)));
                 }
             }

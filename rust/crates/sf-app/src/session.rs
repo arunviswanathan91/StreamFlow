@@ -105,6 +105,10 @@ pub struct Session {
     fmo: BTreeMap<String, Fmo>,
     /// Marker names typed by the user, by channel (`BV711-A` -> `CD45`). An empty name hides the file's own label.
     markers: BTreeMap<String, String>,
+    /// Where a population's gate label was dragged to: an offset from its usual place as a fraction of the plot's
+    /// width and height (so it lands alike on screen and in an export of any size), by population path (the same on
+    /// every sample, as in FlowJo), saved with the workspace.
+    pub label_offsets: BTreeMap<Vec<String>, (f32, f32)>,
     /// How the pooled map attached to the samples (`Map-1` / `Map-2`) was made, in words, for the methods text.
     pub map_info: Option<String>,
     /// The markers the map was made from and their arcsinh cofactor (0 = none): what a map population is learned on.
@@ -127,7 +131,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -1052,7 +1056,13 @@ impl Session {
         for (ch, m) in &self.markers {
             markers = markers.with(ch, Json::Str(m.clone()));
         }
-        Json::obj().with("format", Json::Str("streamflow-rust-1".into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
+        let labels = Json::Arr(
+            self.label_offsets
+                .iter()
+                .map(|(p, (dx, dy))| Json::obj().with("population", Json::Arr(p.iter().map(|n| Json::Str(n.clone())).collect())).with("dx", Json::num(*dx as f64)).with("dy", Json::num(*dy as f64)))
+                .collect(),
+        );
+        Json::obj().with("format", Json::Str("streamflow-rust-1".into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
     }
 
     /// Replace the gating trees of the currently loaded samples with those in a saved workspace (matched by
@@ -1112,6 +1122,13 @@ impl Session {
                 if let Some(m) = m.as_str() {
                     self.markers.insert(ch.clone(), m.to_string());
                 }
+            }
+        }
+        self.label_offsets.clear();
+        for l in doc.get("label_offsets").and_then(Json::as_arr).unwrap_or(&[]) {
+            let path: Vec<String> = l.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if let (false, Some(dx), Some(dy)) = (path.is_empty(), l.get("dx").and_then(Json::as_f64), l.get("dy").and_then(Json::as_f64)) {
+                self.label_offsets.insert(path, (dx as f32, dy as f32));
             }
         }
         self.fmo.clear();

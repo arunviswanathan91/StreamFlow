@@ -222,7 +222,8 @@ pub fn collect(session: &mut Session, req: &BatchRequest) -> Result<(PlotCommon,
                         let (Ok(name), Ok(NodeKind::Gate(g))) = (session.tree(si).name(k).map(str::to_string), session.tree(si).kind(k).cloned()) else { continue };
                         if on_axes(&g, req) {
                             let pct = 100.0 * session.count(si, k) as f64 / cell.events.max(1) as f64;
-                            cell.gates.push(PlotGate { gate: g, label: Some(format!("{name}\n{pct:.1}%")) });
+                            let label_offset = session.tree(si).path(k).ok().and_then(|p| session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
+                            cell.gates.push(PlotGate { gate: g, label: Some(format!("{name}\n{pct:.1}%")), label_offset });
                         }
                     }
                 }

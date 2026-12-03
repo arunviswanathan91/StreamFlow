@@ -20,6 +20,8 @@ const FMO: Rgba = [142, 68, 173, 255];
 pub struct PlotGate {
     pub gate: Gate,
     pub label: Option<String>,
+    /// Where the label was dragged to, as a fraction of the plot's width and height (see `Session::label_offsets`).
+    pub label_offset: (f32, f32),
 }
 
 /// One sample drawn on the plot. With several layers the first is the base and the others are overlays.
@@ -249,7 +251,7 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
         clipped.extend(items);
         if let (Some(label), Some((ax, ay))) = (&pg.label, anchor) {
             for (i, ln) in label.lines().enumerate() {
-                clipped.push(Item::Text(Text::new(ax + 2.0, ay - 2.0 - (label.lines().count() - 1 - i) as f32 * 7.6, ln.to_string(), 6.6).align(Align::Left, VAlign::Bottom).color(GATE_TEXT)));
+                clipped.push(Item::Text(Text::new(ax + 2.0 + pg.label_offset.0 * fr.w, ay - 2.0 + pg.label_offset.1 * fr.h - (label.lines().count() - 1 - i) as f32 * 7.6, ln.to_string(), 6.6).align(Align::Left, VAlign::Bottom).color(GATE_TEXT)));
             }
         }
     }
@@ -472,7 +474,7 @@ mod tests {
         let ell = Gate::ellipse("FSC-A", "SSC-A", 600.0, 250.0, 150.0, 80.0, 0.5).unwrap();
         let poly = Gate::polygon("FSC-A", "SSC-A", &[(700.0, 300.0), (900.0, 300.0), (800.0, 450.0)]).unwrap();
         let quad = Gate::quadrant("FSC-A", "SSC-A", sf_gating::Quad::Q1, 500.0, 250.0).unwrap();
-        s.gates = vec![PlotGate { gate: rect, label: Some("Rect\n12.5%".into()) }, PlotGate { gate: ell, label: Some("Ell".into()) }, PlotGate { gate: poly, label: None }, PlotGate { gate: quad, label: None }, PlotGate { gate: Gate::indexed(vec![1, 2]), label: Some("skipped".into()) }];
+        s.gates = vec![PlotGate { gate: rect, label: Some("Rect\n12.5%".into()), label_offset: (0.0, 0.0) }, PlotGate { gate: ell, label: Some("Ell".into()), label_offset: (0.0, 0.0) }, PlotGate { gate: poly, label: None, label_offset: (0.0, 0.0) }, PlotGate { gate: quad, label: None, label_offset: (0.0, 0.0) }, PlotGate { gate: Gate::indexed(vec![1, 2]), label: Some("skipped".into()), label_offset: (0.0, 0.0) }];
         let f = plot_figure(&s);
         let t = f.texts();
         assert!(t.contains(&"Rect".to_string()) && t.contains(&"12.5%".to_string()) && t.contains(&"Ell".to_string()));
@@ -492,7 +494,7 @@ mod tests {
         let pts = points(5000);
         let mut s = spec(&pts, PlotKind::Histogram);
         s.fmo = vec![FmoLine { on_x: true, pos: 400.0 }, FmoLine { on_x: false, pos: 100.0 }];
-        s.gates = vec![PlotGate { gate: Gate::interval("FSC-A", 200.0, 500.0).unwrap(), label: Some("Band".into()) }];
+        s.gates = vec![PlotGate { gate: Gate::interval("FSC-A", 200.0, 500.0).unwrap(), label: Some("Band".into()), label_offset: (0.0, 0.0) }];
         let f = plot_figure(&s);
         assert!(images(&f).is_empty(), "a histogram is vector");
         assert!(f.texts().contains(&"Normalized to mode".to_string()) && !f.texts().contains(&"SSC-A".to_string()), "{:?}", f.texts());

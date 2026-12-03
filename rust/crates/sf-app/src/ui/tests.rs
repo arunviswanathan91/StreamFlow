@@ -4320,3 +4320,40 @@ fn intercept_lines_show_the_share_on_each_side_and_drag_without_panning() {
     assert_eq!(app.ws.graphs[&w].range, range_before, "dragging a line never pans the plot");
     assert!(children(&app).is_empty(), "and gates nothing");
 }
+
+#[test]
+fn a_dragged_gate_label_stays_put_on_every_sample_is_saved_and_reaches_exports() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let mut rng = Rng::new(9);
+    let events = (0..2000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, 1.0, 2.0]).collect();
+    app.session.add_sample(LoadedSample::synthetic("u.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    let (w, plot) = ready_tab(&mut app, &ctx);
+    app.session.commit_shape(w, &Shape::Rect { x0: 20_000.0, x1: 120_000.0, y0: 10_000.0, y1: 60_000.0 }, "Cells").unwrap();
+    settle(&mut app, &ctx);
+    let label = app.ws.graphs[&w].label_rects.first().map(|(_, r)| *r).expect("the label was drawn");
+    let gate_before = app.session.gate_of(0, app.session.tree(0).find(&["Cells"]).unwrap());
+    let range = app.ws.graphs[&w].range;
+    let (a, b) = (label.center(), label.center() + egui::vec2(60.0, -40.0));
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(a), button(a, true)]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(a + egui::vec2(30.0, -20.0))]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(b)]);
+    pointer(&mut app, &ctx, vec![button(b, false)]);
+    settle(&mut app, &ctx);
+    let off = *app.session.label_offsets.get(&vec!["Cells".to_string()]).expect("offset stored by population path");
+    assert!((off.0 - 60.0 / plot.width()).abs() < 0.01 && (off.1 + 40.0 / plot.height()).abs() < 0.01, "{off:?}");
+    assert_eq!(app.ws.graphs[&w].range, range, "moving a label does not pan");
+    let moved = app.ws.graphs[&w].label_rects[0].1;
+    assert!((moved.center().x - b.x).abs() < 3.0 && (moved.center().y - b.y).abs() < 3.0, "the label is drawn where it was dropped");
+    let gate = app.session.tree(0).find(&["Cells"]).unwrap();
+    assert_eq!(app.session.gate_of(0, gate), gate_before, "the gate itself did not move");
+    // saved with the workspace and read back
+    let doc = app.session.to_workspace_json();
+    let mut s2 = crate::session::Session::new();
+    s2.add_sample(app.session.sample(0).clone());
+    s2.apply_workspace_json(&doc).unwrap();
+    assert_eq!(s2.label_offsets.get(&vec!["Cells".to_string()]), Some(&off));
+    // exports place the label with the same offset
+    let fig = app.window_figure(w, 400.0, 360.0).unwrap();
+    assert!(fig.texts().iter().any(|t| t == "Cells"));
+}

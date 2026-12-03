@@ -212,7 +212,8 @@ pub fn render_page(session: &mut Session, doc: &LayoutDoc, unit: Option<&Unit>, 
                         let (Ok(gname), Ok(NodeKind::Gate(g))) = (session.tree(r.sample).name(k).map(str::to_string), session.tree(r.sample).kind(k).cloned()) else { continue };
                         if on_axes(&g, &ax, tile.kind) {
                             let pct = 100.0 * session.count(r.sample, k) as f64 / events.max(1) as f64;
-                            gates.push(PlotGate { gate: g, label: Some(format!("{gname}\n{pct:.1}%")) });
+                            let label_offset = session.tree(r.sample).path(k).ok().and_then(|p| session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
+                            gates.push(PlotGate { gate: g, label: Some(format!("{gname}\n{pct:.1}%")), label_offset });
                         }
                     }
                 }
