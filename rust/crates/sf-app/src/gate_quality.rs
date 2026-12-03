@@ -123,6 +123,15 @@ impl DensityGrid {
             return None;
         }
         let pts = outline(g, 64)?;
+        // a gate smaller than two grid cells across has no outline the grid can see: no verdict rather than a false one
+        let span = |f: fn(&(f64, f64)) -> f64, lo: f64, hi: f64| {
+            let v: Vec<f64> = pts.iter().map(f).collect();
+            (v.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - v.iter().cloned().fold(f64::INFINITY, f64::min)) / (hi - lo) * (GRID - 1) as f64
+        };
+        let r = self.range;
+        if span(|p| p.0, r.x0, r.x1) < 2.0 || span(|p| p.1, r.y0, r.y1) < 2.0 {
+            return None;
+        }
         let mut vals: Vec<f64> = pts.iter().filter_map(|&(x, y)| Self::cell(self.range, x, y).map(|i| self.cells[i])).collect();
         if vals.is_empty() {
             return None;
@@ -249,6 +258,8 @@ mod tests {
         assert!(t > 0.15 && t > 5.0 * a, "through its middle: {t}");
         assert_eq!(confidence_colour(a), [0x2E, 0xCC, 0x71]);
         assert!(grid.boundary_ratio(&Gate::interval("x", 1.0, 2.0).unwrap()).is_none());
+        let speck = Gate::rectangle("x", "y", 5.0, 5.05, 5.0, 5.05).unwrap();
+        assert!(grid.boundary_ratio(&speck).is_none(), "a gate inside one grid cell gets no verdict");
         let ell = Gate::ellipse("x", "y", 5.0, 5.0, 4.0, 4.0, 0.3).unwrap();
         assert!(grid.boundary_ratio(&ell).unwrap() < 0.15);
         let poly = Gate::polygon("x", "y", &[(1.0, 1.0), (9.0, 1.0), (5.0, 9.0)]).unwrap();
