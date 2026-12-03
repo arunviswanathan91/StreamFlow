@@ -19,6 +19,29 @@ pub struct Step {
 }
 
 impl App {
+    /// Save a sample's gating tree as a template file.
+    pub fn save_gating_template(&self, si: usize, path: &std::path::Path) -> Result<String, String> {
+        let doc = crate::session::template::template_json(&self.session, si);
+        std::fs::write(path, doc.write()).map_err(|e| format!("could not save {}: {e}", path.display()))?;
+        Ok(format!("Saved the gating of {} as a template: {}", self.session.sample(si).name, path.display()))
+    }
+
+    /// Apply a template file to samples: first the compensation it was gated on (when it carries one and
+    /// `with_comp`), then the populations each sample does not have yet (one undo step per sample).
+    pub fn apply_gating_template(&mut self, path: &std::path::Path, samples: &[usize], with_comp: bool) -> Result<String, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        let doc = sf_core::json::Json::parse(&text).map_err(|e| e.to_string())?;
+        let tpl = crate::session::template::template_tree(&doc)?;
+        let mut out = String::new();
+        if let (true, Some(m)) = (with_comp, crate::session::template::template_comp(&doc)) {
+            let failed: Vec<String> = samples.iter().filter_map(|&s| self.session.set_compensation(s, &m, sf_core::compensation::Mode::Standard).err().map(|e| format!("{}: {e}", self.session.sample(s).name))).collect();
+            out.push_str(&format!("The template's {0}×{0} compensation was applied to {1} sample(s){2}. ", m.detectors.len(), samples.len() - failed.len(), if failed.is_empty() { String::new() } else { format!(" (not to {})", failed.join("; ")) }));
+        }
+        let (n, notes) = self.session.apply_template(&tpl, samples);
+        out.push_str(&format!("Template applied to {} sample(s): {n} population(s) added{}{}", samples.len(), if notes.is_empty() { String::new() } else { format!("; {} skipped: ", notes.len()) }, notes.join("; ")));
+        Ok(out)
+    }
+
     /// The gating steps of a sample, depth first: one per (parent, axes) that has gates.
     pub fn strategy_steps(&self, si: usize) -> Vec<Step> {
         let t = self.session.tree(si);

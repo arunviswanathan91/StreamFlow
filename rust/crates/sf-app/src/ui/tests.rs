@@ -4571,3 +4571,28 @@ fn the_gating_strategy_figure_follows_the_tree_and_keeps_every_label_on_the_page
     let r = app.run_tool("gating_strategy", &j("{}"));
     assert!(!r.is_error && r.png.is_some() && r.text.contains("3 step(s)"), "{}", r.text);
 }
+
+#[test]
+fn a_gating_template_from_a_flowjo_workspace_reproduces_its_counts_on_the_bare_file() {
+    let dir = sf_fcs::test_assets().join("workspace files/ARUN COCULTURE 29102024");
+    let (wsp, fcs) = (dir.join("31-Oct-2024.wsp"), dir.join("COCULTURE_TTI 2_3_014.fcs"));
+    if !wsp.is_file() || !fcs.is_file() {
+        eprintln!("SKIPPED: fixture workspace not found");
+        return;
+    }
+    let mut src = App::new();
+    crate::cli::load_inputs(&mut src, &[wsp]).unwrap();
+    let si = (0..src.session.samples().len()).find(|&i| src.session.sample(i).name == "COCULTURE_TTI 2_3_014.fcs").unwrap();
+    let tpl = std::env::temp_dir().join(format!("sf-tpl-{}.sfg", crate::assist::bridge::new_token()));
+    src.save_gating_template(si, &tpl).unwrap();
+    let pops: [&[&str]; 4] = [&["Singlets"], &["Singlets", "P1"], &["Singlets", "P1", "CD8-"], &["Singlets", "P1", "CD8-", "Live"]];
+    let want: Vec<usize> = pops.iter().map(|p| src.session.count(si, src.session.tree(si).find(p).unwrap())).collect();
+    let mut bare = App::new();
+    crate::cli::load_inputs(&mut bare, &[fcs]).unwrap();
+    // without the template's compensation the gates on Comp- channels mean something else
+    let msg = bare.apply_gating_template(&tpl, &[0], true).unwrap();
+    assert!(msg.contains("compensation was applied"), "{msg}");
+    let got: Vec<usize> = pops.iter().map(|p| bare.session.count(0, bare.session.tree(0).find(p).unwrap_or_else(|| panic!("{p:?}: {msg}")))).collect();
+    assert_eq!(got, want, "the template reproduces FlowJo's counts on the bare file");
+    let _ = std::fs::remove_file(&tpl);
+}

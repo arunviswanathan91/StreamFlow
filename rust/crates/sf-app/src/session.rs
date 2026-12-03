@@ -23,6 +23,7 @@ use std::path::Path;
 pub use crate::sample::LoadedSample;
 
 mod groups;
+pub mod template;
 pub use groups::{Applied, DrawTarget, GateOwner, Group, GroupDelete, ALL_SAMPLES};
 
 /// A short display name for a channel: `Comp-BV421-A` -> `BV421`, `FITC-A` -> `FITC`.

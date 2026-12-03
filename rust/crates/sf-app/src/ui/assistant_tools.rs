@@ -115,6 +115,17 @@ impl App {
             "create_boolean" => self.t_boolean(input).map(ToolOutput::ok),
             "fcs_diagnostics" => self.sample_arg(input).map(|si| ToolOutput::ok(crate::fcs_diag::report(self.session.sample(si), crate::fcs_diag::median_events(self.session.samples())))),
             "gating_strategy" => self.t_strategy(input),
+            "save_gating_template" => self.sample_arg(input).and_then(|si| self.save_gating_template(si, &text_path(input).ok_or("'path' is required")?)).map(ToolOutput::ok),
+            "apply_gating_template" => (|| {
+                self.need_samples()?;
+                let n = self.session.samples().len();
+                let samples: Vec<usize> = match input.get("samples").and_then(Json::as_arr) {
+                    Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_f64()).filter(|&v| v >= 0.0 && (v as usize) < n).map(|v| v as usize).collect(),
+                    _ => (0..n).collect(),
+                };
+                self.apply_gating_template(&text_path(input).ok_or("'path' is required")?, &samples, input.get("compensation").and_then(Json::as_bool).unwrap_or(true))
+            })()
+            .map(ToolOutput::ok),
             "check_panel" => self.sample_arg(input).map(|si| ToolOutput::ok(self.panel_report(si))),
             "screenshot" => Err("there is no window to take a picture of (headless session); use view_plot".into()),
             other => Err(format!("unknown command '{other}'; the commands are: {}", crate::assist::tools::names().join(", "))),

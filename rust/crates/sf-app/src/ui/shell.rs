@@ -122,6 +122,22 @@ impl App {
                     }
                     ui.checkbox(&mut self.file.autosave, format!("Recovery copy every {} min", workspace_file::AUTOSAVE_MINUTES)).on_hover_text("While there are unsaved changes, a copy is written beside the workspace file (name.autosave.sfw), or to %APPDATA%\\StreamFLOW for a workspace never saved. Your workspace file itself is only written when you save.");
                     ui.separator();
+                    let has = !self.session.samples().is_empty();
+                    if item(ui, has, "Save gating template…", "") {
+                        ui.close_menu();
+                        let si = self.ws.tree_sample.min(self.session.samples().len().saturating_sub(1));
+                        if let Some(p) = rfd::FileDialog::new().add_filter("StreamFLOW gating template", &["sfg"]).set_file_name("gating.sfg").save_file() {
+                            self.status = self.save_gating_template(si, &p).unwrap_or_else(|e| e);
+                        }
+                    }
+                    if item(ui, has, "Apply gating template to every sample…", "") {
+                        ui.close_menu();
+                        if let Some(p) = rfd::FileDialog::new().add_filter("StreamFLOW gating template", &["sfg"]).pick_file() {
+                            let all: Vec<usize> = (0..self.session.samples().len()).collect();
+                            self.status = self.apply_gating_template(&p, &all, true).unwrap_or_else(|e| e);
+                        }
+                    }
+                    ui.separator();
                     if item(ui, true, "Export group…", "") {
                         ui.close_menu();
                         self.gx.group = self.ws.cur_group.clone().unwrap_or_else(|| ALL_SAMPLES.to_string());
