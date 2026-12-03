@@ -4384,3 +4384,48 @@ fn on_plot_statistics_follow_the_population_to_every_sample_and_are_saved() {
         assert_eq!(Metric::from_code(&m.code().unwrap()), Ok(m), "{m:?} round-trips");
     }
 }
+
+#[test]
+fn snapping_lands_a_drawn_edge_on_the_valley_and_gates_report_how_cleanly_they_cut() {
+    let ctx = egui::Context::default();
+    let mut app = App::new();
+    // two populations on FSC-A (around 50k and 150k), one wide on SSC-A
+    let mut rng = Rng::new(17);
+    let events: Vec<f32> = (0..6000)
+        .flat_map(|i| {
+            let c = if i % 2 == 0 { 50_000.0 } else { 150_000.0 };
+            let n = |r: &mut Rng| (0..6).map(|_| r.next_f64()).sum::<f64>() - 3.0; // roughly normal, sd 0.7
+            [(c + 12_000.0 * n(&mut rng)) as f32, (50_000.0 + 15_000.0 * n(&mut rng)) as f32, 1.0, 1.0]
+        })
+        .collect();
+    app.session.add_sample(LoadedSample::synthetic("two.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    let (w, plot) = ready_tab(&mut app, &ctx);
+    app.ws.graphs.get_mut(&w).unwrap().style.snap = true;
+    app.ws.graphs.get_mut(&w).unwrap().style.confidence = true;
+    settle(&mut app, &ctx);
+    let vx = app.ws.graphs[&w].quality.as_ref().map(|q| q.1.clone()).expect("valleys computed");
+    assert_eq!(vx.len(), 1, "{vx:?}");
+    assert!((vx[0] - 100_000.0).abs() < 8_000.0, "between the two populations: {vx:?}");
+    // draw a rectangle whose left edge starts 8 px from the valley: it lands on it
+    app.session.window_mut(w).unwrap().tool = Tool::Rectangle;
+    settle(&mut app, &ctx);
+    let map = Mapper { rect: plot, range: app.ws.graphs[&w].range.unwrap() };
+    let start = map.to_screen((vx[0], 80_000.0)) + egui::vec2(8.0, 0.0);
+    let end = Pos2::new(plot.right() - 10.0, plot.bottom() - 10.0);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+    pointer(&mut app, &ctx, vec![button(start, true)]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0))]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    pointer(&mut app, &ctx, vec![button(end, false)]);
+    frame(&mut app, &ctx);
+    let k = *children(&app).first().unwrap_or_else(|| panic!("no gate drawn; status: {}", app.status));
+    let g = app.session.gate_of(0, k).unwrap();
+    let left = g.xs.iter().cloned().fold(f64::INFINITY, f64::min);
+    assert!((left - vx[0]).abs() < 1e-6, "the edge snapped onto the valley: {left} vs {}", vx[0]);
+    // the agents' reply says how cleanly a gate cuts: one through the middle of a population is flagged
+    let clean = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Right","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":100000,"x_max":260000,"y_min":-50000,"y_max":200000}"#));
+    assert!(clean.text.contains("Outline: clean"), "{}", clean.text);
+    let cut = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Half","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":150000,"x_max":260000,"y_min":-50000,"y_max":200000}"#));
+    assert!(cut.text.contains("Outline: uncertain") || cut.text.contains("Outline: fair"), "{}", cut.text);
+    settle(&mut app, &ctx); // the dots draw
+}

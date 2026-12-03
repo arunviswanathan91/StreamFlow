@@ -185,6 +185,25 @@ impl App {
         default_scale(chan, range)
     }
 
+    /// How cleanly a 2-D gate's outline separates, on its parent's events: " Outline: clean (0.04)." or "".
+    fn outline_note(&mut self, si: usize, node: NodeId) -> String {
+        let Some(g) = self.session.gate_of(si, node) else { return String::new() };
+        let (Some(y), Some(parent)) = (g.y_chan.clone(), self.session.tree(si).parent(node).ok().flatten()) else { return String::new() };
+        let Ok(pts) = self.session.population_points(si, parent, &g.x_chan, &y, &g.x_scale, &g.y_scale) else { return String::new() };
+        let fin: Vec<(f64, f64)> = pts.into_iter().filter(|p| p.0.is_finite() && p.1.is_finite()).collect();
+        if fin.is_empty() {
+            return String::new();
+        }
+        let ext = |f: fn(&(f64, f64)) -> f64| fin.iter().map(f).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+        let ((x0, x1), (y0, y1)) = (ext(|p| p.0), ext(|p| p.1));
+        let (px, py) = (0.01 * (x1 - x0).max(1e-9), 0.01 * (y1 - y0).max(1e-9));
+        let grid = crate::gate_quality::DensityGrid::new(&fin, crate::density::Range { x0: x0 - px, x1: x1 + px, y0: y0 - py, y1: y1 + py });
+        match grid.boundary_ratio(&g) {
+            Some(r) => format!(" Outline: {} ({r:.2}).", crate::gate_quality::confidence_words(r)),
+            None => String::new(),
+        }
+    }
+
     fn pct_of_parent(&mut self, sample: usize, node: NodeId) -> (usize, f64) {
         let c = self.session.count(sample, node);
         let parent = self.session.tree(sample).parent(node).ok().flatten().map(|p| self.session.count(sample, p)).unwrap_or(self.session.sample(sample).n_events).max(1);
@@ -488,7 +507,7 @@ impl App {
         for &n in &made {
             let (c, pct) = self.pct_of_parent(si, n);
             let name = self.session.tree(si).name(n).unwrap_or("?").to_string();
-            out.push_str(&format!("Created \"{name}\" on sample {si} under {}: {} events, {pct:.2}% of parent.\n", path_text(&parent_path), fmt_count(c)));
+            out.push_str(&format!("Created \"{name}\" on sample {si} under {}: {} events, {pct:.2}% of parent.{}\n", path_text(&parent_path), fmt_count(c), self.outline_note(si, n)));
             if c == 0 {
                 out.push_str("  Warning: the gate holds no events; check the coordinates against the plot.\n");
             }
@@ -531,7 +550,7 @@ impl App {
         let after = self.session.edit_gate(si, node, g)?;
         let (_, pct) = self.pct_of_parent(si, node);
         self.status = format!("AI agent changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(&path));
-        Ok(format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent).", path_text(&path), fmt_count(before), fmt_count(after)))
+        Ok(format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent).{}", path_text(&path), fmt_count(before), fmt_count(after), self.outline_note(si, node)))
     }
 
     fn t_rename(&mut self, input: &Json) -> R<String> {

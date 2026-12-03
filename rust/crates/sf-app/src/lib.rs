@@ -20,6 +20,7 @@ pub mod plot_figure;
 pub mod positivity;
 pub mod raster;
 pub mod gate_edit;
+pub mod gate_quality;
 pub mod jobs;
 pub mod layout;
 pub mod layout_doc;

@@ -45,11 +45,15 @@ pub struct GateStyle {
     /// Show each gate's % of parent and event count / its median(s).
     pub freqs: bool,
     pub medians: bool,
+    /// While drawing, a gate edge near a density valley snaps onto it.
+    pub snap: bool,
+    /// A green / yellow / red dot by each gate: how cleanly its outline separates (see `gate_quality`).
+    pub confidence: bool,
 }
 
 impl Default for GateStyle {
     fn default() -> Self {
-        GateStyle { color: theme::GATE_RED, width: 1.8, labels: true, fill: false, fmo: true, freqs: true, medians: false }
+        GateStyle { color: theme::GATE_RED, width: 1.8, labels: true, fill: false, fmo: true, freqs: true, medians: false, snap: false, confidence: false }
     }
 }
 
@@ -80,6 +84,8 @@ pub struct GraphUi {
     pub intercept_drag: Option<bool>,
     /// Dragging a gate's label: the population path and its offset when the drag began.
     pub label_drag: Option<(Vec<String>, (f32, f32))>,
+    /// Valleys (x, y) and the density grid of the shown points in the view, with the key they were made for.
+    pub(super) quality: Option<(u64, Vec<f64>, Vec<f64>, crate::gate_quality::DensityGrid)>,
     /// Dragging a quadrant gate's crosshair (or one of its two lines).
     pub quad_drag: Option<QuadDrag>,
     /// The compare strip under the plot is open.
@@ -138,7 +144,7 @@ pub struct EditDrag {
 
 impl GraphUi {
     pub fn new() -> GraphUi {
-        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, intercept: None, intercept_drag: None, label_drag: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0 }
+        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, intercept: None, intercept_drag: None, label_drag: None, quality: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0 }
     }
 }
 
@@ -697,6 +703,8 @@ impl App {
                     });
                     ui.add(egui::Slider::new(&mut g.style.width, 0.8..=4.0).text("Width"));
                     ui.checkbox(&mut g.style.labels, "Show gate names");
+                    ui.checkbox(&mut g.style.snap, "Snap edges to density valleys while drawing").on_hover_text("A vertical or horizontal edge (or a vertex) drawn within a few pixels of a valley between two populations lands on it. The valleys show as faint magenta lines.");
+                    ui.checkbox(&mut g.style.confidence, "Show how cleanly each gate cuts").on_hover_text("A dot by each gate's name: green = the outline runs through sparse space, yellow = it grazes a population, red = it cuts through a dense one (small moves change the count a lot).");
                     ui.checkbox(&mut g.style.freqs, "Show gate frequencies");
                     ui.checkbox(&mut g.style.medians, "Show gate medians");
                     ui.checkbox(&mut g.style.fill, "Tint inside");
@@ -945,6 +953,24 @@ impl App {
         let st = self.ws.graphs.get(&id).map(|g| g.plot.clone()).unwrap_or_default();
         draw_axes(&painter, &map, &w, hist, curve.as_ref(), &st, &self.session.channel_label(&w.x_chan), &self.session.channel_label(&w.y_chan));
         let style = self.ws.graphs[&id].style.clone();
+        if style.snap || style.confidence {
+            self.ensure_quality(id, &map);
+        }
+        if style.snap {
+            if let Some((_, vx, vy, _)) = self.ws.graphs.get(&id).and_then(|g| g.quality.as_ref()) {
+                let guide = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0xC4, 150));
+                for &x in vx {
+                    let sx = map.to_screen((x, map.range.y0)).x;
+                    painter.extend(egui::Shape::dashed_line(&[Pos2::new(sx, plot.top()), Pos2::new(sx, plot.bottom())], guide, 3.0, 5.0));
+                }
+                if !hist {
+                    for &y in vy {
+                        let sy = map.to_screen((map.range.x0, y)).y;
+                        painter.extend(egui::Shape::dashed_line(&[Pos2::new(plot.left(), sy), Pos2::new(plot.right(), sy)], guide, 3.0, 5.0));
+                    }
+                }
+            }
+        }
         self.gate_edit_input(ctx, id, &w, &resp, &map, hist);
         self.draw_child_gates(&painter, &map, &w, &style, id);
         if style.fmo {
@@ -988,8 +1014,9 @@ impl App {
         // ---- hover read-out
         if let Some(pos) = hovered_in_plot {
             let d = map.to_data(pos);
+            let snapped = self.snapper(id, &map, hist)(d);
             if let Some(win) = self.session.window_mut(id) {
-                win.drawing.move_to(d);
+                win.drawing.move_to(snapped);
             }
             let tx = w.x_scale.build().map(|t| t.inverse(d.0)).unwrap_or(f64::NAN);
             let ty = w.y_scale.build().map(|t| t.inverse(d.1)).unwrap_or(f64::NAN);
@@ -1030,8 +1057,9 @@ impl App {
             }
         }
 
-        // ---- gate drawing
-        let pointer = resp.interact_pointer_pos().filter(|p| plot.contains(*p)).map(|p| map.to_data(p));
+        // ---- gate drawing (positions snap to density valleys when that is switched on)
+        let snapper = self.snapper(id, &map, hist);
+        let pointer = resp.interact_pointer_pos().filter(|p| plot.contains(*p)).map(|p| snapper(map.to_data(p)));
         let mut finished: Option<Shape> = None;
         let mut quadrant_at: Option<(f64, f64)> = None;
         let mut clicked_gate: Option<(Option<NodeId>, bool)> = None;
@@ -1071,13 +1099,13 @@ impl App {
                     if resp.drag_started() {
                         // egui reports the start only after the pointer has moved past a small threshold; the gate must
                         // begin where the button went DOWN
-                        let origin = ctx.input(|i| i.pointer.press_origin()).filter(|p| plot.contains(*p)).map(|p| map.to_data(p));
+                        let origin = ctx.input(|i| i.pointer.press_origin()).filter(|p| plot.contains(*p)).map(|p| snapper(map.to_data(p)));
                         if let Some(p) = origin.or(pointer) {
                             win.drawing.press(tool, p);
                         }
                     }
                     if resp.drag_stopped() {
-                        if let Some(p) = resp.interact_pointer_pos().map(|p| map.to_data(Pos2::new(p.x.clamp(plot.left(), plot.right()), p.y.clamp(plot.top(), plot.bottom())))) {
+                        if let Some(p) = resp.interact_pointer_pos().map(|p| snapper(map.to_data(Pos2::new(p.x.clamp(plot.left(), plot.right()), p.y.clamp(plot.top(), plot.bottom()))))) {
                             finished = win.drawing.release(tool, p);
                         }
                     }
@@ -1265,6 +1293,31 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Valleys and density of the points shown in the current view, recomputed when either changes.
+    fn ensure_quality(&mut self, id: u64, map: &Mapper) {
+        let Some(g) = self.ws.graphs.get(&id) else { return };
+        let Some((pkey, pts)) = g.pts.as_ref() else { return };
+        let r = map.range;
+        let key = hash_of((*pkey, r.x0.to_bits(), r.x1.to_bits(), r.y0.to_bits(), r.y1.to_bits()));
+        if g.quality.as_ref().map_or(false, |q| q.0 == key) {
+            return;
+        }
+        let vx = crate::gate_quality::valleys(pts.iter().map(|p| p.0), r.x0, r.x1);
+        let vy = crate::gate_quality::valleys(pts.iter().map(|p| p.1), r.y0, r.y1);
+        let grid = crate::gate_quality::DensityGrid::new(pts, r);
+        self.ws.graphs.get_mut(&id).unwrap().quality = Some((key, vx, vy, grid));
+    }
+
+    /// Maps a data position to the nearest valley within 12 px on each axis (identity when snapping is off).
+    fn snapper(&self, id: u64, map: &Mapper, hist: bool) -> impl Fn((f64, f64)) -> (f64, f64) {
+        let g = self.ws.graphs.get(&id);
+        let on = g.map_or(false, |g| g.style.snap);
+        let (vx, vy) = g.and_then(|g| g.quality.as_ref()).filter(|_| on).map(|q| (q.1.clone(), q.2.clone())).unwrap_or_default();
+        let (r, rect) = (map.range, map.rect);
+        let (tx, ty) = (12.0 / rect.width() as f64 * (r.x1 - r.x0), 12.0 / rect.height() as f64 * (r.y1 - r.y0));
+        move |(x, y)| (crate::gate_quality::snap(x, &vx, tx), if hist { y } else { crate::gate_quality::snap(y, &vy, ty) })
     }
 
     /// The intercept crosshair's screen position: (x line, y line); a coordinate is `None` off the plot.
@@ -1962,6 +2015,13 @@ impl App {
                     let r = Rect::from_center_size(c, egui::vec2(8.0, 8.0));
                     painter.rect_filled(r, 1.0, Color32::WHITE);
                     painter.rect_stroke(r, 1.0, Stroke::new(1.2_f32, Color32::from_rgb(40, 40, 40)));
+                }
+            }
+            if style.confidence {
+                if let (Some(a), Some(r)) = (anchor, self.ws.graphs.get(&id).and_then(|g| g.quality.as_ref()).and_then(|q| q.3.boundary_ratio(&gate))) {
+                    let c = crate::gate_quality::confidence_colour(r);
+                    let at = a + egui::vec2(-6.0, -9.0);
+                    painter.circle(at, 4.5, Color32::from_rgb(c[0], c[1], c[2]), Stroke::new(1.0_f32, Color32::WHITE));
                 }
             }
             if let (Some(o), Some(a)) = (&owner, anchor) {
