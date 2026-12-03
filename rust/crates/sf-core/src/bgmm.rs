@@ -253,7 +253,7 @@ pub fn bayesian_gmm(x: &[f64], n: usize, d: usize, p: &BgmmParams) -> Result<Bgm
     // each start is a k-means with its own seed; the fit with the highest lower bound wins (scikit-learn's n_init)
     let mut best: Option<BgmmResult> = None;
     for s in 0..p.n_init.max(1) {
-        let seed = p.seed.wrapping_add(s as u64 * 0x9E37_79B9_7F4A_7C15);
+        let seed = p.seed.wrapping_add((s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let km = kmeans(x, n, d, p.n_components, 1, 300, seed)?;
         let r = bgmm_from_labels(x, n, d, &km.labels, p)?;
         if best.as_ref().map_or(true, |b| r.lower_bound > b.lower_bound) {
