@@ -142,14 +142,14 @@ fn ensure_cache(wiz: &mut WizState, session: &crate::session::Session, si: usize
     let un = wiz.unstained.filter(|&u| u != si);
     let key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (det.clone(), wiz.clean_on, wiz.clean_frac.to_bits(), wiz.rows[si].scatter.map(|r| r.map(f64::to_bits)), wiz.opt.split.label().to_string(), un, s.n_events).hash(&mut h);
+        (det.clone(), wiz.clean_on, wiz.clean_frac.to_bits(), wiz.rows[si].scatter.map(|r| r.map(f64::to_bits)), wiz.opt.split.label().to_string(), un, s.n_events, wiz.opt.scatter_axes.clone()).hash(&mut h);
         h.finish()
     };
     if wiz.cache.get(&si).map_or(false, |c| c.key == key) {
         return;
     }
     let d = s.channels.len();
-    let keep = control_mask(s, if wiz.clean_on { CleanMode::Dominant(wiz.clean_frac) } else { CleanMode::Off }, Some(ci), wiz.rows[si].scatter);
+    let keep = control_mask(s, if wiz.clean_on { CleanMode::Dominant(wiz.clean_frac) } else { CleanMode::Off }, Some(ci), wiz.rows[si].scatter, wiz.opt.scatter_axes.as_ref());
     let vals: Vec<f64> = (0..s.n_events).filter(|&r| keep[r]).map(|r| s.events[r * d + ci] as f64).collect();
     let zs: Vec<f64> = (0..s.n_events).map(|r| z_of(s.events[r * d + ci] as f64)).collect();
     let (zlo, zhi) = (sf_core::stats::percentile(&zs, 0.2), sf_core::stats::percentile(&zs, 99.9));
@@ -172,10 +172,8 @@ fn ensure_cache(wiz: &mut WizState, session: &crate::session::Session, si: usize
         })
     });
     let auto = if vals.is_empty() { 0.0 } else { auto_cut(&vals, wiz.opt.split) };
-    let fsc = s.channels.iter().position(|c| c.to_ascii_uppercase() == "FSC-A");
-    let ssc = s.channels.iter().position(|c| c.to_ascii_uppercase() == "SSC-A");
-    let (pts, scatter_range) = match (fsc, ssc) {
-        (Some(f), Some(sc)) => ((0..s.n_events).step_by((s.n_events / 6000).max(1)).map(|r| (s.events[r * d + f], s.events[r * d + sc], keep[r])).collect(), Some([(0.0, s.ranges[f] as f32), (0.0, s.ranges[sc] as f32)])),
+    let (pts, scatter_range) = match crate::comp_wizard::scatter_pair(s, wiz.opt.scatter_axes.as_ref()) {
+        Some((f, sc)) => ((0..s.n_events).step_by((s.n_events / 6000).max(1)).map(|r| (s.events[r * d + f], s.events[r * d + sc], keep[r])).collect(), Some([(0.0, s.ranges[f] as f32), (0.0, s.ranges[sc] as f32)])),
         _ => (vec![], None),
     };
     wiz.cache.insert(si, Cached { key, vals, n_events: s.n_events, zlo, zhi, hist, unst, auto, pts, scatter_range });
@@ -487,14 +485,18 @@ impl App {
                 });
                 ui.separator();
                 ui.label(RichText::new("Method").strong());
-                // one choice per line, so the group reads as one list
-                for m in Method::ALL {
-                    ui.radio_value(&mut wiz.opt.method, m, m.label());
-                }
+                // five methods: a list would push the window past a laptop screen, so a drop-down with its explanation below
+                egui::ComboBox::from_id_salt("wiz_method").width(260.0).selected_text(wiz.opt.method.label()).show_ui(ui, |ui| {
+                    for m in Method::ALL {
+                        ui.selectable_value(&mut wiz.opt.method, m, m.label());
+                    }
+                });
                 theme::caption(ui, match wiz.opt.method {
                     Method::Medians => "Needs a clear negative and positive population in every control.",
                     Method::Slope => "Needs no negative population; uses the whole intensity range of the control.",
                     Method::Refined => "Needs no negative population. A robust line per detector, then the matrix is corrected until compensated controls show no leftover slope.",
+                    Method::LeastSquares => "Needs no negative population. A straight least-squares line per detector: simple, but pulled by aggregates and outliers.",
+                    Method::Huber => "Needs no negative population. A robust line per detector that down-weights outliers, without the refinement step.",
                 });
                 ui.add_space(4.0);
                 ui.label(RichText::new("Negative").strong());
@@ -522,6 +524,32 @@ impl App {
                     _ => NegSource::Own,
                 };
                 ui.add_space(4.0);
+                // the scatter channels of the clean-up and of hand-drawn scatter gates (FSC-A / SSC-A unless chosen)
+                let chans: Vec<String> = self.session.sample(0).base_channels().to_vec();
+                let (mut sx, mut sy) = wiz.opt.scatter_axes.clone().unwrap_or_else(|| {
+                    let s0 = self.session.sample(0);
+                    match crate::comp_wizard::scatter_pair(s0, None) {
+                        Some((a, b)) => (s0.channels[a].clone(), s0.channels[b].clone()),
+                        None => (String::new(), String::new()),
+                    }
+                });
+                let before = (sx.clone(), sy.clone());
+                ui.horizontal(|ui| {
+                    ui.label("Scatter");
+                    for (id, v) in [("wiz_sx", &mut sx), ("wiz_sy", &mut sy)] {
+                        egui::ComboBox::from_id_salt(id).width(92.0).selected_text(v.clone()).show_ui(ui, |ui| {
+                            for c in &chans {
+                                ui.selectable_value(v, c.clone(), c);
+                            }
+                        });
+                    }
+                });
+                if (sx.clone(), sy.clone()) != before && !sx.is_empty() && !sy.is_empty() {
+                    wiz.opt.scatter_axes = Some((sx, sy));
+                    for r in wiz.rows.iter_mut() {
+                        r.scatter = None; // a hand-drawn gate belongs to the old axes
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut wiz.clean_on, "Scatter clean-up");
                     ui.add_enabled(wiz.clean_on, egui::Slider::new(&mut wiz.clean_frac, 0.03..=0.6).text("keep above").fixed_decimals(2)).on_hover_text("Fraction of the density peak a scatter region must reach to be kept; lower keeps more events");

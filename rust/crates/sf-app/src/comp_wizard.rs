@@ -30,15 +30,21 @@ pub enum Method {
     /// Robust (Huber) regression of each detector on the primary over the clean events, then the matrix is refined
     /// until the compensated controls show no remaining slope. No positive / negative split is needed.
     Refined,
+    /// Ordinary least squares of each detector on the primary over the clean events (the old engine's "regression").
+    LeastSquares,
+    /// Huber robust regression without the refinement step (the old engine's "huber").
+    Huber,
 }
 
 impl Method {
-    pub const ALL: [Method; 3] = [Method::Medians, Method::Slope, Method::Refined];
+    pub const ALL: [Method; 5] = [Method::Medians, Method::Slope, Method::LeastSquares, Method::Huber, Method::Refined];
     pub fn label(self) -> &'static str {
         match self {
             Method::Medians => "Population medians (classic)",
             Method::Slope => "Binned robust slope",
             Method::Refined => "Robust regression + refinement (AutoSpill-style)",
+            Method::LeastSquares => "Least squares regression",
+            Method::Huber => "Huber robust regression",
         }
     }
     pub fn needs_split(self) -> bool {
@@ -101,11 +107,13 @@ pub struct Options {
     pub split: SplitMethod,
     pub clean: CleanMode,
     pub negative: NegSource,
+    /// The two scatter channels of the clean-up and of hand-drawn scatter gates; `None` = FSC-A and SSC-A.
+    pub scatter_axes: Option<(String, String)>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { method: Method::Refined, split: SplitMethod::Auto, clean: CleanMode::Dominant(0.12), negative: NegSource::Own }
+        Options { method: Method::Refined, split: SplitMethod::Auto, clean: CleanMode::Dominant(0.12), negative: NegSource::Own, scatter_axes: None }
     }
 }
 
@@ -183,19 +191,29 @@ fn scatter_channel(s: &LoadedSample, prefix: &str) -> Option<usize> {
     s.channels.iter().position(|c| up(c) == format!("{prefix}-A")).or_else(|| s.channels.iter().position(|c| up(c).starts_with(prefix) && up(c).ends_with("-A")))
 }
 
+/// The scatter channels (x, y) used for a sample: the chosen pair when the sample has both, else FSC-A / SSC-A.
+pub fn scatter_pair(s: &LoadedSample, axes: Option<&(String, String)>) -> Option<(usize, usize)> {
+    if let Some((x, y)) = axes {
+        if let (Some(a), Some(b)) = (s.channel_index(x), s.channel_index(y)) {
+            return Some((a, b));
+        }
+    }
+    scatter_channel(s, "FSC").zip(scatter_channel(s, "SSC"))
+}
+
 /// Which events of a sample are kept by the scatter clean-up.
 pub fn clean_mask(s: &LoadedSample, mode: CleanMode) -> Vec<bool> {
-    clean_mask_for(s, mode, None)
+    clean_mask_for(s, mode, None, None)
 }
 
 /// The clean-up for a single-stain control whose stained detector is column `primary`. The population of interest
 /// in a control is the one that is stained, so when the brightest 5 percent of events do not mostly fall inside the
 /// dominant scatter region (stained cells or beads often sit apart from the debris-rich bulk), the region is built
 /// around where those bright events are instead.
-pub fn clean_mask_for(s: &LoadedSample, mode: CleanMode, primary: Option<usize>) -> Vec<bool> {
+pub fn clean_mask_for(s: &LoadedSample, mode: CleanMode, primary: Option<usize>, axes: Option<&(String, String)>) -> Vec<bool> {
     let all = vec![true; s.n_events];
     let CleanMode::Dominant(frac) = mode else { return all };
-    let (Some(fi), Some(si)) = (scatter_channel(s, "FSC"), scatter_channel(s, "SSC")) else { return all };
+    let Some((fi, si)) = scatter_pair(s, axes) else { return all };
     let (x, y) = (column(s, fi), column(s, si));
     let mut mask = dominant_region(&x, &y, frac, None);
     if let Some(pc) = primary {
@@ -215,12 +233,12 @@ pub fn clean_mask_for(s: &LoadedSample, mode: CleanMode, primary: Option<usize>)
 
 /// The events of a control that are used: the hand-drawn scatter rectangle when there is one, else the automatic
 /// clean-up for the chosen mode.
-pub fn control_mask(s: &LoadedSample, mode: CleanMode, primary: Option<usize>, scatter: Option<[f64; 4]>) -> Vec<bool> {
-    if let (Some(r), Some(fi), Some(si)) = (scatter, scatter_channel(s, "FSC"), scatter_channel(s, "SSC")) {
+pub fn control_mask(s: &LoadedSample, mode: CleanMode, primary: Option<usize>, scatter: Option<[f64; 4]>, axes: Option<&(String, String)>) -> Vec<bool> {
+    if let (Some(r), Some((fi, si))) = (scatter, scatter_pair(s, axes)) {
         let (x, y) = (column(s, fi), column(s, si));
         return (0..s.n_events).map(|i| x[i] >= r[0] && x[i] <= r[1] && y[i] >= r[2] && y[i] <= r[3]).collect();
     }
-    clean_mask_for(s, mode, primary)
+    clean_mask_for(s, mode, primary, axes)
 }
 
 /// A square matrix with detector names as a CSV.
@@ -461,6 +479,23 @@ pub fn auto_cut(values: &[f64], how: SplitMethod) -> f64 {
     COFACTOR * cut.sinh()
 }
 
+/// Ordinary least squares of `y` on `x` with an intercept (which takes up the background); the slope. Sensitive to
+/// outliers such as aggregates: the robust methods are usually the better choice. `None` when `x` does not vary.
+pub fn ols_slope(x: &[f64], y: &[f64]) -> Option<f64> {
+    let n = x.len().min(y.len());
+    if n < 20 {
+        return None;
+    }
+    let (mx, my) = (x[..n].iter().sum::<f64>() / n as f64, y[..n].iter().sum::<f64>() / n as f64);
+    let sxx: f64 = x[..n].iter().map(|v| (v - mx).powi(2)).sum();
+    if !(sxx > 1e-12) {
+        return None;
+    }
+    let sxy: f64 = (0..n).map(|i| (x[i] - mx) * (y[i] - my)).sum();
+    let s = sxy / sxx;
+    s.is_finite().then_some(s)
+}
+
 /// Huber regression of `y` on `x` with an intercept; the slope. `None` when `x` does not vary.
 pub fn robust_slope(x: &[f64], y: &[f64]) -> Option<f64> {
     let n = x.len().min(y.len());
@@ -573,7 +608,7 @@ pub fn compute(samples: &[&LoadedSample], setups: &[ControlSetup], detectors: &[
             baselines.push((src, baseline(src)?));
         }
         let neg_baseline: Option<Vec<f64>> = baselines.iter().find(|(k, _)| *k == src).and_then(|(_, b)| b.clone());
-        let keep = control_mask(s, opt.clean, Some(cols[i]), c.scatter);
+        let keep = control_mask(s, opt.clean, Some(cols[i]), c.scatter, opt.scatter_axes.as_ref());
         let (x, n) = rows_of(s, &cols, &keep, usize::MAX);
         let primary: Vec<f64> = (0..n).map(|r| x[r * d + i]).collect();
         let (neg_max, pos_min) = match c.manual {
@@ -622,7 +657,7 @@ pub fn compute(samples: &[&LoadedSample], setups: &[ControlSetup], detectors: &[
         } else if stain_index.is_finite() && stain_index < 3.0 && opt.method.needs_split() {
             badges.push(Badge::PositiveTooDim);
         }
-        if opt.clean == CleanMode::Off && c.scatter.is_none() && scatter_channel(s, "FSC").is_some() {
+        if opt.clean == CleanMode::Off && c.scatter.is_none() && scatter_pair(s, opt.scatter_axes.as_ref()).is_some() {
             badges.push(Badge::NoScatterCleanup);
         }
         let blocked = badges.iter().any(|b| b.blocks()) || (badges.contains(&Badge::MissingNegative) && opt.method.needs_split());
@@ -650,7 +685,8 @@ pub fn compute(samples: &[&LoadedSample], setups: &[ControlSetup], detectors: &[
                     (mp_j - neg_j) / (med_pos - neg_i)
                 }
                 Method::Slope => crate::comp_auto::binned_slope(primary_all, &y, 25).ok_or_else(|| format!("{}: too few events to fit the spillover of {}", s.name, c.detector))?,
-                Method::Refined => robust_slope(primary_all, &y).ok_or_else(|| format!("{}: the events do not vary on {}", s.name, c.detector))?,
+                Method::Refined | Method::Huber => robust_slope(primary_all, &y).ok_or_else(|| format!("{}: the events do not vary on {}", s.name, c.detector))?,
+                Method::LeastSquares => ols_slope(primary_all, &y).ok_or_else(|| format!("{}: the events do not vary on {}", s.name, c.detector))?,
             };
             spill[i * d + j] = v;
         }
@@ -913,6 +949,37 @@ mod tests {
     }
 
     #[test]
+    fn least_squares_is_pulled_by_aggregates_and_huber_is_not() {
+        // a clean line y = 0.2 x plus background, then 2 % aggregates far above the line
+        let mut rng = Rng::new(3);
+        let x: Vec<f64> = (0..5000).map(|_| 100.0 + 20_000.0 * rng.next_f64()).collect();
+        let mut y: Vec<f64> = x.iter().map(|v| 0.2 * v + 50.0 + 30.0 * normal(&mut rng)).collect();
+        assert!((ols_slope(&x, &y).unwrap() - 0.2).abs() < 0.002, "clean: least squares is right");
+        for k in (0..5000).step_by(50) {
+            y[k] += 8000.0;
+        }
+        let (ls, hub) = (ols_slope(&x, &y).unwrap(), robust_slope(&x, &y).unwrap());
+        assert!((hub - 0.2).abs() < 0.01, "Huber holds: {hub}");
+        assert!((ls - 0.2).abs() > (hub - 0.2).abs(), "least squares moves more: {ls} vs {hub}");
+        assert!(ols_slope(&[1.0; 50], &y[..50]).is_none(), "no spread in x");
+    }
+
+    #[test]
+    fn chosen_scatter_axes_drive_the_clean_up() {
+        let s = controls(true);
+        // FSC-A / SSC-A separate the debris (a fifth of the events); FITC-A / BV421-A as "scatter" keep another set
+        let axes = ("FITC-A".to_string(), "BV421-A".to_string());
+        let (a, b) = (clean_mask_for(&s[0], CleanMode::Dominant(0.12), None, None), clean_mask_for(&s[0], CleanMode::Dominant(0.12), None, Some(&axes)));
+        assert_ne!(a, b, "the clean-up used the chosen channels");
+        let debris_kept = (0..s[0].n_events).filter(|&k| k % 5 == 0 && a[k]).count();
+        assert!(debris_kept < 50, "FSC/SSC drop the debris: {debris_kept} kept");
+        let r = run(&s, Options { scatter_axes: Some(("FSC-A".into(), "SSC-A".into())), ..Options::default() });
+        close_to_truth(&r, 0.015);
+        assert_eq!(scatter_pair(&s[0], Some(&("FITC-A".into(), "BV421-A".into()))), Some((2, 5)));
+        assert_eq!(scatter_pair(&s[0], Some(&("nope".into(), "SSC-A".into()))), Some((0, 1)), "missing channels fall back to FSC/SSC");
+    }
+
+    #[test]
     fn every_method_recovers_the_matrix_that_generated_the_controls() {
         let s = controls(true);
         for method in Method::ALL {
@@ -1001,7 +1068,7 @@ mod tests {
         let (all, kept) = (g.reports[0].n_events, g.reports[0].n_clean);
         assert!(kept < all && kept as f64 > 0.7 * all as f64 && kept as f64 <= 0.81 * all as f64, "{kept} of {all}");
         assert!(!g.reports[0].badges.contains(&Badge::NoScatterCleanup));
-        assert_eq!(control_mask(&s[0], CleanMode::Off, None, Some(gate)).iter().filter(|&&b| b).count(), kept);
+        assert_eq!(control_mask(&s[0], CleanMode::Off, None, Some(gate), None).iter().filter(|&&b| b).count(), kept);
         assert_eq!(square_csv(&det[..2], &[1.0, 0.5, 0.25, 1.0]), format!(",{},{}
 {},1,0.5
 {},0.25,1
