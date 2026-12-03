@@ -22,6 +22,8 @@ pub struct Dialogs {
     pub color: Option<(usize, NodeId, [u8; 3])>,
     /// (sample, node, metric index into `STAT_CHOICES`, channel)
     pub stat: Option<(usize, NodeId, usize, String)>,
+    /// Samples > Panel spectral check: the report shown.
+    pub panel: Option<String>,
     /// The percentile chosen in that dialog (0 means not set yet: 95 is used).
     pub stat_pct: f64,
     pub subsample: Option<(usize, NodeId, usize)>,
@@ -731,7 +733,29 @@ impl App {
         }
     }
 
+    /// The panel spectral check of a sample: its channels' dyes (by name or marker) and its spillover matrix.
+    pub fn panel_report(&self, si: usize) -> String {
+        let s = self.session.sample(si);
+        let chans: Vec<(String, Option<String>)> = s.base_channels().iter().map(|c| (c.clone(), self.session.marker(c))).collect();
+        let m = s.comp.clone().or_else(|| s.embedded_spillover().and_then(Result::ok));
+        format!("Sample {si} ({}).\n{}", s.name, crate::panel_check::report(&chans, m.as_ref()))
+    }
+
     pub(crate) fn context_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(text) = self.dlg.panel.clone() {
+            let mut open = true;
+            egui::Window::new("Panel spectral check").open(&mut open).resizable(true).default_width(520.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&text).size(12.5)).wrap());
+                });
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
+            });
+            if !open {
+                self.dlg.panel = None;
+            }
+        }
         self.group_dialogs(ctx);
         // colour
         if let Some((si, node, mut c)) = self.dlg.color {

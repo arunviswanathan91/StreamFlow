@@ -4429,3 +4429,14 @@ fn snapping_lands_a_drawn_edge_on_the_valley_and_gates_report_how_cleanly_they_c
     assert!(cut.text.contains("Outline: uncertain") || cut.text.contains("Outline: fair"), "{}", cut.text);
     settle(&mut app, &ctx); // the dots draw
 }
+
+#[test]
+fn the_panel_check_opens_from_the_samples_menu_text_and_agents_get_the_same_report() {
+    let ctx = egui::Context::default();
+    let mut app = comp_app();
+    let r = app.run_tool("check_panel", &j(r#"{"sample":2}"#));
+    assert!(!r.is_error && r.text.contains("FITC-A = FITC (519 nm)") && r.text.contains("PE-A = PE (578 nm)"), "{}", r.text);
+    app.dlg.panel = Some(app.panel_report(2));
+    settle(&mut app, &ctx); // the window renders
+    assert_eq!(app.dlg.panel.as_deref(), Some(r.text.as_str()));
+}

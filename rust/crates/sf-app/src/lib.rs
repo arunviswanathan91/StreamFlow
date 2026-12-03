@@ -29,6 +29,7 @@ pub mod longitudinal;
 pub mod map_compare;
 pub mod map_split;
 pub mod office;
+pub mod panel_check;
 pub mod sample;
 pub mod scatter3d;
 pub mod session;
