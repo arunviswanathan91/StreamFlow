@@ -4289,3 +4289,34 @@ fn an_agent_runs_apoptosis_against_a_control_groups_samples_and_compares_them() 
     assert!(app.run_tool("show_module", &j(r#"{"module":"stats"}"#)).text.contains("Stats Comparison"));
     assert!(app.run_tool("run_cell_cycle", &j(r#"{"channel":"Nope"}"#)).is_error);
 }
+
+#[test]
+fn intercept_lines_show_the_share_on_each_side_and_drag_without_panning() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, plot) = ready_tab(&mut app, &ctx);
+    // FSC-A is uniform on 0..200k and SSC-A on 0..100k: a crosshair at the middle splits the events in four
+    app.ws.graphs.get_mut(&w).unwrap().intercept = Some((100_000.0, 50_000.0));
+    settle(&mut app, &ctx);
+    let win = app.session.window(w).unwrap().clone();
+    let sh = app.intercept_shares(w, &win).expect("shares");
+    assert!((sh.iter().sum::<f64>() - 100.0).abs() < 1e-9);
+    let by_hand = rows(&app).iter().filter(|r| r[0] >= 100_000.0 && r[1] >= 50_000.0).count() as f64 / 30.0;
+    assert!((sh[1] - by_hand).abs() < 1e-9, "upper right {} vs {by_hand} by hand", sh[1]);
+    assert!(sh.iter().all(|v| (v - 25.0).abs() < 4.0), "{sh:?}");
+    // drag the vertical line to the right: the crosshair moves, the view does not
+    let range_before = app.ws.graphs[&w].range;
+    let map = Mapper { rect: plot, range: range_before.unwrap() };
+    let sx = map.to_screen((100_000.0, 0.0)).x;
+    let (a, b) = (egui::pos2(sx, plot.center().y + 30.0), egui::pos2(sx + 80.0, plot.center().y + 30.0));
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(a), button(a, true)]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(sx + 40.0, a.y))]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(b)]);
+    pointer(&mut app, &ctx, vec![button(b, false)]);
+    settle(&mut app, &ctx);
+    let (x, y) = app.ws.graphs[&w].intercept.unwrap();
+    assert!(x > 110_000.0, "the line followed the drag: x = {x}");
+    assert_eq!(y, 50_000.0, "the other line stayed");
+    assert_eq!(app.ws.graphs[&w].range, range_before, "dragging a line never pans the plot");
+    assert!(children(&app).is_empty(), "and gates nothing");
+}

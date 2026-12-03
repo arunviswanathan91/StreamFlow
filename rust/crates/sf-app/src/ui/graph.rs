@@ -73,6 +73,11 @@ pub struct GraphUi {
     pub edit: Option<EditDrag>,
     /// Dragging an FMO line: `true` = the X channel's line.
     pub fmo_drag: Option<bool>,
+    /// Intercept lines: a dashed reference crosshair at (x, y) in raw channel units, with the share of events on
+    /// each side. A guide only; it gates nothing.
+    pub intercept: Option<(f64, f64)>,
+    /// Dragging an intercept line: `true` = the vertical (X) one.
+    pub intercept_drag: Option<bool>,
     /// Dragging a quadrant gate's crosshair (or one of its two lines).
     pub quad_drag: Option<QuadDrag>,
     /// The compare strip under the plot is open.
@@ -131,7 +136,7 @@ pub struct EditDrag {
 
 impl GraphUi {
     pub fn new() -> GraphUi {
-        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0 }
+        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, intercept: None, intercept_drag: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0 }
     }
 }
 
@@ -763,6 +768,34 @@ impl App {
                 }
                 theme::caption(ui, "A visual guide for placing positive gates. Drag a dashed line to adjust it. It does not gate anything by itself.");
             });
+            egui::CollapsingHeader::new("Intercept lines").default_open(false).show(ui, |ui| {
+                let range = self.ws.graphs.get(&id).and_then(|g| g.range);
+                let mut on = self.ws.graphs.get(&id).map_or(false, |g| g.intercept.is_some());
+                if ui.checkbox(&mut on, "Show a crosshair with the % of events on each side").changed() {
+                    let centre = range.and_then(|r| {
+                        let (tx, ty) = (w.x_scale.build().ok()?, w.y_scale.build().ok()?);
+                        Some((tx.inverse((r.x0 + r.x1) / 2.0), ty.inverse((r.y0 + r.y1) / 2.0)))
+                    });
+                    if let Some(g) = self.ws.graphs.get_mut(&id) {
+                        g.intercept = if on { centre.or(Some((0.0, 0.0))) } else { None };
+                    }
+                }
+                if let Some(g) = self.ws.graphs.get_mut(&id) {
+                    if let Some((x, y)) = g.intercept.as_mut() {
+                        ui.horizontal(|ui| {
+                            ui.label("X");
+                            let sp = (x.abs() * 0.01).max(1.0);
+                                ui.add(egui::DragValue::new(x).speed(sp));
+                            if w.kind != PlotKind::Histogram {
+                                ui.label("Y");
+                                let sp = (y.abs() * 0.01).max(1.0);
+                                ui.add(egui::DragValue::new(y).speed(sp));
+                            }
+                        });
+                    }
+                }
+                theme::caption(ui, "Drag a line, or type a value (channel units). A guide only: it gates nothing.");
+            });
             egui::CollapsingHeader::new("Compensation").default_open(false).show(ui, |ui| {
                 let s = self.session.sample(w.sample);
                 match &s.comp {
@@ -915,6 +948,7 @@ impl App {
         if style.fmo {
             self.draw_fmo(&painter, &map, &w, true);
         }
+        self.draw_intercept(&painter, &map, &w, id);
         draw_in_progress(&painter, &map, &w.drawing, w.tool);
 
         // ---- zoom & pan
@@ -936,7 +970,7 @@ impl App {
                 }
             }
         }
-        if w.tool == Tool::Pointer && resp.dragged() && self.ws.graphs[&id].edit.is_none() && self.ws.graphs[&id].fmo_drag.is_none() && self.ws.graphs[&id].quad_drag.is_none() {
+        if w.tool == Tool::Pointer && resp.dragged() && self.ws.graphs[&id].edit.is_none() && self.ws.graphs[&id].fmo_drag.is_none() && self.ws.graphs[&id].intercept_drag.is_none() && self.ws.graphs[&id].quad_drag.is_none() {
             let d = resp.drag_delta();
             let (dx, dy) = ((d.x / plot.width()) as f64 * (range.x1 - range.x0), (d.y / plot.height()) as f64 * (range.y1 - range.y0));
             if let Some(r) = self.ws.graphs.get_mut(&id).unwrap().range.as_mut() {
@@ -1231,6 +1265,87 @@ impl App {
         }
     }
 
+    /// The intercept crosshair's screen position: (x line, y line); a coordinate is `None` off the plot.
+    fn intercept_screen(&self, id: u64, w: &GraphWindow, map: &Mapper) -> Option<(Option<f32>, Option<f32>)> {
+        let (x, y) = self.ws.graphs.get(&id)?.intercept?;
+        let sx = w.x_scale.build().ok().map(|t| map.to_screen((t.forward(x), map.range.y0)).x).filter(|v| v.is_finite() && *v >= map.rect.left() && *v <= map.rect.right());
+        let sy = if w.kind == PlotKind::Histogram { None } else { w.y_scale.build().ok().map(|t| map.to_screen((map.range.x0, t.forward(y))).y).filter(|v| v.is_finite() && *v >= map.rect.top() && *v <= map.rect.bottom()) };
+        Some((sx, sy))
+    }
+
+    fn intercept_hit(&self, id: u64, w: &GraphWindow, map: &Mapper, p: Pos2) -> Option<bool> {
+        let (sx, sy) = self.intercept_screen(id, w, map)?;
+        match (sx, sy) {
+            (Some(x), _) if (p.x - x).abs() <= 6.0 => Some(true),
+            (_, Some(y)) if (p.y - y).abs() <= 6.0 => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The share of the shown population on each side of the intercept lines: `[upper-left, upper-right,
+    /// lower-left, lower-right]` (for a histogram, `[left, right]` in the first two), in percent.
+    pub fn intercept_shares(&self, id: u64, w: &GraphWindow) -> Option<Vec<f64>> {
+        let g = self.ws.graphs.get(&id)?;
+        let (x, y) = g.intercept?;
+        let pts = &g.pts.as_ref()?.1;
+        if pts.is_empty() {
+            return None;
+        }
+        let (cx, cy) = (w.x_scale.build().ok()?.forward(x), w.y_scale.build().ok()?.forward(y));
+        let n = pts.len() as f64;
+        if w.kind == PlotKind::Histogram {
+            let right = pts.iter().filter(|p| p.0 >= cx).count() as f64;
+            return Some(vec![100.0 * (n - right) / n, 100.0 * right / n]);
+        }
+        let mut q = [0usize; 4];
+        for p in pts {
+            q[match (p.0 >= cx, p.1 >= cy) {
+                (false, true) => 0,
+                (true, true) => 1,
+                (false, false) => 2,
+                (true, false) => 3,
+            }] += 1;
+        }
+        Some(q.iter().map(|&c| 100.0 * c as f64 / n).collect())
+    }
+
+    fn draw_intercept(&self, painter: &egui::Painter, map: &Mapper, w: &GraphWindow, id: u64) {
+        let Some((sx, sy)) = self.intercept_screen(id, w, map) else { return };
+        let colour = Color32::from_rgb(0x6B, 0x78, 0x86);
+        let stroke = Stroke::new(1.2_f32, colour);
+        let painter = painter.with_clip_rect(map.rect.expand(3.0));
+        let r = map.rect;
+        let handle = |c: Pos2| painter.rect_filled(Rect::from_center_size(c, egui::vec2(8.0, 8.0)), 1.0, colour);
+        if let Some(x) = sx {
+            painter.extend(egui::Shape::dashed_line(&[Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], stroke, 4.0, 4.0));
+            handle(Pos2::new(x, r.top()));
+            handle(Pos2::new(x, r.bottom()));
+        }
+        if let Some(y) = sy {
+            painter.extend(egui::Shape::dashed_line(&[Pos2::new(r.left(), y), Pos2::new(r.right(), y)], stroke, 4.0, 4.0));
+            handle(Pos2::new(r.left(), y));
+            handle(Pos2::new(r.right(), y));
+        }
+        // the percentages in the corners the lines make
+        let Some(sh) = self.intercept_shares(id, w) else { return };
+        let font = FontId::proportional(11.0);
+        let t = |pos: Pos2, a: Align2, v: f64| {
+            painter.text(pos, a, format!("{v:.1}%"), font.clone(), colour);
+        };
+        let pad = 5.0;
+        if w.kind == PlotKind::Histogram {
+            if let Some(x) = sx {
+                t(Pos2::new(x - pad, r.top() + pad + 10.0), Align2::RIGHT_TOP, sh[0]);
+                t(Pos2::new(x + pad, r.top() + pad + 10.0), Align2::LEFT_TOP, sh[1]);
+            }
+        } else {
+            t(Pos2::new(r.left() + pad + 8.0, r.top() + pad + 8.0), Align2::LEFT_TOP, sh[0]);
+            t(Pos2::new(r.right() - pad - 8.0, r.top() + pad + 8.0), Align2::RIGHT_TOP, sh[1]);
+            t(Pos2::new(r.left() + pad + 8.0, r.bottom() - pad - 8.0), Align2::LEFT_BOTTOM, sh[2]);
+            t(Pos2::new(r.right() - pad - 8.0, r.bottom() - pad - 8.0), Align2::RIGHT_BOTTOM, sh[3]);
+        }
+    }
+
     /// Which FMO line (`true` = the X channel's) is within a few pixels of a screen point.
     fn fmo_hit(&self, w: &GraphWindow, map: &Mapper, p: Pos2) -> Option<bool> {
         if let (Some(f), Ok(t)) = (self.session.fmo(&w.x_chan), w.x_scale.build()) {
@@ -1431,7 +1546,36 @@ impl App {
         let (plot, range) = (map.rect, map.range);
         let tol = (7.0 / plot.width() as f64 * (range.x1 - range.x0), 7.0 / plot.height() as f64 * (range.y1 - range.y0));
         let y_mid = (range.y0 + range.y1) / 2.0;
-        // an FMO line is grabbed before any gate
+        // an intercept line, then an FMO line, is grabbed before any gate
+        if resp.drag_started() {
+            if let Some(o) = ctx.input(|i| i.pointer.press_origin()).filter(|p| plot.contains(*p)) {
+                if let Some(is_x) = self.intercept_hit(id, w, map, o) {
+                    self.ws.graphs.get_mut(&id).unwrap().intercept_drag = Some(is_x);
+                }
+            }
+        }
+        if let Some(is_x) = self.ws.graphs.get(&id).and_then(|g| g.intercept_drag) {
+            if resp.dragged() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let d = map.to_data(Pos2::new(p.x.clamp(plot.left(), plot.right()), p.y.clamp(plot.top(), plot.bottom())));
+                    let t = if is_x { w.x_scale.build() } else { w.y_scale.build() };
+                    if let (Ok(t), Some(g)) = (t, self.ws.graphs.get_mut(&id)) {
+                        if let Some(c) = g.intercept.as_mut() {
+                            if is_x {
+                                c.0 = t.inverse(d.0);
+                            } else {
+                                c.1 = t.inverse(d.1);
+                            }
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            if resp.drag_stopped() {
+                self.ws.graphs.get_mut(&id).unwrap().intercept_drag = None;
+            }
+            return;
+        }
         let show_fmo = self.ws.graphs.get(&id).map_or(true, |g| g.style.fmo);
         if resp.drag_started() && show_fmo {
             if let Some(o) = ctx.input(|i| i.pointer.press_origin()).filter(|p| plot.contains(*p)) {
@@ -1507,6 +1651,10 @@ impl App {
         if !editing {
             // show what a press here would grab
             if let Some(pos) = resp.hover_pos().filter(|p| plot.contains(*p)) {
+                if let Some(is_x) = self.intercept_hit(id, w, map, pos) {
+                    ctx.set_cursor_icon(if is_x { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+                    return;
+                }
                 if show_fmo {
                     if let Some(is_x) = self.fmo_hit(w, map, pos) {
                         ctx.set_cursor_icon(if is_x { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
