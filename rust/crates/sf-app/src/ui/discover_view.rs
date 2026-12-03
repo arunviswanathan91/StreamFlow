@@ -43,6 +43,8 @@ pub enum ColorBy {
     Changed,
     /// Backgating: each event's deepest hand-gated population.
     Population,
+    /// Every rule at once: each event in the colour of the first rule it matches (grey: none).
+    AllRules,
 }
 
 pub struct RuleUi {
@@ -98,6 +100,8 @@ pub struct State {
     split_key: u64,
     /// The two panels of the split view whose difference is drawn (A minus B).
     pub diff: (usize, usize),
+    /// Split view: the panels (by title) the user has hidden.
+    pub split_hidden: std::collections::BTreeSet<String>,
     /// The table of cluster frequencies by group is open.
     pub by_group_open: bool,
     /// Which table that window shows: cluster sizes (false) or marker levels inside each cluster (true).
@@ -159,6 +163,7 @@ impl Default for State {
             split_tex: Vec::new(),
             split_key: 0,
             diff: (0, 1),
+            split_hidden: std::collections::BTreeSet::new(),
             by_group_open: false,
             by_group_markers: false,
             by_group_marker: None,
@@ -960,12 +965,91 @@ impl App {
         (n >= 2 && a < n && b < n && a != b).then_some((a, b))
     }
 
+    /// The colours that name something on the map (rules, clusters, samples), for legends.
+    pub fn rules_legend(&self) -> Vec<(String, [u8; 3])> {
+        let c = |k: usize| {
+            let p = PALETTE[k % PALETTE.len()];
+            [p.r(), p.g(), p.b()]
+        };
+        let mut v: Vec<(String, [u8; 3])> = self.rules_core().into_iter().enumerate().map(|(k, r)| (r.name, c(k))).collect();
+        v.push(("no rule".into(), [200, 200, 200]));
+        v
+    }
+
+    fn legend_entries(&self) -> Vec<(String, [u8; 3])> {
+        let c = |k: usize| {
+            let p = PALETTE[k % PALETTE.len()];
+            [p.r(), p.g(), p.b()]
+        };
+        match self.disc.color {
+            ColorBy::AllRules => self.rules_legend(),
+            ColorBy::Cluster => self.disc.clus.as_ref().map(|cl| (0..cl.n_clusters).map(|k| (self.disc.names.get(k).cloned().unwrap_or_else(|| format!("Cluster {}", k + 1)), c(k))).collect()).unwrap_or_default(),
+            ColorBy::Sample => self.disc.input.as_ref().map(|i| {
+                let mut seen: Vec<usize> = i.rows.iter().map(|r| r.0).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                seen.into_iter().map(|s| (self.session.sample(s).name.trim_end_matches(".fcs").to_string(), c(s))).collect()
+            }).unwrap_or_default(),
+            _ => vec![],
+        }
+    }
+
+    /// The single map as a figure with its colours and a legend (for export and tests).
+    pub fn single_map_figure(&self, px: usize) -> Option<crate::figure::Figure> {
+        use crate::figure::{Align, Item, Text, VAlign};
+        let emb = self.disc.emb.as_ref()?;
+        let range = self.disc.range?;
+        let all: Vec<usize> = (0..emb.input.n()).collect();
+        let cols = self.split_colours(emb);
+        let img = crate::map_split::panel_rgb(&emb.xy, &all, cols.as_deref(), range, px, px);
+        let panel = crate::map_split::MapPanel { title: "All pooled events".into(), events: all, available: emb.input.n() };
+        let title = emb.input.request.method.label().to_string();
+        let note = format!("colour: {}", self.color_label());
+        let mut fig = crate::map_split::split_figure(&title, &note, &[panel], &[img], px, 1);
+        let legend = self.legend_entries();
+        if !legend.is_empty() {
+            let (x0, mut y) = (fig.width + 6.0, 60.0);
+            let w = 10.0 + legend.iter().map(|(n, _)| crate::figure::text_width(n, 7.5, false)).fold(0.0, f32::max) + 14.0;
+            let mut grown = crate::figure::Figure::new(fig.width + w + 10.0, fig.height.max(60.0 + 11.0 * legend.len() as f32 + 10.0));
+            grown.place(fig, 0.0, 0.0);
+            fig = grown;
+            for (name, c) in legend {
+                fig.push(Item::Rect { x: x0, y: y - 3.5, w: 7.0, h: 7.0, fill: Some([c[0], c[1], c[2], 255]), stroke: None });
+                fig.push(Item::Text(Text::new(x0 + 11.0, y, name, 7.5).align(Align::Left, VAlign::Middle).color([40, 40, 40, 255])));
+                y += 11.0;
+            }
+        }
+        Some(fig)
+    }
+
+    /// Save the map shown (single or split) as PDF, SVG or PNG by the extension.
+    pub fn save_map(&self, path: &std::path::Path) -> Result<String, String> {
+        if self.disc.split != crate::map_split::SplitBy::Off {
+            return self.save_split_map(path);
+        }
+        let fig = self.single_map_figure(640).ok_or("make a map first")?;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let bytes = match ext.as_str() {
+            "svg" => crate::figure::to_svg(&fig).into_bytes(),
+            "png" => crate::raster::to_png(&crate::raster::rasterize(&fig, 300.0, false)?, 300.0)?,
+            _ => crate::figure::to_pdf(&[fig], "StreamFLOW map"),
+        };
+        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(format!("Saved {}", path.display()))
+    }
+
+    /// The split panels the user has not hidden.
+    fn shown_panels(&self, emb: &Embedding) -> Vec<crate::map_split::MapPanel> {
+        crate::map_split::split_panels(&self.session, &emb.input, self.disc.split).into_iter().filter(|p| !self.disc.split_hidden.contains(&p.title)).collect()
+    }
+
     /// The split map as a figure (for export and tests): `None` when there is nothing to split.
     pub fn split_map_figure(&self, px: usize) -> Option<crate::figure::Figure> {
         use crate::map_split::{panel_rgb, split_figure, split_panels};
         let emb = self.disc.emb.as_ref()?;
         let range = self.disc.range?;
-        let panels = split_panels(&self.session, &emb.input, self.disc.split);
+        let _ = split_panels;
+        let panels = self.shown_panels(emb);
         if panels.is_empty() {
             return None;
         }
@@ -997,7 +1081,24 @@ impl App {
     /// One panel per group or per sample, on the same axes, with the same number of events in each.
     fn split_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, emb: &Embedding, range: Range) {
         use crate::map_split::{panel_rgb, split_panels, SplitBy};
-        let panels = split_panels(&self.session, &emb.input, self.disc.split);
+        let every = split_panels(&self.session, &emb.input, self.disc.split);
+        // which panels to show: a tick per group / sample (at least one stays)
+        if every.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Show").size(11.0).strong().color(theme::muted()));
+                for p in &every {
+                    let mut on = !self.disc.split_hidden.contains(&p.title);
+                    if ui.checkbox(&mut on, RichText::new(&p.title).size(11.5)).changed() {
+                        if on {
+                            self.disc.split_hidden.remove(&p.title);
+                        } else if every.iter().filter(|q| !self.disc.split_hidden.contains(&q.title)).count() > 1 {
+                            self.disc.split_hidden.insert(p.title.clone());
+                        }
+                    }
+                }
+            });
+        }
+        let panels: Vec<crate::map_split::MapPanel> = every.into_iter().filter(|p| !self.disc.split_hidden.contains(&p.title)).collect();
         if panels.is_empty() {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
@@ -1031,7 +1132,7 @@ impl App {
             for p in &panels {
                 (&p.title, p.events.len(), p.available).hash(&mut h);
             }
-            if let ColorBy::Rule(_) = self.disc.color {
+            if matches!(self.disc.color, ColorBy::Rule(_) | ColorBy::AllRules) {
                 format!("{:?}", self.disc.thresholds).hash(&mut h);
             }
             h.finish()
@@ -1204,6 +1305,7 @@ impl App {
             ColorBy::Rule(i) => self.disc.rules.get(i).map_or("Rule".into(), |r| format!("Rule: {}", r.name)),
             ColorBy::Changed => self.disc.cmp.changed.as_ref().map_or("Changed regions".into(), |c| format!("Changed: {} (blue) vs {} (red)", c.1, c.2)),
             ColorBy::Population => "Gated populations (backgate)".into(),
+            ColorBy::AllRules => "All rules (first match)".into(),
         }
     }
 
@@ -1273,6 +1375,9 @@ impl App {
                 ui.selectable_value(&mut next, ColorBy::Changed, "Changed regions");
             }
             ui.selectable_value(&mut next, ColorBy::Population, "Gated populations (backgate)").on_hover_text("Colour each event by the deepest population you gated it into in the Workstation");
+            if !self.rules_core().is_empty() {
+                ui.selectable_value(&mut next, ColorBy::AllRules, "All rules (first match)").on_hover_text("Every rule at once: each event takes the colour of the first rule it matches; grey matches none");
+            }
             for (j, f) in feats.iter().enumerate() {
                 ui.selectable_value(&mut next, ColorBy::Marker(j), format!("Marker: {}", short_name(f)));
             }
@@ -1284,6 +1389,14 @@ impl App {
         if self.disc.color == ColorBy::Population {
             self.disc_prepare_population_labels();
             self.population_legend(ui);
+        }
+        if self.disc.color == ColorBy::AllRules {
+            for (name, c) in self.rules_legend() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("■").color(Color32::from_rgb(c[0], c[1], c[2])));
+                    ui.label(RichText::new(name).size(11.0));
+                });
+            }
         }
     }
 
@@ -1318,6 +1431,10 @@ impl App {
                 Some((_, _, labels)) if labels.len() == n => labels.iter().map(|l| l.map_or(Color32::from_gray(200), |k| PALETTE[k % PALETTE.len()])).collect(),
                 _ => vec![Color32::from_gray(200); n],
             },
+            ColorBy::AllRules => {
+                let member = crate::embed::rule_membership(input, &self.rules_core(), &self.disc.thresholds);
+                (0..n).map(|e| member.iter().position(|m| m.get(e).copied().unwrap_or(false)).map_or(Color32::from_gray(200), |k| PALETTE[k % PALETTE.len()])).collect()
+            }
             ColorBy::Rule(i) => {
                 let rules = self.rules_core();
                 match rules.get(i) {
@@ -1346,6 +1463,14 @@ impl App {
                     ui.selectable_value(&mut self.disc.split, s, s.label());
                 }
             });
+            if self.disc.emb.is_some() && self.disc.split == crate::map_split::SplitBy::Off && ui.button("Export…").on_hover_text("Save the map with its colours (and a legend) as PDF, SVG or PNG").clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).add_filter("SVG", &["svg"]).add_filter("PNG", &["png"]).set_file_name("map.pdf").save_file() {
+                    self.status = match self.save_map(&p) {
+                        Ok(m) => m,
+                        Err(e) => format!("Could not save: {e}"),
+                    };
+                }
+            }
             if self.disc.emb.is_some() && ui.button("Gate this map in the Workstation ▸").on_hover_text("Adds the map to every pooled sample as the channels Map-1 / Map-2 and opens it as an ordinary plot: all gate tools, move and resize, rename, undo, groups, compare and export work on it.").clicked() {
                 self.disc_open_map();
             }
@@ -1396,7 +1521,7 @@ impl App {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (n, gw, gh, range.x0.to_bits(), range.x1.to_bits(), range.y0.to_bits(), range.y1.to_bits(), format!("{:?}", self.disc.color), self.disc.clus.as_ref().map(|c| c.n_clusters), self.disc.picked.clone()).hash(&mut h);
-            if let ColorBy::Rule(_) = self.disc.color {
+            if matches!(self.disc.color, ColorBy::Rule(_) | ColorBy::AllRules) {
                 format!("{:?}", self.disc.thresholds).hash(&mut h);
             }
             pop_key.hash(&mut h);

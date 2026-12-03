@@ -4477,3 +4477,38 @@ fn every_sample_card_shows_a_qc_dot_that_opens_the_fcs_diagnostics() {
     }
     assert!(app.dlg.diag.is_some());
 }
+
+#[test]
+fn the_map_colours_by_every_rule_exports_with_a_legend_and_split_panels_can_be_hidden() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 500;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the embedding", |a| a.disc.emb.is_some());
+    app.disc.rules.push(discover_view::RuleUi { name: "CD4 T".into(), clauses: vec![("CD3-A".into(), true), ("CD4-A".into(), true)] });
+    app.disc.rules.push(discover_view::RuleUi { name: "CD8 T".into(), clauses: vec![("CD3-A".into(), true), ("CD8-A".into(), true)] });
+    let input = app.disc.input.clone().unwrap();
+    for (j, f) in input.request.features.iter().enumerate() {
+        app.disc.thresholds.insert(f.clone(), sf_core::stats::otsu(&input.column(j)));
+    }
+    app.disc.color = discover_view::ColorBy::AllRules;
+    settle(&mut app, &ctx); // the map and its legend draw
+    let fig = app.single_map_figure(200).expect("a single map figure");
+    let texts = fig.texts();
+    assert!(texts.iter().any(|t| t == "CD4 T") && texts.iter().any(|t| t == "CD8 T") && texts.iter().any(|t| t == "no rule"), "legend: {texts:?}");
+    let out = std::env::temp_dir().join(format!("sf-map-{}.png", crate::assist::bridge::new_token()));
+    assert!(app.save_map(&out).unwrap().starts_with("Saved"));
+    assert_eq!(&std::fs::read(&out).unwrap()[..4], b"\x89PNG");
+    let _ = std::fs::remove_file(&out);
+    // split by sample: two panels; hiding one leaves one (and the export follows)
+    app.disc.split = crate::map_split::SplitBy::Sample;
+    settle(&mut app, &ctx);
+    let both = app.split_map_figure(64).unwrap().texts().iter().filter(|t| t.contains("events)")).count();
+    let second = crate::map_split::split_panels(&app.session, &app.disc.emb.as_ref().unwrap().input, crate::map_split::SplitBy::Sample)[1].title.clone();
+    app.disc.split_hidden.insert(second);
+    settle(&mut app, &ctx);
+    let one = app.split_map_figure(64).unwrap().texts().iter().filter(|t| t.contains("events)")).count();
+    assert!(both >= 2 && one < both, "{both} panels, then {one}");
+}
