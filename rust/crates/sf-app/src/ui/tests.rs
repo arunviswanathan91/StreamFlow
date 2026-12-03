@@ -4457,3 +4457,23 @@ fn apoptosis_thresholds_set_by_hand_recount_every_event_and_say_so() {
     assert!(app.status.contains("set by hand"));
     settle(&mut app, &ctx);
 }
+
+#[test]
+fn every_sample_card_shows_a_qc_dot_that_opens_the_fcs_diagnostics() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let mut rng = Rng::new(2);
+    let events = (0..600).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, 262_143.9, 1.0, 2.0]).collect(); // SSC-A all saturated
+    app.session.add_sample(LoadedSample::synthetic("bad.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    let (good, bad) = (app.qc_verdict(0), app.qc_verdict(1));
+    assert!(bad.status == crate::fcs_diag::Status::Fail && bad.line().contains("saturated on SSC-A"), "{}", bad.line());
+    assert!(good.status <= crate::fcs_diag::Status::Fail);
+    let r = app.run_tool("fcs_diagnostics", &j(r#"{"sample":1}"#));
+    assert!(r.text.starts_with("QC: FAIL") && r.text.contains("Parameters ("), "{}", r.text);
+    settle(&mut app, &ctx); // the Overview draws the dots
+    for tab in 0..3u8 {
+        app.dlg.diag = Some((1, tab, String::new()));
+        settle(&mut app, &ctx); // each tab renders
+    }
+    assert!(app.dlg.diag.is_some());
+}

@@ -1,0 +1,212 @@
+//! FCS diagnostics (the old app's QC dot and diagnostics window): a pass / warn / fail verdict per sample, and what
+//! the file says about itself (acquisition keywords, the parameter table, every keyword).
+//!
+//! The verdict looks at what can go wrong without any gating:
+//! * the event count far from the other samples' median (the old app's rule: within 20 % passes, within 50 % warns);
+//! * very few events;
+//! * saturation: events piled at a channel's top value (the detector or the digitiser ran out of range).
+
+use crate::sample::LoadedSample;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Pass => "PASS",
+            Status::Warn => "WARN",
+            Status::Fail => "FAIL",
+        }
+    }
+    pub fn colour(self) -> [u8; 3] {
+        match self {
+            Status::Pass => [0x4C, 0xAF, 0x50],
+            Status::Warn => [0xFF, 0xC1, 0x07],
+            Status::Fail => [0xF4, 0x43, 0x36],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Verdict {
+    pub status: Status,
+    /// One line per finding, worst first; empty when everything passed.
+    pub findings: Vec<(Status, String)>,
+}
+
+impl Verdict {
+    pub fn line(&self) -> String {
+        if self.findings.is_empty() {
+            format!("QC: {}", self.status.label())
+        } else {
+            format!("QC: {}: {}", self.status.label(), self.findings.iter().map(|f| f.1.clone()).collect::<Vec<_>>().join("; "))
+        }
+    }
+}
+
+/// The share of events at a channel's top value (within 0.1 % of its range).
+pub fn saturated_fraction(s: &LoadedSample, c: usize) -> f64 {
+    let d = s.channels.len();
+    let top = s.ranges[c] * 0.999;
+    if !(top > 0.0) || s.n_events == 0 {
+        return 0.0;
+    }
+    (0..s.n_events).filter(|&r| s.events[r * d + c] as f64 >= top).count() as f64 / s.n_events as f64
+}
+
+/// The verdict for a sample; `median_events` is the median event count of all loaded samples (0 = unknown).
+pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
+    let mut f: Vec<(Status, String)> = Vec::new();
+    if median_events > 0.0 {
+        let dev = (s.n_events as f64 - median_events).abs() / median_events;
+        if dev >= 0.5 {
+            f.push((Status::Fail, format!("{} events, {:.0} % from the median of the samples ({:.0})", s.n_events, 100.0 * dev, median_events)));
+        } else if dev >= 0.2 {
+            f.push((Status::Warn, format!("{} events, {:.0} % from the median of the samples ({:.0})", s.n_events, 100.0 * dev, median_events)));
+        }
+    }
+    if s.n_events < 1000 {
+        f.push((Status::Warn, format!("only {} events", s.n_events)));
+    }
+    for c in 0..s.n_base {
+        let name = &s.channels[c];
+        if name.to_ascii_uppercase().contains("TIME") {
+            continue;
+        }
+        let sat = saturated_fraction(s, c);
+        if sat >= 0.20 {
+            f.push((Status::Fail, format!("{:.1} % of events saturated on {name}", 100.0 * sat)));
+        } else if sat >= 0.02 {
+            f.push((Status::Warn, format!("{:.1} % of events saturated on {name}", 100.0 * sat)));
+        }
+    }
+    f.sort_by(|a, b| b.0.cmp(&a.0));
+    Verdict { status: f.first().map_or(Status::Pass, |x| x.0), findings: f }
+}
+
+pub fn median_events(samples: &[LoadedSample]) -> f64 {
+    let v: Vec<f64> = samples.iter().map(|s| s.n_events as f64).collect();
+    if v.len() < 2 {
+        0.0 // one sample has nothing to be compared with
+    } else {
+        sf_core::stats::median(&v)
+    }
+}
+
+fn norm(k: &str) -> String {
+    k.trim().trim_start_matches('$').to_ascii_lowercase()
+}
+
+fn kw<'a>(s: &'a LoadedSample, key: &str) -> Option<&'a str> {
+    s.keywords.iter().find(|(k, _)| norm(k) == key).map(|(_, v)| v.as_str()).filter(|v| !v.trim().is_empty())
+}
+
+/// The acquisition keywords worth showing first.
+pub fn summary(s: &LoadedSample) -> Vec<(String, String)> {
+    let mut out = vec![("Sample".to_string(), s.name.clone()), ("Events read".to_string(), s.n_events.to_string())];
+    for (label, key) in [
+        ("Total events ($TOT)", "tot"),
+        ("Parameters ($PAR)", "par"),
+        ("Cytometer ($CYT)", "cyt"),
+        ("System ($SYS)", "sys"),
+        ("Acquisition date ($DATE)", "date"),
+        ("Begin time ($BTIM)", "btim"),
+        ("End time ($ETIM)", "etim"),
+        ("Operator ($OP)", "op"),
+        ("Source ($SRC)", "src"),
+        ("Experiment ($EXP)", "exp"),
+        ("FCS version", "fcsversion"),
+        ("Byte order ($BYTEORD)", "byteord"),
+        ("Data type ($DATATYPE)", "datatype"),
+    ] {
+        if let Some(v) = kw(s, key) {
+            out.push((label.to_string(), v.to_string()));
+        }
+    }
+    out.push(("Spillover matrix in the file".to_string(), if s.embedded_spillover().is_some() { "yes".into() } else { "no".into() }));
+    if let Some(p) = &s.path {
+        out.push(("File".to_string(), p.display().to_string()));
+    }
+    out
+}
+
+/// `[number, $PnN, $PnS, $PnR, $PnB, $PnE]` per parameter, from the file's own keywords.
+pub fn parameters(s: &LoadedSample) -> Vec<[String; 6]> {
+    let par: usize = kw(s, "par").and_then(|v| v.trim().parse().ok()).unwrap_or(s.n_base);
+    (1..=par)
+        .map(|j| {
+            let g = |x: &str| kw(s, &format!("p{j}{x}")).unwrap_or("").to_string();
+            let n = g("n");
+            [j.to_string(), if n.is_empty() { format!("P{j}") } else { n }, g("s"), g("r"), g("b"), g("e")]
+        })
+        .collect()
+}
+
+/// Every keyword, the standard ($) ones first, each group in alphabetical order.
+pub fn keywords(s: &LoadedSample) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = s.keywords.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    v.sort_by(|a, b| (!a.0.starts_with('$'), a.0.to_ascii_lowercase()).cmp(&(!b.0.starts_with('$'), b.0.to_ascii_lowercase())));
+    v
+}
+
+/// The whole diagnosis as text (the agents' `fcs_diagnostics` command).
+pub fn report(s: &LoadedSample, median: f64) -> String {
+    let v = verdict(s, median);
+    let mut out = format!("{}\n", v.line());
+    for (k, val) in summary(s) {
+        out.push_str(&format!("{k}: {val}\n"));
+    }
+    out.push_str("Parameters (n, name, marker, range, bits, amplification):\n");
+    for p in parameters(s) {
+        out.push_str(&format!("  {}\n", p.iter().map(String::as_str).collect::<Vec<_>>().join(" | ")));
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(n: usize, saturate_every: usize) -> LoadedSample {
+        let ev: Vec<f32> = (0..n).flat_map(|i| [if saturate_every > 0 && i % saturate_every == 0 { 262_143.9 } else { 50_000.0 }, 1000.0]).collect();
+        let mut s = LoadedSample::synthetic("x.fcs", &["FSC-A", "Time"], vec![262_144.0, 262_144.0], ev);
+        s.keywords.insert("$PAR".into(), "2".into());
+        s.keywords.insert("$P1N".into(), "FSC-A".into());
+        s.keywords.insert("$P1R".into(), "262144".into());
+        s.keywords.insert("$CYT".into(), "LSRFortessa".into());
+        s.keywords.insert("CREATOR".into(), "BD FACSDiva".into());
+        s
+    }
+
+    #[test]
+    fn the_verdict_follows_the_old_event_count_rule_and_catches_saturation() {
+        assert_eq!(verdict(&sample(10_000, 0), 10_500.0).status, Status::Pass);
+        assert_eq!(verdict(&sample(10_000, 0), 14_000.0).status, Status::Warn, "29 % below the median");
+        assert_eq!(verdict(&sample(4_000, 0), 10_000.0).status, Status::Fail, "60 % below");
+        let sat = verdict(&sample(10_000, 10), 10_000.0);
+        assert_eq!(sat.status, Status::Warn);
+        assert!(sat.line().contains("10.0 % of events saturated on FSC-A"), "{}", sat.line());
+        assert_eq!(verdict(&sample(10_000, 2), 0.0).status, Status::Fail, "half the events saturated");
+        assert_eq!(verdict(&sample(500, 0), 0.0).status, Status::Warn, "few events");
+        assert_eq!(median_events(&[sample(1000, 0)]), 0.0, "a single sample is not compared");
+    }
+
+    #[test]
+    fn the_file_describes_itself() {
+        let s = sample(2000, 0);
+        let sum = summary(&s);
+        assert!(sum.iter().any(|(k, v)| k == "Cytometer ($CYT)" && v == "LSRFortessa"));
+        let p = parameters(&s);
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[0][1].as_str(), p[0][3].as_str()), ("FSC-A", "262144"));
+        assert_eq!(p[1][1], "P2", "a parameter without $PnN keeps its number");
+        let k = keywords(&s);
+        assert!(k.first().unwrap().0.starts_with('$') && k.last().unwrap().0 == "CREATOR");
+        assert!(report(&s, 0.0).starts_with("QC: PASS"));
+    }
+}

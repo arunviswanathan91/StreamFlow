@@ -109,6 +109,7 @@ impl App {
             "export_statistics" => self.t_export_stats(input).map(ToolOutput::ok),
             "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
             "create_boolean" => self.t_boolean(input).map(ToolOutput::ok),
+            "fcs_diagnostics" => self.sample_arg(input).map(|si| ToolOutput::ok(crate::fcs_diag::report(self.session.sample(si), crate::fcs_diag::median_events(self.session.samples())))),
             "check_panel" => self.sample_arg(input).map(|si| ToolOutput::ok(self.panel_report(si))),
             "screenshot" => Err("there is no window to take a picture of (headless session); use view_plot".into()),
             other => Err(format!("unknown command '{other}'; the commands are: {}", crate::assist::tools::names().join(", "))),

@@ -14,6 +14,7 @@ pub mod density;
 pub mod describe;
 pub mod drawing;
 pub mod embed;
+pub mod fcs_diag;
 pub mod figure;
 pub mod figure_font;
 pub mod plot_figure;

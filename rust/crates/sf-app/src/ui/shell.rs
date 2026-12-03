@@ -308,6 +308,11 @@ impl App {
                         self.hop_sample(active.unwrap(), next.unwrap());
                     }
                     ui.separator();
+                    if item(ui, !self.session.samples().is_empty(), "FCS diagnostics…", "") {
+                        ui.close_menu();
+                        let si = w.as_ref().map_or(self.ws.tree_sample, |w| w.sample).min(self.session.samples().len().saturating_sub(1));
+                        self.dlg.diag = Some((si, 0, String::new()));
+                    }
                     if item(ui, !self.session.samples().is_empty(), "Panel spectral check…", "") {
                         ui.close_menu();
                         let si = w.as_ref().map_or(self.ws.tree_sample, |w| w.sample).min(self.session.samples().len().saturating_sub(1));

@@ -47,6 +47,8 @@ pub struct State {
     pub gate_colors: HashMap<(usize, NodeId), [u8; 3]>,
     /// Statistics shown under a gate's name on plots.
     pub stat_cache: HashMap<(usize, NodeId, String), (u64, Option<f64>)>,
+    /// Each sample's QC verdict, with the (sample count, name, events) it was made for.
+    pub qc_cache: HashMap<usize, ((usize, String, usize), crate::fcs_diag::Verdict)>,
     thumbs: HashMap<(usize, u64), (u64, TextureHandle)>,
     /// How the graph area arranges the open graphs.
     pub layout: super::graph_area::GraphLayout,
@@ -84,6 +86,7 @@ impl Default for State {
             gate_clip_below: Vec::new(),
             gate_colors: HashMap::new(),
             stat_cache: HashMap::new(),
+            qc_cache: HashMap::new(),
             thumbs: HashMap::new(),
         }
     }
@@ -516,7 +519,16 @@ impl App {
                             ui.vertical(|ui| {
                             ui.set_width(176.0);
                             ui.set_min_height(196.0);
-                            ui.label(RichText::new(name.trim_end_matches(".fcs")).size(12.0).strong());
+                            let v = self.qc_verdict(si);
+                            ui.horizontal(|ui| {
+                                let c = v.status.colour();
+                                let (r, resp) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::click());
+                                ui.painter().circle_filled(r.center(), 5.0, Color32::from_rgb(c[0], c[1], c[2]));
+                                if resp.on_hover_text(format!("{}\nClick for the FCS diagnostics.", v.line())).clicked() {
+                                    self.dlg.diag = Some((si, 0, String::new()));
+                                }
+                                ui.label(RichText::new(name.trim_end_matches(".fcs")).size(12.0).strong());
+                            });
                             let Some(node) = node else {
                                 ui.add_space(70.0);
                                 theme::caption(ui, "no such population");

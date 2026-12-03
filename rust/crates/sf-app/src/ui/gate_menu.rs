@@ -24,6 +24,8 @@ pub struct Dialogs {
     pub stat: Option<(usize, NodeId, usize, String)>,
     /// Samples > Panel spectral check: the report shown.
     pub panel: Option<String>,
+    /// FCS diagnostics: (sample, tab 0 summary / 1 parameters / 2 keywords, keyword filter).
+    pub diag: Option<(usize, u8, String)>,
     /// The percentile chosen in that dialog (0 means not set yet: 95 is used).
     pub stat_pct: f64,
     pub subsample: Option<(usize, NodeId, usize)>,
@@ -741,7 +743,84 @@ impl App {
         format!("Sample {si} ({}).\n{}", s.name, crate::panel_check::report(&chans, m.as_ref()))
     }
 
+    /// The QC verdict of a sample against the median event count of everything loaded.
+    pub fn qc_verdict(&mut self, si: usize) -> crate::fcs_diag::Verdict {
+        // a pass over every event of every channel: kept until the set of samples changes
+        let key = (self.session.samples().len(), self.session.sample(si).name.clone(), self.session.sample(si).n_events);
+        if let Some((k, v)) = self.ws.qc_cache.get(&si) {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let v = crate::fcs_diag::verdict(self.session.sample(si), crate::fcs_diag::median_events(self.session.samples()));
+        self.ws.qc_cache.insert(si, (key, v.clone()));
+        v
+    }
+
+    fn diag_window(&mut self, ctx: &egui::Context) {
+        let Some((si, mut tab, mut filter)) = self.dlg.diag.clone() else { return };
+        if si >= self.session.samples().len() {
+            self.dlg.diag = None;
+            return;
+        }
+        let v = self.qc_verdict(si);
+        let s = self.session.sample(si);
+        let mut open = true;
+        egui::Window::new(format!("FCS diagnostics · {}", s.name)).open(&mut open).resizable(true).default_size([560.0, 460.0]).show(ctx, |ui| {
+            let c = v.status.colour();
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 5.5, Color32::from_rgb(c[0], c[1], c[2]));
+                ui.label(RichText::new(v.line()).strong());
+            });
+            ui.horizontal(|ui| {
+                for (i, t) in ["Summary", "Parameters", "Keywords"].iter().enumerate() {
+                    ui.selectable_value(&mut tab, i as u8, *t);
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(360.0).show(ui, |ui| match tab {
+                0 => {
+                    egui::Grid::new("diag_sum").striped(true).num_columns(2).show(ui, |ui| {
+                        for (k, val) in crate::fcs_diag::summary(s) {
+                            ui.label(RichText::new(k).color(theme::muted()));
+                            ui.label(val);
+                            ui.end_row();
+                        }
+                    });
+                }
+                1 => {
+                    egui::Grid::new("diag_par").striped(true).num_columns(6).show(ui, |ui| {
+                        for h in ["#", "Name ($PnN)", "Marker ($PnS)", "Range ($PnR)", "Bits ($PnB)", "Amp ($PnE)"] {
+                            ui.label(RichText::new(h).strong());
+                        }
+                        ui.end_row();
+                        for p in crate::fcs_diag::parameters(s) {
+                            for cell in p {
+                                ui.label(cell);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                }
+                _ => {
+                    ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Filter keywords").desired_width(240.0));
+                    let q = filter.to_ascii_lowercase();
+                    egui::Grid::new("diag_kw").striped(true).num_columns(2).show(ui, |ui| {
+                        for (k, val) in crate::fcs_diag::keywords(s).into_iter().filter(|(k, val)| q.is_empty() || k.to_ascii_lowercase().contains(&q) || val.to_ascii_lowercase().contains(&q)) {
+                            ui.label(RichText::new(k).monospace().size(11.5));
+                            ui.add(egui::Label::new(RichText::new(val).size(11.5)).truncate());
+                            ui.end_row();
+                        }
+                    });
+                }
+            });
+        });
+        self.dlg.diag = if open { Some((si, tab, filter)) } else { None };
+    }
+
     pub(crate) fn context_dialogs(&mut self, ctx: &egui::Context) {
+        self.diag_window(ctx);
         if let Some(text) = self.dlg.panel.clone() {
             let mut open = true;
             egui::Window::new("Panel spectral check").open(&mut open).resizable(true).default_width(520.0).show(ctx, |ui| {
