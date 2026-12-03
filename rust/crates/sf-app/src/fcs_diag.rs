@@ -78,6 +78,15 @@ pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
     if s.n_events < 1000 {
         f.push((Status::Warn, format!("only {} events", s.n_events)));
     }
+    // the run over time: measured on 57 real files, 0-15 % of time slices ran outside half..twice the median rate
+    if let Some(fr) = flow_rate(s, RATE_SLICES) {
+        let text = format!("the event rate was unstable in {:.0} % of the run (a clog, bubble or burst)", 100.0 * fr.unstable);
+        if fr.unstable >= 0.5 {
+            f.push((Status::Fail, text));
+        } else if fr.unstable >= 0.2 {
+            f.push((Status::Warn, text));
+        }
+    }
     for c in 0..s.n_base {
         let name = &s.channels[c];
         if name.to_ascii_uppercase().contains("TIME") {
@@ -92,6 +101,41 @@ pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
     }
     f.sort_by(|a, b| b.0.cmp(&a.0));
     Verdict { status: f.first().map_or(Status::Pass, |x| x.0), findings: f }
+}
+
+/// The acquisition over time: events per time slice (from the Time channel), and which slices ran unusually slow or
+/// fast against the median slice (below half, or above twice it: a clog, a bubble, a burst). The first and last slice
+/// are usually partial and are not judged.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlowRate {
+    pub counts: Vec<usize>,
+    pub flagged: Vec<bool>,
+    /// Share of the judged slices that were flagged.
+    pub unstable: f64,
+}
+
+pub const RATE_SLICES: usize = 50;
+
+pub fn flow_rate(s: &LoadedSample, slices: usize) -> Option<FlowRate> {
+    let t = (0..s.n_base).find(|&c| s.channels[c].trim().eq_ignore_ascii_case("time"))?;
+    let d = s.channels.len();
+    let v: Vec<f64> = (0..s.n_events).map(|r| s.events[r * d + t] as f64).filter(|x| x.is_finite()).collect();
+    if v.len() < 1000 || slices < 5 {
+        return None;
+    }
+    let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x)));
+    if !(hi > lo) {
+        return None;
+    }
+    let mut counts = vec![0usize; slices];
+    for x in &v {
+        counts[(((x - lo) / (hi - lo)) * slices as f64).min(slices as f64 - 1.0) as usize] += 1;
+    }
+    let inner: Vec<f64> = counts[1..slices - 1].iter().map(|&c| c as f64).collect();
+    let med = sf_core::stats::median(&inner);
+    let flagged: Vec<bool> = (0..slices).map(|i| i > 0 && i < slices - 1 && (counts[i] as f64) < 0.5 * med || (i > 0 && i < slices - 1 && counts[i] as f64 > 2.0 * med)).collect();
+    let unstable = flagged.iter().filter(|&&f| f).count() as f64 / (slices - 2) as f64;
+    Some(FlowRate { counts, flagged, unstable })
 }
 
 pub fn median_events(samples: &[LoadedSample]) -> f64 {
@@ -166,6 +210,9 @@ pub fn report(s: &LoadedSample, median: f64) -> String {
     for (k, val) in summary(s) {
         out.push_str(&format!("{k}: {val}\n"));
     }
+    if let Some(fr) = flow_rate(s, RATE_SLICES) {
+        out.push_str(&format!("Flow rate: {:.0} % of the run outside half to twice the median rate ({RATE_SLICES} time slices)\n", 100.0 * fr.unstable));
+    }
     out.push_str("Parameters (n, name, marker, range, bits, amplification):\n");
     for p in parameters(s) {
         out.push_str(&format!("  {}\n", p.iter().map(String::as_str).collect::<Vec<_>>().join(" | ")));
@@ -216,5 +263,36 @@ mod tests {
         let k = keywords(&s);
         assert!(k.first().unwrap().0.starts_with('$') && k.last().unwrap().0 == "CREATOR");
         assert!(report(&s, 0.0).starts_with("QC: PASS"));
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    /// 20 000 events over 100 s at an even rate, or with a clog: almost nothing between 30 s and 70 s.
+    fn run(clog: bool) -> LoadedSample {
+        let mut t = Vec::new();
+        let mut k = 0.0;
+        while t.len() < 20_000 && k < 100.0 {
+            let slow = clog && (30.0..70.0).contains(&k);
+            k += if slow { 0.05 } else { 0.004 };
+            t.push(k as f32);
+        }
+        let ev: Vec<f32> = t.iter().flat_map(|&x| [50_000.0, x]).collect();
+        LoadedSample::synthetic("r.fcs", &["FSC-A", "Time"], vec![262_144.0, 262_144.0], ev)
+    }
+
+    #[test]
+    fn a_clog_shows_as_unstable_flow_and_an_even_run_does_not() {
+        let even = flow_rate(&run(false), RATE_SLICES).unwrap();
+        assert!(even.unstable < 0.05, "{}", even.unstable);
+        assert_eq!(verdict(&run(false), 0.0).status, Status::Pass);
+        let clog = flow_rate(&run(true), RATE_SLICES).unwrap();
+        assert!(clog.unstable >= 0.2, "a 40 % stretch at a tenth of the rate: {}", clog.unstable);
+        let v = verdict(&run(true), 0.0);
+        assert!(v.status >= Status::Warn && v.line().contains("event rate was unstable"), "{}", v.line());
+        let no_time = LoadedSample::synthetic("n.fcs", &["FSC-A"], vec![262_144.0], vec![1.0; 2000]);
+        assert!(flow_rate(&no_time, RATE_SLICES).is_none());
     }
 }

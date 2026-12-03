@@ -781,6 +781,19 @@ impl App {
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(360.0).show(ui, |ui| match tab {
                 0 => {
+                    // the event rate over the run: a bar per time slice, the unusually slow or fast ones in red
+                    if let Some(fr) = crate::fcs_diag::flow_rate(s, crate::fcs_diag::RATE_SLICES) {
+                        ui.label(RichText::new(format!("Events over time ({:.0} % of the run outside half to twice the median rate)", 100.0 * fr.unstable)).size(11.5).color(theme::muted()));
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(480.0), 46.0), egui::Sense::hover());
+                        let max = fr.counts.iter().copied().max().unwrap_or(1).max(1) as f32;
+                        let w = r.width() / fr.counts.len() as f32;
+                        for (i, (&c, &bad)) in fr.counts.iter().zip(&fr.flagged).enumerate() {
+                            let h = r.height() * c as f32 / max;
+                            let bar = egui::Rect::from_min_max(egui::pos2(r.left() + i as f32 * w + 0.5, r.bottom() - h), egui::pos2(r.left() + (i + 1) as f32 * w - 0.5, r.bottom()));
+                            ui.painter().rect_filled(bar, 0.0, if bad { Color32::from_rgb(0xF4, 0x43, 0x36) } else { Color32::from_rgb(0x4C, 0x8B, 0xC9) });
+                        }
+                        ui.add_space(6.0);
+                    }
                     egui::Grid::new("diag_sum").striped(true).num_columns(2).show(ui, |ui| {
                         for (k, val) in crate::fcs_diag::summary(s) {
                             ui.label(RichText::new(k).color(theme::muted()));
