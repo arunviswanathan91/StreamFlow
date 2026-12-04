@@ -53,10 +53,11 @@ impl Verdict {
     }
 }
 
-/// The share of events at a channel's top value (within 0.1 % of its range).
+/// The share of events at a channel's top value (within 0.1 % of its range; the top channel of integer data,
+/// decoded for log-amplified channels, see [`LoadedSample::saturation_level`]).
 pub fn saturated_fraction(s: &LoadedSample, c: usize) -> f64 {
     let d = s.channels.len();
-    let top = s.ranges[c] * 0.999;
+    let top = s.saturation_level(c, 0.999);
     if !(top > 0.0) || s.n_events == 0 {
         return 0.0;
     }
@@ -249,6 +250,28 @@ mod tests {
         assert_eq!(verdict(&sample(10_000, 2), 0.0).status, Status::Fail, "half the events saturated");
         assert_eq!(verdict(&sample(500, 0), 0.0).status, Status::Warn, "few events");
         assert_eq!(median_events(&[sample(1000, 0)]), 0.0, "a single sample is not compared");
+    }
+
+    #[test]
+    fn saturation_is_found_on_decoded_log_channels_and_integer_channels() {
+        // a FACSCalibur-like file: 16-bit integers, $PnR 1024; FL1-H is 4-decade log ("4,1"), decoded on reading to
+        // 1..10,000 (the range the sample reports), so its top channel 1023 reads ~9,910
+        let top = 10f64.powf(4.0 * 1023.0 / 1024.0) as f32;
+        let below = 10f64.powf(4.0 * 1022.0 / 1024.0) as f32;
+        let ev: Vec<f32> = (0..10_000).flat_map(|i| [if i % 4 == 0 { top } else if i % 4 == 1 { below } else { 100.0 }, if i % 10 == 0 { 1023.0 } else { 300.0 }]).collect();
+        let mut s = LoadedSample::synthetic("calibur.fcs", &["FL1-H", "FSC-H"], vec![10_000.0, 1024.0], ev);
+        for (k, v) in [("$DATATYPE", "I"), ("$P1N", "FL1-H"), ("$P1R", "1024"), ("$P1E", "4,1"), ("$P2N", "FSC-H"), ("$P2R", "1024"), ("$P2E", "0,0")] {
+            s.keywords.insert(k.into(), v.into());
+        }
+        assert!((saturated_fraction(&s, 0) - 0.25).abs() < 1e-9, "only the top channel counts: {}", saturated_fraction(&s, 0));
+        assert!((saturated_fraction(&s, 1) - 0.10).abs() < 1e-9, "a linear 0..1023 channel tops out at 1023: {}", saturated_fraction(&s, 1));
+        let v = verdict(&s, 0.0);
+        assert_eq!(v.status, Status::Fail, "{}", v.line());
+        assert!(v.line().contains("25.0 % of events saturated on FL1-H"), "{}", v.line());
+        // the clean-up's margin events use the same top
+        let spec = crate::qc_clean::CleanSpec { margins: true, ..Default::default() };
+        let (keep, _) = crate::qc_clean::keep_mask(&s, &spec);
+        assert_eq!(keep.iter().filter(|k| !**k).count(), 2500 + 1000 - 500, "the FL1-H tops and the FSC-H tops (500 events are both)");
     }
 
     #[test]

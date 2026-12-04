@@ -333,6 +333,9 @@ impl App {
             "density" => ColorBy::Density,
             "cluster" => {
                 self.d_need_clusters()?;
+                if self.disc.clus.as_ref().map(|c| c.labels.len()) != Some(self.disc.emb.as_ref().unwrap().input.n()) {
+                    return Err("the clusters were made on other pooled events than the map; run_clustering again (without pooling arguments) to cluster the map's events".into());
+                }
                 ColorBy::Cluster
             }
             "sample" => ColorBy::Sample,
@@ -494,8 +497,18 @@ impl App {
         }
         let inp = self.disc.input.clone().ok_or("there are no pooled events yet")?;
         let feats: Vec<String> = inp.request.features.iter().map(|f| self.session.channel_label(f)).collect();
-        let xy = self.disc.emb.as_ref().map(|e| e.xy.clone());
-        let clus = self.disc.clus.clone();
+        // the map and the clusters are written only when they belong to exactly these pooled events (same rows, in
+        // the same order); otherwise a column would describe other events
+        let xy = match self.disc.emb.as_ref() {
+            Some(e) if e.input.rows == inp.rows && e.xy.len() == 2 * inp.n() => Some(e.xy.clone()),
+            Some(_) => return Err("the map was made from other pooled events than the current ones (the pooling changed since); run_dim_reduction again, or export the pooled events after it".into()),
+            None => None,
+        };
+        let clus = match self.disc.clus.clone() {
+            Some(c) if c.labels.len() == inp.n() => Some(c),
+            Some(_) => return Err("the clusters do not belong to the current pooled events; run_clustering again".into()),
+            None => None,
+        };
         let q = |s: &str| if s.contains([',', '"', '\n']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
         let mut out = String::from("sample,event");
         if xy.is_some() {

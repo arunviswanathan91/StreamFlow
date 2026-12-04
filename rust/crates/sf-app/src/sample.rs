@@ -116,6 +116,33 @@ impl LoadedSample {
         self.channel_index(name).map_or(262_144.0, |i| self.ranges[i])
     }
 
+    /// The value from which an event of channel `c` counts as piled at the top of the channel's range (saturated).
+    /// Float data: `frac` of `$PnR`. Integer data: the top storable channel, `$PnR` − 1, and for a log-amplified
+    /// channel (`$PnE` decades > 0, decoded to linear values on reading) that channel's DECODED value: a 4-decade
+    /// 0..1023 channel reports a range of 10,000 but its top event decodes to ~9,910, which a fraction of the
+    /// range never reaches.
+    pub fn saturation_level(&self, c: usize, frac: f64) -> f64 {
+        let float = self.ranges.get(c).map_or(f64::INFINITY, |r| r * frac);
+        if c >= self.n_base {
+            return float;
+        }
+        let kw = |k: String| self.keywords.get(&k).map(|v| v.trim().to_string());
+        // only when the file's own parameter table describes this channel (same name at the same position)
+        if kw("$DATATYPE".into()).map_or(true, |t| !t.eq_ignore_ascii_case("I")) || kw(format!("$P{}N", c + 1)).as_deref() != Some(self.channels[c].trim()) {
+            return float;
+        }
+        let Some(r) = kw(format!("$P{}R", c + 1)).and_then(|v| v.parse::<f64>().ok()).filter(|r| r.is_finite() && *r > 0.0) else { return float };
+        // the top channel, never above the fraction (a range of 1024 tops out at 1023)
+        let x = (r - 1.0).min(frac * r).max(0.0);
+        let mut e = kw(format!("$P{}E", c + 1)).unwrap_or_default().split(',').map(|v| v.trim().parse::<f64>().ok()).collect::<Vec<_>>().into_iter();
+        let level = match (e.next().flatten(), e.next().flatten()) {
+            (Some(dec), Some(log0)) if dec > 0.0 && dec.is_finite() => 10f64.powf(dec * x / r) * if log0 > 0.0 { log0 } else { 1.0 },
+            _ => x,
+        };
+        // the events are stored as f32: allow their rounding
+        level * (1.0 - 1e-6)
+    }
+
     /// The matrix embedded in the file, if any.
     pub fn embedded_spillover(&self) -> Option<Result<CompInfo, String>> {
         // keys differ between writers (`$SPILLOVER`, `$SPILL`, `SPILL`, ...); match on the bare name

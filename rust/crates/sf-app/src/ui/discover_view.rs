@@ -359,6 +359,16 @@ impl App {
                 { let session = &self.session; self.disc.thresholds = self.disc.thresholds_for(&input, &|c| session.fmo(c).map(|f| f.level)); }
                 self.disc.input = Some(input);
                 self.disc.clus = None;
+                // the map belongs to the events it was made from: with new pooled events it is gone too (its
+                // positions would be read against other events' rows and clusters)
+                self.disc.emb = None;
+                self.disc.range = None;
+                self.disc.tex = None;
+                self.disc.split_tex.clear();
+                self.disc.cmp.reset();
+                if self.disc.color == ColorBy::Changed {
+                    self.disc.color = ColorBy::Density;
+                }
                 true
             }
             Err(e) => {
@@ -1408,8 +1418,9 @@ impl App {
             ColorBy::Density => vec![Color32::from_rgb(0x1F, 0x77, 0xB4); n],
             ColorBy::Sample => input.rows.iter().map(|r| PALETTE[r.0 % PALETTE.len()]).collect(),
             ColorBy::Cluster => match &self.disc.clus {
-                Some(c) => c.labels.iter().map(|l| l.map_or(Color32::from_gray(90), |l| PALETTE[l % PALETTE.len()])).collect(),
-                None => vec![Color32::GRAY; n],
+                Some(c) if c.labels.len() == n => c.labels.iter().map(|l| l.map_or(Color32::from_gray(90), |l| PALETTE[l % PALETTE.len()])).collect(),
+                // no clusters, or clusters of other pooled events: never coloured by someone else's labels
+                _ => vec![Color32::GRAY; n],
             },
             ColorBy::Marker(j) => {
                 let col = input.column(j);
@@ -1525,7 +1536,7 @@ impl App {
             } else {
                 let cols = self.point_colours(&emb);
                 let dim = self.disc.color == ColorBy::Cluster && self.disc.picked.iter().any(|&p| p);
-                let labels = self.disc.clus.as_ref().map(|c| c.labels.clone());
+                let labels = self.disc.clus.as_ref().map(|c| c.labels.clone()).filter(|l| l.len() == n);
                 for i in 0..n {
                     let (x, y) = (emb.xy[2 * i], emb.xy[2 * i + 1]);
                     if x < range.x0 || x > range.x1 || y < range.y0 || y > range.y1 {

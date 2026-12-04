@@ -108,6 +108,9 @@ impl App {
     }
 
     pub fn run_cross_sample(&mut self) {
+        // cleared first: a run that stops early must not leave the previous selection's matrix as its answer
+        let before = self.xs.matrix.take().map(|m| m.populations);
+        self.xs.drift = None;
         self.xs_sync();
         let sel = self.xs_selected();
         if sel.is_empty() {
@@ -121,6 +124,10 @@ impl App {
             return;
         }
         self.status = format!("{} sample(s) × {} population(s).", m.samples.len(), m.populations.len());
+        // the ticks are by position: a different list of populations starts with every population ticked again
+        if before.as_ref() != Some(&m.populations) {
+            self.xs.use_pop = vec![true; m.populations.len()];
+        }
         self.xs.use_pop.resize(m.populations.len(), true);
         self.xs.drift_pop = self.xs.drift_pop.min(m.populations.len() - 1);
         self.xs.matrix = Some(m);
@@ -128,6 +135,7 @@ impl App {
     }
 
     pub fn run_drift(&mut self) {
+        self.xs.drift = None;
         let Some(m) = self.xs.matrix.as_ref() else { return };
         let (samples, pop) = (m.samples.clone(), m.populations[self.xs.drift_pop.min(m.populations.len() - 1)].clone());
         let chans = cross_sample::fluorescence_channels(&self.session.sample(samples[0]).channels.clone());
@@ -136,6 +144,8 @@ impl App {
     }
 
     pub fn run_classifier(&mut self) {
+        // cleared first: an early return below must not leave the previous run's classifier as this run's result
+        self.xs.class = None;
         self.xs_sync();
         let sel = self.xs_selected();
         if sel.len() < 2 {
@@ -146,6 +156,9 @@ impl App {
         if m.populations.is_empty() {
             self.status = "Feature vectors are empty — gate at least one population first.".into();
             return;
+        }
+        if self.xs.matrix.as_ref().map(|x| &x.populations) != Some(&m.populations) {
+            self.xs.use_pop = vec![true; m.populations.len()];
         }
         self.xs.use_pop.resize(m.populations.len(), true);
         let (feats, flat) = cross_sample::feature_matrix(&m, &self.xs.use_pop);
