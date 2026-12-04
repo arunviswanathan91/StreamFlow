@@ -188,6 +188,13 @@ impl App {
             Err(e) => return ToolOutput::err(e),
         };
         let existed: Vec<bool> = checked.writes.iter().map(|p| p.exists()).collect();
+        // a file may go in a new subfolder of an allowed folder (Documents\StreamFLOW\<experiment>\...): the whole
+        // path was checked above, so making its missing folders stays inside what the user allowed
+        for p in &checked.writes {
+            if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+                let _ = std::fs::create_dir_all(dir);
+            }
+        }
         let out = self.dispatch_tool(name, &checked.input);
         for (p, existed) in checked.writes.iter().zip(existed) {
             if p.is_file() && (!out.is_error || !existed) {
@@ -220,7 +227,7 @@ impl App {
             "export_statistics" => self.t_export_stats(input).map(ToolOutput::ok),
             "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
             "create_boolean" => self.t_boolean(input).map(ToolOutput::ok),
-            "fcs_diagnostics" => self.sample_arg(input).map(|si| ToolOutput::ok(crate::fcs_diag::report(self.session.sample(si), crate::fcs_diag::median_events(self.session.samples())))),
+            "fcs_diagnostics" => self.sample_arg(input).map(|si| ToolOutput::ok(crate::fcs_diag::report_among(self.session.samples(), si))),
             "gating_strategy" => self.t_strategy(input),
             "save_gating_template" => self.sample_arg(input).and_then(|si| self.save_gating_template(si, &text_path(input).ok_or("'path' is required")?)).map(ToolOutput::ok),
             "apply_gating_template" => (|| {
@@ -643,24 +650,12 @@ impl App {
             Some(y) => Some(self.channel_arg(si, y)?),
             None => None,
         };
-        let made: Vec<NodeId> = if kind == "bisector" {
-            let xs = self.scale_of(si, &x);
-            let cx = xs.build()?.forward(need(input, "x")?);
-            self.session.add_bisector(si, parent, &x, &xs, cx)?
-        } else if kind == "quadrant" {
-            let yc = y.clone().ok_or("a quadrant needs 'y_channel'")?;
-            let (xs, ys) = (self.scale_of(si, &x), self.scale_of(si, &yc));
-            let (cx, cy) = (xs.build()?.forward(need(input, "x")?), ys.build()?.forward(need(input, "y")?));
-            self.session.add_quadrants(si, parent, (&x, &xs), (&yc, &ys), cx, cy)?
-        } else {
-            let name = text(input, "name").ok_or("'name' is required")?.to_string();
-            let taken = self.session.tree(si).children(parent).map(|c| c.iter().any(|&k| self.session.tree(si).name(k).ok() == Some(name.as_str()))).unwrap_or(false);
-            if taken {
-                return Err(format!("\"{name}\" already exists under {}; choose another name, or use edit_gate to change it", path_text(&parent_path)));
-            }
-            let gate = self.gate_from(si, &kind, &x, y.as_deref(), input)?;
-            vec![self.session.paste_gate(si, parent, gate, &name)?]
-        };
+        // the gate goes where apply_to says, never silently to the app's draw target (which by default shares every
+        // new gate with all samples, and so would put it on samples of another panel or other voltages)
+        let saved = std::mem::replace(&mut self.session.draw_target, crate::session::DrawTarget::ThisSample);
+        let made = self.create_nodes(si, parent, &parent_path, &kind, &x, y.as_deref(), input);
+        self.session.draw_target = saved;
+        let made = made?;
         let mut out = String::new();
         for &n in &made {
             let (c, pct) = self.pct_of_parent(si, n);
@@ -684,6 +679,29 @@ impl App {
         Ok(out.trim_end().to_string())
     }
 
+    /// The populations one create_gate call makes, in its own sample.
+    #[allow(clippy::too_many_arguments)]
+    fn create_nodes(&mut self, si: usize, parent: NodeId, parent_path: &[String], kind: &str, x: &str, y: Option<&str>, input: &Json) -> R<Vec<NodeId>> {
+        Ok(if kind == "bisector" {
+            let xs = self.scale_of(si, x);
+            let cx = xs.build()?.forward(need(input, "x")?);
+            self.session.add_bisector(si, parent, x, &xs, cx)?
+        } else if kind == "quadrant" {
+            let yc = y.ok_or("a quadrant needs 'y_channel'")?;
+            let (xs, ys) = (self.scale_of(si, x), self.scale_of(si, yc));
+            let (cx, cy) = (xs.build()?.forward(need(input, "x")?), ys.build()?.forward(need(input, "y")?));
+            self.session.add_quadrants(si, parent, (x, &xs), (yc, &ys), cx, cy)?
+        } else {
+            let name = text(input, "name").ok_or("'name' is required")?.to_string();
+            let taken = self.session.tree(si).children(parent).map(|c| c.iter().any(|&k| self.session.tree(si).name(k).ok() == Some(name.as_str()))).unwrap_or(false);
+            if taken {
+                return Err(format!("\"{name}\" already exists under {}; choose another name, or use edit_gate to change it", path_text(parent_path)));
+            }
+            let gate = self.gate_from(si, kind, x, y, input)?;
+            vec![self.session.paste_gate(si, parent, gate, &name)?]
+        })
+    }
+
     fn t_edit(&mut self, input: &Json) -> R<String> {
         let si = self.sample_arg(input)?;
         let path = path_arg(input, "population")?;
@@ -694,7 +712,7 @@ impl App {
             GateKind::Interval => "interval",
             GateKind::Ellipse => "ellipse",
             GateKind::Polygon => "polygon",
-            GateKind::Quadrant(_) => return Err("quadrant gates are moved together: delete the four quadrants and create the quadrant again".into()),
+            GateKind::Quadrant(_) => return self.edit_quadrant(si, node, &path, &old, input),
             GateKind::Indexed(_) => return Err("an event-list population has no geometry to edit".into()),
         };
         let mut g = self.gate_from(si, kind, &old.x_chan.clone(), old.y_chan.clone().as_deref(), input)?;
@@ -709,6 +727,28 @@ impl App {
         let (_, pct) = self.pct_of_parent(si, node);
         self.status = format!("AI agent changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(&path));
         Ok(format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent).{}", path_text(&path), fmt_count(before), fmt_count(after), self.outline_note(si, node)))
+    }
+
+    /// A quadrant moves as a whole: its crosshair goes to the data values `x`, `y` (on the scales it was drawn on)
+    /// and its four populations keep their names and what is gated below them (one undo step).
+    fn edit_quadrant(&mut self, si: usize, node: NodeId, path: &[String], old: &Gate, input: &Json) -> R<String> {
+        let (x, y) = match (input.get("x").and_then(Json::as_f64), input.get("y").and_then(Json::as_f64)) {
+            (Some(x), Some(y)) => (x, y),
+            _ => return Err("a quadrant is moved by its crosshair: give 'x' and 'y' (data values); its four populations move together".into()),
+        };
+        let (cx, cy) = (old.x_scale.build()?.forward(x), old.y_scale.build()?.forward(y));
+        let set = self.session.quadrant_set(si, node);
+        let before: Vec<usize> = set.iter().map(|&k| self.session.count(si, k)).collect();
+        self.session.move_quadrants(si, node, cx, cy)?;
+        let parent = path[..path.len().saturating_sub(1)].to_vec();
+        let mut out = format!("Moved the quadrant under \"{}\" on sample {si} to x = {x}, y = {y}:\n", path_text(&parent));
+        for (&k, b) in set.iter().zip(before) {
+            let name = self.session.tree(si).name(k).unwrap_or("?").to_string();
+            let (_, pct) = self.pct_of_parent(si, k);
+            out.push_str(&format!("  \"{name}\": {} → {} events ({pct:.2}% of parent)\n", fmt_count(b), fmt_count(self.session.count(si, k))));
+        }
+        self.status = format!("AI agent moved a quadrant under '{}' on sample {si}. Ctrl+Z to undo.", path_text(&parent));
+        Ok(out.trim_end().to_string())
     }
 
     fn t_rename(&mut self, input: &Json) -> R<String> {
@@ -731,6 +771,28 @@ impl App {
         if node == GateTree::ROOT {
             return Err("All Events cannot be deleted".into());
         }
+        // a gate given to a group (apply_to) belongs to the group: the agent says what happens to every copy
+        if let Some(owner) = self.session.gate_owner(si, node) {
+            use crate::session::GroupDelete;
+            let (mode, what) = match text(input, "group") {
+                Some("delete") => (GroupDelete::Entirely, "deleted from every sample of"),
+                Some("release") => (GroupDelete::ToSamples, "released to the samples of"),
+                Some(o) => return Err(format!("'group' is \"delete\" or \"release\", not \"{o}\"")),
+                None => {
+                    return Err(format!(
+                        "\"{}\" belongs to the group '{}' (it was applied to it). Pass group \"delete\" to remove it, and what is gated below it, from every sample of the group, or group \"release\" to leave every sample its own copy, which can then be deleted or edited on its own.",
+                        path_text(&path),
+                        owner.group
+                    ))
+                }
+            };
+            let removed = self.session.delete_from_group(si, node, mode)?;
+            self.status = format!("AI agent: '{}' {what} group '{}'.", path_text(&path), owner.group);
+            return Ok(match mode {
+                GroupDelete::ToSamples => format!("\"{}\" is no longer owned by the group '{}': every sample keeps its own copy.", path_text(&path), owner.group),
+                _ => format!("Deleted \"{}\" from {removed} sample(s) of the group '{}' (each sample can undo its own copy); it is kept where a sample had changed it.", path_text(&path), owner.group),
+            });
+        }
         let removed = self.session.delete(si, node)?;
         self.status = format!("AI agent deleted '{}' on sample {si}. Ctrl+Z to undo.", path_text(&path));
         Ok(format!("Deleted \"{}\" from sample {si} ({removed} population(s) including those below it). Undo brings it back.", path_text(&path)))
@@ -742,12 +804,16 @@ impl App {
             g if self.session.groups.iter().any(|x| x.name == g) => g.to_string(),
             g => return Err(format!("no sample group \"{g}\"; groups: {}", self.session.groups.iter().map(|x| x.name.clone()).collect::<Vec<_>>().join(", "))),
         };
-        let (n, skipped) = if children {
-            self.session.apply_subtree_to_group(si, node, &group)?
+        // a subtree reports how many gates it copied; the agent is told how many samples received them
+        let (n, what, skipped) = if children {
+            let (gates, skipped) = self.session.apply_subtree_to_group(si, node, &group)?;
+            let members = self.session.member_indices(&group);
+            let samples = members.into_iter().filter(|&s| s != si && self.node_at(s, path).is_ok()).count();
+            (samples, format!(" and the gates below it ({gates} gate(s))"), skipped)
         } else {
-            (self.session.apply_to_group(si, node, &group)?, vec![])
+            (self.session.apply_to_group(si, node, &group)?, String::new(), vec![])
         };
-        let mut out = format!("Applied \"{}\"{} to {n} sample(s) of {}.", path_text(path), if children { " and the gates below it" } else { "" }, if group == crate::session::ALL_SAMPLES { "all samples".to_string() } else { format!("group {group}") });
+        let mut out = format!("Applied \"{}\"{what} to {n} sample(s) of {}.", path_text(path), if group == crate::session::ALL_SAMPLES { "all samples".to_string() } else { format!("group {group}") });
         if !skipped.is_empty() {
             out.push_str(&format!(" Not placed: {}.", skipped.join("; ")));
         }
@@ -871,7 +937,13 @@ impl App {
 
     fn t_set_marker(&mut self, input: &Json) -> R<String> {
         self.need_samples()?;
-        let chan = self.channel_arg(0, text(input, "channel").ok_or("'channel' is required")?)?;
+        let asked = text(input, "channel").ok_or("'channel' is required")?;
+        // markers are named per channel across the workspace; the channel may belong to any loaded panel, not only
+        // sample 0's (sample 0's error lists its channels when no sample has it)
+        let chan = match (0..self.session.samples().len()).find_map(|i| self.channel_arg(i, asked).ok()) {
+            Some(c) => c,
+            None => self.channel_arg(0, asked)?,
+        };
         let marker = input.get("marker").and_then(Json::as_str).unwrap_or("").trim().to_string();
         self.session.set_marker(&chan, if marker.is_empty() { None } else { Some(&marker) });
         Ok(if marker.is_empty() { format!("{chan} has no marker name now.") } else { format!("{chan} is now labelled {marker}.") })

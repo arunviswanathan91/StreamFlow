@@ -3087,6 +3087,53 @@ fn analysis_results_become_ordinary_gates_on_every_sample_with_a_live_table() {
 }
 
 #[test]
+fn the_analysis_screens_show_their_gates_in_a_live_gating_graph() {
+    // the user's ask: after the gates are made, the screen must not stay a static picture but be a gating window
+    use super::analysis_view::Kind;
+    let ctx = egui::Context::default();
+    let mut app = two_sample_app();
+    app.ana.sample = 0;
+    app.ana.annexin_channel = "CD3-A".into();
+    app.ana.pi_channel = "CD4-A".into();
+    app.run_apoptosis();
+    app.module = Module::Apoptosis;
+    settle(&mut app, &ctx);
+    assert!(app.ana.live_win.iter().all(Option::is_none), "no gates yet: the fitted picture, no graph window");
+    app.ana_make_gates(Kind::Apoptosis).unwrap();
+    let before = app.session.windows.len();
+    settle(&mut app, &ctx);
+
+    // a real graph window of the analysed sample on the gates' axes, drawn by the gating graph itself (making the
+    // gates opened it, so the screen borrows that window and will never close it)
+    let live = app.session.tree(0).find(&["Live"]).unwrap();
+    let parent = app.session.tree(0).parent(live).unwrap().unwrap();
+    let w = app.session.windows.iter().find(|w| w.sample == 0 && w.node == parent).unwrap().clone();
+    let id = w.id;
+    assert_eq!((w.x_chan.as_str(), w.y_chan.as_str()), ("CD3-A", "CD4-A"));
+    assert!(app.ws.graphs.contains_key(&id), "the graph was drawn");
+    assert_eq!(app.ana.live_win[Kind::Apoptosis as usize], None, "a borrowed window is not the screen's");
+
+    // moving the crosshair (as a drag does) changes the numbers the screen shows, at once
+    let first = app.ana_gate_table(Kind::Apoptosis)[0].1[0].unwrap();
+    let g = app.session.gate_of(0, live).unwrap();
+    app.session.move_quadrants(0, live, g.xs[0] + 1.0, g.ys[0] + 1.0).unwrap();
+    settle(&mut app, &ctx);
+    assert!(app.ana_gate_table(Kind::Apoptosis)[0].1[0].unwrap() > first);
+
+    // showing another sample opens its graph; going back closes the one the screen opened and keeps the borrowed one
+    app.ana.shown = Some(1);
+    settle(&mut app, &ctx);
+    let id1 = app.ana.live_win[Kind::Apoptosis as usize].expect("the screen opened sample 1's graph");
+    assert_eq!(app.session.window(id1).unwrap().sample, 1);
+    assert!(app.ws.graphs.contains_key(&id1));
+    app.ana.shown = Some(0);
+    settle(&mut app, &ctx);
+    assert!(app.session.window(id1).is_none(), "the screen's own window was closed");
+    assert!(app.session.window(id).is_some(), "the borrowed window stays");
+    assert_eq!(app.session.windows.len(), before, "no window left behind");
+}
+
+#[test]
 fn a_pooled_map_becomes_an_ordinary_plot_that_every_gate_tool_works_on() {
     let ctx = egui::Context::default();
     let mut app = marker_app();
@@ -4853,4 +4900,94 @@ fn an_agent_reads_and_writes_only_in_the_folders_the_user_allows() {
     let up = app.run_tool("open_workspace", &j(&format!(r#"{{"path":{}}}"#, p(&inbox, "../other/w.sfw"))));
     assert!(up.is_error && up.text.contains("refused"), "{}", up.text);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_gating_strategy_with_a_bisector_draws_its_open_halves_as_finite_bands() {
+    // a bisector's halves reach ±1e300; drawn as a histogram band that used to give an infinite width, NaN corners,
+    // and a panic in the rasterizer (found by an agent's analysis run over MCP)
+    let mut app = app_with_sample();
+    // the halves are named after the channel's marker when it has one (TCR- / TCR+), as the tool promises
+    app.run_tool("set_marker", &j(r#"{"channel":"CD3-A","marker":"TCR"}"#));
+    let r = app.run_tool("create_gate", &j(r#"{"parent":[],"type":"bisector","x_channel":"CD3-A","x":5000}"#));
+    assert!(!r.is_error && r.text.contains("\"TCR-\"") && r.text.contains("\"TCR+\""), "{}", r.text);
+    let r = app.run_tool("create_gate", &j(r#"{"parent":["TCR+"],"name":"Bright","type":"interval","x_channel":"CD4-A","x_min":10000,"x_max":1e12}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let r = app.run_tool("gating_strategy", &j("{}"));
+    assert!(!r.is_error && r.png.is_some(), "{}", r.text);
+    let svg = crate::figure::to_svg(&app.strategy_figure(0, 4, 200.0).unwrap());
+    assert!(!svg.contains("NaN") && !svg.contains("inf"), "non-finite coordinates in the figure");
+    // saved into a subfolder that does not exist yet: the folder is made
+    let base = std::env::temp_dir().join(format!("sf-strat-{}", crate::assist::bridge::new_token()));
+    let out = base.join("experiment 1").join("strategy.png");
+    let r = app.run_tool("gating_strategy", &j(&format!(r#"{{"path":{}}}"#, Json::Str(out.display().to_string()).write())));
+    assert!(!r.is_error && out.is_file(), "{}", r.text);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A sample of a second panel (FITC / PerCP) with its parameter keywords and detector voltages.
+fn panel_two(name: &str, volts: [&str; 4], seed: u64) -> LoadedSample {
+    let mut rng = Rng::new(seed);
+    let events = (0..2000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (rng.next_f64() * 20_000.0 - 500.0) as f32, (rng.next_f64() * 20_000.0 - 500.0) as f32]).collect();
+    let chans = ["FSC-A", "SSC-A", "FITC-A", "PerCP-A"];
+    let mut s = LoadedSample::synthetic(name, &chans, vec![262_144.0; 4], events);
+    s.keywords.insert("$PAR".into(), "4".into());
+    for (i, (c, v)) in chans.iter().zip(volts).enumerate() {
+        s.keywords.insert(format!("$P{}N", i + 1), c.to_string());
+        s.keywords.insert(format!("$P{}V", i + 1), v.to_string());
+    }
+    s
+}
+
+#[test]
+fn an_agent_works_on_a_workspace_holding_two_panels() {
+    // found gating two FlowRepository sets in one workspace over MCP: gates leaked into the other panel, controls
+    // and markers were looked up in sample 0's panel only, quadrants could not be moved, group gates not deleted
+    let mut app = app_with_sample(); // sample 0: CD3 / CD4 panel
+    app.session.add_sample(panel_two("p2_base.fcs", ["450", "220", "347", "489"], 5));
+    app.session.add_sample(panel_two("p2_120min.fcs", ["330", "250", "401", "511"], 6));
+    app.session.add_sample(panel_two("p2_FITC_control.fcs", ["450", "220", "347", "489"], 7));
+    app.session.draw_target = crate::session::DrawTarget::app_default(); // the app shares new gates with all samples
+
+    // create_gate keeps the gate in its sample unless apply_to says otherwise
+    let r = app.run_tool("create_gate", &j(r#"{"sample":1,"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":10000,"x_max":190000,"y_min":5000,"y_max":95000}"#));
+    assert!(!r.is_error, "{}", r.text);
+    for s in [0, 2, 3] {
+        assert!(app.session.tree(s).find(&["Cells"]).is_none(), "the gate leaked into sample {s}");
+    }
+    // a subtree applied to all samples reports the samples it reached, not the gates it copied
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":["Cells"],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000}"#));
+    let r = app.run_tool("apply_to_samples", &j(r#"{"sample":1,"population":["Cells"],"target":"all_samples","include_children":true}"#));
+    assert!(!r.is_error && r.text.contains("(2 gate(s)) to 3 sample(s)"), "{}", r.text);
+
+    // a quadrant applied to the group is moved by its crosshair, and deleted from the group on request
+    let r = app.run_tool("create_gate", &j(r#"{"sample":1,"parent":["Cells"],"type":"quadrant","x_channel":"FITC-A","y_channel":"PerCP-A","x":5000,"y":5000,"apply_to":"all_samples"}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let q = ["Cells", "FITC+ PerCP+"];
+    let before = app.session.count(1, app.session.tree(1).find(&q).unwrap());
+    let r = app.run_tool("edit_gate", &j(r#"{"sample":1,"population":["Cells","FITC+ PerCP+"],"x":10000,"y":10000}"#));
+    assert!(!r.is_error && r.text.contains("Moved the quadrant"), "{}", r.text);
+    let after = app.session.count(1, app.session.tree(1).find(&q).unwrap());
+    assert!(after < before, "{before} -> {after}");
+    let r = app.run_tool("delete_population", &j(r#"{"sample":2,"population":["Cells","FITC+ PerCP-"]}"#));
+    assert!(r.is_error && r.text.contains("group \"delete\""), "{}", r.text);
+    let r = app.run_tool("delete_population", &j(r#"{"sample":2,"population":["Cells","FITC+ PerCP-"],"group":"delete"}"#));
+    assert!(!r.is_error && r.text.contains("from 3 sample(s)") && r.text.contains("kept where a sample had changed it"), "{}", r.text);
+    for s in [0, 2, 3] {
+        assert!(app.session.tree(s).find(&["Cells", "FITC+ PerCP-"]).is_none(), "still in sample {s}");
+    }
+    // sample 1's copy was moved after it was applied, so it is that sample's own now and stays
+    assert!(app.session.tree(1).find(&["Cells", "FITC+ PerCP-"]).is_some());
+
+    // markers, controls and compensation use each sample's own channels
+    let r = app.run_tool("set_marker", &j(r#"{"channel":"PerCP-A","marker":"7-AAD"}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let r = app.run_tool("find_single_stain_controls", &j("{}"));
+    assert!(r.text.contains("2 different detector sets") && r.text.contains("3: p2_FITC_control.fcs - named for FITC-A") || r.text.contains("3: p2_FITC_control.fcs - control for FITC-A"), "{}", r.text);
+    let r = app.run_tool("compute_compensation", &j(r#"{"controls":[{"sample":3,"detector":"FITC-A"}],"method":"slope"}"#));
+    assert!(!r.text.contains("is not a detector"), "{}", r.text);
+
+    // diagnostics show the voltages and name the same-panel sample recorded at others
+    let r = app.run_tool("fcs_diagnostics", &j(r#"{"sample":1}"#));
+    assert!(r.text.contains("different detector voltages") && r.text.contains("p2_120min.fcs (FSC-A 330 V (here 450)") && !r.text.contains("p2_FITC_control"), "{}", r.text);
 }

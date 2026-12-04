@@ -197,6 +197,47 @@ pub fn parameters(s: &LoadedSample) -> Vec<[String; 6]> {
         .collect()
 }
 
+/// `($PnN, $PnV)` for every parameter whose file records a detector voltage.
+fn voltages(s: &LoadedSample) -> Vec<(String, String)> {
+    parameters(s)
+        .into_iter()
+        .filter_map(|p| kw(s, &format!("p{}v", p[0])).map(|v| (p[1].clone(), v.trim().to_string())))
+        .filter(|(_, v)| !v.is_empty())
+        .collect()
+}
+
+/// The other samples of the same panel (exactly the same parameters) that were recorded at different detector
+/// voltages, with the voltages that differ. Their scatter and fluorescence are on different scales, so one gate
+/// or threshold does not fit them all, and controls recorded at other voltages do not describe them.
+pub fn voltage_note(all: &[LoadedSample], si: usize) -> Option<String> {
+    let mine = voltages(&all[si]);
+    if mine.is_empty() {
+        return None;
+    }
+    let names: Vec<&String> = mine.iter().map(|(n, _)| n).collect();
+    let mut differ = Vec::new();
+    for (i, o) in all.iter().enumerate() {
+        let theirs = voltages(o);
+        if i == si || theirs.iter().map(|(n, _)| n).collect::<Vec<_>>() != names {
+            continue;
+        }
+        let d: Vec<String> = mine.iter().zip(&theirs).filter(|(a, b)| a.1 != b.1).map(|(a, b)| format!("{} {} V (here {})", a.0, b.1, a.1)).collect();
+        if !d.is_empty() {
+            differ.push(format!("{i} {} ({})", o.name, d.join(", ")));
+        }
+    }
+    if differ.is_empty() {
+        return None;
+    }
+    let n = differ.len();
+    differ.truncate(6);
+    Some(format!(
+        "WARN: {n} other sample(s) of the same panel were recorded at different detector voltages, so gates, thresholds and controls do not carry over between them: {}{}",
+        differ.join("; "),
+        if n > 6 { "; ..." } else { "" }
+    ))
+}
+
 /// Every keyword, the standard ($) ones first, each group in alphabetical order.
 pub fn keywords(s: &LoadedSample) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = s.keywords.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -214,11 +255,24 @@ pub fn report(s: &LoadedSample, median: f64) -> String {
     if let Some(fr) = flow_rate(s, RATE_SLICES) {
         out.push_str(&format!("Flow rate: {:.0} % of the run outside half to twice the median rate ({RATE_SLICES} time slices)\n", 100.0 * fr.unstable));
     }
-    out.push_str("Parameters (n, name, marker, range, bits, amplification):\n");
+    out.push_str("Parameters (n, name, marker, range, bits, amplification, voltage):\n");
     for p in parameters(s) {
-        out.push_str(&format!("  {}\n", p.iter().map(String::as_str).collect::<Vec<_>>().join(" | ")));
+        let volts = kw(s, &format!("p{}v", p[0])).unwrap_or("").trim().to_string();
+        out.push_str(&format!("  {} | {volts}\n", p.iter().map(String::as_str).collect::<Vec<_>>().join(" | ")));
     }
     out.trim_end().to_string()
+}
+
+/// [`report`] of one sample among the loaded ones, with the samples of its panel recorded at other voltages.
+pub fn report_among(all: &[LoadedSample], si: usize) -> String {
+    let r = report(&all[si], median_events(all));
+    match voltage_note(all, si) {
+        Some(note) => match r.split_once('\n') {
+            Some((qc, rest)) => format!("{qc}\nAcquisition settings: {note}\n{rest}"),
+            None => format!("{r}\nAcquisition settings: {note}"),
+        },
+        None => r,
+    }
 }
 
 #[cfg(test)]

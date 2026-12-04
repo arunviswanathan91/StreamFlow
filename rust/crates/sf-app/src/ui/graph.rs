@@ -1154,7 +1154,7 @@ impl App {
                         win.tool = Tool::Pointer;
                     }
                     let c: Vec<usize> = ids.iter().map(|&n| self.session.count(w.sample, n)).collect();
-                    format!("Split {} into {} - ({}) and + ({}). Ctrl+Z to undo.", w.x_chan, crate::session::short_name(&w.x_chan), c[0], c[1])
+                    format!("Split {} into {} - ({}) and + ({}). Ctrl+Z to undo.", w.x_chan, self.session.gate_word(&w.x_chan), c[0], c[1])
                 }
                 Err(e) => format!("Could not add the bisector: {e}"),
             };

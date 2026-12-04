@@ -195,7 +195,9 @@ impl Canvas {
                     xs.push(a.0 + (yc - a.1) / (b.1 - a.1) * (b.0 - a.0));
                 }
             }
-            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            // a shape with a non-finite corner is drawn without that crossing rather than bringing the export down
+            xs.retain(|x| x.is_finite());
+            xs.sort_by(f32::total_cmp);
             for pair in xs.chunks_exact(2) {
                 let (xa, xb) = (((pair[0] - 0.5).ceil() as i32).max(clip.0), ((pair[1] - 0.5).ceil() as i32).min(clip.2));
                 for x in xa..xb {

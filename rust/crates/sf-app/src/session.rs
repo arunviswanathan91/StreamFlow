@@ -855,7 +855,7 @@ impl Session {
         if sample >= self.states.len() || !self.states[sample].tree.is_alive(parent) {
             return Err("that population no longer exists".into());
         }
-        let s = short_name(chan);
+        let s = self.gate_word(chan);
         let names = [format!("{s}-"), format!("{s}+")];
         let t = &self.states[sample].tree;
         if let Some(n) = names.iter().find(|n| t.children(parent).map_or(false, |c| c.iter().any(|&k| t.name(k).ok() == Some(n.as_str())))) {
@@ -888,7 +888,7 @@ impl Session {
             return Err("that population no longer exists".into());
         }
         let w = GraphWindow { id: 0, sample, node: parent, x_chan: xa.0.to_string(), y_chan: ya.0.to_string(), x_scale: xa.1.clone(), y_scale: ya.1.clone(), tool: Tool::Pointer, drawing: Drawing::default(), status: String::new(), kind: PlotKind::Pseudocolor };
-        let (x, y) = (short_name(&w.x_chan), short_name(&w.y_chan));
+        let (x, y) = (self.gate_word(&w.x_chan), self.gate_word(&w.y_chan));
         let specs = [(sf_gating::Quad::Q1, format!("{x}+ {y}+")), (sf_gating::Quad::Q2, format!("{x}- {y}+")), (sf_gating::Quad::Q3, format!("{x}- {y}-")), (sf_gating::Quad::Q4, format!("{x}+ {y}-"))];
         let existing: Vec<String> = self.states[w.sample].tree.children(w.node).map_err(|e| e.to_string())?.iter().filter_map(|&c| self.states[w.sample].tree.name(c).ok().map(str::to_string)).collect();
         if let Some((_, n)) = specs.iter().find(|(_, n)| existing.contains(n)) {
@@ -1074,6 +1074,12 @@ impl Session {
     /// What the user typed for a channel, if anything (see [`Session::marker`] for what is shown).
     pub fn marker_override(&self, channel: &str) -> Option<&str> {
         self.markers.get(channel).map(|s| s.as_str())
+    }
+
+    /// The word a bisector's or quadrant's populations are named with: the channel's marker (CD4 for BV711-A when
+    /// it carries CD4, so the halves are CD4- and CD4+), else the channel without its -A/-H/-W.
+    pub fn gate_word(&self, channel: &str) -> String {
+        self.marker(channel).unwrap_or_else(|| short_name(channel))
     }
 
     /// Name a channel's marker for the whole session. `None` goes back to the label in the FCS files.

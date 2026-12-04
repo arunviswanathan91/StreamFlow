@@ -87,6 +87,15 @@ impl Frame {
     fn y(&self, v: f64) -> f32 {
         self.t + self.h - ((v - self.range.y0) / (self.range.y1 - self.range.y0)) as f32 * self.h
     }
+    /// A gate coordinate: as `x`, held a few plot widths outside the frame. Gates are drawn clipped to the frame, so
+    /// this changes nothing visible, but an open edge (a bisector half reaches ±1e300) stays a finite number instead
+    /// of becoming infinite and turning band widths into NaN, which no renderer can draw.
+    fn gx(&self, v: f64) -> f32 {
+        self.x(v).clamp(self.l - 4.0 * self.w, self.l + 5.0 * self.w)
+    }
+    fn gy(&self, v: f64) -> f32 {
+        self.y(v).clamp(self.t - 4.0 * self.h, self.t + 5.0 * self.h)
+    }
 }
 
 fn line(a: (f32, f32), b: (f32, f32), color: Rgba, width: f32) -> Item {
@@ -359,11 +368,11 @@ fn gate_items(g: &Gate, fr: &Frame, hist: bool) -> (Vec<Item>, Option<(f32, f32)
     let st = || Some(Stroke::new(GATE, 1.0));
     match &g.kind {
         GateKind::Rectangle => {
-            let (x0, x1, y0, y1) = (fr.x(lo(&g.xs)), fr.x(hi(&g.xs)), fr.y(hi(&g.ys)), fr.y(lo(&g.ys)));
+            let (x0, x1, y0, y1) = (fr.gx(lo(&g.xs)), fr.gx(hi(&g.xs)), fr.gy(hi(&g.ys)), fr.gy(lo(&g.ys)));
             (vec![Item::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0, fill: None, stroke: st() }], Some((x0, y0)))
         }
         GateKind::Interval => {
-            let (x0, x1) = (fr.x(lo(&g.xs)), fr.x(hi(&g.xs)));
+            let (x0, x1) = (fr.gx(lo(&g.xs)), fr.gx(hi(&g.xs)));
             let mut v = Vec::new();
             if hist {
                 v.push(Item::Rect { x: x0, y: fr.t, w: x1 - x0, h: fr.h, fill: Some(tint), stroke: None });
@@ -380,19 +389,19 @@ fn gate_items(g: &Gate, fr: &Frame, hist: bool) -> (Vec<Item>, Option<(f32, f32)
                 .map(|k| {
                     let t = k as f64 * std::f64::consts::TAU / 72.0;
                     let (ex, ey) = (rx * t.cos(), ry * t.sin());
-                    (fr.x(cx + ex * c - ey * s), fr.y(cy + ex * s + ey * c))
+                    (fr.gx(cx + ex * c - ey * s), fr.gy(cy + ex * s + ey * c))
                 })
                 .collect();
             let anchor = pts.iter().cloned().fold(None, |a: Option<(f32, f32)>, p| if a.map_or(true, |q| p.1 < q.1) { Some(p) } else { a });
             (vec![Item::Poly { pts, closed: true, fill: None, stroke: st() }], anchor)
         }
         GateKind::Polygon => {
-            let pts: Vec<(f32, f32)> = g.xs.iter().zip(&g.ys).map(|(&x, &y)| (fr.x(x), fr.y(y))).collect();
+            let pts: Vec<(f32, f32)> = g.xs.iter().zip(&g.ys).map(|(&x, &y)| (fr.gx(x), fr.gy(y))).collect();
             let anchor = pts.iter().cloned().fold(None, |a: Option<(f32, f32)>, p| if a.map_or(true, |q| p.1 < q.1) { Some(p) } else { a });
             (vec![Item::Poly { pts, closed: true, fill: None, stroke: st() }], anchor)
         }
         GateKind::Quadrant(_) => {
-            let (x, y) = (fr.x(g.xs[0]), fr.y(g.ys[0]));
+            let (x, y) = (fr.gx(g.xs[0]), fr.gy(g.ys[0]));
             (vec![line((x, fr.t), (x, fr.t + fr.h), GATE, 1.0), line((fr.l, y), (fr.l + fr.w, y), GATE, 1.0)], None)
         }
         GateKind::Indexed(_) => (vec![], None),

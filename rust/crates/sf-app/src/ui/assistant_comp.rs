@@ -154,10 +154,21 @@ impl App {
         if self.session.samples().is_empty() {
             return Err("No samples are loaded.".into());
         }
-        let dets = detectors(self.session.sample(0).base_channels());
-        let mut out = format!("Detectors: {}\n", dets.join(", "));
+        // each sample is judged on its own detectors: a workspace can hold files of different panels or cytometers
+        let mut panels: Vec<Vec<String>> = Vec::new();
+        for i in 0..self.session.samples().len() {
+            let d = detectors(self.session.sample(i).base_channels());
+            if !panels.contains(&d) {
+                panels.push(d);
+            }
+        }
+        let mut out = match panels.as_slice() {
+            [one] => format!("Detectors: {}\n", one.join(", ")),
+            many => format!("The samples have {} different detector sets (panels):\n{}\n", many.len(), many.iter().map(|d| format!("  {}", d.join(", "))).collect::<Vec<_>>().join("\n")),
+        };
         for i in 0..self.session.samples().len() {
             let s = self.session.sample(i);
+            let dets = detectors(s.base_channels());
             let by_name = detector_from_name(&s.name, &dets);
             let by_signal = detector_from_signal(s, &dets);
             let looks_unstained = { let n = s.name.to_ascii_lowercase(); n.contains("unstain") || n.contains("blank") || n.contains("neg") };
@@ -179,22 +190,26 @@ impl App {
             return Err("No samples are loaded.".into());
         }
         let n = self.session.samples().len();
-        let dets = detectors(self.session.sample(0).base_channels());
+        // each control is checked against its own detectors (a workspace can hold several panels); the matrix takes
+        // the first control's detectors
+        let dets_of = |i: usize| detectors(self.session.sample(i).base_channels());
         let controls: Vec<(usize, String)> = match input.get("controls").and_then(Json::as_arr) {
             Some(a) if !a.is_empty() => a
                 .iter()
                 .map(|c| {
                     let s = c.get("sample").and_then(Json::as_f64).filter(|&v| v >= 0.0 && (v as usize) < n).ok_or("each control needs a valid 'sample'")? as usize;
                     let d = c.get("detector").and_then(Json::as_str).ok_or("each control needs a 'detector'")?;
-                    let d = dets.iter().find(|x| x.eq_ignore_ascii_case(d)).cloned().ok_or_else(|| format!("'{d}' is not a detector; detectors: {}", dets.join(", ")))?;
+                    let dets = dets_of(s);
+                    let d = dets.iter().find(|x| x.eq_ignore_ascii_case(d)).cloned().ok_or_else(|| format!("'{d}' is not a detector of sample {s}; its detectors: {}", dets.join(", ")))?;
                     Ok((s, d))
                 })
                 .collect::<R<_>>()?,
-            _ => (0..n).filter_map(|i| detector_from_name(&self.session.sample(i).name, &dets).map(|d| (i, d))).collect(),
+            _ => (0..n).filter_map(|i| detector_from_name(&self.session.sample(i).name, &dets_of(i)).map(|d| (i, d))).collect(),
         };
         if controls.is_empty() {
             return Err("no single-stain controls given or recognised by file name; use find_single_stain_controls and pass 'controls'".into());
         }
+        let dets = dets_of(controls[0].0);
         let est = match input.get("method").and_then(Json::as_str).unwrap_or("medians") {
             "slope" => Estimator::Slope,
             "medians" => Estimator::Medians,

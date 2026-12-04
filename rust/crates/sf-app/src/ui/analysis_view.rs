@@ -58,6 +58,11 @@ pub struct State {
     pub cycle_src: Option<Source>,
     /// What the apoptosis result was computed on (sample, population, [Annexin, viability] channels).
     pub apop_src: Option<Source>,
+    /// The sample whose gates the screen shows in its live gating graph (`None`: the analysed sample).
+    pub shown: Option<usize>,
+    /// Per screen (by [`Kind`]), the graph window the screen opened for its live graph, closed again when it shows
+    /// another sample. A window the user already had open is borrowed, never recorded here, so never closed.
+    pub live_win: [Option<u64>; 3],
 }
 
 /// The sample, population path and channels a result was computed on.
@@ -92,6 +97,8 @@ impl Default for State {
             apop: None,
             cycle_src: None,
             apop_src: None,
+            shown: None,
+            live_win: [None; 3],
         }
     }
 }
@@ -465,8 +472,12 @@ impl App {
         if !have {
             return;
         }
+        ui.add_space(6.0);
+        self.ana_live_graph(ui, kind, &table);
+        ui.add_space(10.0);
         let names = Self::ana_gate_names(kind);
         let mut open: Option<usize> = None;
+        let mut show: Option<usize> = None;
         egui::Grid::new(("ana_gate_table", kind as u8)).striped(true).spacing([16.0, 3.0]).show(ui, |ui| {
             ui.label(RichText::new("Sample").size(11.0).color(theme::muted()));
             for n in names {
@@ -479,7 +490,10 @@ impl App {
                 for v in row {
                     ui.label(RichText::new(v.map_or("—".to_string(), |v| format!("{v:.1}"))).monospace());
                 }
-                if ui.small_button("Open").on_hover_text("Show this sample's plot with the gates, in the Workstation").clicked() {
+                if ui.small_button("Show").on_hover_text("Show this sample in the gating graph above").clicked() {
+                    show = Some(*i);
+                }
+                if ui.small_button("Workstation").on_hover_text("Show this sample's plot with the gates, in the Workstation").clicked() {
                     open = Some(*i);
                 }
                 ui.end_row();
@@ -492,11 +506,124 @@ impl App {
             }
             ui.ctx().copy_text(t);
         }
+        if show.is_some() {
+            self.ana.shown = show;
+        }
         if let Some(i) = open {
             self.status = match self.ana_open_gates(kind, i) {
                 Ok(()) => format!("{}: drag the gates on the plot; the analysis table follows.", self.session.samples()[i].name),
                 Err(e) => e,
             };
+        }
+    }
+
+    /// The sample the live gating graph shows.
+    pub fn ana_shown(&self, kind: Kind) -> usize {
+        let n = self.session.samples().len();
+        self.ana.shown.filter(|&i| i < n).unwrap_or_else(|| self.ana_result_source(kind).sample.min(n.saturating_sub(1)))
+    }
+
+    /// The graph window of the live gating graph: sample `si`'s analysed population on the axes of the analysis'
+    /// gates. An ordinary graph window (it is listed in the Workstation too), so its gates are edited exactly as
+    /// there.
+    pub fn ana_live_window(&mut self, kind: Kind, si: usize) -> Result<u64, String> {
+        let parent = self.ana_gate_parent(kind, si).ok_or("this sample does not have the analysed population")?;
+        let first = Self::ana_gate_names(kind).first().copied().unwrap_or("");
+        let gate = self.session.tree(si).children(parent).ok().and_then(|c| c.iter().copied().find(|&k| self.session.tree(si).name(k).ok() == Some(first))).and_then(|k| self.session.gate_of(si, k)).ok_or("this sample does not have the gates yet")?;
+        let k = kind as usize;
+        let id = match self.ana.live_win[k].filter(|&p| self.session.window(p).is_some_and(|w| w.sample == si && w.node == parent)) {
+            Some(id) => id,
+            None => {
+                // the window shown before (another sample) goes, if this screen opened it
+                if let Some(old) = self.ana.live_win[k].take() {
+                    self.session.close_window(old);
+                    self.ws.graphs.remove(&old);
+                }
+                let existed = self.session.windows.iter().any(|w| w.sample == si && w.node == parent);
+                let id = self.session.open_population(si, parent)?;
+                if !existed {
+                    self.ana.live_win[k] = Some(id);
+                    if let Some(w) = self.session.window_mut(id) {
+                        w.tool = crate::drawing::Tool::Pointer;
+                    }
+                }
+                id
+            }
+        };
+        // always on the gates' own axes, so the gates are drawn and can be grabbed
+        let want_kind = if gate.y_chan.is_some() { crate::density::PlotKind::Pseudocolor } else { crate::density::PlotKind::Histogram };
+        let mut moved = false;
+        if let Some(w) = self.session.window_mut(id) {
+            let off_axes = w.x_chan != gate.x_chan || w.x_scale != gate.x_scale || (w.kind == crate::density::PlotKind::Histogram) != gate.y_chan.is_none() || gate.y_chan.as_ref().is_some_and(|y| *y != w.y_chan || gate.y_scale != w.y_scale);
+            if off_axes {
+                w.x_chan = gate.x_chan.clone();
+                w.x_scale = gate.x_scale.clone();
+                if let Some(y) = &gate.y_chan {
+                    (w.y_chan, w.y_scale) = (y.clone(), gate.y_scale.clone());
+                }
+                w.kind = want_kind;
+                moved = true;
+            }
+        }
+        if moved {
+            if let Some(g) = self.ws.graphs.get_mut(&id) {
+                g.refit = true;
+            }
+        }
+        Ok(id)
+    }
+
+    /// The live gating graph under a result: one sample's plot with the analysis' gates, dragged like in the
+    /// Workstation; the percentages and the table follow at once.
+    fn ana_live_graph(&mut self, ui: &mut egui::Ui, kind: Kind, table: &[(usize, Vec<Option<f64>>)]) {
+        let with_gates: Vec<usize> = table.iter().filter(|(_, r)| r.iter().any(|v| v.is_some())).map(|(i, _)| *i).collect();
+        let mut si = self.ana_shown(kind);
+        if !with_gates.contains(&si) {
+            if let Some(&first) = with_gates.first() {
+                si = first;
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Gating").strong());
+            egui::ComboBox::from_id_salt(("ana_live_sample", kind as u8)).width(320.0).selected_text(self.session.samples()[si].name.clone()).show_ui(ui, |ui| {
+                for &i in &with_gates {
+                    if ui.selectable_label(i == si, self.session.samples()[i].name.clone()).clicked() {
+                        si = i;
+                    }
+                }
+            });
+            ui.label(RichText::new("drag the gates; the numbers follow").size(11.0).color(theme::muted()));
+        });
+        self.ana.shown = Some(si);
+        let id = match self.ana_live_window(kind, si) {
+            Ok(id) => id,
+            Err(e) => {
+                theme::caption(ui, &e);
+                return;
+            }
+        };
+        let width = ui.available_width().min(760.0).max(320.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 470.0), Sense::hover());
+        ui.painter().rect_filled(rect, 5.0, theme::panel_2());
+        // a press on the graph makes it the active graph, so Delete, Ctrl+Z and the arrow keys act on it
+        if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) {
+            self.ws.tab = super::workstation::Tab::Graph(id);
+        }
+        let mut gui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(1.0)).id_salt(("ana_live", kind as u8)));
+        gui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let ctx = ui.ctx().clone();
+        self.graph_view(&mut gui, &ctx, id, false);
+        // this sample's numbers, read from its gates as they are now
+        if let Some((_, row)) = self.ana_gate_table(kind).into_iter().find(|(i, _)| *i == si) {
+            ui.add_space(6.0);
+            let colours = [G1, S_PHASE, G2, Color32::from_rgb(0x9B, 0x59, 0xB6)];
+            ui.horizontal(|ui| {
+                for (k, (name, v)) in Self::ana_gate_names(kind).iter().zip(row).enumerate() {
+                    if let Some(v) = v {
+                        phase_card(ui, name, v, colours[k % colours.len()], None);
+                    }
+                }
+            });
         }
     }
 
@@ -743,6 +870,8 @@ impl App {
 
     pub(super) fn apoptosis_screen(&mut self, ui: &mut egui::Ui) {
         self.ana_frame(ui, Kind::Apoptosis, |app, ui| {
+            // once the gates are made, the screen shows them live instead of the fitted picture
+            let have_gates = app.ana_gate_table(Kind::Apoptosis).iter().any(|(_, r)| r.iter().any(|v| v.is_some()));
             let cof = app.ana.cofactor;
             let src = app.ana_result_source(Kind::Apoptosis);
             let (a_ch, p_ch) = (src.channels[0].clone(), src.channels[1].clone());
@@ -751,6 +880,11 @@ impl App {
                 return;
             };
             ui.label(RichText::new(format!("{label} · {} events", r.n)).strong());
+            if have_gates {
+                ui.label(RichText::new(format!("The fit put the thresholds at {a_ch} {:.1} and {p_ch} {:.1} ({} · {}). The gates started there; the graph and the numbers show them as they are now.", r.annexin_threshold, r.pi_threshold, r.annexin_basis.label(), r.pi_basis.label())).size(11.0).color(theme::muted()));
+                app.ana_gates_ui(ui, Kind::Apoptosis);
+                return;
+            }
             let rect = plot_area(ui, 380.0);
             let tf = |v: f64| if cof > 0.0 { (v / cof).asinh() } else { v };
             let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
