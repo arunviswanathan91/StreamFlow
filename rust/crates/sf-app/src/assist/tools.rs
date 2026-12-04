@@ -21,7 +21,7 @@ apply it to the samples. Gates on compensated data use the Comp- channels. Witho
 measures a dye's spillover from pairs of tubes that differ only by that dye. Name the panel's markers in one call with set_panel.\n\
 Results: population_stats / export_statistics for tables, compare_groups for the test, summary_plot for the figure (bar, box, dot, \
 paired or stacked composition, with the test on it). At the end of a run, save_workspace and save_analysis_log (every step, every \
-agent call, the methods text).\n\
+agent call, the methods text). One experiment per workspace: before opening another experiment, save, then new_workspace.\n\
 Finding populations without gating by hand: gate the clean cells first (cells, single cells, live, and a lineage gate such as CD45+), then \
 run_dim_reduction with that population and the markers of interest; wait_for_job; run_clustering (flowsom) and wait_for_job; describe_clusters \
 tells you what each cluster is from its marker medians and z-scores; view_map shows it (colour by cluster, by marker, or by population to backgate). \
@@ -53,6 +53,7 @@ const TOOLS: &str = r#"[
 {"name":"open_workspace","description":"Open a StreamFLOW workspace (.sfw) with its gates, groups and settings; its FCS files are loaded from where it says (or next to it). Replaces what is open.","input_schema":{"type":"object","properties":{"path":{"type":"string","description":"Full path of the .sfw file to read."}},"required":["path"]}},
 {"name":"save_workspace","description":"Save the gating, groups and settings as a StreamFLOW workspace (.sfw). Without a path, saves to the workspace's current file. The path must be a full path (C:\\...) in a folder agent_folders allows; an existing file you did not write is replaced only with overwrite.","input_schema":{"type":"object","properties":{"path":{"type":"string","description":"Full path of the file to write, ending in .sfw."},"overwrite":{"type":"boolean","description":"Replace a file that already exists and that you did not write in this session (ask the user first). Default false: such a file is never replaced."}}}},
 {"name":"export_statistics","description":"Write a statistics table to a CSV or Excel (.xlsx) file, by the path's extension: one row per sample and population, the given metrics (as population_stats) as columns. The path must be a full path (C:\\...) in a folder agent_folders allows; an existing file you did not write is replaced only with overwrite.","input_schema":{"type":"object","properties":{"path":{"type":"string","description":"Full path of the file to write, ending in .csv or .xlsx."},"overwrite":{"type":"boolean","description":"Replace a file that already exists and that you did not write in this session (ask the user first). Default false: such a file is never replaced."},"samples":{"type":"array","items":{"type":"integer"}},"populations":{"type":"array","items":{"type":"array","items":{"type":"string"}}},"metrics":{"type":"array","items":{"type":"string"}},"channels":{"type":"array","items":{"type":"string"}}},"required":["path","populations","metrics"]}},
+{"name":"new_workspace","description":"Close everything and start an empty workspace. Analyse each experiment in its own workspace (its markers, gates, groups and log belong to it): save_workspace and save_analysis_log, then new_workspace, then open the next experiment. Refused while there is unsaved work unless discard_unsaved is true (ask the user first).","input_schema":{"type":"object","properties":{"discard_unsaved":{"type":"boolean"}}}},
 {"name":"save_analysis_log","description":"Save the Analysis Log as a file (.md or .txt): the methods paragraph (files, compensation, markers, gating hierarchy) and every step of the session with its time, including every agent call and the first line of its answer, plus the app's warnings. Save it at the end of a run, and before closing.","input_schema":{"type":"object","properties":{"path":{"type":"string","description":"Full path ending in .md or .txt."},"overwrite":{"type":"boolean"}},"required":["path"]}},
 {"name":"set_panel","description":"Name a whole panel in one call: markers maps each channel (or its current marker) to its marker name, e.g. {\"FITC-A\": \"CD3\", \"PE-A\": \"CD4\"}; an empty name clears it. Every channel is checked before any is named.","input_schema":{"type":"object","properties":{"markers":{"type":"object","additionalProperties":{"type":"string"}}},"required":["markers"]}},
 {"name":"set_marker","description":"Give a channel its marker name (e.g. FL1-A is CD3) for every sample, or clear it with an empty name. Plots, tables and channel lookups then use it.","input_schema":{"type":"object","properties":{"channel":{"type":"string"},"marker":{"type":"string"}},"required":["channel","marker"]}},
@@ -136,7 +137,7 @@ mod tests {
     #[test]
     fn every_tool_has_a_name_a_description_and_an_object_schema() {
         let all = all();
-        assert_eq!(all.len(), 63);
+        assert_eq!(all.len(), 64);
         for t in &all {
             let name = t.get("name").and_then(Json::as_str).unwrap();
             assert!(name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{name}");

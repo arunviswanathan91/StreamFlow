@@ -237,6 +237,7 @@ impl App {
             "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
             "set_panel" => self.t_set_panel(input).map(ToolOutput::ok),
             "save_analysis_log" => self.t_save_log(input).map(ToolOutput::ok),
+            "new_workspace" => self.t_new_workspace(input).map(ToolOutput::ok),
             "create_boolean" => self.t_boolean(input).map(ToolOutput::ok),
             "fcs_diagnostics" => self.sample_arg(input).map(|si| ToolOutput::ok(crate::fcs_diag::report_among(self.session.samples(), si))),
             "gating_strategy" => self.t_strategy(input),
@@ -961,7 +962,31 @@ impl App {
             notes.push(self.status.clone());
         }
         let after = self.session.samples().len();
-        Ok(format!("{} Samples now: {after} (new: {}).", notes.join(" "), (before..after).map(|i| format!("{i} {}", self.session.sample(i).name)).collect::<Vec<_>>().join(", ")))
+        let mut out = format!("{} Samples now: {after} (new: {}).", notes.join(" "), (before..after).map(|i| format!("{i} {}", self.session.sample(i).name)).collect::<Vec<_>>().join(", "));
+        // another experiment added to an open one: one workspace holds one experiment (markers, gates, groups and
+        // the log belong to it), so say so before the two get mixed
+        if before > 0 && after > before {
+            let fluor = |s: &crate::sample::LoadedSample| -> Vec<String> { super::comp_view::fluor_detectors(s.base_channels()) };
+            let old: Vec<Vec<String>> = (0..before).map(|i| fluor(self.session.sample(i))).collect();
+            let foreign: Vec<String> = (before..after).filter(|&i| !old.contains(&fluor(self.session.sample(i)))).map(|i| self.session.sample(i).name.clone()).collect();
+            if !foreign.is_empty() {
+                out.push_str(&format!(" Note: {} of the new file(s) have other fluorescence channels than the samples already open ({}...). If they are another experiment, analyse it in its own workspace: save_workspace, then new_workspace, then open_files — markers, gates, groups and the log then stay with their own data.", foreign.len(), foreign.first().cloned().unwrap_or_default()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Close everything and start an empty workspace (each experiment in its own). Refused while there is unsaved
+    /// work unless the agent says to discard it.
+    fn t_new_workspace(&mut self, input: &Json) -> R<String> {
+        let discard = input.get("discard_unsaved").and_then(Json::as_bool).unwrap_or(false);
+        if self.has_unsaved_changes() && !discard {
+            return Err("the open workspace has unsaved changes: save_workspace (and save_analysis_log) first, or pass discard_unsaved true if the user agreed to lose them".into());
+        }
+        let had = self.session.samples().len();
+        self.new_workspace_now();
+        self.status = "New workspace (opened by an AI agent).".into();
+        Ok(format!("Started an empty workspace ({had} sample(s) closed). The Analysis Log starts afresh too. Load the next experiment with open_files or open_workspace."))
     }
 
     fn t_open_workspace(&mut self, input: &Json) -> R<String> {

@@ -4986,6 +4986,28 @@ fn every_agent_call_is_logged_and_the_log_is_saved_and_old_messages_do_not_linge
 }
 
 #[test]
+fn each_experiment_gets_its_own_workspace() {
+    // one workspace per experiment: an agent can start an empty one, and is told when it adds another experiment
+    let mut app = app_with_sample();
+    app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000}"#));
+    let r = app.run_tool("new_workspace", &j("{}"));
+    assert!(r.is_error && r.text.contains("unsaved"), "{}", r.text);
+    let r = app.run_tool("new_workspace", &j(r#"{"discard_unsaved":true}"#));
+    assert!(!r.is_error && r.text.contains("1 sample(s) closed"), "{}", r.text);
+    assert!(app.session.samples().is_empty());
+
+    let Ok(base) = std::env::var("STREAMFLOW_TEST_ASSETS") else { return };
+    let (wga, eos) = (std::path::Path::new(&base).join("FlowRepository_FR-FCM-ZZQ9_files").join("Specimen_003_8006wga_P1_010.fcs"), std::path::Path::new(&base).join("FlowRepository_FR-FCM-ZYNE_files").join("Patient_10_Baseline_None.fcs"));
+    if !wga.is_file() || !eos.is_file() {
+        return;
+    }
+    let open = |app: &mut App, p: &std::path::Path| app.run_tool("open_files", &j(&format!(r#"{{"paths":[{}]}}"#, Json::Str(p.display().to_string()).write())));
+    assert!(!open(&mut app, &wga).text.contains("its own workspace"), "the first experiment needs no note");
+    let r = open(&mut app, &eos);
+    assert!(!r.is_error && r.text.contains("its own workspace") && r.text.contains("new_workspace"), "{}", r.text);
+}
+
+#[test]
 fn cluster_names_are_made_unique() {
     let n = crate::embed::unique_names(vec!["Eosinophils".into(), "Neutrophils".into(), "Eosinophils".into(), "Eosinophils".into()]);
     assert_eq!(n, vec!["Eosinophils", "Neutrophils", "Eosinophils (2)", "Eosinophils (3)"]);
