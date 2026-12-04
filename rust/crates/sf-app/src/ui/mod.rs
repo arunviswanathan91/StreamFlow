@@ -7,6 +7,7 @@ mod assistant_analysis;
 mod assistant_comp;
 mod assistant_discover;
 mod assistant_export;
+mod assistant_modules;
 pub use assistant_discover::MAX_WAIT_S;
 mod boolean_view;
 mod assistant_tools;

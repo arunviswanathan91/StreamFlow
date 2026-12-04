@@ -4794,3 +4794,39 @@ fn an_agent_exports_figures_event_files_and_spreadsheets() {
     assert!(std::fs::read(dir.join("stats.xlsx")).unwrap().starts_with(b"PK"), "an xlsx is a zip");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_agent_runs_cross_sample_classifier_kinetics_and_longitudinal() {
+    let mut app = App::new();
+    for (si, name) in ["c1.fcs", "c2.fcs", "c3.fcs", "t1.fcs", "t2.fcs", "t3.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(40 + si as u64);
+        let treated = si >= 3;
+        let events: Vec<f32> = (0..1500)
+            .flat_map(|i| {
+                let hi = (i % 10) < if treated { 6 } else { 2 };
+                let t = i as f64 / 15.0;
+                let signal = if hi { 6000.0 } else { 300.0 } * if treated && t > 50.0 { 2.0 } else { 1.0 };
+                [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (signal * (0.8 + 0.4 * rng.next_f64())) as f32, t as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "CD4-A", "Time"], vec![262_144.0, 262_144.0, 262_144.0, 1024.0], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out.text
+    };
+    run(&mut app, "create_gate", r#"{"parent":[],"name":"CD4+","type":"interval","x_channel":"CD4-A","x_min":2000,"x_max":200000,"apply_to":"all_samples"}"#);
+    let m = run(&mut app, "cross_sample_matrix", r#"{"drift_population":["CD4+"]}"#);
+    assert!(m.contains("6 samples x 1 populations") && m.contains("CD4+\t") && m.contains("Median fluorescence of CD4+"), "{m}");
+    run(&mut app, "create_sample_group", r#"{"name":"Control","samples":[0,1,2]}"#);
+    run(&mut app, "create_sample_group", r#"{"name":"Treated","samples":[3,4,5]}"#);
+    let c = run(&mut app, "classify_samples", "{}");
+    assert!(c.contains("PCA: PC1 explains") && c.contains("Control") && c.contains("Treated"), "{c}");
+    let k = run(&mut app, "run_kinetics", r#"{"channel":"CD4-A","population":["CD4+"],"bins":10,"groups":["Control","Treated"]}"#);
+    assert!(k.contains("Control (3 samples)") && k.contains("Treated (3 samples)"), "{k}");
+    let l = run(&mut app, "run_longitudinal", r#"{"timepoints":[{"sample":0,"subject":"P1","time":0},{"sample":3,"subject":"P1","time":7},{"sample":1,"subject":"P2","time":0},{"sample":4,"subject":"P2","time":7}],"population":["CD4+"],"metric":"pct_total"}"#);
+    assert!(l.contains("P1\t0") && l.contains("P2\t7"), "{l}");
+    assert!(app.run_tool("run_longitudinal", &j("{}")).is_error);
+}
