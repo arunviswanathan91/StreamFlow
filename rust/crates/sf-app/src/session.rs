@@ -59,6 +59,9 @@ pub fn default_scale(channel: &str, range: f64) -> ScaleSpec {
 struct Snap {
     tree: GateTree,
     meta: HashMap<NodeId, NodeMeta>,
+    /// For a step that also changed the sample's compensation: the compensation to go back to (`None` inside =
+    /// not compensated). Steps that leave compensation alone carry `None`.
+    comp: Option<Option<(CompInfo, Mode)>>,
 }
 
 const HISTORY: usize = 60;
@@ -436,11 +439,34 @@ impl Session {
     /// Record the sample's current gating so the next change can be undone. Any redo history is dropped.
     fn snapshot(&mut self, sample: usize) {
         let st = &mut self.states[sample];
-        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone() });
+        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp: None });
         if st.undo.len() > HISTORY {
             st.undo.remove(0);
         }
         st.redo.clear();
+    }
+
+    /// A snapshot for a step that may also change the sample's compensation: undo puts the current one back.
+    pub(crate) fn snapshot_with_comp(&mut self, sample: usize) {
+        self.snapshot(sample);
+        let now = self.comp_state(sample);
+        if let Some(s) = self.states[sample].undo.last_mut() {
+            s.comp = Some(now);
+        }
+    }
+
+    fn comp_state(&self, sample: usize) -> Option<(CompInfo, Mode)> {
+        self.samples[sample].comp.clone().map(|c| (c, self.samples[sample].comp_mode))
+    }
+
+    /// Take back the last undo step of each of `samples`: for an action across samples that failed part way, so every
+    /// sample is exactly as before it (all or none), with nothing left to redo.
+    pub fn roll_back(&mut self, samples: &[usize]) {
+        for &s in samples {
+            if self.undo(s) {
+                self.states[s].redo.clear();
+            }
+        }
     }
 
     /// Drop the snapshot taken for an operation that then failed without changing anything.
@@ -466,6 +492,14 @@ impl Session {
     }
 
     fn restore(&mut self, sample: usize, snap: Snap) {
+        match snap.comp {
+            Some(Some((info, mode))) => {
+                // the matrix applied before; it was valid on this sample then, so it is now
+                let _ = self.samples[sample].set_compensation(&info, mode);
+            }
+            Some(None) => self.samples[sample].clear_compensation(),
+            None => {}
+        }
         self.states[sample].tree = snap.tree;
         self.states[sample].meta = snap.meta;
         // windows whose population no longer exists in the restored state are closed
@@ -701,16 +735,18 @@ impl Session {
 
     pub fn undo(&mut self, sample: usize) -> bool {
         let Some(prev) = self.states.get_mut(sample).and_then(|s| s.undo.pop()) else { return false };
+        let comp = prev.comp.as_ref().map(|_| self.comp_state(sample));
         let st = &mut self.states[sample];
-        st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone() });
+        st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp });
         self.restore(sample, prev);
         true
     }
 
     pub fn redo(&mut self, sample: usize) -> bool {
         let Some(next) = self.states.get_mut(sample).and_then(|s| s.redo.pop()) else { return false };
+        let comp = next.comp.as_ref().map(|_| self.comp_state(sample));
         let st = &mut self.states[sample];
-        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone() });
+        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp });
         self.restore(sample, next);
         true
     }
@@ -753,7 +789,8 @@ impl Session {
             match self.states[sample].tree.replace_gate(parent, &name, sf_gating::Gate::indexed(rows)) {
                 Ok(n) => ids.push(n),
                 Err(e) => {
-                    self.discard_snapshot(sample);
+                    // the populations placed before this one are taken back too: all or none
+                    self.roll_back(&[sample]);
                     return Err(e.to_string());
                 }
             }
@@ -1085,7 +1122,8 @@ impl Session {
             if let Some(c) = &s.comp {
                 let det = Json::Arr(c.detectors.iter().map(|d| Json::Str(d.clone())).collect());
                 let sp = Json::Arr(c.spill.iter().map(|v| Json::num(*v)).collect());
-                comp = comp.with(&s.name, Json::obj().with("detectors", det).with("spill", sp).with("source", Json::Str(c.source.clone())));
+                let mode = if s.comp_mode == Mode::NonNegative { "non_negative" } else { "standard" };
+                comp = comp.with(&s.name, Json::obj().with("detectors", det).with("spill", sp).with("source", Json::Str(c.source.clone())).with("mode", Json::Str(mode.into())));
             }
         }
         let mut fmo = Json::obj();
@@ -1156,7 +1194,9 @@ impl Session {
                 match (detectors, spill) {
                     (Some(detectors), Some(spill)) if spill.len() == detectors.len() * detectors.len() => {
                         let info = CompInfo { detectors, spill, source: c.get("source").and_then(Json::as_str).unwrap_or("workspace").to_string() };
-                        if let Err(e) = self.set_compensation(i, &info, Mode::Standard) {
+                        // the mode it was saved with (older workspaces did not say: standard)
+                        let mode = if c.get("mode").and_then(Json::as_str) == Some("non_negative") { Mode::NonNegative } else { Mode::Standard };
+                        if let Err(e) = self.set_compensation(i, &info, mode) {
                             notes.push(format!("{name}: could not re-apply the saved compensation: {e}"));
                         }
                     }

@@ -67,6 +67,8 @@ pub struct LoadedSample {
     /// Number of channels that came from the file; anything after is a derived `Comp-` channel.
     pub n_base: usize,
     pub comp: Option<CompInfo>,
+    /// How `comp` was applied (standard, or with negative values set to zero); `Standard` when not compensated.
+    pub comp_mode: Mode,
     /// True while `Unmix-` channels from spectral unmixing are present.
     pub unmixed: bool,
 }
@@ -86,6 +88,7 @@ impl LoadedSample {
             keywords: f.text,
             n_base,
             comp: None,
+            comp_mode: Mode::Standard,
             unmixed: false,
         })
     }
@@ -104,6 +107,7 @@ impl LoadedSample {
             keywords: HashMap::new(),
             n_base: n,
             comp: None,
+            comp_mode: Mode::Standard,
             unmixed: false,
         }
     }
@@ -191,6 +195,7 @@ impl LoadedSample {
     pub fn clear_compensation(&mut self) {
         self.drop_derived(COMP_PREFIX);
         self.comp = None;
+        self.comp_mode = Mode::Standard;
     }
 
     /// Compensate with `info` and append the results as `Comp-<detector>` channels (replacing any earlier
@@ -213,6 +218,7 @@ impl LoadedSample {
         self.clear_compensation();
         self.append_derived(names, labels, ranges, &data);
         self.comp = Some(info.clone());
+        self.comp_mode = mode;
         Ok(())
     }
 

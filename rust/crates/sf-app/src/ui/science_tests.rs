@@ -150,3 +150,66 @@ fn pooling_again_drops_the_old_map_so_exports_and_colours_never_mix_events() {
     assert!(v.is_error, "{}", v.text);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_boolean_on_all_samples_is_made_on_all_or_on_none() {
+    let mut app = app_with(3);
+    gate_all(&mut app);
+    // sample 2 already has a population with the new name
+    let g = sf_gating::Gate::rectangle("FSC-A", "SSC-A", 0.0, 1.0, 0.0, 1.0).unwrap();
+    app.session.paste_gate(2, sf_gating::GateTree::ROOT, g, "DP or DN").unwrap();
+    let undo_before: Vec<bool> = (0..3).map(|i| app.session.can_undo(i)).collect();
+    let pops = vec![vec!["DP".to_string()], vec!["DN".to_string()]];
+    let r = app.make_boolean(&[0, 1, 2], &[], boolean_view::Op::Or, &pops, Some("DP or DN"), false);
+    assert!(r.as_ref().is_err_and(|e| e.contains("sample 2") && e.contains("Nothing was made")), "{r:?}");
+    for i in 0..2 {
+        assert!(app.session.tree(i).find(&["DP or DN"]).is_none(), "sample {i} was taken back");
+        assert!(!app.session.can_redo(i));
+    }
+    assert_eq!((0..3).map(|i| app.session.can_undo(i)).collect::<Vec<_>>(), undo_before);
+    // with a free name it is made everywhere, one undo step per sample
+    let ok = app.make_boolean(&[0, 1, 2], &[], boolean_view::Op::Or, &pops, Some("Either"), false).unwrap();
+    assert_eq!(ok.lines().count(), 3, "{ok}");
+}
+
+#[test]
+fn approving_rules_that_fail_part_way_leaves_no_half_made_populations() {
+    use sf_core::discovery::{Clause, Rule};
+    let mut app = app_with(2);
+    app.disc.sel = vec![true, true];
+    app.disc.features = vec![("CD3-A".into(), true), ("CD4-A".into(), true)];
+    app.disc.per_sample = 500;
+    assert!(app.disc_pool_only(), "{}", app.status);
+    let input = app.disc.input.clone().unwrap();
+    let th: std::collections::BTreeMap<String, f64> = [("CD3-A".to_string(), input.request.transform.apply(5000.0)), ("CD4-A".to_string(), input.request.transform.apply(5000.0))].into();
+    let rule = |name: &str| Rule { name: name.into(), clauses: vec![Clause { channel: "CD3-A".into(), positive: true }] };
+    // the second rule has no usable name: the whole approval is refused and the first rule's population is not left
+    let r = crate::embed::approve_rules(&mut app.session, &input, &[rule("CD3 high"), rule("  ")], &[true, true], &th, crate::embed::Scope::Embedded);
+    assert!(r.is_err(), "{:?}", r.map(|a| a.populations));
+    for i in 0..2 {
+        assert!(app.session.tree(i).find(&["CD3 high"]).is_none() && !app.session.can_undo(i), "sample {i}");
+    }
+    let ok = crate::embed::approve_rules(&mut app.session, &input, &[rule("CD3 high")], &[true], &th, crate::embed::Scope::Embedded).unwrap();
+    assert_eq!((ok.populations, ok.samples), (2, 2));
+}
+
+#[test]
+fn editing_a_spillover_keeps_the_non_negative_mode_and_a_workspace_remembers_it() {
+    use sf_core::compensation::Mode;
+    let mut app = app_with(2);
+    let m = crate::sample::CompInfo { detectors: vec!["CD3-A".into(), "CD4-A".into()], spill: vec![1.0, 0.1, 0.05, 1.0], source: "t".into() };
+    app.session.set_compensation(0, &m, Mode::NonNegative).unwrap();
+    app.session.set_compensation(1, &m, Mode::Standard).unwrap();
+    let r = app.run_tool("set_spillover", &j(r#"{"sample":0,"from":"CD3-A","into":"CD4-A","percent":12}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert_eq!(app.session.sample(0).comp_mode, Mode::NonNegative, "{}", r.text);
+    assert_eq!(app.session.sample(1).comp_mode, Mode::Standard);
+    let s0 = app.session.sample(0);
+    let ci = s0.channel_index("Comp-CD4-A").unwrap();
+    assert!((0..s0.n_events).all(|r| s0.events[r * s0.channels.len() + ci] >= 0.0), "still non-negative");
+    // saved and opened again: the same mode
+    let doc = app.session.to_workspace_json();
+    app.session.clear_compensation(0);
+    app.session.apply_workspace_json(&doc).unwrap();
+    assert_eq!(app.session.sample(0).comp_mode, Mode::NonNegative);
+}

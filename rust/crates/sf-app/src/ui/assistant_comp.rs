@@ -307,7 +307,16 @@ impl App {
         let same: Vec<usize> = (0..self.session.samples().len()).filter(|&k| self.session.sample(k).comp.as_ref() == Some(&m)).collect();
         m.spill[i * n + j] = pct / 100.0;
         m.source = "edited".into();
-        let applied = self.apply_matrix(&m, &same, Mode::Standard);
+        // each sample is re-applied in the mode it was compensated with (a non-negative compensation stays one)
+        let modes: Vec<Mode> = same.iter().map(|&k| self.session.sample(k).comp_mode).collect();
+        let mut applied = Vec::new();
+        for mode in [Mode::Standard, Mode::NonNegative] {
+            let these: Vec<usize> = same.iter().zip(&modes).filter(|(_, m)| **m == mode).map(|(k, _)| *k).collect();
+            if !these.is_empty() {
+                applied.push(format!("{}{}", self.apply_matrix(&m, &these, mode), if mode == Mode::NonNegative { " (negative values set to zero, as before)" } else { "" }));
+            }
+        }
+        let applied = applied.join(" ");
         Ok(format!("{} into {}: {old:.2} % → {pct:.2} %. {applied}", m.detectors[i], m.detectors[j]))
     }
 
