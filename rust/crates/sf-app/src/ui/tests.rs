@@ -4747,3 +4747,50 @@ fn an_agent_maps_clusters_names_and_approves_populations_without_a_window() {
     assert!(app.run_tool("approve_clusters", &j(r#"{"clusters":[9]}"#)).is_error);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_agent_exports_figures_event_files_and_spreadsheets() {
+    let mut app = app_with_sample();
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: String| {
+        let out = app.run_tool(name, &j(&input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    run(&mut app, "create_gate", r#"{"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":20000,"x_max":180000,"y_min":5000,"y_max":90000}"#.into());
+    // the user has this population open on other axes: an export must leave that window as it was
+    let node = app.session.tree(0).find(&["Cells"]).unwrap();
+    let id = app.open_tab(0, node).unwrap();
+    app.session.window_mut(id).unwrap().x_chan = "CD3-A".into();
+    let before = app.session.window(id).cloned().unwrap();
+    let dir = std::env::temp_dir().join(format!("sf-xport-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |f: &str| sf_core::json::Json::Str(dir.join(f).display().to_string()).write();
+    let png = run(&mut app, "export_plot", format!(r#"{{"population":["Cells"],"x_channel":"CD3-A","y_channel":"CD4-A","path":{},"dpi":150}}"#, p("cd3cd4.png")));
+    assert!(png.png.is_some() && png.text.contains("at 150 dpi"), "{}", png.text);
+    assert!(std::fs::read(dir.join("cd3cd4.png")).unwrap().starts_with(&[0x89, b'P', b'N', b'G']));
+    let win = app.session.window(id).unwrap();
+    assert!(win.x_chan == before.x_chan && win.y_chan == before.y_chan && win.kind == before.kind, "the user's window is put back");
+    run(&mut app, "export_plot", format!(r#"{{"x_channel":"CD4-A","path":{}}}"#, p("hist.svg")));
+    assert!(std::fs::read_to_string(dir.join("hist.svg")).unwrap().starts_with("<svg") || std::fs::read_to_string(dir.join("hist.svg")).unwrap().contains("<svg"));
+    let windows = app.session.windows.len();
+    run(&mut app, "export_plot", format!(r#"{{"population":[],"x_channel":"FSC-A","y_channel":"SSC-A","path":{},"kind":"contour"}}"#, p("all.pdf")));
+    assert_eq!(app.session.windows.len(), windows, "a window opened only for the export is closed again");
+    assert!(std::fs::read(dir.join("all.pdf")).unwrap().starts_with(b"%PDF"));
+    assert!(app.run_tool("export_plot", &j(&format!(r#"{{"x_channel":"CD4-A","path":{}}}"#, p("x.jpg")))).is_error);
+    // events
+    let ev = run(&mut app, "export_events", format!(r#"{{"population":["Cells"],"folder":{},"format":"fcs"}}"#, p("fcs")));
+    assert!(ev.text.contains("Wrote 1 file(s)"), "{}", ev.text);
+    let fcs = std::fs::read_dir(dir.join("fcs")).unwrap().flatten().next().unwrap().path();
+    let back = crate::sample::LoadedSample::from_fcs(&fcs).unwrap();
+    let want = app.session.count(0, node);
+    assert_eq!(back.n_events, want, "the FCS holds exactly the population's events");
+    run(&mut app, "export_events", format!(r#"{{"population":["Cells"],"folder":{},"format":"csv"}}"#, p("csv")));
+    let csv = std::fs::read_dir(dir.join("csv")).unwrap().flatten().next().unwrap().path();
+    assert_eq!(std::fs::read_to_string(csv).unwrap().lines().count(), want + 1);
+    // statistics as a spreadsheet
+    let x = run(&mut app, "export_statistics", format!(r#"{{"path":{},"populations":[["Cells"]],"metrics":["count","pct_parent","median"],"channels":["CD4-A"]}}"#, p("stats.xlsx")));
+    assert!(x.text.contains("row(s)"), "{}", x.text);
+    assert!(std::fs::read(dir.join("stats.xlsx")).unwrap().starts_with(b"PK"), "an xlsx is a zip");
+    let _ = std::fs::remove_dir_all(&dir);
+}

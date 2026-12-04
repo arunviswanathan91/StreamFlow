@@ -91,7 +91,7 @@ fn describe_gate(g: &Gate) -> String {
 impl App {
     /// Run one assistant tool. `ask_user` is not handled here (the panel holds it until the user answers).
     pub fn run_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_discover_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)) {
             return out;
         }
         let r = match name {
@@ -134,7 +134,7 @@ impl App {
         r.unwrap_or_else(ToolOutput::err)
     }
 
-    fn need_samples(&self) -> R<()> {
+    pub(super) fn need_samples(&self) -> R<()> {
         if self.session.samples().is_empty() {
             Err("No samples are loaded. Ask the user to open FCS files (File > Open) or a workspace first.".into())
         } else {
@@ -142,7 +142,7 @@ impl App {
         }
     }
 
-    fn sample_arg(&self, input: &Json) -> R<usize> {
+    pub(super) fn sample_arg(&self, input: &Json) -> R<usize> {
         self.need_samples()?;
         let n = self.session.samples().len();
         match num(input, "sample") {
@@ -198,7 +198,7 @@ impl App {
         }
     }
 
-    fn scale_of(&self, sample: usize, chan: &str) -> ScaleSpec {
+    pub(super) fn scale_of(&self, sample: usize, chan: &str) -> ScaleSpec {
         let s = self.session.sample(sample);
         let range = s.channels.iter().position(|c| c == chan).map_or(262_144.0, |i| s.ranges[i]);
         default_scale(chan, range)
@@ -715,6 +715,12 @@ impl App {
     fn t_export_stats(&mut self, input: &Json) -> R<String> {
         let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required")?);
         let table = self.t_stats(input)?;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext == "xlsx" {
+            let bytes = crate::office::xlsx("Statistics", &super::assistant_export::tsv_cells(&table));
+            std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+            return Ok(format!("Wrote {} row(s) to {}.", table.lines().count().saturating_sub(1), path.display()));
+        }
         // the table is tab-separated text; a CSV quotes every cell that needs it
         let csv: String = table
             .lines()
