@@ -4,7 +4,7 @@
 
 use super::App;
 use crate::assist::ToolOutput;
-use crate::comp_auto::{detector_from_name, detector_from_signal, spillover_from_controls, Estimator};
+use crate::comp_auto::{detector_from_name, detector_from_signal, spillover_from_controls_with, Estimator};
 use crate::comp_check::{preview, residual, MAX_EVENTS, RESIDUAL_THRESHOLD};
 use crate::density::{PlotKind, PlotStyle, Range};
 use crate::figure::Figure;
@@ -85,6 +85,31 @@ impl App {
             _ => return Ok(None),
         };
         self.population_copy(si, &path)
+    }
+
+    /// The unstained tube that sets the positive cut: `unstained` (a sample number, or -1 for none), else the first
+    /// sample named unstained with the same detectors as `like`. Gated to the same population as the controls.
+    fn unstained_for(&mut self, input: &Json, like: usize) -> R<Option<(usize, LoadedSample)>> {
+        let n = self.session.samples().len();
+        let si = match input.get("unstained").and_then(Json::as_f64) {
+            Some(v) if v < 0.0 => return Ok(None),
+            Some(v) if (v as usize) < n && v.fract() == 0.0 => v as usize,
+            Some(_) => return Err(format!("unstained: samples are numbered 0 to {}", n - 1)),
+            None => {
+                let want = detectors(self.session.sample(like).base_channels());
+                match (0..n).find(|&i| { let s = self.session.sample(i); s.name.to_ascii_lowercase().contains("unstain") && detectors(s.base_channels()) == want }) {
+                    Some(i) => i,
+                    None => return Ok(None),
+                }
+            }
+        };
+        let g = match self.gated_copy(si, input) {
+            Ok(Some(g)) => g,
+            Ok(None) => self.session.sample(si).clone(),
+            // the unstained tube may not carry the controls' population; then its events are used as they are
+            Err(_) => self.session.sample(si).clone(),
+        };
+        Ok(Some((si, g)))
     }
 
     /// A sample's raw detector values for the events of one population, as a sample of its own (`None` for an
@@ -332,9 +357,13 @@ impl App {
         let used: Vec<String> = dets.iter().filter(|d| controls.iter().any(|(_, c)| c == *d)).cloned().collect();
         // with a population, each control is cut to those events first (stained and unstained cells of the same kind)
         let gated: Vec<Option<LoadedSample>> = (0..n).map(|i| if controls.iter().any(|(c, _)| *c == i) { self.gated_copy(i, input) } else { Ok(None) }).collect::<R<_>>()?;
+        let unst = self.unstained_for(input, controls[0].0)?;
         let refs: Vec<&LoadedSample> = (0..n).map(|i| gated[i].as_ref().unwrap_or_else(|| self.session.sample(i))).collect();
-        let r = spillover_from_controls(&refs, &controls, &used, est)?;
-        let mut out = format!("Computed from {} control(s) with the {} method, {}:\n{}", controls.len(), if est == Estimator::Slope { "slope" } else { "medians" }, population_note(input), matrix_table(&r.matrix));
+        let r = spillover_from_controls_with(&refs, &controls, &used, est, unst.as_ref().map(|(_, g)| g))?;
+        let mut out = format!("Computed from {} control(s) with the {} method, {}{}:\n{}", controls.len(), if est == Estimator::Slope { "slope" } else { "medians" }, population_note(input), match &unst {
+            Some((u, _)) => format!(", positives above unstained sample {u} ({})", self.session.sample(*u).name),
+            None => ", positives from each control's own split (no unstained tube: give 'unstained' for a firmer cut)".to_string(),
+        }, matrix_table(&r.matrix));
         if !r.notes.is_empty() {
             out.push_str(&format!("Notes: {}\n", r.notes.join("; ")));
         }
@@ -473,6 +502,19 @@ impl App {
             None => s.comp.clone().or_else(|| self.comp.matrix.clone()).or_else(|| s.embedded_spillover().and_then(Result::ok)).ok_or(format!("sample {si} has no matrix to check"))?,
         };
         let threshold = input.get("threshold").and_then(Json::as_f64).unwrap_or(RESIDUAL_THRESHOLD);
+        // the unstained tube's cut on each detector: the bright events are judged above it
+        let unstained_cut: std::collections::BTreeMap<String, f64> = match self.unstained_for(input, si)? {
+            Some((_, u)) => m
+                .detectors
+                .iter()
+                .filter_map(|d| {
+                    let c = u.channel_index(d)?;
+                    let v: Vec<f64> = crate::comp_auto::unsaturated_rows(&u, &[c]).iter().map(|&r| u.events[r * u.channels.len() + c] as f64).collect();
+                    (v.len() >= 100).then(|| (d.clone(), sf_core::stats::percentile(&v, crate::comp_auto::UNSTAINED_PERCENTILE)))
+                })
+                .collect(),
+            None => Default::default(),
+        };
         let gated = self.gated_copy(si, input)?;
         let s: &LoadedSample = gated.as_ref().unwrap_or_else(|| self.session.sample(si));
         let res = residual(s, &m, Mode::Standard, threshold)?;
@@ -489,10 +531,37 @@ impl App {
                 if detector_from_name(&s.name, &m.detectors).is_none() {
                     text.push_str(&format!("Caution: the file name does not mark this sample as a single-stain control for {d}. If it carries other stains, a correlation with {d} can be co-expression (e.g. bright cells dim for another marker) rather than spillover; judge on true single-stain controls where they exist.\n"));
                 }
-                if own.is_empty() {
+                // the bright events decide, as on the picture: a correlation over every event misses a small stained
+                // population's tilt (CD8 bright cells pulled to -300 in AF700 while |r| stayed under 0.2)
+                let bright = crate::comp_check::bright_residuals(s, &m, Mode::Standard, d, unstained_cut.get(d.as_str()).copied());
+                let mut off: Vec<(String, f64, f64)> = Vec::new();
+                if let Ok((_, rows)) = &bright {
+                    for (det, res, shift, noise) in rows {
+                        // a tilt of 1 % or more that moves the population by more than half its own spread
+                        if res.abs() >= 0.01 && shift.abs() > 0.5 * noise.max(1.0) {
+                            off.push((det.clone(), *res, *shift));
+                        }
+                    }
+                }
+                match &bright {
+                    Ok((nb, _)) if off.is_empty() => text.push_str(&format!("The {nb} positive {d} events lie flat in every other detector after compensation (tilt under 1 %, or a drift within half their own spread). A bright end that only looks WIDER after compensation, reaching further below zero on the logicle axis, is spreading error, not a tilt: judge the middle of the population, not its edge.\n")),
+                    Ok((nb, _)) => {
+                        let i = m.detectors.iter().position(|x| x == d).unwrap_or(0);
+                        text.push_str(&format!("The {nb} positive {d} events are NOT flat after compensation (their tilt from dim-positive to bright, as on the picture):\n"));
+                        for (det, res, shift) in &off {
+                            let jj = m.detectors.iter().position(|x| x == det).unwrap_or(0);
+                            let now = 100.0 * m.spill[i * m.detectors.len() + jj];
+                            text.push_str(&format!("  {det}: tilted {} by {:+.1} % (drifts {shift:+.0} across the population): {}; {d} into {det} is {now:.2} %, try about {:.2} %\n", if *res > 0.0 { "up" } else { "down" }, 100.0 * res, if *res > 0.0 { "under-compensated" } else { "over-compensated" }, (now + 100.0 * res).max(0.0)));
+                        }
+                    }
+                    Err(e) => text.push_str(&format!("(The bright population could not be judged: {e}.)\n")),
+                }
+                if own.is_empty() && off.is_empty() {
                     text.push_str(&format!("No pair with {d} correlates beyond |r| = {threshold}: its spillover is removed.\n"));
+                } else if own.is_empty() {
+                    text.push_str(&format!("(No pair with {d} correlates beyond |r| = {threshold} over all events, but the stained population is small; trust the bright-event check and the picture.)\n"));
                 } else {
-                    text.push_str(&format!("Pairs with {d} beyond |r| = {threshold} (r > 0: spill left, raise that spillover value; r < 0: too much removed, lower it):\n"));
+                    text.push_str(&format!("Pairs with {d} beyond |r| = {threshold} over all events (r > 0: spill left, raise that spillover value; r < 0: too much removed, lower it){}:\n", if bright.is_ok() && off.is_empty() { " - the positive events are flat, so these come from dim or autofluorescent events, not from the matrix" } else { "" }));
                     own.iter().take(15).for_each(|f| text.push_str(&line(f)));
                 }
                 if !other.is_empty() {

@@ -96,10 +96,6 @@ pub fn detector_from_signal(s: &LoadedSample, detectors: &[String]) -> Option<St
         .map(|(d, _)| d)
 }
 
-fn column(s: &LoadedSample, c: usize) -> Vec<f64> {
-    let d = s.channels.len();
-    (0..s.n_events).map(|r| s.events[r * d + c] as f64).collect()
-}
 
 /// Slope of `y` against `x` through the medians of `bins` quantile bins of `x`: the median of the pairwise
 /// slopes between bin medians, each pair weighted by how far apart its two bins are in `x` (Sievers' weighted
@@ -148,9 +144,76 @@ pub fn binned_slope(x: &[f64], y: &[f64], bins: usize) -> Option<f64> {
     slopes.last().map(|s| s.0)
 }
 
+/// A single-stain control's events on its own detector, split into the stained (positive) and unstained rows.
+pub struct Split {
+    pub pos: Vec<usize>,
+    pub neg: Vec<usize>,
+    /// `(first positive count, kept)` when a large first positive group was cut down to its bright part.
+    pub refined: Option<(usize, usize)>,
+    /// The cut came from an unstained tube (its 99.5th percentile on this detector).
+    pub from_unstained: Option<f64>,
+}
+
+/// The percentile of an unstained tube that marks "positive" on a detector: above it, an event is stained.
+pub const UNSTAINED_PERCENTILE: f64 = 99.5;
+
+/// Rows whose every one of `cols` is below 99.9 % of its channel's range: an event at the detector's maximum is
+/// saturated, its true value unknown, and compensated it lands far off (FoxP3 BV421 events at 262143 went to -3000
+/// in APC). Compensation is computed and judged without them.
+pub fn unsaturated_rows(s: &LoadedSample, cols: &[usize]) -> Vec<usize> {
+    let d = s.channels.len();
+    (0..s.n_events).filter(|&r| cols.iter().all(|&c| { let top = s.ranges.get(c).copied().unwrap_or(0.0); !(top > 0.0) || (s.events[r * d + c] as f64) < 0.999 * top })).collect()
+}
+
+/// Split a control at `cut` (an unstained tube's percentile) when that leaves enough events on both sides, else
+/// as `split_control` does.
+pub fn split_control_at(primary: &[f64], cut: Option<f64>) -> Split {
+    if let Some(c) = cut.filter(|c| c.is_finite()) {
+        let pos: Vec<usize> = (0..primary.len()).filter(|&r| primary[r] > c).collect();
+        let neg: Vec<usize> = (0..primary.len()).filter(|&r| primary[r] <= c).collect();
+        // the cut must leave a real negative population: an unstained tube dimmer than the stained tubes' background
+        // (the Treg set: 97 % of the PE control above it) gives medians from a sliver of negatives
+        if pos.len() >= 100 && neg.len() >= 100 && neg.len() as f64 >= 0.25 * primary.len() as f64 {
+            return Split { pos, neg, refined: None, from_unstained: Some(c) };
+        }
+    }
+    split_control(primary)
+}
+
+/// Otsu on the arcsinh scale separates the positives from the negatives. On a cell control with a dim stain, that
+/// first split often falls between the low- and the high-autofluorescence cells, and "positive" is then a third to
+/// a half of the events: the medians measure autofluorescence, not the dye (the Treg tissue controls: 40-48 %
+/// positive, BV421 into BV711 14 % by medians against 5 % by slope). Such a group is split again, and its bright
+/// part taken when it is clearly brighter (median more than 4x) and still large enough to measure.
+pub fn split_control(primary: &[f64]) -> Split {
+    let cut = 150.0 * stats::otsu(&primary.iter().map(|v| (v / 150.0).asinh()).collect::<Vec<_>>()).sinh();
+    let mut pos: Vec<usize> = (0..primary.len()).filter(|&r| primary[r] > cut).collect();
+    let neg: Vec<usize> = (0..primary.len()).filter(|&r| primary[r] <= cut).collect();
+    let mut refined = None;
+    if pos.len() as f64 > 0.3 * primary.len() as f64 {
+        let t: Vec<f64> = pos.iter().map(|&r| (primary[r] / 150.0).asinh()).collect();
+        let cut2 = 150.0 * stats::otsu(&t).sinh();
+        let bright: Vec<usize> = pos.iter().copied().filter(|&r| primary[r] > cut2).collect();
+        let dim: Vec<f64> = pos.iter().filter(|&&r| primary[r] <= cut2).map(|&r| primary[r]).collect();
+        let med_b = stats::median(&bright.iter().map(|&r| primary[r]).collect::<Vec<_>>());
+        if bright.len() >= 100 && !dim.is_empty() && med_b > 4.0 * stats::median(&dim).max(1.0) {
+            refined = Some((pos.len(), bright.len()));
+            pos = bright;
+        }
+    }
+    Split { pos, neg, refined, from_unstained: None }
+}
+
 /// Compute the matrix for `detectors` (in that order). Detectors without a control keep an identity row and
 /// are named in the notes; a control that cannot be used is an error, not a silent guess.
 pub fn spillover_from_controls(samples: &[&LoadedSample], controls: &[(usize, String)], detectors: &[String], estimator: Estimator) -> Result<AutoComp, String> {
+    spillover_from_controls_with(samples, controls, detectors, estimator, None)
+}
+
+/// As `spillover_from_controls`, with an unstained tube (gated like the controls): each control's positives are the
+/// events above the unstained tube's 99.5th percentile on its detector, as a cytometrist sets the positive gate.
+/// Without it the control's own split is used, which on autofluorescent tissue cells can follow autofluorescence.
+pub fn spillover_from_controls_with(samples: &[&LoadedSample], controls: &[(usize, String)], detectors: &[String], estimator: Estimator, unstained: Option<&LoadedSample>) -> Result<AutoComp, String> {
     let n = detectors.len();
     if n == 0 {
         return Err("no detectors".into());
@@ -168,11 +231,17 @@ pub fn spillover_from_controls(samples: &[&LoadedSample], controls: &[(usize, St
             return Err(format!("two controls were given for {det}"));
         }
         let cols: Vec<usize> = detectors.iter().map(|d| s.channel_index(d).ok_or_else(|| format!("{}: has no channel '{d}'", s.name))).collect::<Result<_, _>>()?;
+        let valid = unsaturated_rows(s, &cols);
+        let saturated = s.n_events - valid.len();
+        let column = |s: &LoadedSample, c: usize| -> Vec<f64> { let d = s.channels.len(); valid.iter().map(|&r| s.events[r * d + c] as f64).collect() };
         let primary = column(s, cols[i]);
-        // a usable control has a positive population: Otsu on the arcsinh scale separates it from the negatives
-        let cut = 150.0 * stats::otsu(&primary.iter().map(|v| (v / 150.0).asinh()).collect::<Vec<_>>()).sinh();
-        let pos: Vec<usize> = (0..primary.len()).filter(|&r| primary[r] > cut).collect();
-        let neg: Vec<usize> = (0..primary.len()).filter(|&r| primary[r] <= cut).collect();
+        // the positive cut: above the unstained tube on this detector, else the control's own split
+        let cut = unstained.and_then(|u| {
+            let c = u.channel_index(det)?;
+            let v: Vec<f64> = unsaturated_rows(u, &[c]).iter().map(|&r| u.events[r * u.channels.len() + c] as f64).collect();
+            (v.len() >= 100).then(|| stats::percentile(&v, UNSTAINED_PERCENTILE))
+        });
+        let Split { pos, neg, refined, from_unstained } = split_control_at(&primary, cut);
         let n_pos = pos.len();
         if n_pos < 100 {
             return Err(format!("{}: only {n_pos} events are positive for {det}; a control needs at least 100", s.name));
@@ -185,18 +254,27 @@ pub fn spillover_from_controls(samples: &[&LoadedSample], controls: &[(usize, St
             return Err(format!("{}: the events are not brighter than the background on {det}", s.name));
         }
         let mut clamped = 0;
+        let mut disagree = Vec::new();
+        let med = |rows: &[usize], c: &[f64]| stats::median(&rows.iter().map(|&r| c[r]).collect::<Vec<_>>());
         for j in 0..n {
             if j == i {
                 continue;
             }
             let y = column(s, cols[j]);
+            let by_slope = binned_slope(&primary, &y, 25);
+            let by_medians = (neg.len() >= 100).then(|| (med(&pos, &y) - med(&neg, &y)) / (med(&pos, &primary) - med(&neg, &primary))).filter(|v| v.is_finite());
             let mut v = match estimator {
-                Estimator::Slope => binned_slope(&primary, &y, 25).ok_or_else(|| format!("{}: too few events to fit the spillover of {det}", s.name))?,
-                Estimator::Medians => {
-                    let med = |rows: &[usize], c: &[f64]| stats::median(&rows.iter().map(|&r| c[r]).collect::<Vec<_>>());
-                    (med(&pos, &y) - med(&neg, &y)) / (med(&pos, &primary) - med(&neg, &primary))
-                }
+                Estimator::Slope => by_slope.ok_or_else(|| format!("{}: too few events to fit the spillover of {det}", s.name))?,
+                Estimator::Medians => by_medians.ok_or_else(|| format!("{}: no clear negative population for {det}", s.name))?,
             };
+            // the two methods measure the same coefficient; far apart, at least one follows something else
+            // (autofluorescence, a second cell type, a dim stain) and the pictures must decide
+            if let (Some(a), Some(b)) = (by_medians, by_slope) {
+                let (a, b) = (a.max(0.0), b.max(0.0));
+                if (a - b).abs() > 0.03 && (a - b).abs() > 0.5 * a.max(b) {
+                    disagree.push(format!("{} {:.1} % by medians vs {:.1} % by slope", detectors[j], 100.0 * a, 100.0 * b));
+                }
+            }
             if v < 0.0 {
                 v = 0.0; // negative spillover is noise (autofluorescence differences), not physics
                 clamped += 1;
@@ -206,7 +284,23 @@ pub fn spillover_from_controls(samples: &[&LoadedSample], controls: &[(usize, St
         if clamped > 0 {
             notes.push(format!("{}: {clamped} slightly negative coefficient(s) set to 0", s.name));
         }
-        notes.push(format!("{}: {det} — {n_pos} positive of {} events", s.name, s.n_events));
+        if saturated > 0 {
+            notes.push(format!("{}: {saturated} saturated event(s) (at a detector's maximum) left out", s.name));
+        }
+        if let (Some(c), None) = (cut, from_unstained) {
+            notes.push(format!("{}: the unstained tube's {UNSTAINED_PERCENTILE}th percentile on {det} ({c:.0}) leaves too few positive events, or under a quarter negative (the unstained tube is dimmer than this tube's background); the control's own split was used", s.name));
+        }
+        notes.push(match (from_unstained, refined) {
+            (Some(c), _) => format!("{}: {det} — {n_pos} positive of {} events (above the unstained tube's {UNSTAINED_PERCENTILE}th percentile, {c:.0})", s.name, valid.len()),
+            (None, Some((first, kept))) => format!("{}: {det} — {kept} bright positive of {} events (the first split called {first} positive, {:.0} %: most of them dim, autofluorescent cells, so only the clearly brighter part is used)", s.name, s.n_events, 100.0 * first as f64 / s.n_events.max(1) as f64),
+            (None, None) => format!("{}: {det} — {n_pos} positive of {} events", s.name, s.n_events),
+        });
+        if from_unstained.is_none() && n_pos as f64 > 0.3 * s.n_events as f64 {
+            notes.push(format!("{}: {:.0} % of the events are called positive for {det}; on cells that is unusual for a single stain, check the pictures (the positives may be autofluorescent cells), or give an unstained tube so positives are set above it", s.name, 100.0 * n_pos as f64 / s.n_events.max(1) as f64));
+        }
+        if !disagree.is_empty() {
+            notes.push(format!("{}: the medians and slope methods disagree for {det} into {}: check those pairs with check_compensation before applying", s.name, disagree.join(", ")));
+        }
         done[i] = true;
     }
     for (i, d) in detectors.iter().enumerate() {

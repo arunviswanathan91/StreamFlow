@@ -78,12 +78,15 @@ pub fn residual(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, threshold:
     if k < 2 {
         return Err("a residual check needs at least two detectors".into());
     }
-    let (_, comp) = raw_and_compensated(sample, matrix, mode, MAX_EVENTS)?;
-    let n = comp.len() / k;
+    let (raw, comp) = raw_and_compensated(sample, matrix, mode, MAX_EVENTS)?;
+    // saturated events (at a detector's maximum) are left out: compensated, they land far off and rule a correlation
+    let tops: Vec<f64> = matrix.detectors.iter().map(|d| sample.channel_index(d).and_then(|c| sample.ranges.get(c).copied()).unwrap_or(0.0)).collect();
+    let rows: Vec<usize> = (0..comp.len() / k).filter(|&i| (0..k).all(|j| !(tops[j] > 0.0) || (raw[i * k + j] as f64) < 0.999 * tops[j])).collect();
+    let n = rows.len();
     if n < 3 {
         return Err(format!("{} has too few events", sample.name));
     }
-    let col = |j: usize| -> Vec<f64> { (0..n).map(|i| comp[i * k + j] as f64).collect() };
+    let col = |j: usize| -> Vec<f64> { rows.iter().map(|&i| comp[i * k + j] as f64).collect() };
     let columns: Vec<Vec<f64>> = (0..k).map(col).collect();
     let mut r = vec![f64::NAN; k * k];
     let mut flagged = Vec::new();
@@ -100,6 +103,58 @@ pub fn residual(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, threshold:
     }
     flagged.sort_by(|x, y| y.r.abs().total_cmp(&x.r.abs()));
     Ok(Residual { detectors: matrix.detectors.clone(), r, flagged, n })
+}
+
+/// How a single-stain control's positive population is tilted after compensation, in every other detector: the
+/// slope of y against x WITHIN the positive events (Sievers-Theil-Sen through quantile bins), i.e. how far y drifts
+/// as the stain goes from dim-positive to bright. That is what the eye judges on the picture (flat, tilted up or
+/// down), and it is not the medians method's own measure, so a medians matrix cannot pass it by construction. A
+/// correlation over all events misses it when the stained population is small. `(detector, residual slope, drift
+/// across the population's 5th to 95th percentile, noise)`; noise is the robust SD of y in the positives.
+pub fn bright_residuals(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, stained: &str, unstained_cut: Option<f64>) -> Result<(usize, Vec<(String, f64, f64, f64)>), String> {
+    let k = matrix.detectors.len();
+    let xi = matrix.detectors.iter().position(|d| d == stained).ok_or_else(|| format!("{stained} is not in the matrix"))?;
+    let (raw, comp) = raw_and_compensated(sample, matrix, mode, MAX_EVENTS)?;
+    let n = comp.len() / k;
+    // saturated events (at a detector's maximum) are left out: their true value is unknown
+    let tops: Vec<f64> = matrix.detectors.iter().map(|d| sample.channel_index(d).and_then(|c| sample.ranges.get(c).copied()).unwrap_or(0.0)).collect();
+    let rows: Vec<usize> = (0..n).filter(|&i| (0..k).all(|j| !(tops[j] > 0.0) || (raw[i * k + j] as f64) < 0.999 * tops[j])).collect();
+    let col = |j: usize| -> Vec<f64> { rows.iter().map(|&i| comp[i * k + j] as f64).collect() };
+    let x = col(xi);
+    // positives above the unstained tube (raw and compensated agree there for a single stain's own detector)
+    let split = crate::comp_auto::split_control_at(&x, unstained_cut);
+    if split.pos.len() < 50 || split.neg.len() < 50 {
+        return Err("too few stained or unstained events to judge the bright population".into());
+    }
+    let med = |rows: &[usize], c: &[f64]| sf_core::stats::median(&rows.iter().map(|&r| c[r]).collect::<Vec<_>>());
+    let rise = med(&split.pos, &x) - med(&split.neg, &x);
+    if !(rise > 0.0) {
+        return Err("the stained events are not brighter than the rest".into());
+    }
+    // the two ends of the positive population, as the eye compares them: its dimmest and its brightest tenth. A fit
+    // through every positive is ruled by the dense dim end and missed the CD8-APC tail tilting to -300 in AF700
+    let mut by_x = split.pos.clone();
+    by_x.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    let tenth = (by_x.len() / 10).max(30);
+    if by_x.len() < 3 * tenth {
+        return Err(format!("only {} positive events: too few to judge a tilt", by_x.len()));
+    }
+    let (dim, bright) = (&by_x[..tenth], &by_x[by_x.len() - tenth..]);
+    let dx = med(bright, &x) - med(dim, &x);
+    if !(dx > 0.0) {
+        return Err("the positive events do not span enough brightness to judge a tilt".into());
+    }
+    let mut out = Vec::new();
+    for j in (0..k).filter(|&j| j != xi) {
+        let y = col(j);
+        let drift = med(bright, &y) - med(dim, &y);
+        // the spread at one end: a drift within it is not a tilt the eye would see
+        let dy: Vec<f64> = dim.iter().map(|&r| y[r]).collect();
+        let m = sf_core::stats::median(&dy);
+        let mad = sf_core::stats::median(&dy.iter().map(|v| (v - m).abs()).collect::<Vec<_>>()) * 1.4826;
+        out.push((matrix.detectors[j].clone(), drift / dx, drift, mad));
+    }
+    Ok((split.pos.len(), out))
 }
 
 /// Raw and compensated (x, y) pairs of two detectors of the matrix, for the before/after picture.
@@ -130,6 +185,36 @@ mod tests {
 
     fn matrix(s: f64) -> CompInfo {
         CompInfo { detectors: vec!["FITC-A".into(), "PE-A".into()], spill: vec![1.0, s, 0.0, 1.0], source: "test".into() }
+    }
+
+    #[test]
+    fn a_small_bright_population_is_judged_on_its_tilt_with_saturated_events_left_out() {
+        // 95 % autofluorescent negatives, 5 % stained cells spilling 10 % into PE, and a few saturated events
+        let mut rng = sf_core::rng::Rng::new(4);
+        let mut ev = Vec::new();
+        for i in 0..8000 {
+            let noise = |r: &mut sf_core::rng::Rng| (r.next_f64() - 0.5) * 200.0;
+            let (fitc, pe) = if i % 400 == 0 {
+                (262_143.0, 262_143.0)
+            } else if i % 20 == 0 {
+                let b = 1000.0 + 20_000.0 * rng.next_f64();
+                (300.0 + b + noise(&mut rng), 300.0 + 0.10 * b + noise(&mut rng))
+            } else {
+                (300.0 + noise(&mut rng), 300.0 + noise(&mut rng))
+            };
+            ev.extend([fitc as f32, pe as f32]);
+        }
+        let s = LoadedSample::synthetic("FITC single.fcs", &["FITC-A", "PE-A"], vec![262_144.0; 2], ev);
+        let tilt = |m: f64| bright_residuals(&s, &matrix(m), Mode::Standard, "FITC-A", Some(600.0)).unwrap().1[0].1;
+        assert!(tilt(0.10).abs() < 0.01, "the right value is flat: {}", tilt(0.10));
+        assert!((tilt(0.20) + 0.10).abs() < 0.02, "10 % too much shows as a 10 % downward tilt: {}", tilt(0.20));
+        assert!((tilt(0.0) - 0.10).abs() < 0.02, "nothing removed tilts up by the spill: {}", tilt(0.0));
+        // and the matrix computed with the unstained cut finds 10 %, the saturated events left out
+        let neg = LoadedSample::synthetic("unstained.fcs", &["FITC-A", "PE-A"], vec![262_144.0; 2], (0..2000).flat_map(|i| [300.0 + (i % 200) as f32 - 100.0, 300.0]).collect());
+        let det = vec!["FITC-A".to_string(), "PE-A".to_string()];
+        let a = crate::comp_auto::spillover_from_controls_with(&[&s], &[(0, "FITC-A".into())], &det, crate::comp_auto::Estimator::Medians, Some(&neg)).unwrap();
+        assert!((a.matrix.spill[1] - 0.10).abs() < 0.01, "{:?} {:?}", a.matrix.spill, a.notes);
+        assert!(a.notes.iter().any(|n| n.contains("saturated")) && a.notes.iter().any(|n| n.contains("above the unstained tube")), "{:?}", a.notes);
     }
 
     #[test]
