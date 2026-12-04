@@ -59,7 +59,11 @@ pub fn valleys(values: impl Iterator<Item = f64>, lo: f64, hi: f64) -> Vec<f64> 
     }
     let mut h = vec![0.0; BINS];
     for v in values {
-        let b = ((v - lo) / (hi - lo) * (BINS - 1) as f64) as i64;
+        // NaN casts to bin 0 and a value just below `lo` truncates into it too: neither is a value of the first bin
+        if !v.is_finite() {
+            continue;
+        }
+        let b = ((v - lo) / (hi - lo) * (BINS - 1) as f64).floor() as i64;
         if (0..BINS as i64).contains(&b) {
             h[b as usize] += 1.0;
         }
@@ -111,8 +115,12 @@ impl DensityGrid {
     }
 
     fn cell(r: Range, x: f64, y: f64) -> Option<usize> {
-        let cx = ((x - r.x0) / (r.x1 - r.x0) * (GRID - 1) as f64) as i64;
-        let cy = ((y - r.y0) / (r.y1 - r.y0) * (GRID - 1) as f64) as i64;
+        // a point with no finite position is in no cell (NaN would otherwise cast to cell 0, a false crowd there)
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        let cx = ((x - r.x0) / (r.x1 - r.x0) * (GRID - 1) as f64).floor() as i64;
+        let cy = ((y - r.y0) / (r.y1 - r.y0) * (GRID - 1) as f64).floor() as i64;
         ((0..GRID as i64).contains(&cx) && (0..GRID as i64).contains(&cy)).then(|| cy as usize * GRID + cx as usize)
     }
 
@@ -244,6 +252,21 @@ mod tests {
         // one population has no valley
         let mut r = Rng::new(5);
         assert!(valleys((0..10_000).map(|_| 5.0 + r.normal()), 0.0, 10.0).is_empty());
+    }
+
+    #[test]
+    fn values_with_no_finite_position_make_no_peak_and_no_crowd() {
+        // one population at 7, and as many NaN / just-below-range values: they must not make a peak at the bottom
+        let mut r = Rng::new(8);
+        let mut v: Vec<f64> = (0..10_000).map(|_| 7.0 + 0.6 * r.normal()).collect();
+        v.extend((0..10_000).map(|i| if i % 2 == 0 { f64::NAN } else { -0.05 }));
+        assert!(valleys(v.into_iter(), 0.0, 10.0).is_empty(), "a single real population has no valley");
+        // a gate around the bottom-left corner is clean although NaN points would cast to that cell
+        let mut pts: Vec<(f64, f64)> = (0..10_000).map(|_| (7.0 + r.normal(), 7.0 + r.normal())).collect();
+        pts.extend((0..10_000).map(|_| (f64::NAN, f64::NAN)));
+        let grid = DensityGrid::new(&pts, Range { x0: 0.0, x1: 10.0, y0: 0.0, y1: 10.0 });
+        let corner = Gate::rectangle("x", "y", 0.0, 2.0, 0.0, 2.0).unwrap();
+        assert!(grid.boundary_ratio(&corner).unwrap() < 0.05, "{:?}", grid.boundary_ratio(&corner));
     }
 
     #[test]

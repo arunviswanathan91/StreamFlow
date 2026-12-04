@@ -1402,13 +1402,16 @@ impl App {
             return None;
         }
         let (cx, cy) = (w.x_scale.build().ok()?.forward(x), w.y_scale.build().ok()?.forward(y));
+        // shares of ALL the population's events, as the gates made at these lines would report them (% of parent);
+        // an event with no finite position (not on the map, a NaN) is on neither side, never counted as left/below
         let n = pts.len() as f64;
         if w.kind == PlotKind::Histogram {
-            let right = pts.iter().filter(|p| p.0 >= cx).count() as f64;
-            return Some(vec![100.0 * (n - right) / n, 100.0 * right / n]);
+            let right = pts.iter().filter(|p| p.0.is_finite() && p.0 >= cx).count() as f64;
+            let left = pts.iter().filter(|p| p.0.is_finite() && p.0 < cx).count() as f64;
+            return Some(vec![100.0 * left / n, 100.0 * right / n]);
         }
         let mut q = [0usize; 4];
-        for p in pts {
+        for p in pts.iter().filter(|p| p.0.is_finite() && p.1.is_finite()) {
             q[match (p.0 >= cx, p.1 >= cy) {
                 (false, true) => 0,
                 (true, true) => 1,
@@ -2418,5 +2421,35 @@ fn draw_in_progress(p: &egui::Painter, map: &Mapper, d: &Drawing, tool: Tool) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod nan_tests {
+    use super::*;
+
+    #[test]
+    fn intercept_shares_put_events_without_a_position_on_neither_side() {
+        let mut app = App::new();
+        // one event in each quadrant around (10, 10), plus 4 with no position (events not on the map)
+        let ev: Vec<f32> = vec![5.0, 15.0, 15.0, 15.0, 5.0, 5.0, 15.0, 5.0, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN];
+        app.session.add_sample(crate::sample::LoadedSample::synthetic("m.fcs", &["Map-1", "Map-2"], vec![100.0, 100.0], ev));
+        let id = app.session.open_population(0, GateTree::ROOT).unwrap();
+        let w = {
+            let w = app.session.window_mut(id).unwrap();
+            (w.x_chan, w.y_chan, w.x_scale, w.y_scale, w.kind) = ("Map-1".into(), "Map-2".into(), ScaleSpec::Identity, ScaleSpec::Identity, PlotKind::Dot);
+            w.clone()
+        };
+        let pts = app.session.window_points(id).unwrap();
+        assert_eq!(pts.len(), 8);
+        let mut g = GraphUi::default();
+        g.pts = Some((1, pts));
+        g.intercept = Some((10.0, 10.0));
+        app.ws.graphs.insert(id, g);
+        let sh = app.intercept_shares(id, &w).unwrap();
+        assert_eq!(sh, vec![12.5, 12.5, 12.5, 12.5], "each quadrant holds 1 of the 8 events (% of parent, as its gate would); the 4 without a position are in none");
+        let mut hw = w.clone();
+        hw.kind = PlotKind::Histogram;
+        assert_eq!(app.intercept_shares(id, &hw).unwrap(), vec![25.0, 25.0]);
     }
 }
