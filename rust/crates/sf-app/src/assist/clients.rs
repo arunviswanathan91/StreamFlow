@@ -696,6 +696,63 @@ pub fn goose_link(exe: &str) -> String {
     format!("goose://extension?cmd={}&arg=mcp&id={NAME}&name=StreamFLOW&description={}&timeout=300", enc(exe), enc("Flow cytometry analysis in StreamFLOW"))
 }
 
+/// One step of setting an app up by hand: what to do, and the text to paste (empty when there is nothing to paste).
+pub struct Step {
+    pub what: String,
+    pub text: String,
+}
+
+fn step(what: impl Into<String>, text: impl Into<String>) -> Step {
+    Step { what: what.into(), text: text.into() }
+}
+
+/// Setting an app up by hand: where its settings are and exactly what to paste or type.
+pub fn manual(c: Client, exe: &str) -> Vec<Step> {
+    let json = mcp_servers_json(exe);
+    let q = format!("\"{exe}\"");
+    match c {
+        Client::ClaudeDesktop => vec![
+            step("Claude Desktop ▸ Settings ▸ Developer ▸ Edit Config opens claude_desktop_config.json (normally %APPDATA%\\Claude\\; the Microsoft Store version keeps it under %LOCALAPPDATA%\\Packages\\Claude_…\\LocalCache\\Roaming\\Claude\\). Paste this; if the file already has \"mcpServers\", add only the \"streamflow\" entry inside it:", json.clone()),
+            step("Save, then quit Claude Desktop completely (also from the system tray) and start it again.", ""),
+        ],
+        Client::ClaudeCode => vec![
+            step("In a terminal (any folder):", format!("claude mcp add -s user streamflow -- {q} mcp")),
+            step("Or, for one project only, put this in .mcp.json in the project folder:", json.clone()),
+            step("Then start a new session, or type /mcp.", ""),
+        ],
+        Client::Codex => vec![
+            step("In a terminal:", format!("codex mcp add streamflow -- {q} mcp")),
+            step("Or add this to %USERPROFILE%\\.codex\\config.toml (the ChatGPT desktop app reads the same file):", format!("[mcp_servers.streamflow]\ncommand = {}\nargs = [\"mcp\"]", Json::Str(exe.to_string()).write())),
+            step("ChatGPT desktop: Settings ▸ MCP servers ▸ Restart. Codex: start a new session.", ""),
+        ],
+        Client::Cursor => vec![
+            step("Cursor ▸ Settings ▸ MCP ▸ Add new global MCP server opens %USERPROFILE%\\.cursor\\mcp.json. Paste this (or only the \"streamflow\" entry into an existing \"mcpServers\"):", json.clone()),
+            step("Restart Cursor.", ""),
+        ],
+        Client::VsCode => vec![
+            step("In a terminal (VS Code's own command):", format!("code --add-mcp \"{{\\\"name\\\":\\\"streamflow\\\",\\\"type\\\":\\\"stdio\\\",\\\"command\\\":{},\\\"args\\\":[\\\"mcp\\\"]}}\"", Json::Str(exe.to_string()).write().replace('"', "\\\""))),
+            step("Or put this in .vscode\\mcp.json in your folder (VS Code uses \"servers\", not \"mcpServers\"):", format!("{{\n  \"servers\": {{\n    \"streamflow\": {{ \"type\": \"stdio\", \"command\": {}, \"args\": [\"mcp\"] }}\n  }}\n}}", Json::Str(exe.to_string()).write())),
+            step("Open Copilot Chat in Agent mode; VS Code asks you to trust the server the first time.", ""),
+        ],
+        Client::LmStudio => vec![
+            step("LM Studio ▸ Program (right panel) ▸ Install ▸ Edit mcp.json (%USERPROFILE%\\.lmstudio\\mcp.json). Paste this:", json.clone()),
+            step("Load a model that supports tool use (Qwen, Llama 3.1+, Mistral …).", ""),
+        ],
+        Client::Gemini => vec![
+            step("In a terminal:", format!("gemini mcp add -s user streamflow {q} mcp")),
+            step("Or add the \"streamflow\" entry to \"mcpServers\" in %USERPROFILE%\\.gemini\\settings.json:", json.clone()),
+        ],
+        Client::Qwen => vec![
+            step("In a terminal:", format!("qwen mcp add -s user streamflow {q} mcp")),
+            step("Or add the \"streamflow\" entry to \"mcpServers\" in %USERPROFILE%\\.qwen\\settings.json:", json.clone()),
+        ],
+        Client::Kimi => vec![
+            step("In a terminal:", format!("kimi mcp add --transport stdio streamflow -- {q} mcp")),
+            step("Or put this in %USERPROFILE%\\.kimi-code\\mcp.json:", json.clone()),
+        ],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +865,13 @@ mod tests {
 
     #[test]
     fn paste_texts_and_links() {
+        for c in Client::ALL {
+            let steps = manual(c, EXE);
+            assert!(steps.iter().any(|s| s.text.contains("streamflow.exe")), "{}: something to paste", c.name());
+            for s in steps.iter().filter(|s| s.text.trim_start().starts_with('{')) {
+                assert!(Json::parse(&s.text).is_ok(), "{}: {}", c.name(), s.text);
+            }
+        }
         assert!(Json::parse(&mcp_servers_json(EXE)).is_ok());
         assert!(Json::parse(&format!("{{{}}}", zed_json(EXE))).is_ok());
         assert!(continue_yaml(EXE).contains("- mcp"));

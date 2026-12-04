@@ -359,7 +359,21 @@ impl App {
             });
             self.ai.apps = Some(scan_apps());
         }
-        egui::CollapsingHeader::new(RichText::new("Other AI apps: lines to paste").strong()).id_salt("ai_paste").default_open(false).show(ui, |ui| {
+        egui::CollapsingHeader::new(RichText::new("Set up by hand (copy and paste)").strong()).id_salt("ai_manual").default_open(false).show(ui, |ui| {
+            ui.label(RichText::new("If a button above does not suit you, or the app is not listed: open the app, find its MCP settings, and paste these lines yourself.").size(10.5).color(theme::muted()));
+            for c in Client::ALL {
+                egui::CollapsingHeader::new(RichText::new(c.name()).size(11.5)).id_salt(("ai_manual", c.name())).default_open(false).show(ui, |ui| {
+                    for s in clients::manual(c, &exe) {
+                        ui.label(RichText::new(&s.what).size(10.5));
+                        if !s.text.is_empty() {
+                            copy_block(ui, &s.text);
+                        }
+                        ui.add_space(3.0);
+                    }
+                });
+            }
+        });
+        egui::CollapsingHeader::new(RichText::new("Any other MCP app: lines to paste").strong()).id_salt("ai_paste").default_open(false).show(ui, |ui| {
             ui.label(RichText::new("Cline, Roo Code, Cherry Studio (DeepSeek, Kimi, Qwen …), Windsurf / Devin, Kimi, Antigravity and most others take this (Cherry Studio: MCP ▸ Add ▸ Import from JSON):").size(10.5));
             copy_block(ui, &clients::mcp_servers_json(&exe));
             ui.label(RichText::new("Jan, AnythingLLM and apps with a form: type  stdio, command:").size(10.5));
