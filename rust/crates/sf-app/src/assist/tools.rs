@@ -18,6 +18,12 @@ Compensation: find_single_stain_controls, then gate the cells (FSC-A vs SSC-A, e
 then compute_compensation with that population, then check_compensation on EACH control (with the population) and look at the \
 pictures: the stained population must lie flat against every other detector; fix a tilt with set_spillover and check again. Only then \
 apply it to the samples. Gates on compensated data use the Comp- channels.\n\
+Finding populations without gating by hand: gate the clean cells first (cells, single cells, live, and a lineage gate such as CD45+), then \
+run_dim_reduction with that population and the markers of interest; wait_for_job; run_clustering (flowsom) and wait_for_job; describe_clusters \
+tells you what each cluster is from its marker medians and z-scores; view_map shows it (colour by cluster, by marker, or by population to backgate). \
+Name clusters with set_cluster_naming (thresholds from FMOs or valleys, rules such as Treg = CD4+ CD25+ CD127-), then approve_clusters to make them \
+real populations in every sample, and use population_stats or export_statistics on them. Use sample groups and describe_clusters by_group to \
+compare conditions. Long jobs return at once: always wait_for_job before reading their results.\n\
 Every gating change is one undo step (the undo command, or Ctrl+Z in the app). When something is ambiguous (which marker is which, whether a dim \
 population counts as positive, whether a gate should go on every sample) ask the user in your chat rather than guess, and tell them \
 briefly what you did and what each population contains when you finish.";
