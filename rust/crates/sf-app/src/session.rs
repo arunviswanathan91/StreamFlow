@@ -136,6 +136,37 @@ pub struct Session {
     pub draw_target: DrawTarget,
     /// Whether gates owned by All Samples move together in every sample.
     pub all_synced: bool,
+    /// Asked before any file a workspace (`.sfw` / `.wsp`) refers to is touched; set while an AI agent opens a
+    /// workspace so the files it names stay inside the folders the user allows agents to read.
+    pub load_guard: Option<LoadGuard>,
+}
+
+/// Allows (`Ok`) or refuses (`Err(reason)`) a file a workspace refers to.
+pub type LoadGuard = Box<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
+/// True for a path a workspace may make the app open: an absolute path on a local drive (`C:\...`). Never
+/// a network share (`\\server\share`, which Windows answers with the user's NTLM credentials), a device
+/// path (`\\?\`, `\\.\`) or an NTFS stream (`file:stream`). Decided from the text alone: nothing is
+/// touched on disk or on the network.
+pub fn is_plain_local_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    let b = s.as_bytes();
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    if b.len() >= 2 && sep(b[0]) && sep(b[1]) {
+        return false;
+    }
+    if cfg!(windows) {
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2]) && !s[2..].contains(':')
+    } else {
+        p.is_absolute()
+    }
+}
+
+impl Session {
+    /// `Ok` unless the [`Session::load_guard`] refuses `p`.
+    pub fn guard_load(&self, p: &Path) -> Result<(), String> {
+        self.load_guard.as_ref().map_or(Ok(()), |g| g(p))
+    }
 }
 
 impl Default for Session {
@@ -146,7 +177,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -1289,13 +1320,23 @@ impl Session {
         let mut rep = ImportReport::default();
         let mut diff_sum = 0.0;
         for ws in wsamples {
-            let label = ws.file_name.clone().unwrap_or_else(|| ws.name.clone());
+            // Only a bare file name, looked for next to the workspace: the workspace's own text (a URI with a
+            // decoded `%5C`, a sample name with a drive or `..`) never chooses a folder, let alone a network share.
+            let Some(label) = ws.file_name.clone().or_else(|| sf_gating::wsp::bare_file_name(&ws.name)) else {
+                rep.skipped.push(format!("{}: the workspace names no usable file", ws.name));
+                continue;
+            };
             // a "+" in FlowJo's URI may have become a space in the file's name on disk (as FlowKit reads it)
             let spaced = label.replace('+', " ");
             let idx = match self.samples.iter().position(|s| s.name.eq_ignore_ascii_case(&label) || s.name.eq_ignore_ascii_case(&ws.name) || s.name.eq_ignore_ascii_case(&spaced)) {
                 Some(i) => i,
                 None => {
-                    let p = if dir.join(&label).is_file() { dir.join(&label) } else { dir.join(&spaced) };
+                    let (plain, alt) = (dir.join(&label), dir.join(&spaced));
+                    if let Err(e) = self.guard_load(&plain).and_then(|_| self.guard_load(&alt)) {
+                        rep.skipped.push(format!("{label}: not opened: {e}"));
+                        continue;
+                    }
+                    let p = if plain.is_file() { plain } else { alt };
                     if p.is_file() {
                         match self.load_fcs(&p) {
                             Ok(i) => {

@@ -348,12 +348,57 @@ pub fn compute_channels(session: &mut Session, samples: &[usize], metrics: &[Met
     Ok(base)
 }
 
-fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
+/// One CSV text cell (a sample, population, channel or marker name; never a number). A cell that a
+/// spreadsheet would run as a formula (`=`, `+`, `-`, `@`, tab or carriage return first) gets a
+/// leading `'`, and a cell holding a separator, quote or line break is quoted. Every CSV writer in
+/// the app routes names through here; [`csv_split_line`] reads such a line back.
+pub fn csv_field(s: &str) -> String {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
+    if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        s.to_string()
+        s
     }
+}
+
+/// Split one CSV line written with [`csv_field`] (or by a spreadsheet) on `sep`: quoted cells may hold
+/// the separator and doubled quotes, and the formula guard `'` added by [`csv_field`] is removed.
+pub fn csv_split_line(line: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.trim().is_empty() {
+            cur.clear();
+            quoted = true;
+        } else if c == sep {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out.into_iter()
+        .map(|c| {
+            let c = c.trim();
+            match c.strip_prefix('\'') {
+                Some(rest) if rest.starts_with(['=', '+', '-', '@', '\t', '\r']) => rest.to_string(),
+                _ => c.to_string(),
+            }
+        })
+        .collect()
 }
 
 /// CSV with a header row; blanks for undefined values; full float precision (no display rounding).
@@ -527,6 +572,26 @@ mod tests {
         assert_eq!(lines[1], "a.fcs,All Events,10,4.5");
         assert!(lines.iter().any(|l| l.starts_with("a.fcs,\"Has, comma\",0,")) && lines.iter().any(|l| l.ends_with(",0,")), "{csv}");
         assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn text_cells_cannot_become_spreadsheet_formulas() {
+        assert_eq!(csv_field("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_field("+1"), "'+1");
+        assert_eq!(csv_field("-2+3"), "'-2+3");
+        assert_eq!(csv_field("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_field("\tx"), "'\tx");
+        assert_eq!(csv_field("a\rb"), "\"a\rb\"");
+        assert_eq!(csv_field("CD4-A"), "CD4-A");
+        // and they read back unchanged
+        for s in ["=1+1", "-x", "a,b", "q\"q", "plain", "'kept"] {
+            assert_eq!(csv_split_line(&format!("{},{}", csv_field(s), csv_field("n")), ','), vec![s.to_string(), "n".into()], "{s}");
+        }
+        let (mut s, i) = session();
+        let w = s.open_population(i, GateTree::ROOT).unwrap();
+        s.commit_shape(w, &Shape::Rect { x0: 100.0, x1: 200.0, y0: -1.0, y1: 5.0 }, "=cmd|' /C calc'!A0").unwrap();
+        let csv = to_csv(&compute(&mut s, &[i], &[Metric::Count], None));
+        assert!(csv.lines().all(|l| !l.split(',').any(|c| c.starts_with('='))), "{csv}");
     }
 
     #[test]

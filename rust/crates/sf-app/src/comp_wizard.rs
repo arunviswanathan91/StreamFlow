@@ -244,9 +244,10 @@ pub fn control_mask(s: &LoadedSample, mode: CleanMode, primary: Option<usize>, s
 /// A square matrix with detector names as a CSV.
 pub fn square_csv(det: &[String], m: &[f64]) -> String {
     let k = det.len();
-    let mut out = format!(",{}\n", det.join(","));
+    let names: Vec<String> = det.iter().map(|d| crate::stats_table::csv_field(d)).collect();
+    let mut out = format!(",{}\n", names.join(","));
     for i in 0..k {
-        out += &det[i];
+        out += &names[i];
         for j in 0..k {
             out += &format!(",{}", m[i * k + j]);
         }
@@ -1073,6 +1074,7 @@ mod tests {
 {},1,0.5
 {},0.25,1
 ", det[0], det[1], det[0], det[1]));
+        assert_eq!(square_csv(&["@A".to_string(), "B\"x".to_string()], &[1.0, 0.0, 0.0, 1.0]), ",'@A,\"B\"\"x\"\n'@A,1,0\n\"B\"\"x\",0,1\n");
     }
 
     #[test]
