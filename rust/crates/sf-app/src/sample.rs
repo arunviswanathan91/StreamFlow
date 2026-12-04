@@ -138,13 +138,31 @@ impl LoadedSample {
         let Some(r) = kw(format!("$P{}R", c + 1)).and_then(|v| v.parse::<f64>().ok()).filter(|r| r.is_finite() && *r > 0.0) else { return float };
         // the top channel, never above the fraction (a range of 1024 tops out at 1023)
         let x = (r - 1.0).min(frac * r).max(0.0);
-        let mut e = kw(format!("$P{}E", c + 1)).unwrap_or_default().split(',').map(|v| v.trim().parse::<f64>().ok()).collect::<Vec<_>>().into_iter();
-        let level = match (e.next().flatten(), e.next().flatten()) {
-            (Some(dec), Some(log0)) if dec > 0.0 && dec.is_finite() => 10f64.powf(dec * x / r) * if log0 > 0.0 { log0 } else { 1.0 },
-            _ => x,
+        let level = match self.log_decoding(c) {
+            Some((dec, log0, _)) => 10f64.powf(dec * x / r) * log0,
+            None => x,
         };
         // the events are stored as f32: allow their rounding
         level * (1.0 - 1e-6)
+    }
+
+    /// `(decades, log0, $PnR)` when channel `c` is a log-amplified integer channel of the file (`$PnE` decades > 0 on
+    /// integer data), which the reader decodes to linear values 10^(decades × x / `$PnR`) × log0 (log0 0 read as 1).
+    pub fn log_decoding(&self, c: usize) -> Option<(f64, f64, f64)> {
+        if c >= self.n_base {
+            return None;
+        }
+        let kw = |k: String| self.keywords.get(&k).map(|v| v.trim().to_string());
+        if !kw("$DATATYPE".into()).is_some_and(|t| t.eq_ignore_ascii_case("I")) || kw(format!("$P{}N", c + 1)).as_deref() != Some(self.channels[c].trim()) {
+            return None;
+        }
+        let r = kw(format!("$P{}R", c + 1)).and_then(|v| v.parse::<f64>().ok()).filter(|r| r.is_finite() && *r > 0.0)?;
+        let e = kw(format!("$P{}E", c + 1))?;
+        let mut e = e.split(',').map(|v| v.trim().parse::<f64>().ok());
+        match (e.next().flatten(), e.next().flatten()) {
+            (Some(dec), Some(log0)) if dec > 0.0 && dec.is_finite() => Some((dec, if log0 > 0.0 { log0 } else { 1.0 }, r)),
+            _ => None,
+        }
     }
 
     /// The matrix embedded in the file, if any.

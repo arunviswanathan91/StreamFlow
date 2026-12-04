@@ -23,6 +23,7 @@ use std::path::Path;
 pub use crate::sample::LoadedSample;
 
 mod groups;
+pub mod legacy_log;
 pub mod template;
 pub mod wsp_export;
 pub use groups::{Applied, DrawTarget, GateOwner, Group, GroupDelete, ALL_SAMPLES};
@@ -73,8 +74,8 @@ struct SampleState {
     cache: Option<(u64, Evaluation)>,
     undo: Vec<Snap>,
     redo: Vec<Snap>,
-    /// Snapshots taken so far (minus those discarded): an action touching other samples several times counts them
-    /// to fold them into one undo step there (see `apply_new_gates`).
+    /// Steps put on the undo list so far, minus those taken off (discarded, undone): an action touching other samples
+    /// several times counts them to fold them into one undo step there (see `apply_new_gates`).
     snaps: u64,
 }
 
@@ -483,9 +484,10 @@ impl Session {
     /// Fold the last `steps` undo steps of a sample into one (the earliest of them stays: the state before them all),
     /// for an action made of several edits, like pasting a gate with the gates below it.
     pub fn squash_undo(&mut self, sample: usize, steps: usize) {
-        let u = &mut self.states[sample].undo;
-        if steps > 1 && u.len() >= steps {
-            u.truncate(u.len() - (steps - 1));
+        let st = &mut self.states[sample];
+        if steps > 1 && st.undo.len() >= steps {
+            st.undo.truncate(st.undo.len() - (steps - 1));
+            st.snaps = st.snaps.saturating_sub(steps as u64 - 1);
         }
     }
 
@@ -743,6 +745,7 @@ impl Session {
         let Some(prev) = self.states.get_mut(sample).and_then(|s| s.undo.pop()) else { return false };
         let comp = prev.comp.as_ref().map(|_| self.comp_state(sample));
         let st = &mut self.states[sample];
+        st.snaps = st.snaps.saturating_sub(1);
         st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp });
         self.restore(sample, prev);
         true
@@ -752,6 +755,7 @@ impl Session {
         let Some(next) = self.states.get_mut(sample).and_then(|s| s.redo.pop()) else { return false };
         let comp = next.comp.as_ref().map(|_| self.comp_state(sample));
         let st = &mut self.states[sample];
+        st.snaps += 1;
         st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp });
         self.restore(sample, next);
         true
@@ -1153,7 +1157,7 @@ impl Session {
                 .map(|(p, (dx, dy))| Json::obj().with("population", Json::Arr(p.iter().map(|n| Json::Str(n.clone())).collect())).with("dx", Json::num(*dx as f64)).with("dy", Json::num(*dy as f64)))
                 .collect(),
         );
-        Json::obj().with("format", Json::Str("streamflow-rust-1".into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
+        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
     }
 
     fn gate_stats_json(&self) -> Json {
@@ -1189,6 +1193,8 @@ impl Session {
     /// sample name). Returns warnings: gates for samples that are not loaded, and any repair the loader made.
     pub fn apply_workspace_json(&mut self, doc: &Json) -> Result<Vec<String>, String> {
         let gates = doc.get("gates").ok_or("this file has no 'gates' section")?;
+        // saved before log-amplified channels were decoded: its gates there hold channel numbers (converted below)
+        let legacy_log = doc.get("format").and_then(Json::as_str) == Some(legacy_log::LEGACY_FORMAT);
         let mut notes = Vec::new();
         if let Some(Json::Obj(comp)) = doc.get("compensation") {
             for (name, c) in comp {
@@ -1268,6 +1274,7 @@ impl Session {
                 }
             }
         }
+        let mut from_doc = Vec::new();
         for i in 0..self.samples.len() {
             let name = self.samples[i].name.clone();
             if let Some(sg) = loaded.remove(&name) {
@@ -1276,6 +1283,7 @@ impl Session {
                 self.states[i].undo.clear();
                 self.states[i].redo.clear();
                 self.touch(i);
+                from_doc.push(i);
             }
         }
         for orphan in loaded.keys() {
@@ -1283,6 +1291,12 @@ impl Session {
         }
         let sharing = doc.get("groups").cloned().unwrap_or_else(Json::obj);
         warnings.extend(self.groups_from_json(&sharing));
+        if legacy_log {
+            for i in from_doc {
+                warnings.extend(self.convert_legacy_log_gates(i));
+            }
+            warnings.extend(self.convert_legacy_log_shared());
+        }
         self.windows.clear();
         self.selected = None;
         Ok(warnings)
