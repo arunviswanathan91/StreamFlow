@@ -29,7 +29,7 @@ pub fn to_bytes(params: &[Param], events: &[f32], extra: &[(String, String)]) ->
     // FlowKit accept; `start .. start` would claim one byte that is not in the file
     let offsets = |data_start: usize| (data_start, (data_start + data_len).saturating_sub(1));
     // TEXT first with placeholder offsets of fixed width, so its length is known before the offsets are
-    let mk_text = |data_start: usize| -> String {
+    let mk_text = |data_start: usize| -> Result<String, String> {
         let mut kv: Vec<(String, String)> = vec![
             ("$BEGINANALYSIS".into(), "0".into()),
             ("$ENDANALYSIS".into(), "0".into()),
@@ -61,7 +61,16 @@ pub fn to_bytes(params: &[Param], events: &[f32], extra: &[(String, String)]) ->
                 kv.push((k, v.clone()));
             }
         }
-        let delim = DELIMITERS.iter().copied().find(|d| !kv.iter().any(|(k, v)| k.contains(*d) || v.contains(*d))).unwrap_or('/');
+        // Best: a delimiter found nowhere. Else one that is only inside tokens, where FCS 3.1 lets it be
+        // doubled; a token that starts or ends with it cannot be written unambiguously, so then refuse.
+        let anywhere = |d: char| kv.iter().any(|(k, v)| k.contains(d) || v.contains(d));
+        let at_edge = |d: char| kv.iter().any(|(k, v)| [k, v].iter().any(|s| s.starts_with(d) || s.ends_with(d)));
+        let delim = DELIMITERS
+            .iter()
+            .copied()
+            .find(|&d| !anywhere(d))
+            .or_else(|| DELIMITERS.iter().copied().find(|&d| !at_edge(d)))
+            .ok_or_else(|| "The keywords use every FCS delimiter character at the start or end of a value; the file cannot be written".to_string())?;
         let mut t = String::from(delim);
         for (k, v) in kv {
             t.push_str(&escape(&k, delim));
@@ -69,13 +78,13 @@ pub fn to_bytes(params: &[Param], events: &[f32], extra: &[(String, String)]) ->
             t.push_str(&escape(&v, delim));
             t.push(delim);
         }
-        t
+        Ok(t)
     };
     let text_start = 58;
-    let len = mk_text(0).len();
+    let len = mk_text(0)?.len();
     let text_end = text_start + len - 1;
     let data_start = text_end + 1;
-    let text = mk_text(data_start);
+    let text = mk_text(data_start)?;
     debug_assert_eq!(text.len(), len);
     let (data_start_kw, data_end) = offsets(data_start);
     let header_data = if data_end > 99_999_999 { (0, 0) } else { (data_start_kw, data_end) };
@@ -127,6 +136,18 @@ mod tests {
         assert_eq!(f.text.get("$CYT").map(String::as_str), Some("Test/Instrument"));
         assert_eq!(f.text.get("$TOT").map(String::as_str), Some("10"), "the writer's own count wins");
         assert_eq!(f.params[0].name, "FSC-A");
+    }
+
+    #[test]
+    fn every_delimiter_in_the_keywords_is_doubled_or_refused_never_corrupted() {
+        let all: String = DELIMITERS.iter().collect();
+        // every candidate inside a value: doubled, and it reads back exactly
+        let inside = format!("a{all}z");
+        let f = Fcs::parse(&to_bytes(&params(), &[1.0, 2.0, 3.0], &[("$CYT".into(), inside.clone())]).unwrap()).unwrap();
+        assert_eq!(f.text["$CYT"], inside);
+        // every candidate at the start or end of some value: no delimiter can be written unambiguously
+        let extra: Vec<(String, String)> = DELIMITERS.iter().enumerate().map(|(i, d)| (format!("K{i}"), format!("{d}x"))).collect();
+        assert!(to_bytes(&params(), &[1.0, 2.0, 3.0], &extra).unwrap_err().contains("delimiter"));
     }
 
     #[test]
