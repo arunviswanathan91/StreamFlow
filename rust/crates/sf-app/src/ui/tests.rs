@@ -4945,6 +4945,22 @@ fn an_agent_draws_summary_graphs_names_a_panel_and_estimates_spillover_from_tube
 }
 
 #[test]
+fn a_population_is_deleted_from_every_sample_in_one_call() {
+    // leaked copies in many samples took one delete call each (16 on the apoptosis data)
+    let mut app = app_with_sample();
+    app.session.add_sample(panel_two("p2.fcs", ["450", "220", "347", "489"], 5));
+    app.session.add_sample(panel_two("p3.fcs", ["450", "220", "347", "489"], 6));
+    for s in 0..3 {
+        let r = app.run_tool("create_gate", &j(&format!(r#"{{"sample":{s},"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000}}"#)));
+        assert!(!r.is_error, "{}", r.text);
+    }
+    let r = app.run_tool("delete_population", &j(r#"{"population":["Big"],"all_samples":true}"#));
+    assert!(!r.is_error && r.text.contains("from 3 sample(s)"), "{}", r.text);
+    assert!((0..3).all(|s| app.session.tree(s).find(&["Big"]).is_none()));
+    assert!(app.run_tool("delete_population", &j(r#"{"population":["Big"],"all_samples":true}"#)).is_error, "nothing left to delete");
+}
+
+#[test]
 fn cluster_names_are_made_unique() {
     let n = crate::embed::unique_names(vec!["Eosinophils".into(), "Neutrophils".into(), "Eosinophils".into(), "Eosinophils".into()]);
     assert_eq!(n, vec!["Eosinophils", "Neutrophils", "Eosinophils (2)", "Eosinophils (3)"]);

@@ -801,6 +801,30 @@ impl App {
     }
 
     fn t_delete(&mut self, input: &Json) -> R<String> {
+        // the same population in every sample that has it (copies left in many samples took one call each)
+        if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) {
+            let path = path_arg(input, "population")?;
+            if path.is_empty() {
+                return Err("All Events cannot be deleted".into());
+            }
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            let mut gone = Vec::new();
+            for s in 0..self.session.samples().len() {
+                let Some(node) = self.session.tree(s).find(&refs) else { continue };
+                let r = match self.session.gate_owner(s, node) {
+                    Some(_) => self.session.delete_from_group(s, node, crate::session::GroupDelete::Entirely).map(|_| ()),
+                    None => self.session.delete(s, node).map(|_| ()),
+                };
+                if r.is_ok() {
+                    gone.push(s);
+                }
+            }
+            if gone.is_empty() {
+                return Err(format!("no sample has \"{}\"", path_text(&path)));
+            }
+            self.status = format!("AI agent deleted '{}' from {} sample(s).", path_text(&path), gone.len());
+            return Ok(format!("Deleted \"{}\" (and what was gated below it) from {} sample(s): {:?}. Each sample can undo its own.", path_text(&path), gone.len(), gone));
+        }
         let si = self.sample_arg(input)?;
         let path = path_arg(input, "population")?;
         let node = self.node_at(si, &path)?;
