@@ -176,7 +176,11 @@ fn dim_name(d: &Element) -> Option<String> {
 /// The points of a FlowJo ellipse (foci and the 4 edge points, in its 0..256 display bins) as a closed polygon of
 /// `n` points in the axes' 0..1 transformed fraction. After FlowKit's `convert_to_polygon_gate`: the ellipse is
 /// rotated so its foci lie on the x axis; the semi-major axis is the larger extent of the first major / minor edge
-/// point; the semi-minor axis comes from the foci (FlowJo's stored minor point is unreliable).
+/// point; the semi-minor axis comes from the foci (FlowJo's stored minor point is unreliable). The major axis lies
+/// along the edge point that gave it. FlowKit 1.3.2 takes the orientation from the FIRST edge point whichever is the
+/// major one; that is the same when FlowJo lists the major pair first (as its developers say it does), and when the
+/// second pair is the major one it would draw the ellipse turned by 90° across its own foci, so here it follows the
+/// point that is actually the major axis.
 pub fn ellipse_polygon(foci: [(f64, f64); 2], edges: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)>, String> {
     if edges.len() < 4 {
         return Err("a FlowJo ellipse needs 4 edge points".into());
@@ -201,6 +205,8 @@ pub fn ellipse_polygon(foci: [(f64, f64); 2], edges: &[(f64, f64)], n: usize) ->
     }
     let (v1, v3) = (if p1 == 0 { r1.0 } else { r1.1 }, if p3 == 0 { r3.0 } else { r3.1 });
     let a = v1.max(v3);
+    // which axis (of the rotated frame) the major one lies on: that of the point that gave `a`
+    let major = if v1 >= v3 { p1 } else { p3 };
     let b = (focus.0 * focus.0 - a * a).abs().sqrt();
     if !(a > 0.0) {
         return Err("the ellipse has no size".into());
@@ -208,7 +214,7 @@ pub fn ellipse_polygon(foci: [(f64, f64); 2], edges: &[(f64, f64)], n: usize) ->
     Ok((0..n)
         .map(|i| {
             let t = std::f64::consts::TAU * i as f64 / n as f64;
-            let (x, y) = if p1 == 0 { (a * t.cos(), b * t.sin()) } else { (b * t.cos(), a * t.sin()) };
+            let (x, y) = if major == 0 { (a * t.cos(), b * t.sin()) } else { (b * t.cos(), a * t.sin()) };
             // back: a rotation by +theta, then the centre
             (x * cs - y * sn + c.0, x * sn + y * cs + c.1)
         })
@@ -518,5 +524,39 @@ impl WspSample {
             }
         }
         Ok((view, names))
+    }
+}
+
+#[cfg(test)]
+mod ellipse_tests {
+    use super::ellipse_polygon;
+
+    /// Largest distance of the points from the centre along x and along y.
+    fn extents(p: &[(f64, f64)], c: (f64, f64)) -> (f64, f64) {
+        p.iter().fold((0.0_f64, 0.0_f64), |m, q| (m.0.max((q.0 - c.0).abs()), m.1.max((q.1 - c.1).abs())))
+    }
+
+    #[test]
+    fn the_major_axis_follows_the_edge_point_that_is_the_major_one_in_either_order() {
+        // foci on a horizontal line around (128, 128), 28 bins either side; major semi-axis 40 bins along x
+        let foci = [(100.0, 128.0), (156.0, 128.0)];
+        let (major, minor) = ([(168.0, 128.0), (88.0, 128.0)], [(128.0, 150.0), (128.0, 106.0)]);
+        let c = (0.5, 0.5);
+        let b = (40.0f64 * 40.0 - 28.0 * 28.0).sqrt() / 256.0;
+        // FlowJo's documented order (major pair first): what FlowKit gives
+        let first = ellipse_polygon(foci, &[major[0], major[1], minor[0], minor[1]], 128).unwrap();
+        let (ex, ey) = extents(&first, c);
+        assert!((ex - 40.0 / 256.0).abs() < 1e-12 && (ey - b).abs() < 1e-12, "{ex} {ey}");
+        // the minor pair first: the same ellipse, along its foci (not turned by 90 degrees)
+        let second = ellipse_polygon(foci, &[minor[0], minor[1], major[0], major[1]], 128).unwrap();
+        let (sx, sy) = extents(&second, c);
+        assert!((sx - ex).abs() < 1e-12 && (sy - ey).abs() < 1e-12, "{sx} {sy} vs {ex} {ey}");
+        // and a tilted one (foci on a 45 degree line): both orders give the same polygon
+        let r = |x: f64, y: f64| (128.0 + (x - y) / 2f64.sqrt(), 128.0 + (x + y) / 2f64.sqrt());
+        let tf = [r(-28.0, 0.0), r(28.0, 0.0)];
+        let (tmaj, tmin) = ([r(40.0, 0.0), r(-40.0, 0.0)], [r(0.0, 22.0), r(0.0, -22.0)]);
+        let a1 = ellipse_polygon(tf, &[tmaj[0], tmaj[1], tmin[0], tmin[1]], 64).unwrap();
+        let a2 = ellipse_polygon(tf, &[tmin[0], tmin[1], tmaj[0], tmaj[1]], 64).unwrap();
+        assert!(a1.iter().zip(&a2).all(|(p, q)| (p.0 - q.0).abs() < 1e-9 && (p.1 - q.1).abs() < 1e-9));
     }
 }
