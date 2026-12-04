@@ -65,8 +65,8 @@ if (-not (Test-Path (Join-Path $pyportable "python.exe"))) {
 #
 # Removal is retried: background file scanners keep handles open on recently written files, so a
 # delete right after a previous build can fail with "because it is being used by another
-# process". Observed culprit here was WinZip Background Tools (WzBGTools64.exe); OneDrive,
-# search indexers and AV behave the same way. Retrying beats aborting the build.
+# process". Typical culprits are archive tools' background helpers, cloud-sync clients,
+# search indexers and antivirus. Retrying beats aborting the build.
 # To identify a persistent holder, query the Restart Manager API for the locked file.
 function Remove-BuildDir([string]$path) {
     if (-not (Test-Path $path)) { return }
@@ -77,7 +77,7 @@ function Remove-BuildDir([string]$path) {
         } catch {
             if ($try -eq 5) {
                 throw ("Could not delete $path after 5 attempts: " + $_.Exception.Message +
-                       "`nA file in it is locked by a background scanner (WinZip/OneDrive/AV/indexer)." +
+                       "`nA file in it is locked by a background scanner (archive tool, cloud sync, antivirus, indexer)." +
                        "`nClose that process (or exclude app\target from it) and retry.")
             }
             Write-Host ("  locked, retrying in 3s ({0}/5): {1}" -f $try, (Split-Path $path -Leaf))
@@ -111,7 +111,7 @@ Copy-Item $jar.FullName (Join-Path $here "target\libs\") -Force
 #    Staged OUTSIDE the repo, under $env:TEMP. This tree is a throwaway ~1 GB copy of the portable
 #    Python; writing it into app\target meant a background file scanner could hold handles on
 #    the freshly written files and break the NEXT build's cleanup, and (because this repo sits in
-#    OneDrive) that gigabyte got synced as pure build output. jpackage does not care where it lives.
+#    a synced folder) that gigabyte got synced as pure build output. jpackage does not care where it lives.
 #    IMPORTANT: --app-content copies the given directory INTO the image keeping its NAME, so the
 #    leaf MUST stay "content" - the launcher looks for <image>\content. Staging it as
 #    "streamflow-content-<pid>" produced an image with <image>\streamflow-content-1234\ and an

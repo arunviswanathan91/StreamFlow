@@ -2,7 +2,7 @@
 # =============================================================================
 # Installs the CytoExploreR analysis pipeline (Phase 2+) and optional extras
 # from the locally-vendored package sources, with NO network dependency
-# (the machine's Avast HTTPS scanning breaks CRAN/Bioc/GitHub downloads).
+# (antivirus HTTPS scanning can break CRAN/Bioc/GitHub downloads).
 #
 #   Rscript engine/install_from_vendor.R
 #
@@ -15,7 +15,7 @@ fa <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
 engine_dir <- if (length(fa)) dirname(normalizePath(sub("^--file=", "", fa[1]))) else getwd()
 VENDOR <- file.path(engine_dir, "vendor")
 # Resolve transitive deps from BOTH CRAN and Bioconductor (network now open via
-# the Avast exclusion). Vendored packages build from local source; their missing
+# an antivirus exclusion). Vendored packages build from local source; their missing
 # deps (changepoint, fda, ks, robustbase deps, …) are pulled from these repos.
 if (requireNamespace("BiocManager", quietly = TRUE)) {
   options(repos = BiocManager::repositories())

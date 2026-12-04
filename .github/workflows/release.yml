@@ -8,9 +8,9 @@ name: release
 #
 # Triggers:
 #   * push a tag like v0.1.0   -> test, build, check, PUBLISH the release
-#   * manual "Run workflow"    -> test, build, check; publishes only if "publish" is ticked.
-#                                 Left unticked it is a full dry run: the exe is attached to the
-#                                 workflow run as an artifact and nothing public is created.
+#   * manual "Run workflow"    -> test, build, check: a dry run. The exe is attached to the workflow
+#                                 run as an artifact; nothing public is created. Only a tag publishes,
+#                                 so a release is always built from the commit its tag names.
 #
 # Nothing is published unless the whole test suite passed and the binary check passed.
 
@@ -24,11 +24,6 @@ on:
         description: 'Version to build, e.g. 0.1.0. Blank = the version in rust/Cargo.toml.'
         required: false
         default: ''
-      publish:
-        description: 'Publish a public GitHub Release? Leave unticked for a dry run.'
-        type: boolean
-        required: false
-        default: false
 
 env:
   # Run all JavaScript actions on Node 24 - Node 20 is deprecated on the runners.
@@ -50,7 +45,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve and check the version
         id: ver
@@ -90,7 +85,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Rust toolchain
         shell: pwsh
@@ -100,9 +95,8 @@ jobs:
           rustc --version
           cargo --version
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
+      # No build cache here: what is shipped is compiled from scratch, never from a cache that
+      # another workflow run could have written.
 
       # Release gate. Tests that need the large FCS fixtures (test-assests/, not in the repo) skip
       # themselves.
@@ -148,7 +142,7 @@ jobs:
           Copy-Item NOTICE (Join-Path out "NOTICE.txt")
           Copy-Item THIRD-PARTY-NOTICES.txt out
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: StreamFLOW-${{ needs.version.outputs.version }}-win-x64
           path: out/*
@@ -158,16 +152,24 @@ jobs:
   publish:
     name: publish GitHub Release
     needs: [version, build]
-    # A tag push always publishes; a manual run only when asked to.
-    if: ${{ github.event_name == 'push' || github.event.inputs.publish == 'true' }}
+    # Only a tag push publishes.
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
+
+      # A signed statement, checkable with `gh attestation verify`, that this exe was built by this
+      # workflow from this commit.
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/*.exe
 
       - name: Checksums and release notes
         env:
@@ -191,21 +193,21 @@ jobs:
 
           EOF
 
-      - name: Create or update the release
+      - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.version.outputs.tag }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
+          # a published release is never changed: a new build gets a new version and tag
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists - replacing its files."
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* \
-              --title "StreamFLOW $VERSION" \
-              --notes-file notes.md \
-              --generate-notes \
-              --target "$GITHUB_SHA"
+            echo "::error::Release $TAG already exists. Releases are not overwritten; bump the version and tag again."
+            exit 1
           fi
+          gh release create "$TAG" dist/* \
+            --title "StreamFLOW $VERSION" \
+            --notes-file notes.md \
+            --generate-notes \
+            --verify-tag
           gh release view "$TAG" --json url,assets -q '.url, (.assets[] | "  \(.name)  \(.size) bytes")'

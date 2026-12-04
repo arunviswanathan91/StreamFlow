@@ -73,7 +73,7 @@ if (-not (Test-Path $pyExe)) {
 }
 
 # --- install the engine's Python packages -----------------------------------
-# TLS-intercepting AV (Avast HTTPS scanning) re-signs pypi.org with a local root that the bundled
+# TLS-intercepting AV (HTTPS scanning) re-signs pypi.org with a local root that the bundled
 # CPython's certifi does not carry, so pip dies with CERTIFICATE_VERIFY_FAILED.
 #
 # The trust bundle is built HERE, at run time: pip's own certifi roots plus this machine's Windows

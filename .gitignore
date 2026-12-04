@@ -15,15 +15,12 @@ CLAUDE.local.md
 .continue/
 .windsurf/
 .github/copilot-instructions.md
-claude-code-java-main/
 
 plans/
 PLAN.md
 PLANS.md
 NOTES.md
 TODO.ai.md
-TODO.private.md
-notes.private.md
 SCRATCH.md
 *.plan
 *.plan.md
@@ -56,7 +53,6 @@ R-Portable/
 jdk-25.0.3+9/
 jdk-26.0.1/
 apache-maven-3.9.16/
-ikonli-master/
 engine/vendor/
 python-migration/
 engine/py-vendor/

@@ -19,6 +19,9 @@ on:
       - 'rust/**'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_TERM_COLOR: always
@@ -28,7 +31,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Rust toolchain
         shell: pwsh
@@ -38,7 +41,7 @@ jobs:
           rustc --version
           cargo --version
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust
 
@@ -46,9 +49,11 @@ jobs:
         working-directory: rust
         run: cargo test --workspace --release --locked
 
+      # build-release.sh remaps the runner's folder names out of the exe; the binary check below
+      # fails if any are left
       - name: Build the application
-        working-directory: rust
-        run: cargo build --release --locked -p sf-app
+        shell: bash
+        run: bash rust/build-release.sh
 
       - name: Check the binary is self-contained and carries its icon
         shell: pwsh
@@ -62,8 +67,21 @@ jobs:
         run: powershell -ExecutionPolicy Bypass -File rust/smoke-test.ps1 -Exe rust/target/release/streamflow.exe
 
       - name: Upload the binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: streamflow-native-win-x64
           path: rust/target/release/streamflow.exe
           if-no-files-found: error
+
+  # Known security advisories in the dependency tree (RustSec). Vulnerabilities fail the build;
+  # "unmaintained" notices (e.g. the paste crate, pulled in by other crates) are only reported.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: cargo audit
+        working-directory: rust
+        run: |
+          cargo install cargo-audit --locked --quiet
+          cargo audit
