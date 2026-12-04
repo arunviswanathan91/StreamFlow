@@ -954,7 +954,7 @@ mod export_statistics_tests {
         assert!(lines[1].starts_with("'=evil.fcs,'+SUM(A1),3000,"), "{csv}");
         assert!(!csv.contains("3,000") && !csv.contains('"'), "a count is a plain number: {csv}");
         // the chat text keeps its readable thousands separator
-        let shown = app.run_tool("population_stats", &args(&path));
+        let shown = app.run_tool("population_stats", &Json::parse(r#"{"populations":[["+SUM(A1)"]],"metrics":["count","mean"],"channels":["FSC-A"]}"#).unwrap());
         assert!(shown.text.contains("3,000"), "{}", shown.text);
         // Excel: the count is a number cell, the names are text
         let x = dir.join("s.xlsx");
