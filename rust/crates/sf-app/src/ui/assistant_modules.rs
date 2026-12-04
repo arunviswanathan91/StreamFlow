@@ -83,8 +83,10 @@ impl App {
             self.run_drift();
             if let Some((chans, d)) = &self.xs.drift {
                 t.push_str(&format!("\nMedian fluorescence of {} per sample (drift across the run):\nchannel\t{}\n", pop_label(&want), m.sample_names.join("\t")));
-                for (c, row) in chans.iter().zip(d) {
-                    t.push_str(&format!("{}\t{}\n", self.session.channel_label(c), row.iter().map(|v| if v.is_finite() { format!("{v:.1}") } else { String::new() }).collect::<Vec<_>>().join("\t")));
+                // `d` is one row per SAMPLE (each a value per channel); the table is one row per channel
+                for (ci, c) in chans.iter().enumerate() {
+                    let row: Vec<String> = d.iter().map(|per_sample| per_sample.get(ci).copied().filter(|v| v.is_finite()).map_or(String::new(), |v| format!("{v:.1}"))).collect();
+                    t.push_str(&format!("{}\t{}\n", self.session.channel_label(c), row.join("\t")));
                 }
             }
         }

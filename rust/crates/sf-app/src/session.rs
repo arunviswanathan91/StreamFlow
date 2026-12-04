@@ -316,6 +316,12 @@ impl Session {
         Ok(rows.into_iter().map(|r| (tx.forward(s.events[r * d + xi] as f64), ty.forward(s.events[r * d + yi] as f64))).collect())
     }
 
+    /// The rows (event numbers in the file) of a population.
+    pub fn population_rows(&mut self, sample: usize, node: NodeId) -> Result<Vec<usize>, String> {
+        let ev = self.evaluation(sample)?;
+        Ok(ev.masks.get(node).and_then(|m| m.as_ref()).map(|m| m.indices()).unwrap_or_default())
+    }
+
     /// Raw values of one channel for the events of a population.
     pub fn population_values(&mut self, sample: usize, node: NodeId, channel: &str) -> Result<Vec<f64>, String> {
         let ev = self.evaluation(sample)?;

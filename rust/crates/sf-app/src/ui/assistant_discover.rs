@@ -29,6 +29,14 @@ fn strings(input: &Json, key: &str) -> Option<Vec<String>> {
     input.get(key).and_then(Json::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
 }
 
+/// A data value as the plot axes print it: whole numbers from 100, two decimals below.
+fn data_value(v: f64) -> String {
+    if !v.is_finite() {
+        return "-".into();
+    }
+    if v.abs() >= 100.0 { format!("{v:.0}") } else { format!("{v:.2}") }
+}
+
 fn fmt_n(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -61,6 +69,8 @@ impl App {
             "approve_clusters" => self.d_approve(input).map(ToolOutput::ok),
             "approve_rules" => self.d_approve_rules(input).map(ToolOutput::ok),
             "export_map" => self.d_export(input).map(ToolOutput::ok),
+            "compare_on_map" => self.d_compare(input),
+            "map_to_gating" => self.d_map_gating().map(ToolOutput::ok),
             _ => return None,
         };
         Some(r.unwrap_or_else(ToolOutput::err))
@@ -218,13 +228,16 @@ impl App {
 
     /// Collect a finished job and say where things stand.
     fn d_status(&mut self) -> String {
-        let busy = self.disc.is_busy();
+        let running = |app: &Self| app.disc.is_busy() || app.disc.cmp.job_label().is_some();
+        let busy = running(self);
         self.status.clear();
         self.poll_jobs();
-        if busy && !self.disc.is_busy() {
+        // the map comparisons (cross entropy, groups inside clusters) are collected here too, not only by the window
+        self.disc_poll_compare_jobs();
+        if busy && !running(self) {
             self.ai.job_note = Some(self.status.clone());
         }
-        if let Some(j) = self.disc.job_label() {
+        if let Some(j) = self.disc.job_label().or_else(|| self.disc.cmp.job_label()) {
             return format!("running: {j}");
         }
         let mut t = String::from("done. ");
@@ -276,7 +289,7 @@ impl App {
         let total: usize = c.counts.iter().sum::<usize>().max(1);
         let tf = inp.request.transform;
         let mut t = format!(
-            "{} clusters ({}; separation {:.2}: {}) on {} pooled events. Marker values are cluster medians on the {} scale used for clustering; z = how far above (+) or below (-) the average cluster.\n",
+            "{} clusters ({}; separation {:.2}: {}) on {} pooled events. Marker values are cluster medians on the {} scale used for clustering, then [in brackets] the same median in the channel's data values (the units of set_cluster_naming thresholds and of the plot axes); z = how far above (+) or below (-) the average cluster.\n",
             c.n_clusters,
             c.actual.label(),
             c.separation,
@@ -301,7 +314,7 @@ impl App {
                 .map(|j| {
                     let v = c.medians[k * d + j];
                     let z = if stats[j].1 > 0.0 { (v - stats[j].0) / stats[j].1 } else { 0.0 };
-                    format!("{} {:.2} (z {:+.1})", feats[j], v, z)
+                    format!("{} {:.2} [{}] (z {:+.1})", feats[j], v, data_value(tf.invert(v)), z)
                 })
                 .collect();
             t.push_str(&cells.join(", "));
@@ -341,6 +354,12 @@ impl App {
             "sample" => ColorBy::Sample,
             "population" | "backgate" => ColorBy::Population,
             "rules" => ColorBy::AllRules,
+            "changed" | "changed_regions" => {
+                if self.disc.cmp.changed.is_none() {
+                    return Err("no changed regions yet: compare_on_map with test changed_regions, group_a and group_b".into());
+                }
+                ColorBy::Changed
+            }
             "marker" => {
                 let m = text(input, "marker").ok_or("color_by marker needs 'marker'")?;
                 let si = self.disc.emb.as_ref().unwrap().input.request.samples[0];
@@ -371,6 +390,138 @@ impl App {
     }
 
     /// How clusters are named, the marker thresholds positivity is judged by, and rules (named marker combinations).
+    /// "Compare on the map" for agents: the cross entropy test (between groups, samples, clusters or populations gated
+    /// on the map), the groups tested inside every cluster, and the changed regions between two groups.
+    fn d_compare(&mut self, input: &Json) -> R<ToolOutput> {
+        use crate::map_compare::Partition;
+        self.d_status();
+        if self.disc.emb.is_none() {
+            return Err("there is no map yet: run_dim_reduction, then wait_for_job".into());
+        }
+        let again = "call wait_for_job, then compare_on_map again with the same arguments to read the result";
+        match text(input, "test").unwrap_or("cross_entropy") {
+            "cross_entropy" => {
+                let by = match text(input, "by").unwrap_or("group") {
+                    "group" | "groups" => Partition::Group,
+                    "sample" | "samples" => Partition::Sample,
+                    "cluster" | "clusters" => {
+                        self.d_need_clusters()?;
+                        Partition::Cluster
+                    }
+                    "map_gate" | "map_gates" | "population" | "populations" => Partition::MapGate,
+                    o => return Err(format!("by must be group, sample, cluster or map_gate, not '{o}'")),
+                };
+                self.disc.cmp.by = by;
+                if self.disc.cmp.values.is_some() {
+                    self.compare_now();
+                    return match &self.disc.cmp.result {
+                        Some(Ok(_)) => Ok(ToolOutput::ok(self.map_comparison_text().unwrap_or_default())),
+                        Some(Err(e)) => Err(e.clone()),
+                        None => Err("the test gave no result".into()),
+                    };
+                }
+                if self.disc.cmp.job_label().is_none() {
+                    self.status.clear();
+                    self.disc_run_cross_entropy_test();
+                }
+                Ok(ToolOutput::ok(format!("Computing the cross entropy of every pooled event on a worker thread (once per map; later comparisons by another partition are immediate): {again}.")))
+            }
+            "inside_clusters" => {
+                self.d_need_clusters()?;
+                let rerun = input.get("rerun").and_then(Json::as_bool).unwrap_or(false);
+                if self.disc.cmp.inside_busy() {
+                    return Ok(ToolOutput::ok(format!("The groups are still being tested inside each cluster: {again}.")));
+                }
+                match &self.disc.cmp.inside {
+                    Some(Ok(t)) if !rerun => return Ok(ToolOutput::ok(crate::map_compare::cluster_tests_text(t))),
+                    Some(Err(e)) if !rerun => return Err(format!("{e} (pass rerun true to try again)")),
+                    _ => {}
+                }
+                self.status.clear();
+                self.disc_test_inside_clusters();
+                if !self.disc.cmp.inside_busy() {
+                    return Err(if self.status.is_empty() { "the test could not start".into() } else { self.status.clone() });
+                }
+                Ok(ToolOutput::ok(format!("Mapping each cluster again and testing the sample groups inside it (this takes a while: one map per cluster): {again}.")))
+            }
+            "changed_regions" => {
+                let labels = self.compare_labels(Partition::Group)?;
+                let find = |key: &str| -> R<usize> {
+                    let want = text(input, key).ok_or(format!("changed_regions needs '{key}' (a sample group name; groups: {})", labels.names.join(", ")))?;
+                    labels.names.iter().position(|n| n == want).ok_or(format!("no sample group '{want}' among the pooled events; groups: {}", labels.names.join(", ")))
+                };
+                let (a, b) = (find("group_a")?, find("group_b")?);
+                self.status.clear();
+                self.disc_colour_changed_regions(a, b);
+                let Some((share, na, nb)) = self.disc.cmp.changed.clone() else {
+                    return Err(if self.status.is_empty() { "the changed regions could not be computed".into() } else { self.status.clone() });
+                };
+                self.disc_ensure_range();
+                let mut t = format!(
+                    "Changed regions between {na} (A) and {nb} (B): for every pooled event of either group, the share of its 30 nearest neighbours in marker space that come from B. An even mix gives {:.1} % B everywhere (B's share of the events). Map colours: dark blue / light blue = mostly A, dark red / light red = mostly B, grey = as mixed as expected.\n",
+                    100.0 * share.expected
+                );
+                // how much of each group sits in a region dominated by the other, overall and per cluster
+                let band = |s: f64| -> i8 {
+                    let e = share.expected;
+                    let x = if s >= e { (s - e) / (1.0 - e).max(1e-9) } else { (s - e) / e.max(1e-9) };
+                    if x >= 0.7 { 1 } else if x <= -0.7 { -1 } else { 0 }
+                };
+                let rows: Vec<(usize, i8)> = share.share.iter().enumerate().filter_map(|(i, s)| s.map(|s| (i, band(s)))).collect();
+                let pct = |v: &[(usize, i8)], b: i8| 100.0 * v.iter().filter(|r| r.1 == b).count() as f64 / v.len().max(1) as f64;
+                t.push_str(&format!("All {} events of the two groups: {:.1} % in regions dominated by {na}, {:.1} % dominated by {nb}, {:.1} % mixed.\n", fmt_n(rows.len()), pct(&rows, -1), pct(&rows, 1), pct(&rows, 0)));
+                if let Some(c) = &self.disc.clus {
+                    if c.labels.len() == share.share.len() {
+                        t.push_str("By cluster (events of the two groups; % in regions dominated by A / by B):\ncluster\tevents\t% A-dominated\t% B-dominated\n");
+                        for k in 0..c.n_clusters {
+                            let sub: Vec<(usize, i8)> = rows.iter().copied().filter(|(i, _)| c.labels[*i] == Some(k)).collect();
+                            if sub.is_empty() {
+                                continue;
+                            }
+                            let name = self.disc.names.get(k).cloned().unwrap_or_else(|| format!("Cluster {}", k + 1));
+                            t.push_str(&format!("{name}\t{}\t{:.1}\t{:.1}\n", sub.len(), pct(&sub, -1), pct(&sub, 1)));
+                        }
+                    }
+                }
+                let fig = self.single_map_figure(560).ok_or("nothing to draw")?;
+                let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 110.0, false)?, 110.0)?;
+                Ok(ToolOutput { text: t, png: Some(png), is_error: false })
+            }
+            o => Err(format!("test must be cross_entropy, inside_clusters or changed_regions, not '{o}'")),
+        }
+    }
+
+    /// Turn the map into an ordinary plot ("Map events" with channels Map-1 / Map-2 in every pooled sample) so gates
+    /// can be drawn on it with create_gate, like on any plot.
+    fn d_map_gating(&mut self) -> R<String> {
+        self.d_status();
+        let emb = self.disc.emb.clone().ok_or("there is no map yet: run_dim_reduction, then wait_for_job")?;
+        self.status.clear();
+        self.disc_open_map();
+        if !self.status.starts_with("The map is now a plot") {
+            return Err(if self.status.is_empty() { "the map could not be opened for gating".into() } else { self.status.clone() });
+        }
+        let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for p in emb.xy.chunks(2) {
+            if p[0].is_finite() && p[1].is_finite() {
+                (x0, x1, y0, y1) = (x0.min(p[0]), x1.max(p[0]), y0.min(p[1]), y1.max(p[1]));
+            }
+        }
+        // the map population sits under the population the events were pooled from: give its real path
+        let si = emb.input.request.samples.first().copied().unwrap_or(0);
+        let mut path = emb.input.request.restrict.clone();
+        path.push(embed::MAP_POPULATION.to_string());
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        if self.session.tree(si).find(&refs).is_none() {
+            path = vec![embed::MAP_POPULATION.to_string()];
+        }
+        let path_json = Json::Arr(path.iter().map(|p| Json::Str(p.clone())).collect()).write();
+        Ok(format!(
+            "{} Map-1 runs from {x0:.2} to {x1:.2}, Map-2 from {y0:.2} to {y1:.2} (linear axes). Look with view_plot (population {path_json}, x_channel Map-1, y_channel Map-2), then draw with create_gate with parent {path_json} (polygon, rectangle or ellipse; apply_to all_samples to give it to every pooled sample). Only pooled events have a map position. compare_on_map with by \"map_gate\" tests the populations gated on the map.",
+            self.status
+        ))
+    }
+
     fn d_naming(&mut self, input: &Json) -> R<String> {
         let si = self.disc.input.as_ref().map(|i| i.request.samples[0]).ok_or("pool events first (run_dim_reduction or run_clustering)")?;
         let tf = self.disc.input.as_ref().unwrap().request.transform;
@@ -464,7 +615,17 @@ impl App {
         if self.status.starts_with("Not approved") || self.status.starts_with("Tick") {
             return Err(self.status.clone());
         }
-        Ok(format!("{} Populations: {}. They sit under All Events in each pooled sample; read them with get_gating_tree and population_stats.", self.status, which.iter().map(|&c| self.disc.names.get(c).cloned().unwrap_or_default()).collect::<Vec<_>>().join(", ")))
+        Ok(format!("{} Populations: {}. {} Read them with get_gating_tree and population_stats.", self.status, which.iter().map(|&c| self.disc.names.get(c).cloned().unwrap_or_default()).collect::<Vec<_>>().join(", "), self.d_where_approved(scope)))
+    }
+
+    /// Where approved populations were put, and which events they cover, said plainly (an agent reads % of parent).
+    fn d_where_approved(&self, scope: Scope) -> String {
+        let parent = self.disc.input.as_ref().map(|i| i.request.restrict.clone()).unwrap_or_default();
+        let at = if parent.is_empty() { "All Events".to_string() } else { parent.join(" ▸ ") };
+        match scope {
+            Scope::FullFile => format!("They sit under {at} in each pooled sample and hold every event of {at} (not only the pooled ones), so % of parent is of {at}."),
+            Scope::Embedded => format!("They sit under {at} in each pooled sample but hold ONLY the pooled events (the ones on the map), so their % of parent is a share of {at}'s pooled subset, not of all its events; approve with scope all_events for whole-file populations."),
+        }
     }
 
     fn d_approve_rules(&mut self, input: &Json) -> R<String> {
@@ -480,7 +641,7 @@ impl App {
         if self.status.starts_with("Not approved") {
             return Err(self.status.clone());
         }
-        Ok(format!("{} Read them with get_gating_tree and population_stats.", self.status))
+        Ok(format!("{} {} Read them with get_gating_tree and population_stats.", self.status, self.d_where_approved(scope)))
     }
 
     /// The map as a picture (png/svg/pdf), or every pooled event as CSV: sample, row, map position, cluster, markers.

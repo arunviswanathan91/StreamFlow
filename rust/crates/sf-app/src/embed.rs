@@ -716,10 +716,25 @@ pub fn name_clusters(input: &EmbedInput, res: &ClusterResult, how: NameMethod, t
         // a marker with no threshold set can never be called positive
         NameMethod::Threshold => (discovery::CallMethod::Threshold, Some(feats.iter().map(|f| thresholds.get(f).copied().unwrap_or(f64::INFINITY)).collect())),
     };
-    (0..k)
+    let names: Vec<String> = (0..k)
         .map(|c| {
             let calls = discovery::relative_calls(feats, &all_med[c], &all_med, cuts.as_deref(), method);
             discovery::name_cluster(&calls, rules, tag_of, &format!("Cluster {}", c + 1))
+        })
+        .collect();
+    unique_names(names)
+}
+
+/// Make repeated names distinct ("Eosinophils", "Eosinophils (2)"): two clusters of one name become two populations
+/// that could not both exist under one parent, and a reader cannot tell them apart in a table.
+pub fn unique_names(names: Vec<String>) -> Vec<String> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    names
+        .into_iter()
+        .map(|n| {
+            let k = seen.entry(n.clone()).or_insert(0);
+            *k += 1;
+            if *k == 1 { n } else { format!("{n} ({k})") }
         })
         .collect()
 }
@@ -764,9 +779,12 @@ pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &Cluster
     }
     let d = input.d();
     // every sample's populations are worked out first (a failure there changes nothing), then placed all or none
-    let mut plan: Vec<(usize, Vec<(String, Vec<u32>)>)> = Vec::new();
+    let mut plan: Vec<(usize, sf_gating::NodeId, Vec<(String, Vec<u32>)>)> = Vec::new();
     for &si in &input.request.samples {
         let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
+        // whole files: only the events of the population the map was made of are labelled (debris, doublets or
+        // CD45- events outside it would otherwise be put in their nearest cluster)
+        let (parent, member) = pooled_parent(session, si, &input.request.restrict)?;
         match scope {
             Scope::Embedded => {
                 let mut per: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
@@ -791,6 +809,9 @@ pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &Cluster
                 let labels = model.flowsom.predict(&model.scaler.transform(&x, n), n)?;
                 let mut per: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
                 for (r, l) in labels.into_iter().enumerate() {
+                    if member.as_ref().is_some_and(|m| !m.get(r).copied().unwrap_or(false)) {
+                        continue;
+                    }
                     if let Some(c) = l {
                         if which.get(c).copied().unwrap_or(false) {
                             per.entry(c).or_default().push(r as u32);
@@ -817,7 +838,7 @@ pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &Cluster
                 *name = format!("{base} ({k})");
             }
         }
-        plan.push((si, groups));
+        plan.push((si, parent, groups));
     }
     if plan.is_empty() {
         return Err("no events fall in the selected clusters".into());
@@ -827,11 +848,29 @@ pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &Cluster
 
 /// Place each sample's index populations under its root, all or none: a sample that refuses takes back the samples
 /// placed before it.
-fn place_all(session: &mut Session, plan: Vec<(usize, Vec<(String, Vec<u32>)>)>) -> Result<Approval, String> {
+/// Where approved populations go in a sample: under the population the events were pooled from (Singlets ▸
+/// Leukocytes), so "% of parent" is of the cells the map was made of, and the rows of that population (`None` = all
+/// events, when the pooling was not restricted).
+pub fn pooled_parent(session: &mut Session, sample: usize, restrict: &[String]) -> Result<(sf_gating::NodeId, Option<Vec<bool>>), String> {
+    if restrict.is_empty() {
+        return Ok((GateTree::ROOT, None));
+    }
+    let refs: Vec<&str> = restrict.iter().map(String::as_str).collect();
+    let node = session.tree(sample).find(&refs).ok_or_else(|| format!("{}: has no population {}", session.sample(sample).name, restrict.join(" ▸ ")))?;
+    let mut member = vec![false; session.sample(sample).n_events];
+    for r in session.population_rows(sample, node)? {
+        if let Some(m) = member.get_mut(r) {
+            *m = true;
+        }
+    }
+    Ok((node, Some(member)))
+}
+
+fn place_all(session: &mut Session, plan: Vec<(usize, sf_gating::NodeId, Vec<(String, Vec<u32>)>)>) -> Result<Approval, String> {
     let (mut pops, mut done) = (0, Vec::new());
-    for (si, groups) in plan {
+    for (si, parent, groups) in plan {
         let k = groups.len();
-        if let Err(e) = session.add_index_populations(si, GateTree::ROOT, groups) {
+        if let Err(e) = session.add_index_populations(si, parent, groups) {
             session.roll_back(&done);
             return Err(format!("{}: {e}. Nothing was added to any sample.", session.sample(si).name));
         }
@@ -845,9 +884,11 @@ fn place_all(session: &mut Session, plan: Vec<(usize, Vec<(String, Vec<u32>)>)>)
 pub fn approve_rules(session: &mut Session, input: &EmbedInput, rules: &[Rule], which: &[bool], thresholds: &BTreeMap<String, f64>, scope: Scope) -> Result<Approval, String> {
     let d = input.d();
     let member = rule_membership(input, rules, thresholds);
-    let mut plan: Vec<(usize, Vec<(String, Vec<u32>)>)> = Vec::new();
+    let mut plan: Vec<(usize, sf_gating::NodeId, Vec<(String, Vec<u32>)>)> = Vec::new();
     for &si in &input.request.samples {
         let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
+        let (parent, in_pop) = pooled_parent(session, si, &input.request.restrict)?;
+        let inside = |r: usize| in_pop.as_ref().map_or(true, |m| m.get(r).copied().unwrap_or(false));
         for (ri, rule) in rules.iter().enumerate() {
             if !which.get(ri).copied().unwrap_or(false) {
                 continue;
@@ -857,7 +898,7 @@ pub fn approve_rules(session: &mut Session, input: &EmbedInput, rules: &[Rule], 
                 Scope::FullFile => {
                     let x = feature_matrix(session, si, &input.request.features, input.request.transform)?;
                     let n = x.len() / d;
-                    discovery::evaluate(&x, n, &input.request.features, rule, thresholds).into_iter().enumerate().filter(|(_, m)| *m).map(|(r, _)| r as u32).collect()
+                    discovery::evaluate(&x, n, &input.request.features, rule, thresholds).into_iter().enumerate().filter(|(r, m)| *m && inside(*r)).map(|(r, _)| r as u32).collect()
                 }
             };
             if !rows.is_empty() {
@@ -867,7 +908,7 @@ pub fn approve_rules(session: &mut Session, input: &EmbedInput, rules: &[Rule], 
         if groups.is_empty() {
             continue;
         }
-        plan.push((si, groups));
+        plan.push((si, parent, groups));
     }
     if plan.is_empty() {
         return Err("no events satisfy the selected rules (are the thresholds set?)".into());

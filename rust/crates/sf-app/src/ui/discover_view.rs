@@ -1000,6 +1000,42 @@ impl App {
                 seen.dedup();
                 seen.into_iter().map(|s| (self.session.sample(s).name.trim_end_matches(".fcs").to_string(), c(s))).collect()
             }).unwrap_or_default(),
+            // backgating: the populations that hold pooled events, with their counts, then the events in no gate
+            ColorBy::Population => match &self.disc.pop_labels {
+                Some((_, names, labels)) => {
+                    let mut count = vec![0usize; names.len()];
+                    let mut none = 0usize;
+                    for l in labels {
+                        match l {
+                            Some(k) if *k < count.len() => count[*k] += 1,
+                            _ => none += 1,
+                        }
+                    }
+                    let mut v: Vec<(String, [u8; 3])> = names.iter().enumerate().filter(|(k, _)| count[*k] > 0).map(|(k, n)| (format!("{n} ({})", count[k]), c(k))).collect();
+                    v.push((format!("in no gate ({none})"), [200, 200, 200]));
+                    v
+                }
+                None => vec![],
+            },
+            ColorBy::Changed => match &self.disc.cmp.changed {
+                Some((_, a, b)) => vec![
+                    (format!("mostly {a}"), [0x21, 0x66, 0xAC]),
+                    (format!("more {a}"), [0x67, 0xA9, 0xCF]),
+                    ("as mixed as expected".into(), [0xC8, 0xC8, 0xC8]),
+                    (format!("more {b}"), [0xEF, 0x8A, 0x62]),
+                    (format!("mostly {b}"), [0xB2, 0x18, 0x2B]),
+                ],
+                None => vec![],
+            },
+            // the colour scale of a marker: its 1st to 99th percentile on the map's transform
+            ColorBy::Marker(j) => match self.disc.input.as_ref().and_then(|i| i.request.features.get(j).cloned()) {
+                Some(f) => {
+                    let label = self.session.channel_label(&f);
+                    let rgb = |t: f64| crate::density::pseudocolor(t);
+                    vec![(format!("{label}: low (1st percentile)"), rgb(0.0)), ("middle".into(), rgb(0.5)), (format!("{label}: high (99th percentile)"), rgb(1.0))]
+                }
+                None => vec![],
+            },
             _ => vec![],
         }
     }
@@ -1068,7 +1104,7 @@ impl App {
         let mut images: Vec<Vec<u8>> = panels.iter().map(|p| panel_rgb(&emb.xy, &p.events, cols.as_deref(), range, px, px)).collect();
         if let Some((a, b)) = self.diff_pair(panels.len()) {
             images.push(crate::map_split::difference_rgb(&emb.xy, &panels[a].events, &panels[b].events, range, px, px));
-            panels.push(crate::map_split::MapPanel { title: format!("{} minus {} (red: more in {}, blue: more in {})", panels[a].title, panels[b].title, panels[a].title, panels[b].title), events: vec![], available: 0 });
+            panels.push(crate::map_split::MapPanel { title: format!("{} minus {} (log fold change: red = more in {}, blue = more in {}, full colour = 4x or more)", panels[a].title, panels[b].title, panels[a].title, panels[b].title), events: vec![], available: 0 });
         }
         let title = format!("{} · {}", emb.input.request.method.label(), self.disc.split.label().to_lowercase());
         let note = format!("{} events in every panel (thinned evenly to the smallest), shared axes · colour: {}", panels[0].events.len(), self.color_label());
@@ -1191,7 +1227,7 @@ impl App {
             self.disc.split_key = key;
         }
         if let Some((a, b)) = pair {
-            panels.push(crate::map_split::MapPanel { title: format!("{} minus {}  ·  red: more in {}, blue: more in {}", panels[a].title, panels[b].title, panels[a].title, panels[b].title), events: vec![], available: 0 });
+            panels.push(crate::map_split::MapPanel { title: format!("{} minus {}  ·  log fold change: red = more in {}, blue = more in {}, full colour = 4x or more", panels[a].title, panels[b].title, panels[a].title, panels[b].title), events: vec![], available: 0 });
         }
         let n = panels.len();
         let per_row = ((n as f32).sqrt().ceil() as usize).max(1);
@@ -1309,7 +1345,11 @@ impl App {
         let feats: Vec<String> = self.disc.input.as_ref().map(|i| i.request.features.clone()).unwrap_or_default();
         match self.disc.color {
             ColorBy::Density => "Density".to_string(),
-            ColorBy::Marker(j) => feats.get(j).map_or("Marker".into(), |f| short_name(f)),
+            // the marker's name with its channel (CD16, not "Qdot 655")
+            ColorBy::Marker(j) => feats.get(j).map_or("Marker".into(), |f| match self.session.marker(f) {
+                Some(m) => format!("{m} ({})", short_name(f)),
+                None => short_name(f),
+            }),
             ColorBy::Cluster => "Cluster".into(),
             ColorBy::Sample => "Sample".into(),
             ColorBy::Rule(i) => self.disc.rules.get(i).map_or("Rule".into(), |r| format!("Rule: {}", r.name)),

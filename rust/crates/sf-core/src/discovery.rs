@@ -3,7 +3,7 @@
 //!
 //! * [`cluster_medians`]: per-cluster median of every marker (the numbers the heat map and the naming use).
 //! * [`relative_calls`] / [`name_cluster`]: call each marker positive/negative for a cluster, then name it
-//!   (first matching [`Rule`] wins; otherwise the positive tags; 2 positives = "Mixed: A+ B+", more = "Ambiguous (n)").
+//!   (first matching [`Rule`] wins; otherwise the positive tags, up to four ("SSC+ CD16+ CD14+"), more = "Ambiguous (n)").
 //! * [`evaluate`] / [`labels`] / [`counts`]: user rules such as `Treg = CD4+ AND FoxP3+` applied to events.
 //!   A rule with an unknown channel, an unset threshold or no clauses matches nothing — an empty population,
 //!   never a wrong one. Labels colour by the first matching rule; counts are per-rule membership.
@@ -18,11 +18,19 @@ use std::collections::BTreeMap;
 pub enum CallMethod {
     /// Positive when the cluster median exceeds a per-marker cut (a threshold, Otsu cut or global median).
     Threshold,
-    /// Positive when the cluster median is above the average cluster, judged against the spread between clusters.
+    /// Positive when the cluster median is clearly above the average cluster: at least [`ZSCORE_POSITIVE`] standard
+    /// deviations of the spread between clusters.
     ZScore,
     OtsuEvents,
     GlobalMedian,
 }
+
+/// How far above the average cluster (in SDs between clusters) a median must be to be called positive. Just above
+/// the average (z > 0) called half of all markers positive in every cluster: lymphocytes "CD14+" at z = +0.2.
+pub const ZSCORE_POSITIVE: f64 = 0.5;
+
+/// The most positive markers a cluster name lists before it is called "Ambiguous".
+pub const MAX_NAMED_POSITIVES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clause {
@@ -71,7 +79,7 @@ pub fn relative_calls(channels: &[String], cluster_med: &[f64], all_med: &[Vec<f
                 let mean = all_med.iter().map(|m| m[j]).sum::<f64>() / n;
                 let var = all_med.iter().map(|m| (m[j] - mean) * (m[j] - mean)).sum::<f64>() / n;
                 let sd = var.sqrt();
-                sd > 0.0 && (cluster_med[j] - mean) / sd > 0.0
+                sd > 0.0 && (cluster_med[j] - mean) / sd > ZSCORE_POSITIVE
             }
             CallMethod::Threshold | CallMethod::OtsuEvents | CallMethod::GlobalMedian => event_cut.map_or(false, |c| cluster_med[j] > c[j]),
         };
@@ -92,11 +100,11 @@ pub fn name_cluster(calls: &[(String, bool)], rules: &[Rule], tag_of: &dyn Fn(&s
         }
     }
     let pos: Vec<String> = calls.iter().filter(|(_, p)| *p).map(|(ch, _)| format!("{}+", tag_of(ch).unwrap_or_else(|| ch.clone()))).collect();
-    // more than two simultaneous positives is far more likely a boundary/doublet artefact than a phenotype
+    // a real phenotype often has several positives (neutrophils SSC+ CD16+ CD14+, T cells CD3+ CD4+ CD45RA+): they
+    // are listed; only more than MAX_NAMED_POSITIVES at once is called ambiguous (a boundary or doublet artefact)
     match pos.len() {
         0 => fallback.to_string(),
-        1 => pos[0].clone(),
-        2 => format!("Mixed: {}", pos.join(" ")),
+        n if n <= MAX_NAMED_POSITIVES => pos.join(" "),
         n => format!("Ambiguous ({n})"),
     }
 }
@@ -201,9 +209,11 @@ mod tests {
         let none = vec![("CD4".to_string(), false), ("FoxP3".to_string(), false)];
         assert_eq!(name_cluster(&none, &[], &ident, "Cluster"), "Cluster");
         let two = vec![("CD4".to_string(), true), ("CD8".to_string(), true), ("CD19".to_string(), false)];
-        assert_eq!(name_cluster(&two, &[], &ident, "Cluster"), "Mixed: CD4+ CD8+");
+        assert_eq!(name_cluster(&two, &[], &ident, "Cluster"), "CD4+ CD8+");
         let four: Vec<_> = ["CD3", "CD4", "CD8", "CD19"].iter().map(|c| (c.to_string(), true)).collect();
-        assert_eq!(name_cluster(&four, &[], &ident, "Cluster"), "Ambiguous (4)");
+        assert_eq!(name_cluster(&four, &[], &ident, "Cluster"), "CD3+ CD4+ CD8+ CD19+");
+        let five: Vec<_> = ["CD3", "CD4", "CD8", "CD19", "CD56"].iter().map(|c| (c.to_string(), true)).collect();
+        assert_eq!(name_cluster(&five, &[], &ident, "Cluster"), "Ambiguous (5)");
         // the tag mapper renames channels to markers
         let mapped = name_cluster(&cd4, &[], &|c| (c == "CD4").then(|| "BV421".to_string()), "x");
         assert_eq!(mapped, "BV421+");

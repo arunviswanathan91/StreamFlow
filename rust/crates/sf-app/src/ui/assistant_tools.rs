@@ -307,6 +307,15 @@ impl App {
             return Ok(c.clone());
         }
         let by_marker: Vec<&String> = s.channels.iter().filter(|c| self.session.marker(c).map_or(false, |m| m.to_ascii_lowercase() == low)).collect();
+        // a marker on a compensated (or unmixed) detector is also the marker of the raw detector: the processed channel
+        // is the one to analyse, so it is taken when the others are only its raw form
+        let processed: Vec<&&String> = by_marker.iter().filter(|c| c.starts_with(crate::sample::COMP_PREFIX) || c.starts_with(crate::sample::UNMIX_PREFIX)).collect();
+        if let [p] = processed.as_slice() {
+            let raw = p.trim_start_matches(crate::sample::COMP_PREFIX).trim_start_matches(crate::sample::UNMIX_PREFIX);
+            if by_marker.iter().all(|c| c == *p || c.as_str() == raw) {
+                return Ok((**p).clone());
+            }
+        }
         match by_marker.as_slice() {
             [one] => Ok((*one).clone()),
             [] => Err(format!("no channel or marker \"{name}\"; channels: {}", s.channels.iter().map(|c| self.session.channel_label(c)).collect::<Vec<_>>().join(", "))),

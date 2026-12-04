@@ -58,6 +58,10 @@ impl CompareUi {
     pub fn inside_busy(&self) -> bool {
         self.inside_job.is_some()
     }
+    /// What is running, for job_status ("Cross entropy 4s").
+    pub fn job_label(&self) -> Option<String> {
+        self.job.as_ref().map(|j| format!("{} {}s", j.label, j.elapsed().as_secs())).or_else(|| self.inside_job.as_ref().map(|j| format!("{} {}s", j.label, j.elapsed().as_secs())))
+    }
 }
 
 /// Leaves of a dendrogram in drawing order (left to right), from its merges.
@@ -83,7 +87,7 @@ fn fmt_p(p: f64) -> String {
 }
 
 impl App {
-    fn compare_labels(&mut self, by: Partition) -> Result<Labels, String> {
+    pub(super) fn compare_labels(&mut self, by: Partition) -> Result<Labels, String> {
         let input = self.disc.input.clone().ok_or("make a map first")?;
         let clus = self.disc.clus.clone();
         let names = self.disc.names.clone();
@@ -104,7 +108,7 @@ impl App {
         }
     }
 
-    fn compare_now(&mut self) {
+    pub(super) fn compare_now(&mut self) {
         let by = self.disc.cmp.by;
         let mut curves = None;
         let out = (|| {
@@ -182,8 +186,9 @@ impl App {
         }
     }
 
-    pub(super) fn map_compare_window(&mut self, ctx: &egui::Context) {
-        // collect the finished job whether or not the window is open
+    /// Collect the comparison jobs that finished (the window and the agents' job_status both call this, so a test an
+    /// agent started is collected even when the Dim. Reduction screen is not shown). True while one still runs.
+    pub fn disc_poll_compare_jobs(&mut self) -> bool {
         if let Some(job) = self.disc.cmp.job.as_mut() {
             if let Some(r) = job.poll() {
                 self.disc.cmp.job = None;
@@ -198,8 +203,6 @@ impl App {
                         self.disc.cmp.result = Some(Err(e));
                     }
                 }
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
             }
         }
         if let Some(job) = self.disc.cmp.inside_job.as_mut() {
@@ -210,9 +213,15 @@ impl App {
                     Err(e) => format!("Inside each cluster: {e}"),
                 };
                 self.disc.cmp.inside = Some(r);
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
             }
+        }
+        self.disc.cmp.job.is_some() || self.disc.cmp.inside_job.is_some()
+    }
+
+    pub(super) fn map_compare_window(&mut self, ctx: &egui::Context) {
+        // collect the finished job whether or not the window is open
+        if self.disc_poll_compare_jobs() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         if !self.disc.cmp.open {
             return;

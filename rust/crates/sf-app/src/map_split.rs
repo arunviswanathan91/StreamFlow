@@ -99,11 +99,22 @@ pub fn panel_rgb(xy: &[f64], events: &[usize], colours: Option<&[[u8; 3]]>, rang
     rgb
 }
 
+/// Full colour at this log2 fold change (4 times more events in one panel).
+pub const DIFF_FULL_LOG2: f64 = 2.0;
+/// Smoothed events (A + B) a cell needs before its colour counts in full; sparser cells fade towards white.
+const DIFF_EVIDENCE: f64 = 4.0;
+/// Pseudocount (smoothed events) added to both panels before the ratio, so an empty cell is not "infinitely" different.
+const DIFF_PSEUDO: f64 = 0.5;
+
 /// Where panel A has more events than panel B (red) or fewer (blue), cell by cell, on white where they are
 /// alike. Both panels hold the same number of events, so the difference is one of distribution. Counts are taken
-/// on a grid of 2-pixel cells and lightly smoothed over the neighbouring cells, so single events do not speckle it.
-/// The colour runs to full at the 99th percentile of the differences (not the largest one), so a single hot spot
-/// cannot wash out everything else; anything beyond it is drawn at full colour.
+/// on a grid of 2-pixel cells and lightly smoothed over the neighbouring cells.
+///
+/// The colour is the LOG fold change log2((A + ½) / (B + ½)), full at [`DIFF_FULL_LOG2`] (4×) on a fixed scale, so
+/// panels and maps can be compared. A raw count difference was dominated by counting noise: in a dense island
+/// 1,000 against 1,030 events differ by 30, more than a real 3-fold change in a sparse population, and every dense
+/// island speckled red and blue. On the log scale that noise is near white and real shifts show wherever they are;
+/// cells with few events fade (a stray event is not a region).
 pub fn difference_rgb(xy: &[f64], a: &[usize], b: &[usize], range: Range, w: usize, h: usize) -> Vec<u8> {
     let (gw, gh) = ((w / 2).max(1), (h / 2).max(1));
     let count = |ev: &[usize]| -> Vec<f64> {
@@ -134,19 +145,20 @@ pub fn difference_rgb(xy: &[f64], a: &[usize], b: &[usize], range: Range, w: usi
             .collect()
     };
     let (ga, gb) = (count(a), count(b));
-    let diff: Vec<f64> = ga.iter().zip(&gb).map(|(p, q)| p - q).collect();
+    // signed strength in -1..1: the log2 fold change on its fixed scale, faded where the cell holds few events
+    let diff: Vec<f64> = ga
+        .iter()
+        .zip(&gb)
+        .map(|(&p, &q)| {
+            if p <= 0.0 && q <= 0.0 {
+                return 0.0;
+            }
+            let lfc = ((p + DIFF_PSEUDO) / (q + DIFF_PSEUDO)).log2();
+            (lfc / DIFF_FULL_LOG2).clamp(-1.0, 1.0) * ((p + q) / DIFF_EVIDENCE).min(1.0)
+        })
+        .collect();
     let mut rgb = vec![255u8; w * h * 3];
-    // scale: the 99th percentile of |difference| over the cells where either panel has events
-    let occupied: Vec<f64> = diff.iter().zip(ga.iter().zip(&gb)).filter(|(_, (p, q))| **p > 0.0 || **q > 0.0).map(|(d, _)| d.abs()).collect();
-    if occupied.is_empty() {
-        return rgb;
-    }
-    let max = occupied.iter().copied().fold(0.0f64, f64::max);
-    let p99 = sf_core::stats::percentile(&occupied, 99.0);
-    let top = if p99 > 0.0 { p99 } else { max };
-    if top <= 0.0 {
-        return rgb;
-    }
+    let top = 1.0;
     for py in 0..h {
         for px in 0..w {
             let v = (diff[(py * gh / h).min(gh - 1) * gw + (px * gw / w).min(gw - 1)] / top).clamp(-1.0, 1.0);
@@ -207,10 +219,10 @@ mod tests {
 
     #[test]
     fn one_hot_spot_does_not_wash_out_the_rest() {
-        // A: 400 events piled on one spot and 1 event at each of 300 scattered places; B: 701 events far away in a line
+        // A: 400 events piled on one spot and small groups of 5 at 60 other places; B: 700 events far away in a line
         let mut xy = vec![2.0, 8.0].repeat(400);
-        for k in 0..300 {
-            xy.extend([3.0 + 6.0 * (k as f64 / 300.0), 3.0 + 4.0 * ((k * 7 % 300) as f64 / 300.0)]);
+        for k in 0..60 {
+            xy.extend([3.0 + 6.0 * (k as f64 / 60.0), 3.0 + 4.0 * ((k * 7 % 60) as f64 / 60.0)].repeat(5));
         }
         for k in 0..700 {
             xy.extend([0.5 + 9.0 * (k as f64 / 700.0), 0.5]);
@@ -219,9 +231,25 @@ mod tests {
         let b: Vec<usize> = (700..1400).collect();
         let w = 200;
         let img = difference_rgb(&xy, &a, &b, R, w, w);
-        // a single scattered A event must still show (with max scaling it was 1/400 of the hot spot: 254, invisible)
+        // a small group of A elsewhere still shows strongly next to the 400-event hot spot (fixed log scale)
         let (x, y) = ((3.0f64 / 10.0 * w as f64) as usize, w - 1 - (3.0f64 / 10.0 * w as f64) as usize);
         let c = px(&img, w, x, y);
-        assert!(c[0] == 255 && c[1] <= 230, "scattered A events visible: {c:?}");
+        assert!(c[0] == 255 && c[1] <= 200, "a small group of A events is visible: {c:?}");
+    }
+
+    #[test]
+    fn counting_noise_in_a_dense_island_stays_near_white() {
+        // the same dense island in both panels, 1,000 vs 1,060 events (6 % more: counting noise, not a shift), and a
+        // sparse population present only in A (30 events)
+        let mut xy = vec![5.0, 5.0].repeat(1000 + 1060);
+        xy.extend([2.0, 2.0].repeat(30));
+        let a: Vec<usize> = (0..1000).chain(2060..2090).collect();
+        let b: Vec<usize> = (1000..2060).collect();
+        let w = 200;
+        let img = difference_rgb(&xy, &a, &b, R, w, w);
+        let island = px(&img, w, 100, 99);
+        assert!(island.iter().all(|&c| c >= 235), "the dense island is near white: {island:?}");
+        let sparse = px(&img, w, 40, w - 1 - 40);
+        assert!(sparse[0] == 255 && sparse[1] < 60, "the population only A has is full red: {sparse:?}");
     }
 }

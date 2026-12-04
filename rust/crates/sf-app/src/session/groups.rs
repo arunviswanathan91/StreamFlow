@@ -268,7 +268,15 @@ impl Session {
             self.touch(other);
             done += 1;
         }
-        self.applied.retain(|a| a.path != path);
+        // this group now owns the gate at this path in ITS samples; another group owning the same path in other samples
+        // (two patients' quadrants of the same name) keeps its own
+        let mine = self.member_indices(group);
+        let replaced: Vec<bool> = self.applied.iter().map(|a| a.path == path && self.member_indices(&a.group).iter().any(|s| mine.contains(s))).collect();
+        let mut k = 0;
+        self.applied.retain(|_| {
+            k += 1;
+            !replaced[k - 1]
+        });
         // a group of one sample shares nothing, so there is nothing to own
         if self.member_indices(group).len() > 1 {
             self.applied.push(Applied { path, group: group.to_string(), gate });
@@ -470,9 +478,12 @@ impl Session {
                 self.touch(s);
             }
         }
+        // the records of gates at or below it follow, for the groups sharing these samples (another group's gate of
+        // the same path in other samples was not renamed)
         let depth = path.len();
-        for a in &mut self.applied {
-            if a.path.len() >= depth && a.path[..depth] == path[..] {
+        let renamed: Vec<bool> = self.applied.iter().map(|a| a.path.len() >= depth && a.path[..depth] == path[..] && self.member_indices(&a.group).iter().any(|s| members.contains(s))).collect();
+        for (a, r) in self.applied.iter_mut().zip(renamed) {
+            if r {
                 a.path[depth - 1] = new_name.to_string();
             }
         }

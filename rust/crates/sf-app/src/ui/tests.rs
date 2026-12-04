@@ -3746,7 +3746,8 @@ fn cluster_frequencies_are_compared_between_groups_per_sample_and_the_map_differ
     let at = |x: usize, y: usize| [img[(y * 40 + x) * 3], img[(y * 40 + x) * 3 + 1], img[(y * 40 + x) * 3 + 2]];
     let (high_px, low_px) = (at(32, 7), at(8, 31)); // (8, 8) and (2, 2) in data space; row 0 is the top
     assert!(high_px[2] == 255 && high_px[0] < 120, "Control has FEWER high cells than Treated: blue, got {high_px:?}");
-    assert!(low_px[0] == 255 && low_px[2] < 120, "and more low cells: red, got {low_px:?}");
+    // about 2-fold more: clearly red on the log fold-change scale (full colour is 4-fold)
+    assert!(low_px[0] == 255 && low_px[2] < 160, "and more low cells: red, got {low_px:?}");
     assert_eq!(at(20, 20), [255, 255, 255], "nothing where neither has events");
     assert!(difference_rgb(&xy, &panels[ctl].events, &panels[ctl].events, range, 40, 40).iter().all(|&b| b == 255), "a panel minus itself is blank");
 }
@@ -4796,6 +4797,99 @@ fn an_agent_maps_clusters_names_and_approves_populations_without_a_window() {
 }
 
 #[test]
+fn an_agent_compares_groups_on_the_map_gates_on_it_and_approves_under_the_pooled_population() {
+    // what an agent could not do before (found on the WGA blood data): cross entropy test, groups inside clusters,
+    // changed regions, gating on the map; and approved clusters went under All Events, labelling debris too
+    let mut app = App::new();
+    for (si, name) in ["c1.fcs", "c2.fcs", "t1.fcs", "t2.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(40 + si as u64);
+        let treated = si >= 2;
+        let events: Vec<f32> = (0..900)
+            .flat_map(|i| {
+                // a tenth is debris (low FSC, outside "Cells"); of the cells, a third (control) or two thirds (treated) are CD3+ CD4+
+                let debris = i % 10 == 0;
+                let hi = if treated { i % 3 != 0 } else { i % 3 == 0 };
+                let fsc = if debris { 5_000.0 } else { 60_000.0 + 100_000.0 * rng.next_f64() };
+                let (cd3, cd4) = if hi { (8000.0, 6000.0) } else { (300.0, 200.0) };
+                [fsc as f32, (rng.next_f64() * 100_000.0) as f32, (cd3 * (0.8 + 0.4 * rng.next_f64())) as f32, (cd4 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    // compensated data: a marker name also names the raw detector, and the compensated channel is taken
+    run(&mut app, "apply_compensation", r#"{"matrix":"custom","detectors":["CD3-A","CD4-A"],"spillover":[[1,0.01],[0,1]]}"#);
+    run(&mut app, "set_marker", r#"{"channel":"CD3-A","marker":"CD3"}"#);
+    run(&mut app, "set_marker", r#"{"channel":"CD4-A","marker":"CD4"}"#);
+    run(&mut app, "create_gate", r#"{"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":40000,"x_max":200000,"y_min":0,"y_max":120000,"apply_to":"all_samples"}"#);
+    run(&mut app, "create_sample_group", r#"{"name":"Control","samples":[0,1]}"#);
+    run(&mut app, "create_sample_group", r#"{"name":"Treated","samples":[2,3]}"#);
+    let started = run(&mut app, "run_dim_reduction", r#"{"population":["Cells"],"markers":["CD3","CD4"],"events_per_sample":300,"method":"umap","n_neighbors":10,"seed":2}"#);
+    assert!(started.text.contains("Comp-CD3-A") && started.text.contains("Comp-CD4-A"), "{}", started.text);
+    run(&mut app, "wait_for_job", "{}");
+    run(&mut app, "run_clustering", r#"{"method":"flowsom","k":2,"seed":1}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let desc = run(&mut app, "describe_clusters", "{}");
+    assert!(desc.text.contains("[in brackets]") && desc.text.contains('['), "medians also in data values: {}", desc.text);
+
+    // approved whole-file clusters sit under the pooled population and hold exactly its events
+    run(&mut app, "approve_clusters", r#"{"names":["A","B"],"scope":"all_events"}"#);
+    for s in 0..4 {
+        let cells = app.session.count(s, app.session.tree(s).find(&["Cells"]).unwrap());
+        let (a, b) = (app.session.tree(s).find(&["Cells", "A"]), app.session.tree(s).find(&["Cells", "B"]));
+        assert!(a.is_some() && b.is_some() && app.session.tree(s).find(&["A"]).is_none(), "sample {s}: {}", app.run_tool("get_gating_tree", &j(&format!(r#"{{"sample":{s}}}"#))).text);
+        assert_eq!(app.session.count(s, a.unwrap()) + app.session.count(s, b.unwrap()), cells, "sample {s}: every Cells event, and no debris");
+    }
+
+    // the cross entropy test: a background job, then the result
+    let first = run(&mut app, "compare_on_map", r#"{"test":"cross_entropy","by":"group"}"#);
+    assert!(first.text.contains("wait_for_job"), "{}", first.text);
+    let w = run(&mut app, "wait_for_job", "{}");
+    assert!(w.text.starts_with("done"), "{}", w.text);
+    let ce = run(&mut app, "compare_on_map", r#"{"test":"cross_entropy","by":"group"}"#);
+    assert!(ce.text.contains("Cross entropy test between sample groups") && ce.text.contains("Control") && ce.text.contains("Treated") && ce.text.contains("KS D"), "{}", ce.text);
+    // another partition reuses the computed values at once
+    let by_sample = run(&mut app, "compare_on_map", r#"{"test":"cross_entropy","by":"sample"}"#);
+    assert!(by_sample.text.contains("c1") && by_sample.text.contains("t2"), "{}", by_sample.text);
+
+    // changed regions: the CD3+ CD4+ cluster is dominated by Treated, the other by Control
+    let ch = run(&mut app, "compare_on_map", r#"{"test":"changed_regions","group_a":"Control","group_b":"Treated"}"#);
+    assert!(ch.png.is_some() && ch.text.contains("dominated by Treated") && ch.text.contains("% B-dominated"), "{}", ch.text);
+    assert!(run(&mut app, "view_map", r#"{"color_by":"changed"}"#).text.contains("mostly Treated"), "the legend names the bands");
+    assert!(app.run_tool("compare_on_map", &j(r#"{"test":"changed_regions","group_a":"Control","group_b":"Nobody"}"#)).is_error);
+
+    // groups tested inside each cluster
+    run(&mut app, "compare_on_map", r#"{"test":"inside_clusters"}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let inside = run(&mut app, "compare_on_map", r#"{"test":"inside_clusters"}"#);
+    assert!(inside.text.contains("inside each cluster") && inside.text.contains("A\t") && inside.text.contains("B\t"), "{}", inside.text);
+
+    // the map as a plot an agent gates on
+    let g = run(&mut app, "map_to_gating", "{}");
+    // the reply gives the map population's real path (under the pooled population)
+    assert!(g.text.contains("Map-1 runs from") && g.text.contains(r#"["Cells","Map events"]"#), "{}", g.text);
+    let v = run(&mut app, "view_plot", r#"{"sample":0,"population":["Cells","Map events"],"x_channel":"Map-1","y_channel":"Map-2"}"#);
+    assert!(v.png.is_some());
+    let made = run(&mut app, "create_gate", r#"{"sample":0,"parent":["Cells","Map events"],"name":"Everywhere","type":"rectangle","x_channel":"Map-1","y_channel":"Map-2","x_min":-1000,"x_max":1000,"y_min":-1000,"y_max":1000,"apply_to":"all_samples"}"#);
+    assert!(made.text.contains("Created \"Everywhere\""), "{}", made.text);
+    for s in 0..4 {
+        let n = app.session.count(s, app.session.tree(s).find(&["Cells", "Map events", "Everywhere"]).unwrap());
+        assert_eq!(n, 300, "sample {s}: every pooled event of the sample is on the map");
+    }
+}
+
+#[test]
+fn cluster_names_are_made_unique() {
+    let n = crate::embed::unique_names(vec!["Eosinophils".into(), "Neutrophils".into(), "Eosinophils".into(), "Eosinophils".into()]);
+    assert_eq!(n, vec!["Eosinophils", "Neutrophils", "Eosinophils (2)", "Eosinophils (3)"]);
+}
+
+#[test]
 fn an_agent_exports_figures_event_files_and_spreadsheets() {
     let mut app = app_with_sample();
     app.set_headless();
@@ -4867,6 +4961,13 @@ fn an_agent_runs_cross_sample_classifier_kinetics_and_longitudinal() {
     run(&mut app, "create_gate", r#"{"parent":[],"name":"CD4+","type":"interval","x_channel":"CD4-A","x_min":2000,"x_max":200000,"apply_to":"all_samples"}"#);
     let m = run(&mut app, "cross_sample_matrix", r#"{"drift_population":["CD4+"]}"#);
     assert!(m.contains("6 samples x 1 populations") && m.contains("CD4+\t") && m.contains("Median fluorescence of CD4+"), "{m}");
+    // the drift table is one row per channel with one value per sample (it was printed transposed: a sample's
+    // medians under a channel's name, found on the WGA data)
+    let drift: Vec<&str> = m.split("drift across the run").nth(1).unwrap().lines().skip(2).filter(|l| !l.trim().is_empty()).collect();
+    assert!(drift.iter().any(|l| l.starts_with("CD4-A")), "{m}");
+    for l in &drift {
+        assert_eq!(l.split('\t').count(), 1 + 6, "channel + 6 samples: {l}");
+    }
     run(&mut app, "create_sample_group", r#"{"name":"Control","samples":[0,1,2]}"#);
     run(&mut app, "create_sample_group", r#"{"name":"Treated","samples":[3,4,5]}"#);
     let c = run(&mut app, "classify_samples", "{}");
@@ -4969,6 +5070,9 @@ fn an_agent_works_on_a_workspace_holding_two_panels() {
     assert!(!r.is_error && r.text.contains("Moved the quadrant"), "{}", r.text);
     let after = app.session.count(1, app.session.tree(1).find(&q).unwrap());
     assert!(after < before, "{before} -> {after}");
+    // figures name each quadrant sector in its corner (besides the panel's subtitle listing them)
+    let svg = crate::figure::to_svg(&app.strategy_figure(1, 4, 200.0).unwrap());
+    assert!(svg.matches("FITC- PerCP-").count() >= 2, "no quadrant labels in the figure");
     let r = app.run_tool("delete_population", &j(r#"{"sample":2,"population":["Cells","FITC+ PerCP-"]}"#));
     assert!(r.is_error && r.text.contains("group \"delete\""), "{}", r.text);
     let r = app.run_tool("delete_population", &j(r#"{"sample":2,"population":["Cells","FITC+ PerCP-"],"group":"delete"}"#));
@@ -4986,6 +5090,19 @@ fn an_agent_works_on_a_workspace_holding_two_panels() {
     assert!(r.text.contains("2 different detector sets") && r.text.contains("3: p2_FITC_control.fcs - named for FITC-A") || r.text.contains("3: p2_FITC_control.fcs - control for FITC-A"), "{}", r.text);
     let r = app.run_tool("compute_compensation", &j(r#"{"controls":[{"sample":3,"detector":"FITC-A"}],"method":"slope"}"#));
     assert!(!r.text.contains("is not a detector"), "{}", r.text);
+
+    // two groups may own a gate of the same name in their own samples: renaming one group's leaves the other's
+    app.run_tool("create_sample_group", &j(r#"{"name":"PA","samples":[1,3]}"#));
+    app.run_tool("create_sample_group", &j(r#"{"name":"PB","samples":[0,2]}"#));
+    let r = app.run_tool("create_gate", &j(r#"{"sample":1,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000,"apply_to":"PA"}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let r = app.run_tool("create_gate", &j(r#"{"sample":2,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":120000,"x_max":200000,"apply_to":"PB"}"#));
+    assert!(!r.is_error, "{}", r.text);
+    app.run_tool("rename_population", &j(r#"{"sample":1,"population":["Big"],"new_name":"Large"}"#));
+    assert!(app.session.tree(3).find(&["Large"]).is_some() && app.session.tree(0).find(&["Big"]).is_some() && app.session.tree(2).find(&["Big"]).is_some());
+    app.run_tool("rename_population", &j(r#"{"sample":2,"population":["Big"],"new_name":"Huge"}"#));
+    assert!(app.session.tree(0).find(&["Huge"]).is_some(), "group PB still owned its gate after PA's was applied and renamed");
+    assert!(app.session.tree(1).find(&["Large"]).is_some() && app.session.tree(3).find(&["Large"]).is_some());
 
     // diagnostics show the voltages and name the same-panel sample recorded at others
     let r = app.run_tool("fcs_diagnostics", &j(r#"{"sample":1}"#));

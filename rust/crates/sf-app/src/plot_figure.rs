@@ -400,9 +400,18 @@ fn gate_items(g: &Gate, fr: &Frame, hist: bool) -> (Vec<Item>, Option<(f32, f32)
             let anchor = pts.iter().cloned().fold(None, |a: Option<(f32, f32)>, p| if a.map_or(true, |q| p.1 < q.1) { Some(p) } else { a });
             (vec![Item::Poly { pts, closed: true, fill: None, stroke: st() }], anchor)
         }
-        GateKind::Quadrant(_) => {
+        GateKind::Quadrant(q) => {
             let (x, y) = (fr.gx(g.xs[0]), fr.gy(g.ys[0]));
-            (vec![line((x, fr.t), (x, fr.t + fr.h), GATE, 1.0), line((fr.l, y), (fr.l + fr.w, y), GATE, 1.0)], None)
+            // each sector's name and percentage go in its own outer corner of the plot (the label is kept inside the
+            // frame by the caller), as on the app's graph: an apoptosis or quadrant figure is read by those numbers
+            let (r, b) = (fr.l + fr.w, fr.t + fr.h);
+            let corner = match q {
+                sf_gating::Quad::Q1 => (r, fr.t),
+                sf_gating::Quad::Q2 => (fr.l, fr.t),
+                sf_gating::Quad::Q3 => (fr.l, b),
+                sf_gating::Quad::Q4 => (r, b),
+            };
+            (vec![line((x, fr.t), (x, b), GATE, 1.0), line((fr.l, y), (r, y), GATE, 1.0)], Some(corner))
         }
         GateKind::Indexed(_) => (vec![], None),
     }
