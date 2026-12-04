@@ -25,6 +25,7 @@ impl App {
             "classify_samples" => self.m_classify(input),
             "run_kinetics" => self.m_kinetics(input),
             "run_longitudinal" => self.m_longitudinal(input),
+            "spectral_unmix" => self.m_spectral(input),
             _ => return None,
         };
         Some(r.map(ToolOutput::ok).unwrap_or_else(ToolOutput::err))
@@ -195,6 +196,86 @@ impl App {
         if !notes.is_empty() {
             t.push_str(&format!("Notes: {}\n", notes.join("; ")));
         }
+        Ok(t)
+    }
+
+    /// Spectral unmixing: signatures from single-stain controls (and an unstained tube for autofluorescence), their
+    /// quality, then the samples unmixed into Unmix- channels.
+    fn m_spectral(&mut self, input: &Json) -> R<String> {
+        use super::spectral_view::Assign;
+        let n = self.session.samples().len();
+        if n == 0 {
+            return Err("No samples are loaded.".into());
+        }
+        self.spectral_guess_roles();
+        if let Some(c) = input.get("controls").and_then(Json::as_arr) {
+            if !c.is_empty() {
+                self.spec.roles = vec![Assign::None; n];
+                for r in c {
+                    let si = r.get("sample").and_then(Json::as_f64).filter(|&x| x >= 0.0 && (x as usize) < n).map(|x| x as usize).ok_or(format!("every control needs a sample number 0 to {}", n - 1))?;
+                    self.spec.roles[si] = Assign::Single(text(r, "dye").ok_or("every control needs its dye")?.to_string());
+                }
+            }
+        }
+        if let Some(u) = input.get("unstained") {
+            for r in self.spec.roles.iter_mut().filter(|r| **r == Assign::Unstained) {
+                *r = Assign::None;
+            }
+            if let Some(si) = u.as_f64().filter(|&x| x >= 0.0 && (x as usize) < n) {
+                self.spec.roles[si as usize] = Assign::Unstained;
+            }
+        }
+        self.spec.method = match text(input, "method").unwrap_or("wls") {
+            "ols" => sf_core::spectral::Method::Ols,
+            "wls" => sf_core::spectral::Method::Wls,
+            "nnls" => sf_core::spectral::Method::Nnls,
+            m => return Err(format!("method must be ols, wls or nnls, not '{m}'")),
+        };
+        self.spec.sig = match text(input, "signature").unwrap_or("medians") {
+            "medians" => crate::spectral_app::SigMethod::Medians,
+            "slope" => crate::spectral_app::SigMethod::Slope,
+            "brightest" => crate::spectral_app::SigMethod::Brightest,
+            m => return Err(format!("signature must be medians, slope or brightest, not '{m}'")),
+        };
+        if let Some(b) = input.get("autofluorescence").and_then(Json::as_bool) {
+            self.spec.use_af = b;
+        }
+        self.spectral_build()?;
+        let m = self.spec.model.clone().unwrap();
+        let mut t = format!("Signatures of {} dyes over {} detectors; condition number {:.1} (lower is better; above ~10 the panel amplifies noise).\n", m.f(), m.d(), m.qc.condition);
+        for (k, i) in m.infos.iter().enumerate() {
+            t.push_str(&format!("  {}: from {}, peak {}, {} positive / {} negative events{}, collinearity {:.2}{}; {}\n", i.fluor, i.sample, i.peak_detector, i.n_pos, i.n_neg, if i.n_saturated > 0 { format!(", {} saturated", i.n_saturated) } else { String::new() }, m.qc.collinearity.get(k).copied().unwrap_or(f64::NAN), i.crosstalk.map(|c| format!(", crosstalk {c:.1}%")).unwrap_or_default(), i.method));
+        }
+        let f = m.f();
+        let mut similar = Vec::new();
+        for a in 0..f {
+            for b in a + 1..f {
+                let c = m.qc.cosine[a * f + b];
+                if c > 0.9 {
+                    similar.push(format!("{} / {} {c:.2}", m.fluors[a], m.fluors[b]));
+                }
+            }
+        }
+        if !similar.is_empty() {
+            t.push_str(&format!("Very similar signatures (cosine > 0.9, hard to separate): {}.\n", similar.join(", ")));
+        }
+        if !m.rejected.is_empty() {
+            t.push_str(&format!("Controls not used: {}.\n", m.rejected.join("; ")));
+        }
+        let samples: Vec<usize> = match input.get("samples").and_then(Json::as_arr) {
+            Some(a) => a.iter().filter_map(|v| v.as_f64()).filter(|&x| x >= 0.0 && (x as usize) < n).map(|x| x as usize).collect(),
+            None => (0..n).filter(|&i| self.spec.roles[i] == Assign::None).collect(),
+        };
+        if samples.is_empty() {
+            t.push_str("No samples to unmix (give 'samples').");
+            return Ok(t);
+        }
+        self.spectral_unmix(&samples);
+        t.push_str(&format!("{}\n", self.status));
+        for l in &self.spec.log {
+            t.push_str(&format!("  {l}\n"));
+        }
+        t.push_str("Gate and analyse on the Unmix- channels (view_plot, create_gate, run_dim_reduction use them like any other).");
         Ok(t)
     }
 }
