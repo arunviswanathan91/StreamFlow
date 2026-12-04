@@ -78,10 +78,12 @@ pub fn keep_mask(s: &LoadedSample, spec: &CleanSpec) -> (Vec<bool>, Vec<(&'stati
                 continue;
             }
             let range = s.ranges[c];
+            // the top of the channel (decoded for log-amplified integer channels, whose top is below the range)
+            let top = s.saturation_level(c, 0.9999);
             let scatter = name.starts_with("FSC") || name.starts_with("SSC");
             for r in 0..n {
                 let v = s.events[r * d + c] as f64;
-                if (range > 0.0 && v >= range * 0.9999) || (scatter && v <= 0.0) {
+                if (range > 0.0 && v >= top) || (scatter && v <= 0.0) {
                     drop[r] = true;
                 }
             }

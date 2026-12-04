@@ -260,7 +260,10 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
             let (lh, bw) = (7.6 * k, lines.iter().map(|l| text_width(l, 6.6 * k, false)).fold(0.0, f32::max));
             let x = (ax + 2.0 + pg.label_offset.0 * fr.w).clamp(fr.l + 2.0, (fr.l + fr.w - bw - 2.0).max(fr.l + 2.0));
             let bh = lines.len() as f32 * lh;
-            let mut bottom = (ay - 2.0 + pg.label_offset.1 * fr.h).clamp(fr.t + bh + 1.0, fr.t + fr.h - 2.0);
+            // a label taller than the frame (a small plot, big text, a name with line breaks) would make the lower
+            // bound pass the upper one, which `clamp` panics on: the label then starts at the top
+            let lo = fr.t + bh + 1.0;
+            let mut bottom = (ay - 2.0 + pg.label_offset.1 * fr.h).clamp(lo, (fr.t + fr.h - 2.0).max(lo));
             // two gates meeting at one corner put their names on top of each other: move this one below
             for _ in 0..placed.len() {
                 let hit = placed.iter().find(|r| x < r.2 && x + bw > r.0 && bottom - bh < r.3 && bottom > r.1);
@@ -533,6 +536,19 @@ mod tests {
         let f = plot_figure(&off);
         let clip = f.items.iter().find_map(|i| if let Item::Clip { items, .. } = i { Some(items) } else { None }).unwrap();
         assert!(!clip.iter().any(|i| matches!(i, Item::Line { stroke, .. } if stroke.dash.is_some())));
+    }
+
+    #[test]
+    fn a_gate_label_taller_than_the_plot_does_not_panic() {
+        let pts = points(50);
+        let mut s = spec(&pts, PlotKind::Pseudocolor);
+        s.height = 60.0;
+        let tall = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("
+");
+        let rect = Gate::rectangle("FSC-A", "SSC-A", 100.0, 900.0, 50.0, 450.0).unwrap();
+        s.gates = vec![PlotGate { gate: rect, label: Some(tall), label_offset: (0.0, 0.0) }];
+        let f = plot_figure(&s);
+        assert!(f.texts().iter().any(|t| t == "line 0"));
     }
 
     #[test]

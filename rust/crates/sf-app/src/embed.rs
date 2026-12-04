@@ -759,9 +759,12 @@ pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &Cluster
     if scope == Scope::FullFile && res.model.is_none() {
         return Err(format!("{} cannot place new events; use the embedded events, or cluster with FlowSOM", res.actual.label()));
     }
+    if res.labels.len() != input.n() {
+        return Err("the clusters belong to other pooled events; cluster again".into());
+    }
     let d = input.d();
-    let mut pops = 0;
-    let mut touched = 0;
+    // every sample's populations are worked out first (a failure there changes nothing), then placed all or none
+    let mut plan: Vec<(usize, Vec<(String, Vec<u32>)>)> = Vec::new();
     for &si in &input.request.samples {
         let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
         match scope {
@@ -814,21 +817,35 @@ pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &Cluster
                 *name = format!("{base} ({k})");
             }
         }
-        pops += groups.len();
-        touched += 1;
-        session.add_index_populations(si, GateTree::ROOT, groups)?;
+        plan.push((si, groups));
     }
-    if pops == 0 {
+    if plan.is_empty() {
         return Err("no events fall in the selected clusters".into());
     }
-    Ok(Approval { populations: pops, samples: touched })
+    place_all(session, plan)
+}
+
+/// Place each sample's index populations under its root, all or none: a sample that refuses takes back the samples
+/// placed before it.
+fn place_all(session: &mut Session, plan: Vec<(usize, Vec<(String, Vec<u32>)>)>) -> Result<Approval, String> {
+    let (mut pops, mut done) = (0, Vec::new());
+    for (si, groups) in plan {
+        let k = groups.len();
+        if let Err(e) = session.add_index_populations(si, GateTree::ROOT, groups) {
+            session.roll_back(&done);
+            return Err(format!("{}: {e}. Nothing was added to any sample.", session.sample(si).name));
+        }
+        done.push(si);
+        pops += k;
+    }
+    Ok(Approval { populations: pops, samples: done.len() })
 }
 
 /// Approve rules as populations. `FullFile` evaluates the rule on every event of each sample.
 pub fn approve_rules(session: &mut Session, input: &EmbedInput, rules: &[Rule], which: &[bool], thresholds: &BTreeMap<String, f64>, scope: Scope) -> Result<Approval, String> {
     let d = input.d();
     let member = rule_membership(input, rules, thresholds);
-    let (mut pops, mut touched) = (0, 0);
+    let mut plan: Vec<(usize, Vec<(String, Vec<u32>)>)> = Vec::new();
     for &si in &input.request.samples {
         let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
         for (ri, rule) in rules.iter().enumerate() {
@@ -850,14 +867,12 @@ pub fn approve_rules(session: &mut Session, input: &EmbedInput, rules: &[Rule], 
         if groups.is_empty() {
             continue;
         }
-        pops += groups.len();
-        touched += 1;
-        session.add_index_populations(si, GateTree::ROOT, groups)?;
+        plan.push((si, groups));
     }
-    if pops == 0 {
+    if plan.is_empty() {
         return Err("no events satisfy the selected rules (are the thresholds set?)".into());
     }
-    Ok(Approval { populations: pops, samples: touched })
+    place_all(session, plan)
 }
 
 #[cfg(test)]

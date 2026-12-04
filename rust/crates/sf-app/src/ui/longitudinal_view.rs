@@ -28,6 +28,7 @@ impl App {
         let n = self.session.samples().len();
         self.long.assigns.resize(n, Assign::default());
         let (assigns, path, metric, channel) = (self.long.assigns.clone(), self.long.path.clone(), self.long.metric, self.long.channel.clone());
+        self.long.result = None;
         if metric.needs_channel() && channel.is_empty() {
             self.status = format!("Choose a channel for {}.", metric.label());
             return;

@@ -14,8 +14,52 @@ use super::Session;
 use crate::sample::COMP_PREFIX;
 use sf_core::scale::ScaleSpec;
 use sf_gating::{BoolExpr, Gate, GateKind, GateTree, NodeId, NodeKind, Quad};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
+
+/// Every population an expression names.
+fn expr_refs(e: &BoolExpr) -> Vec<NodeId> {
+    match e {
+        BoolExpr::Ref(r) => vec![*r],
+        BoolExpr::And(v) | BoolExpr::Or(v) => v.iter().flat_map(expr_refs).collect(),
+        BoolExpr::Not(x) => expr_refs(x),
+    }
+}
+
+/// The populations that will be written: a gate FlowJo can hold under a written parent, and a flat Boolean under a
+/// written parent whose every operand is written too (an operand left out would leave FlowJo a `<Dependent>` naming
+/// nothing). Repeated until nothing changes, so a Boolean over a population written later in the tree is kept.
+fn writable(tree: &GateTree, axes: &BTreeMap<String, ScaleSpec>, usable: &dyn Fn(&str) -> bool) -> HashSet<NodeId> {
+    let order = tree.self_and_descendants(GateTree::ROOT).unwrap_or_default();
+    let mut ok: HashSet<NodeId> = HashSet::from([GateTree::ROOT]);
+    loop {
+        let before = ok.len();
+        for &n in &order {
+            if ok.contains(&n) || !tree.parent(n).ok().flatten().is_some_and(|p| ok.contains(&p)) {
+                continue;
+            }
+            let fine = match tree.kind(n) {
+                Ok(NodeKind::Gate(g)) => usable(&g.x_chan) && g.y_chan.as_deref().map_or(true, |y| usable(y)) && gate_xml(g, axes).is_ok(),
+                Ok(NodeKind::Boolean(e)) => {
+                    let refs = expr_refs(e);
+                    let flat = match e {
+                        BoolExpr::And(v) | BoolExpr::Or(v) => v.iter().all(|x| matches!(x, BoolExpr::Ref(_))),
+                        BoolExpr::Not(x) => matches!(**x, BoolExpr::Ref(_)),
+                        BoolExpr::Ref(_) => true,
+                    };
+                    flat && refs.iter().all(|r| ok.contains(r))
+                }
+                _ => false,
+            };
+            if fine {
+                ok.insert(n);
+            }
+        }
+        if ok.len() == before {
+            return ok;
+        }
+    }
+}
 
 /// Text for an XML 1.0 attribute value. Tab and line breaks are written as character references (a
 /// reader would otherwise turn them into spaces); other control characters, which XML 1.0 forbids
@@ -217,7 +261,8 @@ impl Session {
             let _ = write!(x, "<SampleNode name=\"{}\" annotation=\"\" owningGroup=\"\" sampleID=\"{}\" count=\"{}\">", esc(&node_name), ids[si], s.n_events);
             // the tree, written depth first with an explicit stack (any depth: no recursion); a population that
             // cannot be written takes what is below it along
-            fn write_children(tree: &GateTree, n: NodeId, axes: &BTreeMap<String, ScaleSpec>, usable: &dyn Fn(&str) -> bool, out: &mut String, notes: &mut Vec<String>, label: &str, counts: &[usize]) {
+            #[allow(clippy::too_many_arguments)]
+            fn write_children(tree: &GateTree, n: NodeId, axes: &BTreeMap<String, ScaleSpec>, usable: &dyn Fn(&str) -> bool, written: &HashSet<NodeId>, out: &mut String, notes: &mut Vec<String>, label: &str, counts: &[usize]) {
                 enum Step {
                     /// Write the `<Subpopulations>` of a node.
                     Kids(NodeId),
@@ -269,7 +314,9 @@ impl Session {
                                 BoolExpr::Not(x) => ("NotNode", if let BoolExpr::Ref(r) = **x { tree.path(r).ok().map(|p| vec![p.join("/")]) } else { None }),
                                 BoolExpr::Ref(r) => ("AndNode", tree.path(*r).ok().map(|p| vec![p.join("/")])),
                             };
+                            let refs = expr_refs(e);
                             match deps {
+                                Some(_) if refs.iter().any(|r| !written.contains(r)) => Err(format!("it combines {}, which is not written", refs.iter().filter(|r| !written.contains(r)).map(|r| format!("'{}'", tree.path(*r).unwrap_or_default().join("/"))).collect::<Vec<_>>().join(", "))),
                                 Some(d) => Ok(format!("<{tag} name=\"{}\" annotation=\"\" owningGroup=\"\" count=\"{count}\"><Dependents>{}</Dependents>", esc(name), d.iter().map(|p| format!("<Dependent name=\"{}\"/>", esc(p))).collect::<String>())),
                                 None => Err("a nested Boolean expression has no FlowJo equivalent".into()),
                             }
@@ -290,7 +337,8 @@ impl Session {
                     }
                 }
             }
-            write_children(tree, GateTree::ROOT, &axes, &usable, &mut x, &mut notes, label, &all_counts[si]);
+            let written = writable(tree, &axes, &usable);
+            write_children(tree, GateTree::ROOT, &axes, &usable, &written, &mut x, &mut notes, label, &all_counts[si]);
             x.push_str("</SampleNode>\n</Sample>\n");
         }
         x.push_str("</SampleList>\n</Workspace>\n");
@@ -323,5 +371,29 @@ mod deep_tests {
         assert!(xml[l0..].contains("name=\"L1\""), "children nest inside their parent");
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("'L0/L1/L2/") && notes[0].contains(&format!("L{}/Map'", depth - 1)), "{}", &notes[0][notes[0].len().saturating_sub(200)..]);
+    }
+}
+
+#[cfg(test)]
+mod dangling_tests {
+    use super::*;
+
+    #[test]
+    fn a_boolean_over_a_population_that_is_not_written_is_left_out_and_named() {
+        let mut s = Session::new();
+        let ev: Vec<f32> = (0..100).flat_map(|i| [i as f32, (i * 3 % 100) as f32]).collect();
+        s.add_sample(crate::sample::LoadedSample::synthetic("x.fcs", &["FSC-A", "SSC-A"], vec![1024.0; 2], ev));
+        let t = &mut s.states[0].tree;
+        let a = t.add_gate(GateTree::ROOT, "A", Gate::interval("FSC-A", 0.0, 50.0).unwrap()).unwrap();
+        let picked = t.add_gate(GateTree::ROOT, "Picked", Gate::indexed(vec![1, 2, 3])).unwrap();
+        let both = t.add_and(GateTree::ROOT, "A and Picked", &[a, picked]).unwrap();
+        t.add_gate(both, "Below", Gate::interval("SSC-A", 0.0, 10.0).unwrap()).unwrap();
+        // a Boolean before the gate it uses (under A, combining B written later) is kept
+        let b = t.add_gate(GateTree::ROOT, "B", Gate::interval("SSC-A", 0.0, 50.0).unwrap()).unwrap();
+        t.add_or(a, "A or B", &[a, b]).unwrap();
+        let (xml, notes) = s.to_wsp();
+        assert!(!xml.contains("Dependent name=\"Picked\"") && !xml.contains("name=\"A and Picked\"") && !xml.contains("name=\"Below\""), "{xml}");
+        assert!(notes.iter().any(|n| n.contains("'A and Picked' not written") && n.contains("'Picked'")), "{notes:?}");
+        assert!(xml.contains("<OrNode name=\"A or B\"") && xml.contains("Dependent name=\"B\""), "{xml}");
     }
 }

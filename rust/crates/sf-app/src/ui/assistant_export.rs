@@ -37,25 +37,6 @@ pub fn max_dpi(w_pt: f32, h_pt: f32) -> f32 {
     (MAX_AGENT_PIXELS / inches2).sqrt() as f32
 }
 
-/// A tab-separated table as spreadsheet cells (numbers stay numbers; "12.5%" and "1,234" too).
-pub fn tsv_cells(table: &str) -> Vec<Vec<crate::office::Cell>> {
-    use crate::office::Cell;
-    table
-        .lines()
-        .map(|l| {
-            l.split('\t')
-                .map(|c| {
-                    let t = c.trim();
-                    if t.is_empty() {
-                        return Cell::Empty;
-                    }
-                    t.trim_end_matches('%').replace(',', "").parse::<f64>().map(Cell::Num).unwrap_or_else(|_| Cell::Text(t.to_string()))
-                })
-                .collect()
-        })
-        .collect()
-}
-
 impl App {
     pub(super) fn run_export_tool(&mut self, name: &str, input: &Json) -> Option<ToolOutput> {
         let r = match name {

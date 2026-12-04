@@ -48,13 +48,17 @@ impl App {
         }
         let chans = self.session.sample(0).channels.clone();
         let fluor: Vec<String> = chans.iter().filter(|c| !c.starts_with("FSC") && !c.starts_with("SSC") && c.as_str() != "Time" && !c.ends_with("-W") && !c.ends_with("-H")).cloned().collect();
-        if self.cmp.channel.is_empty() || !chans.contains(&self.cmp.channel) {
+        // A choice is only replaced when it is empty or NO loaded sample has it (files were closed). A channel that
+        // sample 0 lacks but the chosen samples have is kept: replacing it silently would measure another channel.
+        // Samples that lack the chosen channel are reported as skipped by the run itself.
+        let loaded = |c: &str| self.session.samples().iter().any(|s| s.channels.iter().any(|x| x == c));
+        if self.cmp.channel.is_empty() || !loaded(&self.cmp.channel) {
             self.cmp.channel = fluor.first().cloned().unwrap_or_default();
         }
-        if self.cmp.k_channel.is_empty() || !chans.contains(&self.cmp.k_channel) {
+        if self.cmp.k_channel.is_empty() || !loaded(&self.cmp.k_channel) {
             self.cmp.k_channel = fluor.first().cloned().unwrap_or_default();
         }
-        if !chans.contains(&self.cmp.k_time) {
+        if !loaded(&self.cmp.k_time) {
             self.cmp.k_time = chans.iter().find(|c| c.eq_ignore_ascii_case("time")).cloned().unwrap_or_else(|| "Time".into());
         }
     }

@@ -142,9 +142,9 @@ impl App {
         for i in 0..n {
             self.cmp.groups[i] = labels[i].clone();
         }
-        let first = sel[0];
-        self.cmp.k_channel = self.channel_arg(first, text(input, "channel").ok_or("'channel' is required (the signal, e.g. the calcium dye)")?)?;
-        self.cmp.k_time = self.channel_arg(first, text(input, "time_channel").unwrap_or("Time"))?;
+        // both channels must name the same channel in EVERY selected sample (never measured on another channel)
+        self.cmp.k_channel = self.channel_in_all(&sel, text(input, "channel").ok_or("'channel' is required (the signal, e.g. the calcium dye)")?)?;
+        self.cmp.k_time = self.channel_in_all(&sel, text(input, "time_channel").unwrap_or("Time"))?;
         if let Some(b) = input.get("bins").and_then(Json::as_f64) {
             self.cmp.k_bins = (b as usize).clamp(5, 1000);
         }
@@ -166,6 +166,25 @@ impl App {
         Ok(t)
     }
 
+    /// `name` (a channel or marker) resolved in every sample of `samples`; an error names the samples that lack it
+    /// or call it something else.
+    fn channel_in_all(&self, samples: &[usize], name: &str) -> R<String> {
+        let first = *samples.first().ok_or("no samples are chosen")?;
+        let ch = self.channel_arg(first, name)?;
+        let bad: Vec<String> = samples
+            .iter()
+            .filter_map(|&si| match self.channel_arg(si, name) {
+                Ok(c) if c == ch => None,
+                Ok(c) => Some(format!("sample {si} ({}) has it as {c}", self.session.sample(si).name)),
+                Err(_) => Some(format!("sample {si} ({}) has no such channel", self.session.sample(si).name)),
+            })
+            .collect();
+        if !bad.is_empty() {
+            return Err(format!("\"{name}\" is {ch} in sample {first} but {}; choose the samples that share it", bad.join("; ")));
+        }
+        Ok(ch)
+    }
+
     fn m_longitudinal(&mut self, input: &Json) -> R<String> {
         let n = self.session.samples().len();
         if n == 0 {
@@ -182,8 +201,9 @@ impl App {
         self.long.path = path_of(input, "population");
         self.long.metric = super::assistant_tools::parse_metric(text(input, "metric").unwrap_or("pct_total"))?;
         if self.long.metric.needs_channel() {
-            let first = (0..n).find(|&i| !self.long.assigns[i].subject.is_empty()).unwrap_or(0);
-            self.long.channel = self.channel_arg(first, text(input, "channel").ok_or("this metric needs a 'channel'")?)?;
+            let assigned: Vec<usize> = (0..n).filter(|&i| !self.long.assigns[i].subject.is_empty()).collect();
+            let assigned = if assigned.is_empty() { vec![0] } else { assigned };
+            self.long.channel = self.channel_in_all(&assigned, text(input, "channel").ok_or("this metric needs a 'channel'")?)?;
         }
         self.status.clear();
         self.run_longitudinal();

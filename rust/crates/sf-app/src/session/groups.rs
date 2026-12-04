@@ -491,6 +491,20 @@ impl Session {
         }
     }
 
+    /// Several gates made together (a bisector's two, a quadrant's four) given to the draw target: ONE undo step in
+    /// each other sample, as in the sample they were drawn on.
+    pub(super) fn apply_new_gates(&mut self, sample: usize, nodes: &[NodeId]) -> usize {
+        let before: Vec<u64> = self.states.iter().map(|s| s.snaps).collect();
+        let reached = nodes.iter().map(|&n| self.apply_new_gate(sample, n)).max().unwrap_or(0);
+        for (s, b) in before.into_iter().enumerate() {
+            let k = self.states[s].snaps.saturating_sub(b) as usize;
+            if s != sample && k > 1 {
+                self.squash_undo(s, k);
+            }
+        }
+        reached
+    }
+
     // ---- saving ----------------------------------------------------------------------------------
 
     fn gate_to_json(g: &Gate) -> Json {

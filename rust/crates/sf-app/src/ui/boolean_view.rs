@@ -77,6 +77,8 @@ impl App {
         }
         let name = name.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| default_name(op, pops));
         let (mut out, mut skipped) = (String::new(), Vec::new());
+        // all or none: a sample that refuses (a name already there, ...) takes back the samples done before it
+        let mut done: Vec<usize> = Vec::new();
         for &si in samples {
             let find = |p: &[String]| -> Option<NodeId> {
                 if p.is_empty() {
@@ -90,17 +92,27 @@ impl App {
                 continue;
             };
             let made = match op {
-                Op::Combinations => self.session.add_combinations(si, par, &ids, include_negative)?,
-                Op::And => vec![self.session.add_boolean(si, par, &name, BoolOp::And, &ids)?],
-                Op::Or => vec![self.session.add_boolean(si, par, &name, BoolOp::Or, &ids)?],
-                Op::Not => vec![self.session.add_boolean(si, par, &name, BoolOp::Not, &ids)?],
+                Op::Combinations => self.session.add_combinations(si, par, &ids, include_negative),
+                Op::And => self.session.add_boolean(si, par, &name, BoolOp::And, &ids).map(|n| vec![n]),
+                Op::Or => self.session.add_boolean(si, par, &name, BoolOp::Or, &ids).map(|n| vec![n]),
+                Op::Not => self.session.add_boolean(si, par, &name, BoolOp::Not, &ids).map(|n| vec![n]),
             };
-            let parent_count = self.session.count(si, par).max(1);
+            let made = match made {
+                Ok(m) => m,
+                Err(e) => {
+                    self.session.roll_back(&done);
+                    return Err(format!("sample {si} ({}): {e}. Nothing was made on any sample.", self.session.sample(si).name));
+                }
+            };
+            done.push(si);
+            let parent_count = self.session.count(si, par);
             let parts: Vec<String> = made
                 .iter()
                 .map(|&n| {
                     let c = self.session.count(si, n);
-                    format!("\"{}\" {} events ({:.2}% of {})", self.session.tree(si).name(n).unwrap_or("?"), c, 100.0 * c as f64 / parent_count as f64, if parent.is_empty() { "All Events".to_string() } else { parent.join(" > ") })
+                    // a share of an empty parent is undefined: said so, never 0 %
+                    let pct = if parent_count > 0 { format!("{:.2}%", 100.0 * c as f64 / parent_count as f64) } else { "no events in".to_string() };
+                    format!("\"{}\" {} events ({pct} of {})", self.session.tree(si).name(n).unwrap_or("?"), c, if parent.is_empty() { "All Events".to_string() } else { parent.join(" > ") })
                 })
                 .collect();
             out.push_str(&format!("Sample {si} ({}): {}\n", self.session.sample(si).name, parts.join("; ")));

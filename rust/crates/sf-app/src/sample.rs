@@ -72,6 +72,8 @@ pub struct LoadedSample {
     /// Number of channels that came from the file; anything after is a derived `Comp-` channel.
     pub n_base: usize,
     pub comp: Option<CompInfo>,
+    /// How `comp` was applied (standard, or with negative values set to zero); `Standard` when not compensated.
+    pub comp_mode: Mode,
     /// True while `Unmix-` channels from spectral unmixing are present.
     pub unmixed: bool,
 }
@@ -91,6 +93,7 @@ impl LoadedSample {
             keywords: f.text,
             n_base,
             comp: None,
+            comp_mode: Mode::Standard,
             unmixed: false,
         })
     }
@@ -109,6 +112,7 @@ impl LoadedSample {
             keywords: HashMap::new(),
             n_base: n,
             comp: None,
+            comp_mode: Mode::Standard,
             unmixed: false,
         }
     }
@@ -119,6 +123,51 @@ impl LoadedSample {
 
     pub fn range_of(&self, name: &str) -> f64 {
         self.channel_index(name).map_or(262_144.0, |i| self.ranges[i])
+    }
+
+    /// The value from which an event of channel `c` counts as piled at the top of the channel's range (saturated).
+    /// Float data: `frac` of `$PnR`. Integer data: the top storable channel, `$PnR` − 1, and for a log-amplified
+    /// channel (`$PnE` decades > 0, decoded to linear values on reading) that channel's DECODED value: a 4-decade
+    /// 0..1023 channel reports a range of 10,000 but its top event decodes to ~9,910, which a fraction of the
+    /// range never reaches.
+    pub fn saturation_level(&self, c: usize, frac: f64) -> f64 {
+        let float = self.ranges.get(c).map_or(f64::INFINITY, |r| r * frac);
+        if c >= self.n_base {
+            return float;
+        }
+        let kw = |k: String| self.keywords.get(&k).map(|v| v.trim().to_string());
+        // only when the file's own parameter table describes this channel (same name at the same position)
+        if kw("$DATATYPE".into()).map_or(true, |t| !t.eq_ignore_ascii_case("I")) || kw(format!("$P{}N", c + 1)).as_deref() != Some(self.channels[c].trim()) {
+            return float;
+        }
+        let Some(r) = kw(format!("$P{}R", c + 1)).and_then(|v| v.parse::<f64>().ok()).filter(|r| r.is_finite() && *r > 0.0) else { return float };
+        // the top channel, never above the fraction (a range of 1024 tops out at 1023)
+        let x = (r - 1.0).min(frac * r).max(0.0);
+        let level = match self.log_decoding(c) {
+            Some((dec, log0, _)) => 10f64.powf(dec * x / r) * log0,
+            None => x,
+        };
+        // the events are stored as f32: allow their rounding
+        level * (1.0 - 1e-6)
+    }
+
+    /// `(decades, log0, $PnR)` when channel `c` is a log-amplified integer channel of the file (`$PnE` decades > 0 on
+    /// integer data), which the reader decodes to linear values 10^(decades × x / `$PnR`) × log0 (log0 0 read as 1).
+    pub fn log_decoding(&self, c: usize) -> Option<(f64, f64, f64)> {
+        if c >= self.n_base {
+            return None;
+        }
+        let kw = |k: String| self.keywords.get(&k).map(|v| v.trim().to_string());
+        if !kw("$DATATYPE".into()).is_some_and(|t| t.eq_ignore_ascii_case("I")) || kw(format!("$P{}N", c + 1)).as_deref() != Some(self.channels[c].trim()) {
+            return None;
+        }
+        let r = kw(format!("$P{}R", c + 1)).and_then(|v| v.parse::<f64>().ok()).filter(|r| r.is_finite() && *r > 0.0)?;
+        let e = kw(format!("$P{}E", c + 1))?;
+        let mut e = e.split(',').map(|v| v.trim().parse::<f64>().ok());
+        match (e.next().flatten(), e.next().flatten()) {
+            (Some(dec), Some(log0)) if dec > 0.0 && dec.is_finite() => Some((dec, if log0 > 0.0 { log0 } else { 1.0 }, r)),
+            _ => None,
+        }
     }
 
     /// The matrix embedded in the file, if any.
@@ -169,6 +218,7 @@ impl LoadedSample {
     pub fn clear_compensation(&mut self) {
         self.drop_derived(COMP_PREFIX);
         self.comp = None;
+        self.comp_mode = Mode::Standard;
     }
 
     /// Compensate with `info` and append the results as `Comp-<detector>` channels (replacing any earlier
@@ -191,6 +241,7 @@ impl LoadedSample {
         self.clear_compensation();
         self.append_derived(names, labels, ranges, &data);
         self.comp = Some(info.clone());
+        self.comp_mode = mode;
         Ok(())
     }
 

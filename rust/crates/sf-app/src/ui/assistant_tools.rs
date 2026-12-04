@@ -817,7 +817,11 @@ impl App {
             notes.push(self.status.clone());
         }
         for w in &wsp {
+            // the FCS files a FlowJo workspace names are read only from the folders agents may read
+            let folders = self.ai.folders.clone().unwrap_or_else(crate::assist::agent_folders);
+            self.session.load_guard = Some(Box::new(move |p: &std::path::Path| folders.check(p, false)));
             self.import_flowjo_path(w);
+            self.session.load_guard = None;
             notes.push(self.status.clone());
         }
         let after = self.session.samples().len();

@@ -23,6 +23,7 @@ use std::path::Path;
 pub use crate::sample::LoadedSample;
 
 mod groups;
+pub mod legacy_log;
 pub mod template;
 pub mod wsp_export;
 pub use groups::{Applied, DrawTarget, GateOwner, Group, GroupDelete, ALL_SAMPLES};
@@ -59,6 +60,9 @@ pub fn default_scale(channel: &str, range: f64) -> ScaleSpec {
 struct Snap {
     tree: GateTree,
     meta: HashMap<NodeId, NodeMeta>,
+    /// For a step that also changed the sample's compensation: the compensation to go back to (`None` inside =
+    /// not compensated). Steps that leave compensation alone carry `None`.
+    comp: Option<Option<(CompInfo, Mode)>>,
 }
 
 const HISTORY: usize = 60;
@@ -70,6 +74,9 @@ struct SampleState {
     cache: Option<(u64, Evaluation)>,
     undo: Vec<Snap>,
     redo: Vec<Snap>,
+    /// Steps put on the undo list so far, minus those taken off (discarded, undone): an action touching other samples
+    /// several times counts them to fold them into one undo step there (see `apply_new_gates`).
+    snaps: u64,
 }
 
 /// The operation of a Boolean population.
@@ -186,7 +193,7 @@ impl Session {
 
     pub fn add_sample(&mut self, s: LoadedSample) -> usize {
         self.samples.push(s);
-        self.states.push(SampleState { tree: GateTree::new("All Events"), meta: HashMap::new(), version: 0, cache: None, undo: vec![], redo: vec![] });
+        self.states.push(SampleState { tree: GateTree::new("All Events"), meta: HashMap::new(), version: 0, cache: None, undo: vec![], redo: vec![], snaps: 0 });
         self.samples.len() - 1
     }
 
@@ -467,24 +474,51 @@ impl Session {
     /// Record the sample's current gating so the next change can be undone. Any redo history is dropped.
     fn snapshot(&mut self, sample: usize) {
         let st = &mut self.states[sample];
-        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone() });
+        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp: None });
+        st.snaps += 1;
         if st.undo.len() > HISTORY {
             st.undo.remove(0);
         }
         st.redo.clear();
     }
 
+    /// A snapshot for a step that may also change the sample's compensation: undo puts the current one back.
+    pub(crate) fn snapshot_with_comp(&mut self, sample: usize) {
+        self.snapshot(sample);
+        let now = self.comp_state(sample);
+        if let Some(s) = self.states[sample].undo.last_mut() {
+            s.comp = Some(now);
+        }
+    }
+
+    fn comp_state(&self, sample: usize) -> Option<(CompInfo, Mode)> {
+        self.samples[sample].comp.clone().map(|c| (c, self.samples[sample].comp_mode))
+    }
+
+    /// Take back the last undo step of each of `samples`: for an action across samples that failed part way, so every
+    /// sample is exactly as before it (all or none), with nothing left to redo.
+    pub fn roll_back(&mut self, samples: &[usize]) {
+        for &s in samples {
+            if self.undo(s) {
+                self.states[s].redo.clear();
+            }
+        }
+    }
+
     /// Drop the snapshot taken for an operation that then failed without changing anything.
     fn discard_snapshot(&mut self, sample: usize) {
-        self.states[sample].undo.pop();
+        if self.states[sample].undo.pop().is_some() {
+            self.states[sample].snaps = self.states[sample].snaps.saturating_sub(1);
+        }
     }
 
     /// Fold the last `steps` undo steps of a sample into one (the earliest of them stays: the state before them all),
     /// for an action made of several edits, like pasting a gate with the gates below it.
     pub fn squash_undo(&mut self, sample: usize, steps: usize) {
-        let u = &mut self.states[sample].undo;
-        if steps > 1 && u.len() >= steps {
-            u.truncate(u.len() - (steps - 1));
+        let st = &mut self.states[sample];
+        if steps > 1 && st.undo.len() >= steps {
+            st.undo.truncate(st.undo.len() - (steps - 1));
+            st.snaps = st.snaps.saturating_sub(steps as u64 - 1);
         }
     }
 
@@ -497,6 +531,14 @@ impl Session {
     }
 
     fn restore(&mut self, sample: usize, snap: Snap) {
+        match snap.comp {
+            Some(Some((info, mode))) => {
+                // the matrix applied before; it was valid on this sample then, so it is now
+                let _ = self.samples[sample].set_compensation(&info, mode);
+            }
+            Some(None) => self.samples[sample].clear_compensation(),
+            None => {}
+        }
         self.states[sample].tree = snap.tree;
         self.states[sample].meta = snap.meta;
         // windows whose population no longer exists in the restored state are closed
@@ -732,16 +774,20 @@ impl Session {
 
     pub fn undo(&mut self, sample: usize) -> bool {
         let Some(prev) = self.states.get_mut(sample).and_then(|s| s.undo.pop()) else { return false };
+        let comp = prev.comp.as_ref().map(|_| self.comp_state(sample));
         let st = &mut self.states[sample];
-        st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone() });
+        st.snaps = st.snaps.saturating_sub(1);
+        st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp });
         self.restore(sample, prev);
         true
     }
 
     pub fn redo(&mut self, sample: usize) -> bool {
         let Some(next) = self.states.get_mut(sample).and_then(|s| s.redo.pop()) else { return false };
+        let comp = next.comp.as_ref().map(|_| self.comp_state(sample));
         let st = &mut self.states[sample];
-        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone() });
+        st.snaps += 1;
+        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp });
         self.restore(sample, next);
         true
     }
@@ -784,7 +830,8 @@ impl Session {
             match self.states[sample].tree.replace_gate(parent, &name, sf_gating::Gate::indexed(rows)) {
                 Ok(n) => ids.push(n),
                 Err(e) => {
-                    self.discard_snapshot(sample);
+                    // the populations placed before this one are taken back too: all or none
+                    self.roll_back(&[sample]);
                     return Err(e.to_string());
                 }
             }
@@ -815,11 +862,12 @@ impl Session {
             return Err(format!("'{n}' already exists at this level"));
         }
         let open = 1e300;
+        // both gates are made (and checked) before anything changes: a refusal leaves no undo step behind
         let gates = [sf_gating::Gate::interval(chan, -open, cx), sf_gating::Gate::interval(chan, cx, open)];
+        let gates: Vec<sf_gating::Gate> = gates.into_iter().map(|g| g.map(|g| g.with_scales(scale.clone(), ScaleSpec::Identity)).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
         self.snapshot(sample);
         let mut ids = Vec::new();
         for (name, g) in names.iter().zip(gates) {
-            let g = g.map_err(|e| e.to_string())?.with_scales(scale.clone(), ScaleSpec::Identity);
             match self.states[sample].tree.add_gate(parent, name, g) {
                 Ok(n) => ids.push(n),
                 Err(e) => {
@@ -830,9 +878,7 @@ impl Session {
             }
         }
         self.touch(sample);
-        for &n in &ids {
-            self.apply_new_gate(sample, n);
-        }
+        self.apply_new_gates(sample, &ids);
         Ok(ids)
     }
 
@@ -848,10 +894,11 @@ impl Session {
         if let Some((_, n)) = specs.iter().find(|(_, n)| existing.contains(n)) {
             return Err(format!("'{n}' already exists at this level"));
         }
+        // the four gates are made (and checked) before anything changes
+        let gates: Vec<(String, sf_gating::Gate)> = specs.into_iter().map(|(q, name)| sf_gating::Gate::quadrant(&w.x_chan, &w.y_chan, q, cx, cy).map(|g| (name, g.with_scales(w.x_scale.clone(), w.y_scale.clone()))).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
         self.snapshot(w.sample);
         let mut ids = Vec::new();
-        for (q, name) in specs {
-            let g = sf_gating::Gate::quadrant(&w.x_chan, &w.y_chan, q, cx, cy).map_err(|e| e.to_string())?.with_scales(w.x_scale.clone(), w.y_scale.clone());
+        for (name, g) in gates {
             match self.states[w.sample].tree.add_gate(w.node, &name, g) {
                 Ok(n) => ids.push(n),
                 Err(e) => {
@@ -863,9 +910,7 @@ impl Session {
             }
         }
         self.touch(w.sample);
-        for &n in &ids {
-            self.apply_new_gate(w.sample, n);
-        }
+        self.apply_new_gates(w.sample, &ids);
         Ok(ids)
     }
 
@@ -1116,7 +1161,8 @@ impl Session {
             if let Some(c) = &s.comp {
                 let det = Json::Arr(c.detectors.iter().map(|d| Json::Str(d.clone())).collect());
                 let sp = Json::Arr(c.spill.iter().map(|v| Json::num(*v)).collect());
-                comp = comp.with(&s.name, Json::obj().with("detectors", det).with("spill", sp).with("source", Json::Str(c.source.clone())));
+                let mode = if s.comp_mode == Mode::NonNegative { "non_negative" } else { "standard" };
+                comp = comp.with(&s.name, Json::obj().with("detectors", det).with("spill", sp).with("source", Json::Str(c.source.clone())).with("mode", Json::Str(mode.into())));
             }
         }
         let mut fmo = Json::obj();
@@ -1142,7 +1188,7 @@ impl Session {
                 .map(|(p, (dx, dy))| Json::obj().with("population", Json::Arr(p.iter().map(|n| Json::Str(n.clone())).collect())).with("dx", Json::num(*dx as f64)).with("dy", Json::num(*dy as f64)))
                 .collect(),
         );
-        Json::obj().with("format", Json::Str("streamflow-rust-1".into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
+        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
     }
 
     fn gate_stats_json(&self) -> Json {
@@ -1178,6 +1224,8 @@ impl Session {
     /// sample name). Returns warnings: gates for samples that are not loaded, and any repair the loader made.
     pub fn apply_workspace_json(&mut self, doc: &Json) -> Result<Vec<String>, String> {
         let gates = doc.get("gates").ok_or("this file has no 'gates' section")?;
+        // saved before log-amplified channels were decoded: its gates there hold channel numbers (converted below)
+        let legacy_log = doc.get("format").and_then(Json::as_str) == Some(legacy_log::LEGACY_FORMAT);
         let mut notes = Vec::new();
         if let Some(Json::Obj(comp)) = doc.get("compensation") {
             for (name, c) in comp {
@@ -1187,7 +1235,9 @@ impl Session {
                 match (detectors, spill) {
                     (Some(detectors), Some(spill)) if spill.len() == detectors.len() * detectors.len() => {
                         let info = CompInfo { detectors, spill, source: c.get("source").and_then(Json::as_str).unwrap_or("workspace").to_string() };
-                        if let Err(e) = self.set_compensation(i, &info, Mode::Standard) {
+                        // the mode it was saved with (older workspaces did not say: standard)
+                        let mode = if c.get("mode").and_then(Json::as_str) == Some("non_negative") { Mode::NonNegative } else { Mode::Standard };
+                        if let Err(e) = self.set_compensation(i, &info, mode) {
                             notes.push(format!("{name}: could not re-apply the saved compensation: {e}"));
                         }
                     }
@@ -1255,6 +1305,7 @@ impl Session {
                 }
             }
         }
+        let mut from_doc = Vec::new();
         for i in 0..self.samples.len() {
             let name = self.samples[i].name.clone();
             if let Some(sg) = loaded.remove(&name) {
@@ -1263,6 +1314,7 @@ impl Session {
                 self.states[i].undo.clear();
                 self.states[i].redo.clear();
                 self.touch(i);
+                from_doc.push(i);
             }
         }
         for orphan in loaded.keys() {
@@ -1270,6 +1322,12 @@ impl Session {
         }
         let sharing = doc.get("groups").cloned().unwrap_or_else(Json::obj);
         warnings.extend(self.groups_from_json(&sharing));
+        if legacy_log {
+            for i in from_doc {
+                warnings.extend(self.convert_legacy_log_gates(i));
+            }
+            warnings.extend(self.convert_legacy_log_shared());
+        }
         self.windows.clear();
         self.selected = None;
         Ok(warnings)
@@ -1309,6 +1367,76 @@ impl ImportReport {
         s.push('.');
         s
     }
+}
+
+/// FlowJo's tree rebuilt with each gate's axes tagged with their scales, the map from FlowJo's nodes to the new
+/// ones, and a note for each population that could not be carried over. Gates come first; a Boolean waits until the
+/// populations it combines are there (FlowJo may list a Boolean before a gate it uses, depth first), so it is never
+/// dropped for its place in the tree. A node whose parent was not carried over is not carried over either (never
+/// re-hung under the root), and every population left out is named.
+fn rebuild_wsp_tree(src: &GateTree, transforms: &HashMap<String, ScaleSpec>) -> Result<(GateTree, HashMap<NodeId, NodeId>, Vec<String>), String> {
+    let order = src.self_and_descendants(GateTree::ROOT).map_err(|e| e.to_string())?;
+    let mut tree = GateTree::new("All Events");
+    let mut map: HashMap<NodeId, NodeId> = HashMap::new();
+    map.insert(GateTree::ROOT, GateTree::ROOT);
+    let mut notes = Vec::new();
+    let mut failed: Vec<NodeId> = Vec::new();
+    let mut pending: Vec<NodeId> = order.into_iter().skip(1).collect();
+    loop {
+        let mut progress = false;
+        let mut still = Vec::new();
+        for n in pending {
+            let parent_src = src.parent(n).map_err(|e| e.to_string())?;
+            if parent_src.is_some_and(|p| failed.contains(&p)) {
+                failed.push(n); // below a population that was left out: goes with it
+                progress = true;
+                continue;
+            }
+            let Some(parent) = parent_src.and_then(|p| map.get(&p).copied()) else {
+                still.push(n);
+                continue;
+            };
+            let name = src.name(n).map_err(|e| e.to_string())?.to_string();
+            let made = match src.kind(n).map_err(|e| e.to_string())? {
+                NodeKind::Gate(g) => {
+                    let scale = |chan: &str| transforms.get(chan).cloned().unwrap_or(ScaleSpec::Identity);
+                    let (xs, ys) = (scale(&g.x_chan), g.y_chan.as_deref().map_or(ScaleSpec::Identity, scale));
+                    tree.add_gate(parent, &name, g.clone().with_scales(xs, ys)).map_err(|e| e.to_string())
+                }
+                // FlowJo's Boolean nodes: the same expression over the carried-over populations
+                NodeKind::Boolean(e) => match remap_expr(e, &map) {
+                    Some(e) => tree.add_boolean(parent, &name, e).map_err(|e| e.to_string()),
+                    None => {
+                        still.push(n); // an operand is not carried over yet
+                        continue;
+                    }
+                },
+                NodeKind::Root => Err("a second root".into()),
+            };
+            progress = true;
+            match made {
+                Ok(id) => {
+                    map.insert(n, id);
+                }
+                Err(e) => {
+                    notes.push(format!("population '{}' not imported, with what is below it: {e}", src.path(n).unwrap_or_default().join(" > ")));
+                    failed.push(n);
+                }
+            }
+        }
+        pending = still;
+        if pending.is_empty() || !progress {
+            break;
+        }
+    }
+    // what could never be placed: a Boolean whose populations are not there (and what is below it)
+    for &n in &pending {
+        if src.parent(n).ok().flatten().is_some_and(|p| pending.contains(&p)) {
+            continue;
+        }
+        notes.push(format!("population '{}' not imported, with what is below it: a population it combines was not imported", src.path(n).unwrap_or_default().join(" > ")));
+    }
+    Ok((tree, map, notes))
 }
 
 impl Session {
@@ -1357,6 +1485,8 @@ impl Session {
             for w in &ws.warnings {
                 rep.warnings.push(format!("{label}: {w}"));
             }
+            // one undo step per sample: the tree and the compensation it is gated on
+            self.snapshot_with_comp(idx);
             if let Some(c) = &ws.comp {
                 let info = CompInfo { detectors: c.detectors.clone(), spill: c.spill.clone(), source: "FlowJo workspace".into() };
                 if let Err(e) = self.set_compensation(idx, &info, Mode::Standard) {
@@ -1364,31 +1494,11 @@ impl Session {
                 }
             }
             // rebuild FlowJo's tree with each gate's axes tagged with their scales
-            let order = ws.tree.self_and_descendants(GateTree::ROOT).map_err(|e| e.to_string())?;
-            let mut tree = GateTree::new("All Events");
-            let mut map: HashMap<NodeId, NodeId> = HashMap::new();
-            map.insert(GateTree::ROOT, GateTree::ROOT);
-            for &n in order.iter().skip(1) {
-                // a node whose parent was not carried over is not carried over either (never re-hung under the root)
-                let Some(parent) = ws.tree.parent(n).map_err(|e| e.to_string())?.and_then(|p| map.get(&p).copied()) else { continue };
-                let name = ws.tree.name(n).map_err(|e| e.to_string())?.to_string();
-                let nid = match ws.tree.kind(n).map_err(|e| e.to_string())? {
-                    NodeKind::Gate(g) => {
-                        let scale = |chan: &str| ws.transforms.get(chan).cloned().unwrap_or(ScaleSpec::Identity);
-                        let (xs, ys) = (scale(&g.x_chan), g.y_chan.as_deref().map_or(ScaleSpec::Identity, scale));
-                        tree.add_gate(parent, &name, g.clone().with_scales(xs, ys)).map_err(|e| e.to_string())?
-                    }
-                    // FlowJo's Boolean nodes: the same expression over the carried-over populations
-                    NodeKind::Boolean(e) => match remap_expr(e, &map) {
-                        Some(e) => tree.add_boolean(parent, &name, e).map_err(|e| e.to_string())?,
-                        None => continue,
-                    },
-                    _ => continue,
-                };
-                map.insert(n, nid);
+            let (tree, map, notes) = rebuild_wsp_tree(&ws.tree, &ws.transforms)?;
+            for n in notes {
+                rep.warnings.push(format!("{label}: {n}"));
             }
             rep.populations += map.len() - 1;
-            self.snapshot(idx);
             self.states[idx].tree = tree;
             self.states[idx].meta.clear();
             self.touch(idx);
@@ -1605,6 +1715,76 @@ mod tests {
         assert!(r.is_valid());
         let pts = s.window_points(w).unwrap();
         assert!(pts.iter().all(|p| p.0 >= r.x0 && p.0 <= r.x1 && p.1 >= r.y0 && p.1 <= r.y1));
+    }
+}
+
+#[cfg(test)]
+mod wsp_rebuild_tests {
+    use super::*;
+    use sf_gating::Gate;
+
+    #[test]
+    fn a_flowjo_boolean_listed_before_the_gate_it_uses_is_imported_with_its_children() {
+        let mut t = GateTree::new("All Events");
+        let a = t.add_gate(GateTree::ROOT, "A", Gate::interval("FSC-A", 0.0, 10.0).unwrap()).unwrap();
+        let b = t.add_gate(GateTree::ROOT, "B", Gate::interval("SSC-A", 0.0, 10.0).unwrap()).unwrap();
+        // under A (first, depth first), combining B (later)
+        let both = t.add_and(a, "A and B", &[a, b]).unwrap();
+        t.add_gate(both, "Small", Gate::interval("FSC-A", 0.0, 1.0).unwrap()).unwrap();
+        // a Boolean at the root over a population further down
+        let c = t.add_gate(b, "C", Gate::interval("FSC-A", 0.0, 2.0).unwrap()).unwrap();
+        t.add_not(GateTree::ROOT, "not C", c).unwrap();
+        let (tree, map, notes) = rebuild_wsp_tree(&t, &HashMap::new()).unwrap();
+        assert!(tree.find(&["A", "A and B", "Small"]).is_some(), "{notes:?}");
+        assert!(matches!(tree.kind(tree.find(&["A", "A and B"]).unwrap()), Ok(NodeKind::Boolean(_))));
+        assert_eq!(map.len(), t.len(), "every population carried over: {notes:?}");
+        assert!(notes.is_empty(), "{notes:?}");
+        // the same Boolean with its operand missing from the import: named in the notes
+        let mut u = GateTree::new("All Events");
+        let a = u.add_gate(GateTree::ROOT, "A", Gate::interval("FSC-A", 0.0, 10.0).unwrap()).unwrap();
+        let bad = u.add_gate(GateTree::ROOT, "Bad", Gate::interval("FSC-A", 0.0, 10.0).unwrap()).unwrap();
+        u.add_and(a, "A and Bad", &[a, bad]).unwrap();
+        u.add_gate(bad, "Under bad", Gate::interval("FSC-A", 0.0, 1.0).unwrap()).unwrap();
+        u.remove(bad).unwrap();
+        let (tree, _, notes) = rebuild_wsp_tree(&u, &HashMap::new()).unwrap();
+        assert!(tree.find(&["A"]).is_some() && tree.find(&["A", "A and Bad"]).is_none());
+        assert!(notes.iter().any(|n| n.contains("A > A and Bad") && n.contains("not imported")), "{notes:?}");
+    }
+}
+
+#[cfg(test)]
+mod split_gate_undo_tests {
+    use super::*;
+
+    fn s3() -> Session {
+        let mut s = Session::new();
+        for k in 0..3 {
+            let ev: Vec<f32> = (0..300).flat_map(|i| [i as f32 * 10.0, (i % 7) as f32 * 100.0]).collect();
+            s.add_sample(LoadedSample::synthetic(&format!("s{k}.fcs"), &["CD3-A", "CD4-A"], vec![262_144.0; 2], ev));
+        }
+        s.draw_target = DrawTarget::app_default();
+        s
+    }
+
+    #[test]
+    fn a_bisector_or_quadrant_gate_on_a_group_is_one_undo_step_in_every_sample() {
+        let mut s = s3();
+        s.add_bisector(0, GateTree::ROOT, "CD3-A", &ScaleSpec::Identity, 1500.0).unwrap();
+        s.add_quadrants(0, GateTree::ROOT, ("CD3-A", &ScaleSpec::Identity), ("CD4-A", &ScaleSpec::Identity), 1500.0, 300.0).unwrap();
+        for k in 0..3 {
+            assert_eq!(s.tree(k).children(GateTree::ROOT).unwrap().len(), 6, "sample {k}");
+            assert_eq!(s.states[k].undo.len(), 2, "sample {k}: one step for the bisector, one for the quadrants");
+            assert!(s.undo(k));
+            assert_eq!(s.tree(k).children(GateTree::ROOT).unwrap().len(), 2, "sample {k}: the quadrants go in one undo");
+        }
+    }
+
+    #[test]
+    fn a_refused_bisector_leaves_no_empty_undo_step() {
+        let mut s = s3();
+        assert!(s.add_bisector(0, GateTree::ROOT, "CD3-A", &ScaleSpec::Identity, f64::NAN).is_err());
+        assert!(s.add_quadrants(0, GateTree::ROOT, ("CD3-A", &ScaleSpec::Identity), ("CD4-A", &ScaleSpec::Identity), f64::INFINITY, 1.0).is_err());
+        assert!(!s.can_undo(0) && s.tree(0).children(GateTree::ROOT).unwrap().is_empty());
     }
 }
 

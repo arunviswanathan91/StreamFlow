@@ -43,11 +43,14 @@ impl App {
         let doc = sf_core::json::Json::parse(&text).map_err(|e| e.to_string())?;
         let tpl = crate::session::template::template_tree(&doc)?;
         let mut out = String::new();
-        if let (true, Some(m)) = (with_comp, crate::session::template::template_comp(&doc)) {
-            let failed: Vec<String> = samples.iter().filter_map(|&s| self.session.set_compensation(s, &m, sf_core::compensation::Mode::Standard).err().map(|e| format!("{}: {e}", self.session.sample(s).name))).collect();
-            out.push_str(&format!("The template's {0}×{0} compensation was applied to {1} sample(s){2}. ", m.detectors.len(), samples.len() - failed.len(), if failed.is_empty() { String::new() } else { format!(" (not to {})", failed.join("; ")) }));
+        let comp = if with_comp { crate::session::template::template_comp(&doc) } else { None };
+        // the compensation goes on in the same step as the gates (one undo step per sample); where it cannot, the
+        // template's Comp- gates are skipped rather than counted under another matrix
+        let o = self.session.apply_template(&tpl, samples, comp.as_ref());
+        if let Some(m) = &comp {
+            out.push_str(&format!("The template's {0}×{0} compensation was applied to {1} sample(s){2}. ", m.detectors.len(), o.comp_applied, if o.comp_failed.is_empty() { String::new() } else { format!(" (not to {}: their gates on Comp- channels were skipped)", o.comp_failed.join("; ")) }));
         }
-        let (n, notes) = self.session.apply_template(&tpl, samples);
+        let (n, notes) = (o.added, o.notes);
         out.push_str(&format!("Template applied to {} sample(s): {n} population(s) added{}{}", samples.len(), if notes.is_empty() { String::new() } else { format!("; {} skipped: ", notes.len()) }, notes.join("; ")));
         Ok(out)
     }

@@ -53,6 +53,19 @@ pub struct State {
     pub cycle: Option<(String, CycleResult)>,
     pub prolif: Option<(String, ProliferationResult)>,
     pub apop: Option<(String, ApoptosisResult, Vec<(f64, f64)>)>,
+    /// What the cell-cycle result was computed on (sample, population, DNA channel). The panel's choices can change
+    /// after a run; anything that reuses the result (gates) must use these, not the current choices.
+    pub cycle_src: Option<Source>,
+    /// What the apoptosis result was computed on (sample, population, [Annexin, viability] channels).
+    pub apop_src: Option<Source>,
+}
+
+/// The sample, population path and channels a result was computed on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub sample: usize,
+    pub restrict: Vec<String>,
+    pub channels: Vec<String>,
 }
 
 impl Default for State {
@@ -77,6 +90,8 @@ impl Default for State {
             cycle: None,
             prolif: None,
             apop: None,
+            cycle_src: None,
+            apop_src: None,
         }
     }
 }
@@ -125,6 +140,14 @@ impl App {
     /// The same for any sample: the population with the same path there.
     fn ana_values_of(&mut self, si: usize, channel: &str) -> Result<Vec<f64>, String> {
         let path: Vec<String> = self.ana.restrict.clone();
+        self.ana_values_at(si, &path, channel)
+    }
+
+    /// Raw values of `channel` for the population `path` of sample `si`.
+    fn ana_values_at(&mut self, si: usize, path: &[String], channel: &str) -> Result<Vec<f64>, String> {
+        if si >= self.session.samples().len() {
+            return Err(format!("sample {si} is no longer loaded"));
+        }
         let node = if path.is_empty() {
             GateTree::ROOT
         } else {
@@ -143,7 +166,19 @@ impl App {
         }
     }
 
+    /// The current choice of sample and population, with `channels`.
+    fn ana_source<S: AsRef<str>>(&self, channels: &[S]) -> Source {
+        Source { sample: self.ana.sample, restrict: self.ana.restrict.clone(), channels: channels.iter().map(|c| c.as_ref().to_string()).collect() }
+    }
+
     pub fn run_cell_cycle(&mut self) {
+        // a run that fails must never leave the previous run's numbers looking like this run's
+        self.ana.cycle = None;
+        self.ana.cycle_src = None;
+        if self.session.samples().is_empty() {
+            self.status = "Load a sample first.".into();
+            return;
+        }
         self.ana_sync();
         let ch = self.ana.cycle_channel.clone();
         let result = self.ana_values(&ch).and_then(|v| {
@@ -158,6 +193,7 @@ impl App {
             Ok(r) => {
                 self.status = format!("Cell cycle: G0/G1 {:.1}%, S {:.1}%, G2/M {:.1}% (R² {:.3}).", r.g1_pct, r.s_pct, r.g2_pct, r.r2);
                 self.ana.cycle = Some((self.ana_label(), r));
+                self.ana.cycle_src = Some(self.ana_source(&[&ch]));
             }
             Err(e) => {
                 self.status = e;
@@ -167,6 +203,11 @@ impl App {
     }
 
     pub fn run_proliferation(&mut self) {
+        self.ana.prolif = None;
+        if self.session.samples().is_empty() {
+            self.status = "Load a sample first.".into();
+            return;
+        }
         self.ana_sync();
         let ch = self.ana.prolif_channel.clone();
         let g = self.ana.generations;
@@ -183,6 +224,13 @@ impl App {
     }
 
     pub fn run_apoptosis(&mut self) {
+        // cleared first: every early return below leaves no result rather than the previous sample's numbers
+        self.ana.apop = None;
+        self.ana.apop_src = None;
+        if self.session.samples().is_empty() {
+            self.status = "Load a sample first.".into();
+            return;
+        }
         self.ana_sync();
         let (a_ch, p_ch) = (self.ana.annexin_channel.clone(), self.ana.pi_channel.clone());
         if a_ch == p_ch {
@@ -218,6 +266,7 @@ impl App {
                 let q = r.quadrants;
                 self.status = format!("Apoptosis: live {:.1}%, early {:.1}%, late {:.1}%, necrotic {:.1}%.{}", q.live, q.early, q.late, q.necrotic, if r.annexin_basis.is_doubtful() || r.pi_basis.is_doubtful() { " The thresholds are an automatic guess with weak support: check them against a control." } else { "" });
                 self.ana.apop = Some((self.ana_label(), r, pts));
+                self.ana.apop_src = Some(self.ana_source(&[&a_ch, &p_ch]));
             }
             Err(e) => {
                 self.status = e;
@@ -227,10 +276,13 @@ impl App {
     }
 
     /// Recompute the apoptosis quadrants at thresholds placed by hand (raw units), on all events.
+    /// The result's own sample, population and channels are used, never the panel's current choices (which may
+    /// have been changed since the run).
     pub fn apoptosis_set_thresholds(&mut self, annexin: f64, viability: f64) {
-        let (a_ch, p_ch) = (self.ana.annexin_channel.clone(), self.ana.pi_channel.clone());
         let Some((label, _, pts)) = self.ana.apop.clone() else { return };
-        let res = self.ana_values(&a_ch).and_then(|a| self.ana_values(&p_ch).map(|p| (a, p))).and_then(|(a, p)| sf_core::analysis::apoptosis_at(&a, &p, (annexin, viability), (sf_core::analysis::ThresholdBasis::Manual, sf_core::analysis::ThresholdBasis::Manual)));
+        let src = self.ana.apop_src.clone().unwrap_or_else(|| self.ana_source(&[&self.ana.annexin_channel, &self.ana.pi_channel]));
+        let (a_ch, p_ch) = (src.channels[0].clone(), src.channels[1].clone());
+        let res = self.ana_values_at(src.sample, &src.restrict, &a_ch).and_then(|a| self.ana_values_at(src.sample, &src.restrict, &p_ch).map(|p| (a, p))).and_then(|(a, p)| sf_core::analysis::apoptosis_at(&a, &p, (annexin, viability), (sf_core::analysis::ThresholdBasis::Manual, sf_core::analysis::ThresholdBasis::Manual)));
         match res {
             Ok(r) => {
                 let q = r.quadrants;
@@ -242,12 +294,34 @@ impl App {
     }
 
     /// The population the analysis runs on, in sample `si` (`None` when that sample has no such population).
-    fn ana_node(&self, si: usize) -> Option<sf_gating::NodeId> {
-        if self.ana.restrict.is_empty() {
+    fn ana_node_at(&self, si: usize, restrict: &[String]) -> Option<sf_gating::NodeId> {
+        if si >= self.session.samples().len() {
+            return None;
+        }
+        if restrict.is_empty() {
             return Some(GateTree::ROOT);
         }
-        let refs: Vec<&str> = self.ana.restrict.iter().map(|s| s.as_str()).collect();
+        let refs: Vec<&str> = restrict.iter().map(|s| s.as_str()).collect();
         self.session.tree(si).find(&refs)
+    }
+
+    /// What the last result of `kind` was computed on (the current choices when there is no record of it).
+    fn ana_result_source(&self, kind: Kind) -> Source {
+        let src = match kind {
+            Kind::Apoptosis => self.ana.apop_src.clone(),
+            Kind::Cycle => self.ana.cycle_src.clone(),
+            Kind::Prolif => None,
+        };
+        src.unwrap_or_else(|| match kind {
+            Kind::Apoptosis => self.ana_source(&[&self.ana.annexin_channel, &self.ana.pi_channel]),
+            Kind::Cycle => self.ana_source(&[&self.ana.cycle_channel]),
+            Kind::Prolif => self.ana_source(&[&self.ana.prolif_channel]),
+        })
+    }
+
+    /// The population the analysis' gates sit under in sample `si`: the analysed population of the last result.
+    fn ana_gate_parent(&self, kind: Kind, si: usize) -> Option<sf_gating::NodeId> {
+        self.ana_node_at(si, &self.ana_result_source(kind).restrict)
     }
 
     /// The names of the gates an analysis makes, in the order they are shown.
@@ -267,8 +341,10 @@ impl App {
         use crate::density::PlotKind;
         use crate::drawing::{Shape as Drawn, Tool};
         use sf_core::scale::ScaleSpec;
-        let si = self.ana.sample;
-        let node = self.ana_node(si).ok_or("the chosen population does not exist in this sample")?;
+        // the sample, population and channels of the RESULT (the panel may show other choices since the run)
+        let src = self.ana_result_source(kind);
+        let si = src.sample;
+        let node = self.ana_node_at(si, &src.restrict).ok_or("the analysed population does not exist in this sample")?;
         let id = self.session.open_population(si, node)?;
         let existing = |app: &Self, name: &str| app.session.tree(si).children(node).ok().and_then(|c| c.iter().copied().find(|&k| app.session.tree(si).name(k).ok() == Some(name)));
         let mut made: Vec<sf_gating::NodeId> = Vec::new();
@@ -279,7 +355,7 @@ impl App {
                 let scale = if self.ana.cofactor > 0.0 { ScaleSpec::Arcsinh { cofactor: self.ana.cofactor } } else { ScaleSpec::Identity };
                 let t = scale.build()?;
                 let (cx, cy) = (t.forward(ta), t.forward(tp));
-                let (xc, yc) = (self.ana.annexin_channel.clone(), self.ana.pi_channel.clone());
+                let (xc, yc) = (src.channels[0].clone(), src.channels[1].clone());
                 {
                     let w = self.session.window_mut(id).ok_or("no window")?;
                     (w.x_chan, w.y_chan, w.x_scale, w.y_scale, w.kind, w.tool) = (xc, yc, scale.clone(), scale, PlotKind::Pseudocolor, Tool::Pointer);
@@ -305,7 +381,7 @@ impl App {
             }
             Kind::Cycle => {
                 let b = self.ana.cycle.as_ref().map(|(_, r)| r.boundaries).ok_or("Run the analysis first")?;
-                let ch = self.ana.cycle_channel.clone();
+                let ch = src.channels[0].clone();
                 {
                     let w = self.session.window_mut(id).ok_or("no window")?;
                     (w.x_chan, w.x_scale, w.kind, w.tool) = (ch.clone(), ScaleSpec::Identity, PlotKind::Histogram, Tool::Pointer);
@@ -348,8 +424,12 @@ impl App {
         let names = Self::ana_gate_names(kind);
         (0..self.session.samples().len())
             .map(|i| {
-                let Some(parent) = self.ana_node(i) else { return (i, vec![None; names.len()]) };
-                let total = self.session.count(i, parent).max(1) as f64;
+                let Some(parent) = self.ana_gate_parent(kind, i) else { return (i, vec![None; names.len()]) };
+                // a percentage of an empty population is undefined: blank, never 0
+                let total = self.session.count(i, parent) as f64;
+                if total <= 0.0 {
+                    return (i, vec![None; names.len()]);
+                }
                 let row = names
                     .iter()
                     .map(|name| {
@@ -422,7 +502,7 @@ impl App {
 
     /// Show sample `i` in the Workstation on the axes the analysis' gates were made on.
     pub fn ana_open_gates(&mut self, kind: Kind, i: usize) -> Result<(), String> {
-        let parent = self.ana_node(i).ok_or("this sample does not have that population")?;
+        let parent = self.ana_gate_parent(kind, i).ok_or("this sample does not have that population")?;
         let first = Self::ana_gate_names(kind).first().copied().unwrap_or("");
         let gate = self.session.tree(i).children(parent).ok().and_then(|c| c.iter().copied().find(|&k| self.session.tree(i).name(k).ok() == Some(first))).and_then(|k| self.session.gate_of(i, k)).ok_or("this sample does not have the gates yet")?;
         let id = self.open_tab(i, parent)?;
@@ -664,7 +744,8 @@ impl App {
     pub(super) fn apoptosis_screen(&mut self, ui: &mut egui::Ui) {
         self.ana_frame(ui, Kind::Apoptosis, |app, ui| {
             let cof = app.ana.cofactor;
-            let (a_ch, p_ch) = (app.ana.annexin_channel.clone(), app.ana.pi_channel.clone());
+            let src = app.ana_result_source(Kind::Apoptosis);
+            let (a_ch, p_ch) = (src.channels[0].clone(), src.channels[1].clone());
             let Some((label, r, pts)) = app.ana.apop.as_ref() else {
                 ui.label(RichText::new("Pick the two channels and press Run.").color(theme::muted()));
                 return;
