@@ -91,7 +91,7 @@ fn describe_gate(g: &Gate) -> String {
 impl App {
     /// Run one assistant tool. `ask_user` is not handled here (the panel holds it until the user answers).
     pub fn run_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_discover_tool(name, input)) {
             return out;
         }
         let r = match name {
@@ -181,7 +181,7 @@ impl App {
     }
 
     /// A channel by its name or its marker (`CD3` finds `FL1-A :: CD3`), case-insensitively.
-    fn channel_arg(&self, sample: usize, name: &str) -> R<String> {
+    pub(super) fn channel_arg(&self, sample: usize, name: &str) -> R<String> {
         let s = self.session.sample(sample);
         if s.channels.iter().any(|c| c == name) {
             return Ok(name.to_string());

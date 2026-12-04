@@ -33,6 +33,10 @@ pub struct State {
     apps: Option<Vec<AppRow>>,
     /// What the last Add / Remove did.
     app_msg: Option<(String, bool)>,
+    /// No window: `streamflow mcp --headless` and `streamflow run`. Waits for jobs happen in place.
+    pub headless: bool,
+    /// What the last background job (map, clustering) reported when it finished.
+    pub job_note: Option<String>,
 }
 
 struct AppRow {
@@ -53,7 +57,7 @@ fn scan_apps() -> Vec<AppRow> {
 impl Default for State {
     fn default() -> Self {
         let (hub, inbox) = channel();
-        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None }
+        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None, headless: false, job_note: None }
     }
 }
 
@@ -174,6 +178,11 @@ impl App {
     /// Opens the F2 panel (`--agents` on the command line, for pictures of it).
     pub fn open_agents_panel(&mut self) {
         self.ai.open = true;
+    }
+
+    /// This app has no window (scripts and headless agents): commands that wait for a job wait in place.
+    pub fn set_headless(&mut self) {
+        self.ai.headless = true;
     }
 
     fn log_agent(&mut self, command: &str, input: &str, out: &ToolOutput) {

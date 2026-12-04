@@ -100,6 +100,7 @@ pub fn commands_text(json: bool) -> String {
 
 /// `streamflow run`: the commands in order. Stops at the first error. Returns (printed text, exit code).
 pub fn run_commands(app: &mut App, cmds: &[(String, Json)], out: Option<&PathBuf>, plots: Option<&PathBuf>) -> (String, i32) {
+    app.set_headless();
     let mut text = String::new();
     for (i, (name, params)) in cmds.iter().enumerate() {
         if tools::WINDOW_ONLY.contains(&name.as_str()) {
@@ -170,6 +171,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             if rest.iter().any(|a| a == "--headless") {
                 let inputs: Vec<PathBuf> = rest.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect();
                 let mut app = App::new();
+                app.set_headless();
                 if let Err(e) = load_inputs(&mut app, &inputs) {
                     eprintln!("{e}");
                     return Some(2);
@@ -189,6 +191,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                 }
                 Ok((inputs, cmds, out, plots)) => {
                     let mut app = App::new();
+                    app.set_headless();
                     if let Err(e) = load_inputs(&mut app, &inputs) {
                         eprintln!("{e}");
                         return Some(2);

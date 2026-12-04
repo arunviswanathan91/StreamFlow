@@ -1487,18 +1487,8 @@ impl App {
             return;
         };
         let n = emb.input.n();
-        if self.disc.range.is_none() {
-            let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-            for i in 0..n {
-                let (x, y) = (emb.xy[2 * i], emb.xy[2 * i + 1]);
-                x0 = x0.min(x);
-                x1 = x1.max(x);
-                y0 = y0.min(y);
-                y1 = y1.max(y);
-            }
-            let (px, py) = (0.04 * (x1 - x0).max(1e-9), 0.04 * (y1 - y0).max(1e-9));
-            self.disc.range = Some(Range { x0: x0 - px, x1: x1 + px, y0: y0 - py, y1: y1 + py });
-        }
+        let _ = n;
+        self.disc_ensure_range();
         let range = self.disc.range.unwrap();
         if self.disc.split != crate::map_split::SplitBy::Off {
             self.split_view(ui, ctx, &emb, range);
@@ -1767,5 +1757,45 @@ impl App {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(super::PLOT_CAPTURE), std::sync::Arc::new(std::sync::Mutex::new(Some((rect.expand(4.0), dest))))));
             }
         });
+    }
+}
+
+impl App {
+    /// The map's drawing range (all events with a 4 % margin), set once per map.
+    pub(crate) fn disc_ensure_range(&mut self) {
+        if self.disc.range.is_some() {
+            return;
+        }
+        let Some(emb) = self.disc.emb.as_ref() else { return };
+        let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for i in 0..emb.input.n() {
+            let (x, y) = (emb.xy[2 * i], emb.xy[2 * i + 1]);
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+        let (px, py) = (0.04 * (x1 - x0).max(1e-9), 0.04 * (y1 - y0).max(1e-9));
+        self.disc.range = Some(Range { x0: x0 - px, x1: x1 + px, y0: y0 - py, y1: y1 + py });
+    }
+
+    /// Stop waiting for a running map or clustering. The worker finishes on its own; its result is dropped.
+    pub(crate) fn disc_cancel_jobs(&mut self) -> Option<String> {
+        let label = self.disc.job_label();
+        self.disc.embed_job = None;
+        self.disc.cluster_job = None;
+        label
+    }
+
+    /// The map's colouring and split, for agents.
+    pub(crate) fn disc_set_view(&mut self, color: ColorBy, split: crate::map_split::SplitBy) {
+        self.disc.color = color;
+        self.disc.split = split;
+        self.disc.tex = None;
+    }
+
+    /// The cluster legend (colour per name), for agents' descriptions of the map.
+    pub(crate) fn disc_legend(&self) -> Vec<(String, [u8; 3])> {
+        self.legend_entries()
     }
 }

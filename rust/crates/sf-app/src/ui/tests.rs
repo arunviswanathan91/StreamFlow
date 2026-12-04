@@ -4691,3 +4691,59 @@ fn a_flowjo_workspace_written_by_the_app_reads_back_to_the_same_counts() {
     }
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn an_agent_maps_clusters_names_and_approves_populations_without_a_window() {
+    // two clear populations on CD3 x CD4 in each of two samples
+    let mut app = App::new();
+    for (si, name) in ["a.fcs", "b.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(10 + si as u64);
+        let events: Vec<f32> = (0..1200)
+            .flat_map(|i| {
+                let hi = i % 3 == 0;
+                let (cd3, cd4) = if hi { (8000.0, 6000.0) } else { (300.0, 200.0) };
+                [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (cd3 * (0.8 + 0.4 * rng.next_f64())) as f32, (cd4 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    let started = run(&mut app, "run_dim_reduction", r#"{"markers":["CD3-A","CD4-A"],"events_per_sample":400,"method":"umap","n_neighbors":10,"seed":1}"#);
+    assert!(started.text.contains("Started UMAP") && started.text.contains("2 sample(s)"), "{}", started.text);
+    let busy = app.run_tool("run_clustering", &j(r#"{"method":"kmeans"}"#));
+    assert!(busy.is_error || app.run_tool("job_status", &j("{}")).text.starts_with("done"), "one job at a time: {}", busy.text);
+    let done = run(&mut app, "wait_for_job", "{}");
+    assert!(done.text.starts_with("done") && done.text.contains("800 pooled events"), "{}", done.text);
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":3}"#);
+    let done = run(&mut app, "wait_for_job", "{}");
+    assert!(done.text.contains("2 clusters from k-means"), "{}", done.text);
+    let desc = run(&mut app, "describe_clusters", "{}");
+    assert!(desc.text.contains("Cluster 1") && desc.text.contains("Cluster 2") && desc.text.contains("CD3"), "{}", desc.text);
+    // the two clusters split 1:2 (a third of the events are CD3+ CD4+)
+    let pct: Vec<f64> = desc.text.lines().filter(|l| l.starts_with("Cluster ")).filter_map(|l| l.split('(').nth(1)?.split('%').next()?.parse().ok()).collect();
+    assert_eq!(pct.len(), 2, "{}", desc.text);
+    assert!(pct.iter().any(|&p| (p - 33.3).abs() < 3.0), "{pct:?}");
+    let map = run(&mut app, "view_map", r#"{"color_by":"cluster"}"#);
+    assert!(map.png.as_ref().is_some_and(|p| p.starts_with(&[0x89, b'P', b'N', b'G'])) && map.text.contains("Legend"), "{}", map.text);
+    assert!(run(&mut app, "view_map", r#"{"color_by":"marker","marker":"CD4-A"}"#).png.is_some());
+    let named = run(&mut app, "set_cluster_naming", r#"{"thresholds":{"CD3-A":2000,"CD4-A":1500},"rules":[{"name":"T helper","positive":["CD3-A","CD4-A"]}],"name_method":"thresholds"}"#);
+    assert!(named.text.contains("T helper = CD3-A+CD4-A+") || named.text.contains("T helper = CD3+CD4+") || named.text.contains("T helper ="), "{}", named.text);
+    assert!(named.text.contains("Cluster names now") && named.text.contains("T helper"), "the CD3+ CD4+ cluster takes the rule's name: {}", named.text);
+    let ok = run(&mut app, "approve_clusters", r#"{"scope":"pooled"}"#);
+    assert!(ok.text.contains("Added 4 population(s) across 2 sample(s)"), "{}", ok.text);
+    assert!(app.session.tree(0).find(&["T helper"]).is_some() && app.session.tree(1).find(&["T helper"]).is_some(), "{}", app.run_tool("get_gating_tree", &j(r#"{"sample":0}"#)).text);
+    let dir = std::env::temp_dir().join(format!("sf-disc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    run(&mut app, "export_map", &format!(r#"{{"path":{}}}"#, sf_core::json::Json::Str(dir.join("map.csv").display().to_string()).write()));
+    let csv = std::fs::read_to_string(dir.join("map.csv")).unwrap();
+    assert!(csv.starts_with("sample,event,map_1,map_2,cluster,cluster_name,") && csv.lines().count() == 801, "{}", &csv[..200.min(csv.len())]);
+    run(&mut app, "export_map", &format!(r#"{{"path":{}}}"#, sf_core::json::Json::Str(dir.join("map.png").display().to_string()).write()));
+    assert!(dir.join("map.png").is_file());
+    assert!(app.run_tool("approve_clusters", &j(r#"{"clusters":[9]}"#)).is_error);
+    let _ = std::fs::remove_dir_all(&dir);
+}

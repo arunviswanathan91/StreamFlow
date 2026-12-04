@@ -127,6 +127,21 @@ pub fn run_bridged() {
         }
         unreachable!()
     };
+    // wait_for_job waits HERE, asking the window every second, so the window keeps drawing meanwhile
+    let mut call = |name: &str, args: &Json| -> Result<Reply, String> {
+        if name != "wait_for_job" {
+            return call(name, args);
+        }
+        let max = args.get("max_seconds").and_then(Json::as_f64).unwrap_or(crate::ui::MAX_WAIT_S).clamp(0.0, crate::ui::MAX_WAIT_S);
+        let t0 = Instant::now();
+        loop {
+            let r = call("job_status", &Json::obj())?;
+            if r.is_error || !r.text.starts_with("running") || t0.elapsed().as_secs_f64() >= max {
+                return Ok(r);
+            }
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+    };
     serve(false, &mut call);
 }
 
