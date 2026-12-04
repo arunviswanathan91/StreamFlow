@@ -196,6 +196,15 @@ impl App {
             }
         }
         let out = self.dispatch_tool(name, &checked.input);
+        // every agent call goes in the Analysis Log (what was asked and the first line of the answer), not only the
+        // ones that change the status line: a run can then be read back step by step
+        if name != "job_status" && name != "wait_for_job" && name != "save_analysis_log" {
+            let args = checked.input.write();
+            let args = if args.chars().count() > 160 { format!("{}…", args.chars().take(160).collect::<String>()) } else { args };
+            let first = out.text.lines().next().unwrap_or("").chars().take(160).collect::<String>();
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) % 86_400;
+            self.journal.push((format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60), format!("Agent · {name} {args} → {}{first}", if out.is_error { "ERROR: " } else { "" })));
+        }
         for (p, existed) in checked.writes.iter().zip(existed) {
             if p.is_file() && (!out.is_error || !existed) {
                 self.ai.created.insert(folders::key(p));
@@ -227,6 +236,7 @@ impl App {
             "export_statistics" => self.t_export_stats(input).map(ToolOutput::ok),
             "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
             "set_panel" => self.t_set_panel(input).map(ToolOutput::ok),
+            "save_analysis_log" => self.t_save_log(input).map(ToolOutput::ok),
             "create_boolean" => self.t_boolean(input).map(ToolOutput::ok),
             "fcs_diagnostics" => self.sample_arg(input).map(|si| ToolOutput::ok(crate::fcs_diag::report_among(self.session.samples(), si))),
             "gating_strategy" => self.t_strategy(input),
@@ -993,6 +1003,22 @@ impl App {
         let bytes = if ext == "xlsx" { crate::office::xlsx("Statistics", &table.to_cells())? } else { table.to_csv().into_bytes() };
         std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
         Ok(format!("Wrote {} row(s) to {}.", table.rows.len(), path.display()))
+    }
+
+    /// The whole Analysis Log as a file: the methods paragraph (files, compensation, markers, gating hierarchy, every
+    /// step with its time, the agent's calls included) and the app's warnings.
+    fn t_save_log(&mut self, input: &Json) -> R<String> {
+        let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.md or .txt)")?);
+        let mut doc = String::from("StreamFLOW analysis log\n=======================\n\n");
+        doc.push_str(&self.methods_text());
+        if !self.session.log.is_empty() {
+            doc.push_str("\nWarnings and notes from the app:\n");
+            for l in &self.session.log {
+                doc.push_str(&format!("  {l}\n"));
+            }
+        }
+        std::fs::write(&path, &doc).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        Ok(format!("Saved the analysis log ({} steps) to {}.", self.journal.len(), path.display()))
     }
 
     /// Name a whole panel in one call: {"markers": {"FITC-A": "CD3", "PE-A": "CD4", ...}}. Every channel is checked

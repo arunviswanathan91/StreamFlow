@@ -331,6 +331,7 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "export_map" => ("path", Write, &["csv", "png", "svg", "pdf"]),
         "export_plot" => ("path", Write, &["png", "svg", "pdf"]),
         "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv"]),
+        "save_analysis_log" => ("path", Write, &["md", "txt"]),
         "export_events" => ("folder", Folder, &[]),
         _ => return None,
     };

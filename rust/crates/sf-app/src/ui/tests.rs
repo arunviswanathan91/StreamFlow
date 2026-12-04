@@ -4961,6 +4961,31 @@ fn a_population_is_deleted_from_every_sample_in_one_call() {
 }
 
 #[test]
+fn every_agent_call_is_logged_and_the_log_is_saved_and_old_messages_do_not_linger() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.run_tool("view_plot", &j(r#"{"population":[],"x_channel":"FSC-A","y_channel":"SSC-A"}"#));
+    app.run_tool("population_stats", &j(r#"{"populations":[[]],"metrics":["count"]}"#));
+    assert!(app.journal.iter().any(|(_, m)| m.starts_with("Agent · view_plot")), "{:?}", app.journal);
+    assert!(app.journal.iter().any(|(_, m)| m.starts_with("Agent · population_stats")), "a call that changes nothing on screen is logged too");
+    let dir = std::env::temp_dir().join(format!("sf-log-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("run log.md");
+    let r = app.run_tool("save_analysis_log", &j(&format!(r#"{{"path":{}}}"#, Json::Str(path.display().to_string()).write())));
+    assert!(!r.is_error, "{}", r.text);
+    let doc = std::fs::read_to_string(&path).unwrap();
+    assert!(doc.contains("StreamFLOW analysis log") && doc.contains("Agent · view_plot") && doc.contains("Data: 1 FCS file(s)"), "{doc}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // a message from one screen is not left standing on the next
+    app.status = "10 sample(s) × 7 population(s).".into();
+    settle(&mut app, &ctx);
+    app.module = Module::Statistics;
+    settle(&mut app, &ctx);
+    assert_ne!(app.status, "10 sample(s) × 7 population(s).", "the old message was cleared on the screen change");
+}
+
+#[test]
 fn cluster_names_are_made_unique() {
     let n = crate::embed::unique_names(vec!["Eosinophils".into(), "Neutrophils".into(), "Eosinophils".into(), "Eosinophils".into()]);
     assert_eq!(n, vec!["Eosinophils", "Neutrophils", "Eosinophils (2)", "Eosinophils (3)"]);

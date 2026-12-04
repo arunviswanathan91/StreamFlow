@@ -165,6 +165,10 @@ pub struct App {
     /// can forget to log itself.
     pub journal: Vec<(String, String)>,
     journal_last: String,
+    /// The app's warnings already on screen when the module last changed: the status bar shows only newer ones.
+    log_seen: usize,
+    /// The screen and the status line as the last frame ended (to tell a stale message from a new one).
+    shown: (Module, String),
     /// The theme in effect (dark = true), once applied.
     themed: Option<bool>,
     /// The user's theme preference (View ▸ Theme), saved between runs.
@@ -229,6 +233,8 @@ impl App {
             status: "Open FCS files from the File menu (Ctrl+O).".into(),
             journal: Vec::new(),
             journal_last: "Open FCS files from the File menu (Ctrl+O).".into(),
+            log_seen: 0,
+            shown: (Module::Workstation, String::new()),
             themed: None,
             theme_choice: theme::load_choice(),
             shortcuts_open: false,
@@ -438,6 +444,21 @@ impl App {
 
     /// One frame of UI. Separate from `eframe::App::update` so it can be run headlessly in tests.
     pub fn show(&mut self, ctx: &egui::Context) {
+        let status_at_start = self.status.clone();
+        self.show_frame(ctx);
+        // a screen change with nothing new to say leaves no stale message behind: the message is cleared when it is
+        // the one the previous screen ended with and nothing changed it since (an action that switched screens and
+        // reported something keeps its message); older warnings are not shown on the new screen either
+        if self.module != self.shown.0 {
+            if self.status == status_at_start && self.status == self.shown.1 {
+                self.status.clear();
+            }
+            self.log_seen = self.session.log.len();
+        }
+        self.shown = (self.module, self.status.clone());
+    }
+
+    fn show_frame(&mut self, ctx: &egui::Context) {
         // re-applied when the preference or the system's theme changes
         let dark = theme::resolve(self.theme_choice, ctx.input(|i| i.raw.system_theme));
         if self.themed != Some(dark) {
@@ -518,7 +539,7 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(&self.status).size(12.0)).truncate()).on_hover_text(&self.status);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(l) = self.session.log.last() {
+                    if let Some(l) = self.session.log.last().filter(|_| self.session.log.len() > self.log_seen) {
                         ui.add(egui::Label::new(RichText::new(l).size(11.0).color(theme::warn())).truncate()).on_hover_text(l);
                     }
                 });
