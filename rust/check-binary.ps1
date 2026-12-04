@@ -39,6 +39,21 @@ if ($info.ProductName -ne "StreamFLOW") {
     $problems += "no version resource (ProductName is '$($info.ProductName)') - build.rs did not embed resources, so there is no icon either. Is the Windows resource compiler (rc.exe) available?"
 }
 
+# --- the build machine's folder names ------------------------------------------------------------
+# Rust keeps source paths for panic messages; rust/build-release.sh remaps them. A plain
+# `cargo build` leaves the user name and home folder in the exe ~300 times.
+$leaks = @($env:USERPROFILE, $env:USERNAME, (Split-Path -Parent $PSScriptRoot)) |
+    Where-Object { $_ -and $_.Length -ge 3 } | Select-Object -Unique
+foreach ($s in $leaks) {
+    foreach ($form in @($s, $s.Replace('\', '/'))) {
+        $n = ([regex]::Matches($text, [regex]::Escape($form), "IgnoreCase")).Count
+        if ($n -gt 0) {
+            $problems += "contains '$form' $n time(s) - this machine's folder or user name. Build with rust/build-release.sh, which remaps them."
+            break
+        }
+    }
+}
+
 if ($problems.Count -gt 0) {
     $problems | ForEach-Object { Write-Host "  PROBLEM: $_" }
     throw "BINARY CHECK FAILED: $($problems.Count) problem(s) with $Exe"

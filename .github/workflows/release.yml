@@ -110,9 +110,11 @@ jobs:
         working-directory: rust
         run: cargo test --workspace --release --locked
 
+      # build-release.sh remaps the runner's folder names out of the exe (Rust keeps source paths
+      # for panic messages); check-binary.ps1 below fails if any are left.
       - name: Build
-        working-directory: rust
-        run: cargo build --release --locked -p sf-app
+        shell: bash
+        run: bash rust/build-release.sh
 
       # Windowed (no console), C runtime linked statically, icon + version resources embedded.
       - name: Check the binary is self-contained and carries its icon
