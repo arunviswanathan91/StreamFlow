@@ -206,7 +206,8 @@ fn serve(conn: TcpStream, hub: &Hub, token: &str) {
     let mut r = BufReader::new(conn);
     let Some(hello) = read_line(&mut r, MAX_LINE) else { return };
     let Some(cn) = Json::parse(hello.trim()).ok().and_then(|h| h.get("nonce").and_then(Json::as_str).map(str::to_string)).filter(|n| is_nonce(n)) else {
-        let _ = writeln!(w, "{}", answer(&ToolOutput::err("bad hello")));
+        // the usual cause: the agent's MCP process is an older StreamFLOW than the window (updated while it ran)
+        let _ = writeln!(w, "{}", answer(&ToolOutput::err("bad hello: the agent's connection speaks an older protocol than this StreamFLOW window. The MCP server process is probably an older streamflow.exe than the window (StreamFLOW was updated while the agent ran): restart the agent's StreamFLOW MCP server (in Claude Code: /mcp, reconnect streamflow).")));
         return;
     };
     let Ok(sn) = random_hex() else { return };

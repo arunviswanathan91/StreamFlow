@@ -221,7 +221,14 @@ pub fn voltage_note(all: &[LoadedSample], si: usize) -> Option<String> {
         if i == si || theirs.iter().map(|(n, _)| n).collect::<Vec<_>>() != names {
             continue;
         }
-        let d: Vec<String> = mine.iter().zip(&theirs).filter(|(a, b)| a.1 != b.1).map(|(a, b)| format!("{} {} V (here {})", a.0, b.1, a.1)).collect();
+        // one detector records -A, -H and -W at one voltage: name it once
+        let mut d: Vec<String> = Vec::new();
+        for (a, b) in mine.iter().zip(&theirs).filter(|(a, b)| a.1 != b.1) {
+            let det = detector_base(&a.0);
+            if !d.iter().any(|x| x.starts_with(&format!("{det} "))) {
+                d.push(format!("{det} {} V (here {})", b.1, a.1));
+            }
+        }
         if !d.is_empty() {
             differ.push(format!("{i} {} ({})", o.name, d.join(", ")));
         }
@@ -263,9 +270,18 @@ pub fn report(s: &LoadedSample, median: f64) -> String {
     out.trim_end().to_string()
 }
 
-/// [`report`] of one sample among the loaded ones, with the samples of its panel recorded at other voltages.
+/// A detector's name without its -A / -H / -W measurement suffix.
+fn detector_base(name: &str) -> &str {
+    name.strip_suffix("-A").or_else(|| name.strip_suffix("-H")).or_else(|| name.strip_suffix("-W")).unwrap_or(name)
+}
+
+/// [`report`] of one sample among the loaded ones, with the samples of its panel recorded at other voltages. The
+/// event count is judged against the tubes of the same panel only (another experiment loaded beside it has other
+/// event counts).
 pub fn report_among(all: &[LoadedSample], si: usize) -> String {
-    let r = report(&all[si], median_events(all));
+    let same: Vec<f64> = all.iter().filter(|o| o.channels == all[si].channels).map(|o| o.n_events as f64).collect();
+    let median = if same.len() >= 2 { sf_core::stats::median(&same) } else { median_events(all) };
+    let r = report(&all[si], median);
     match voltage_note(all, si) {
         Some(note) => match r.split_once('\n') {
             Some((qc, rest)) => format!("{qc}\nAcquisition settings: {note}\n{rest}"),

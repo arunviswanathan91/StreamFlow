@@ -600,7 +600,33 @@ impl App {
                 rows.push((self.session.sample(si).name.clone(), path_text(p), cells));
             }
         }
+        let chans: Vec<String> = cols.iter().filter_map(|(_, c)| c.clone()).collect();
+        self.mirror_statistics_screen(&samples, &metrics, &chans, &pops);
         Ok(StatRows { header, is_count, rows })
+    }
+
+    /// The Statistics screen shows the table an agent asked for (same samples, statistics, channels and
+    /// populations), so the user can see and sort what was computed instead of a blank "press Compute".
+    fn mirror_statistics_screen(&mut self, samples: &[usize], metrics: &[Metric], chans: &[String], pops: &[Vec<String>]) {
+        let n = self.session.samples().len();
+        self.stats.selected = (0..n).map(|i| samples.contains(&i)).collect();
+        for (m, on) in self.stats.metrics.iter_mut() {
+            *on = metrics.iter().any(|x| std::mem::discriminant(x) == std::mem::discriminant(m));
+        }
+        // the screen has one percentile setting: the first percentile asked for
+        if let Some(Metric::Percentile(p)) = metrics.iter().find(|m| matches!(m, Metric::Percentile(_))) {
+            self.stats.percentile = *p;
+        }
+        if let Some(first) = chans.first() {
+            self.stats.channel = first.clone();
+            self.stats.more_channels = chans.iter().skip(1).cloned().collect();
+        }
+        let wanted: Vec<String> = pops.iter().map(|p| crate::stats_table::pop_label(p)).collect();
+        let all: Vec<String> = samples.first().map(|&s| self.session.tree(s).self_and_descendants(GateTree::ROOT).unwrap_or_default().into_iter().filter_map(|k| self.session.tree(s).path(k).ok()).map(|p| crate::stats_table::pop_label(&p)).collect()).unwrap_or_default();
+        self.stats.hidden = all.into_iter().filter(|l| !wanted.contains(l)).collect();
+        let keep = self.status.clone();
+        self.compute_statistics();
+        self.status = keep;
     }
 
     // ---- changing ---------------------------------------------------------------------------------

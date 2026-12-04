@@ -157,6 +157,12 @@ pub fn run_bridged(when: WhenClosed, headless: &mut dyn FnMut(&str, &Json) -> Re
                 }
             };
             return match client.call(name, args) {
+                // a window this call started is a NEW, empty session: say so, or the agent is surprised that nothing
+                // it did before is loaded (the user had closed StreamFLOW between messages)
+                Ok(mut r) if launched => {
+                    r.text = format!("(StreamFLOW was not open, so a new window was started: it is empty — nothing from before is loaded. To continue earlier work, open_workspace the last saved .sfw.)\n{}", r.text);
+                    Ok(r)
+                }
                 Ok(r) => Ok(r),
                 // never sent: the app went away between reading its file and connecting; start it once
                 Err(LinkError::NotReached(e)) if !launched && when == WhenClosed::Launch && !e.contains("could not prove") => {

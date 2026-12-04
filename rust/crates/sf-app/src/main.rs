@@ -10,6 +10,7 @@ fn main() -> eframe::Result<()> {
     // `streamflow [files]`: `.fcs` files are loaded, a `.wsp` FlowJo workspace is imported (its FCS files are
     // looked up next to it); the first population is then opened in a tab.
     // `streamflow mcp | run | commands | help`: for AI agents and scripts (see sf_app::cli); no window opens
+    install_crash_log();
     let argv: Vec<String> = std::env::args().collect();
     if let Some(code) = sf_app::cli::dispatch(&argv) {
         std::process::exit(code);
@@ -364,4 +365,25 @@ fn app_icon() -> eframe::egui::IconData {
         Some(eframe::egui::IconData { rgba, width: info.width, height: info.height })
     }
     decode().unwrap_or_default()
+}
+
+/// A crash leaves a note: the panic message, where it happened, the version and a backtrace, in
+/// `%APPDATA%\StreamFLOW\crash-logs\` (the folder the agent link uses). Without it a crash could not be told from the
+/// user closing the window. The usual handler still runs afterwards.
+fn install_crash_log() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = sf_app::assist::user_dir().map(|d| d.join("crash-logs")) {
+            let _ = std::fs::create_dir_all(&dir);
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let text = format!(
+                "StreamFLOW {} crashed (unix time {secs}).\nCommand line: {}\n{info}\n\nBacktrace:\n{}\n",
+                env!("CARGO_PKG_VERSION"),
+                std::env::args().skip(1).map(|a| if a.contains(['\\', '/']) { "<path>".to_string() } else { a }).collect::<Vec<_>>().join(" "),
+                std::backtrace::Backtrace::force_capture()
+            );
+            let _ = std::fs::write(dir.join(format!("crash-{secs}.txt")), text);
+        }
+        previous(info);
+    }));
 }

@@ -267,11 +267,18 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
             // otherwise have its name clipped away
             let lines: Vec<&str> = label.lines().collect();
             let (lh, bw) = (7.6 * k, lines.iter().map(|l| text_width(l, 6.6 * k, false)).fold(0.0, f32::max));
-            let x = (ax + 2.0 + pg.label_offset.0 * fr.w).clamp(fr.l + 2.0, (fr.l + fr.w - bw - 2.0).max(fr.l + 2.0));
             let bh = lines.len() as f32 * lh;
             // a label taller than the frame (a small plot, big text, a name with line breaks) would make the lower
             // bound pass the upper one, which `clamp` panics on: the label then starts at the top
             let lo = fr.t + bh + 1.0;
+            // a shape big enough for its name carries it inside its own top-left corner: above the shape, the name
+            // of a gate stacked under another (lymphocytes / monocytes / granulocytes) sat inside the gate above it
+            let inside = (pg.label_offset == (0.0, 0.0)).then(|| gate_box(&pg.gate, &fr)).flatten().filter(|b| b.2 - b.0 >= bw + 6.0 && b.3 - b.1 >= bh + 6.0);
+            let (ax, ay) = match inside {
+                Some(b) => (b.0 + 1.0, b.1 + bh + 5.0),
+                None => (ax, ay),
+            };
+            let x = (ax + 2.0 + pg.label_offset.0 * fr.w).clamp(fr.l + 2.0, (fr.l + fr.w - bw - 2.0).max(fr.l + 2.0));
             let mut bottom = (ay - 2.0 + pg.label_offset.1 * fr.h).clamp(lo, (fr.t + fr.h - 2.0).max(lo));
             // two gates meeting at one corner put their names on top of each other: move this one below
             for _ in 0..placed.len() {
@@ -358,6 +365,31 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
         fig.push(Item::Text(Text::new(fr.l + fr.w / 2.0, spec.height - 3.0, f.clone(), 7.0 * k).align(Align::Center, VAlign::Bottom).color(MUTED)));
     }
     fig
+}
+
+/// The box (left, top, right, bottom in plot coordinates, clipped to the frame) of a shape gate, for placing its name
+/// inside it; `None` for intervals, quadrants and event lists.
+fn gate_box(g: &Gate, fr: &Frame) -> Option<(f32, f32, f32, f32)> {
+    let pts: Vec<(f32, f32)> = match &g.kind {
+        GateKind::Rectangle | GateKind::Polygon => g.xs.iter().zip(&g.ys).map(|(&x, &y)| (fr.gx(x), fr.gy(y))).collect(),
+        GateKind::Ellipse => {
+            let lo = |v: &[f64]| v.iter().cloned().fold(f64::INFINITY, f64::min);
+            let hi = |v: &[f64]| v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            // the inscribed box of the ellipse, so the name stays inside the curve
+            let (cx, cy, rx, ry) = ((lo(&g.xs) + hi(&g.xs)) / 2.0, (lo(&g.ys) + hi(&g.ys)) / 2.0, (hi(&g.xs) - lo(&g.xs)) / 2.0 * 0.7, (hi(&g.ys) - lo(&g.ys)) / 2.0 * 0.7);
+            vec![(fr.gx(cx - rx), fr.gy(cy + ry)), (fr.gx(cx + rx), fr.gy(cy - ry))]
+        }
+        _ => return None,
+    };
+    if pts.is_empty() {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in pts {
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    let (x0, y0, x1, y1) = (x0.max(fr.l), y0.max(fr.t), x1.min(fr.l + fr.w), y1.min(fr.t + fr.h));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
 }
 
 /// The items of one gate in plot coordinates, and where its label goes.
@@ -554,6 +586,34 @@ mod tests {
         let f = plot_figure(&off);
         let clip = f.items.iter().find_map(|i| if let Item::Clip { items, .. } = i { Some(items) } else { None }).unwrap();
         assert!(!clip.iter().any(|i| matches!(i, Item::Line { stroke, .. } if stroke.dash.is_some())));
+    }
+
+    #[test]
+    fn stacked_gates_carry_their_names_inside_themselves() {
+        // lymphocytes / monocytes / granulocytes stacked on SSC: a name drawn above its box sat inside the box above
+        let pts = points(200);
+        let mut s = spec(&pts, PlotKind::Pseudocolor);
+        let low = Gate::rectangle("FSC-A", "SSC-A", 100.0, 900.0, 20.0, 200.0).unwrap();
+        let high = Gate::rectangle("FSC-A", "SSC-A", 100.0, 900.0, 210.0, 480.0).unwrap();
+        s.gates = vec![PlotGate { gate: low, label: Some("Low".into()), label_offset: (0.0, 0.0) }, PlotGate { gate: high, label: Some("High".into()), label_offset: (0.0, 0.0) }];
+        let f = plot_figure(&s);
+        fn walk(items: &[Item], texts: &mut Vec<(String, f32)>, rects: &mut Vec<(f32, f32)>) {
+            for i in items {
+                match i {
+                    Item::Text(t) => texts.push((t.text.clone(), t.y)),
+                    Item::Rect { y, h, stroke: Some(_), fill: None, .. } => rects.push((*y, *y + *h)),
+                    Item::Clip { items, .. } => walk(items, texts, rects),
+                    _ => {}
+                }
+            }
+        }
+        let (mut texts, mut rects) = (Vec::new(), Vec::new());
+        walk(&f.items, &mut texts, &mut rects);
+        rects.sort_by(|a, b| a.0.total_cmp(&b.0)); // top of the plot first: High, then Low
+        let y_of = |n: &str| texts.iter().find(|t| t.0 == n).unwrap().1;
+        let (hi_box, lo_box) = (rects[rects.len() - 2], rects[rects.len() - 1]);
+        assert!(y_of("Low") > lo_box.0 && y_of("Low") < lo_box.1, "Low's name inside Low: {} in {lo_box:?}", y_of("Low"));
+        assert!(y_of("High") > hi_box.0 && y_of("High") < hi_box.1, "High's name inside High: {} in {hi_box:?}", y_of("High"));
     }
 
     #[test]

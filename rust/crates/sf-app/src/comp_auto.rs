@@ -46,10 +46,33 @@ fn norm(s: &str) -> String {
     s.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().replace("alexafluor", "af")
 }
 
+/// Other names a detector's dye goes by in file names (normalised): a FITC control read in an "Alexa Fluor 488"
+/// detector, "AL700" for Alexa Fluor 700, 7-AAD read in PerCP / CyChrome, Brilliant Violet dyes in the detector named
+/// after the dye it replaced. Found on real data where controls were not recognised.
+fn detector_aliases(base: &str) -> &'static [&'static str] {
+    match base {
+        "af488" | "fitc" => &["fitc", "af488", "a488", "al488", "bb515"],
+        "af700" => &["af700", "al700", "a700"],
+        "percp" | "percpcy55" | "cychrome" => &["7aad"],
+        "amcyan" => &["bv510"],
+        "qdot655" => &["bv650"],
+        "qdot605" => &["bv605"],
+        "pacificblue" => &["bv421"],
+        _ => &[],
+    }
+}
+
 /// Which detector a control file stains, guessed from its file name (`pe alone.fcs` -> `PE-A`).
 pub fn detector_from_name(sample_name: &str, detectors: &[String]) -> Option<String> {
     let n = norm(sample_name.trim_end_matches(".fcs"));
-    let hits: Vec<(&String, String)> = detectors.iter().map(|d| (d, norm(d.trim_end_matches("-A").trim_end_matches("-H")))).filter(|(_, base)| base.len() >= 2 && n.contains(base.as_str())).collect();
+    // each detector by its own name or one of its dye's other names (the longest one found counts)
+    let hits: Vec<(&String, String)> = detectors
+        .iter()
+        .filter_map(|d| {
+            let base = norm(d.trim_end_matches("-A").trim_end_matches("-H"));
+            std::iter::once(base.clone()).chain(detector_aliases(&base).iter().map(|a| a.to_string())).filter(|a| a.len() >= 2 && n.contains(a.as_str())).max_by_key(|a| a.len()).map(|a| (d, a))
+        })
+        .collect();
     // 'PE' inside 'PE-Cy7' is one fluorochrome (keep the longer name); several UNRELATED names means a multi-stain tube,
     // which is not a single-stain control
     let distinct: Vec<&(&String, String)> = hits.iter().filter(|(_, b)| !hits.iter().any(|(_, o)| o.len() > b.len() && o.contains(b.as_str()))).collect();
@@ -320,6 +343,12 @@ mod tests {
         }
         assert_eq!(detector_from_name("unstained.fcs", &det), None);
         assert_eq!(detector_from_name("multistain-bv421-pe-fitc-apc-bv711-AF700.fcs", &det), None, "a tube with many stains is not a single-stain control");
+        // a dye's other names (found on real data): Zombie "AL700", a FITC control read in an Alexa Fluor 488
+        // detector, 7-AAD in PerCP / CyChrome
+        assert_eq!(detector_from_name("Zombie AL700.fcs", &det).as_deref(), Some("Alexa Fluor 700-A"));
+        let af488: Vec<String> = ["Alexa Fluor 488-A", "PerCP-A", "APC-A"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(detector_from_name("Patient_9_Baseline_None_FITC_CompensationControl.fcs", &af488).as_deref(), Some("Alexa Fluor 488-A"));
+        assert_eq!(detector_from_name("Patient_9_Baseline_None_7AAD_CompensationControl.fcs", &af488).as_deref(), Some("PerCP-A"));
     }
 
     /// The real single-stain controls: the computed matrix must actually remove each control's spillover.

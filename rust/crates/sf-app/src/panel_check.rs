@@ -44,6 +44,10 @@ pub const EMISSION: &[(&str, u32)] = &[
     ("PI", 617),
     ("7-AAD", 647),
     ("DAPI", 461),
+    ("Qdot605", 605),
+    ("Qdot655", 655),
+    ("Qdot705", 705),
+    ("AmCyan", 491),
 ];
 
 fn squash(s: &str) -> String {
@@ -68,8 +72,19 @@ pub struct Conflict {
 
 /// Each channel's dye (from its name, else its marker label) and the pairs within `nm` of each other, closest first.
 pub fn conflicts(channels: &[(String, Option<String>)], nm: u32) -> (Vec<(String, &'static str, u32)>, Vec<Conflict>) {
-    let matched: Vec<(String, &'static str, u32)> = channels
-        .iter()
+    // one entry per DETECTOR: its -A, -H and -W channels (and the compensated copy) are one dye, and comparing them
+    // reported "12 pairs within 30 nm, 0 nm apart" on a single-colour panel
+    let base = |c: &str| -> String {
+        let c = c.strip_prefix(crate::sample::COMP_PREFIX).unwrap_or(c);
+        c.strip_suffix("-A").or_else(|| c.strip_suffix("-H")).or_else(|| c.strip_suffix("-W")).unwrap_or(c).to_string()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut chosen: Vec<&(String, Option<String>)> = channels.iter().filter(|(c, _)| c.starts_with(crate::sample::COMP_PREFIX)).collect();
+    chosen.extend(channels.iter().filter(|(c, _)| c.ends_with("-A") && !c.starts_with(crate::sample::COMP_PREFIX)));
+    chosen.extend(channels.iter().filter(|(c, _)| !c.ends_with("-A") && !c.starts_with(crate::sample::COMP_PREFIX)));
+    let matched: Vec<(String, &'static str, u32)> = chosen
+        .into_iter()
+        .filter(|(c, _)| seen.insert(base(c)))
         .filter_map(|(c, marker)| match_fluor(c).or_else(|| marker.as_deref().and_then(match_fluor)).map(|(f, e)| (c.clone(), f, e)))
         .collect();
     let mut out = Vec::new();
@@ -157,5 +172,16 @@ mod tests {
         assert!(report(&[], None).contains("No spillover matrix"));
         let id = CompInfo::identity(vec!["FITC-A".into(), "PE-A".into()]);
         assert!(report(&[], Some(&id)).contains("is the identity"), "an identity matrix is not evidence of a clean panel");
+    }
+
+    #[test]
+    fn a_detector_counts_once_whatever_it_records() {
+        // FITC-A / -H / -W, a compensated copy, Qdot 655 and AmCyan: one entry per detector (was 12 pairs at 0 nm);
+        // the one conflict left is real — FITC spilled 260 % into AmCyan on the WGA blood data
+        let ch: Vec<(String, Option<String>)> = ["FITC-A", "FITC-H", "FITC-W", "Comp-FITC-A", "Qdot 655-A", "Qdot 655-H", "AmCyan-A"].iter().map(|c| (c.to_string(), None)).collect();
+        let (matched, conf) = conflicts(&ch, 30);
+        assert_eq!(matched.len(), 3, "{matched:?}");
+        assert_eq!(conf.len(), 1, "{conf:?}");
+        assert_eq!((conf[0].fluor_a, conf[0].fluor_b), ("FITC", "AmCyan"));
     }
 }

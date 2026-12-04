@@ -23,16 +23,18 @@ fn detectors(channels: &[String]) -> Vec<String> {
 /// A matrix as a percentage table: row = the dye's own detector, column = where it spills.
 pub fn matrix_table(m: &CompInfo) -> String {
     let n = m.detectors.len();
-    let mut out = format!("spillover % (row spills into column), {n}×{n}:\n{:>12}", "");
+    // columns as wide as the longest detector name ("Alexa Fluor 488" was cut to "Alexa Flu")
+    let w = m.detectors.iter().map(|d| short(d).chars().count()).max().unwrap_or(0).max(9);
+    let mut out = format!("spillover % (row spills into column), {n}×{n}:\n{:>w$}", "");
     for d in &m.detectors {
-        out.push_str(&format!(" {:>9}", short(d)));
+        out.push_str(&format!(" {:>w$}", short(d)));
     }
     out.push('\n');
     for i in 0..n {
-        out.push_str(&format!("{:>12}", short(&m.detectors[i])));
+        out.push_str(&format!("{:>w$}", short(&m.detectors[i])));
         for j in 0..n {
             let v = 100.0 * m.spill[i * n + j];
-            out.push_str(&if i == j { format!(" {:>9}", "-") } else { format!(" {v:>9.2}") });
+            out.push_str(&if i == j { format!(" {:>w$}", "-") } else { format!(" {v:>w$.2}") });
         }
         out.push('\n');
     }
@@ -40,12 +42,7 @@ pub fn matrix_table(m: &CompInfo) -> String {
 }
 
 fn short(d: &str) -> String {
-    let s = d.trim_end_matches("-A");
-    if s.chars().count() > 9 {
-        s.chars().take(9).collect()
-    } else {
-        s.to_string()
-    }
+    d.trim_end_matches("-A").to_string()
 }
 
 fn population_note(input: &Json) -> String {
@@ -372,6 +369,10 @@ impl App {
         match &stained {
             Some(d) => {
                 text.push_str(&format!("This is a single-stain control for {d}: only pairs with {d} judge the matrix.\n"));
+                // told it is a control, but its name says otherwise: a stained tube's correlations are often biology
+                if detector_from_name(&s.name, &m.detectors).is_none() {
+                    text.push_str(&format!("Caution: the file name does not mark this sample as a single-stain control for {d}. If it carries other stains, a correlation with {d} can be co-expression (e.g. bright cells dim for another marker) rather than spillover; judge on true single-stain controls where they exist.\n"));
+                }
                 if own.is_empty() {
                     text.push_str(&format!("No pair with {d} correlates beyond |r| = {threshold}: its spillover is removed.\n"));
                 } else {

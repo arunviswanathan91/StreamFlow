@@ -5106,5 +5106,5 @@ fn an_agent_works_on_a_workspace_holding_two_panels() {
 
     // diagnostics show the voltages and name the same-panel sample recorded at others
     let r = app.run_tool("fcs_diagnostics", &j(r#"{"sample":1}"#));
-    assert!(r.text.contains("different detector voltages") && r.text.contains("p2_120min.fcs (FSC-A 330 V (here 450)") && !r.text.contains("p2_FITC_control"), "{}", r.text);
+    assert!(r.text.contains("different detector voltages") && r.text.contains("p2_120min.fcs (FSC 330 V (here 450)") && !r.text.contains("p2_FITC_control"), "{}", r.text);
 }

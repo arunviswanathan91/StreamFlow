@@ -129,8 +129,19 @@ impl App {
         self.run_apoptosis();
         let (_, r, _) = self.ana.apop.as_ref().ok_or_else(|| self.status.clone())?;
         let q = r.quadrants;
+        // an UNSTAINED control sets the cut at the edge of unstained cells, but Annexin-stained live cells sit a little
+        // brighter: on real eosinophil data that called 9 % "early apoptotic" where the stained tubes' gap gave 2 %
+        let unstained_control = self.ana.control.as_deref().is_some_and(|c| {
+            let l = c.to_ascii_lowercase();
+            l.contains("unstain") || l.contains("blank") || l.contains("unlabel")
+        });
+        let caution = if unstained_control {
+            " Caution: the thresholds come from an UNSTAINED tube. Annexin-stained live cells sit a little brighter than unstained ones, so a cut at the unstained edge can fall inside the stained negative population and overcall early apoptosis. Look at the stained tube (view_plot on the two channels): if the negative cloud reaches past the cut, set the cross in the gap of the stained tube instead (a quadrant gate, or an FMO / untreated stained tube as control_sample)."
+        } else {
+            ""
+        };
         Ok(format!(
-            "Apoptosis of {} ({} events): live {:.1} %, early apoptotic {:.1} %, late apoptotic {:.1} %, necrotic {:.1} %. Thresholds: {} at {:.0} ({:?}), {} at {:.0} ({:?}).{}",
+            "Apoptosis of {} ({} events): live {:.1} %, early apoptotic {:.1} %, late apoptotic {:.1} %, necrotic {:.1} %. Thresholds: {} at {:.0} ({:?}), {} at {:.0} ({:?}).{}{caution}",
             self.where_label(),
             r.n,
             q.live,
@@ -183,15 +194,46 @@ impl App {
         }
         let paired = input.get("paired").and_then(Json::as_bool).unwrap_or(false);
         let c = sf_core::htest::compare_groups(&raw, paired)?;
-        let mut out = format!("{} of {}{}, per sample:\n{table}{}: statistic {:.4}, p = {:.4} {}.\n", metric.label(), if path.is_empty() { "All Events".to_string() } else { path.join(" > ") }, if chan.is_empty() { String::new() } else { format!(" ({chan})") }, c.test, c.statistic, c.p, c.stars);
+        // -0.0 prints as "-0.0000"
+        let stat = if c.statistic == 0.0 { 0.0 } else { c.statistic };
+        let mut out = format!("{} of {}{}, per sample:\n{table}{}: statistic {:.4}, p = {:.4} {}.\n", metric.label(), if path.is_empty() { "All Events".to_string() } else { path.join(" > ") }, if chan.is_empty() { String::new() } else { format!(" ({chan})") }, c.test, stat, c.p, c.stars);
         for g in &c.groups {
             out.push_str(&format!("  {}: n = {}, median {:.4}\n", g.name, g.n, g.median));
+        }
+        // a paired test pairs by ORDER within each group: say which samples were paired, so a wrong order is seen
+        if paired && groups.len() == 2 {
+            let pairs: Vec<String> = groups[0].1.iter().zip(&groups[1].1).map(|(&a, &b)| format!("{} ↔ {}", self.session.sample(a).name.trim_end_matches(".fcs"), self.session.sample(b).name.trim_end_matches(".fcs"))).collect();
+            out.push_str(&format!("  Paired by order within each group: {}\n", pairs.join("; ")));
+        }
+        // with few samples an exact test has a floor: say so when p sits on it (more samples are needed, not a bigger effect)
+        if groups.len() == 2 {
+            let (n1, n2) = (c.groups.first().map_or(0, |g| g.n), c.groups.get(1).map_or(0, |g| g.n));
+            let floor = if paired { 2.0 / 2f64.powi(n1.min(n2) as i32) } else { 2.0 / binomial(n1 + n2, n1) };
+            if n1 > 0 && n2 > 0 && c.p <= floor * 1.0001 + 1e-12 {
+                out.push_str(&format!("  Note: p = {:.4} is the smallest p this test can give with {} (two-sided, exact): every sample already separates the groups; more samples, not a larger difference, would lower it.\n", floor, if paired { format!("{} pairs", n1.min(n2)) } else { format!("{n1} and {n2} samples") }));
+            }
         }
         for ph in &c.posthoc {
             out.push_str(&format!("  post hoc {}: p = {:.4} {}\n", ph.pair, ph.p, ph.stars));
         }
         for (g, k) in &c.dropped {
             out.push_str(&format!("  {k} value(s) of {g} left out (population or channel missing)\n"));
+        }
+        // the Stats Comparison screen shows the same comparison and its dot plot, so the user sees what was tested
+        if let Some(mi) = crate::stats_table::Metric::COMMON.iter().position(|m| *m == metric) {
+            let ns = self.session.samples().len();
+            self.cmp.groups = vec![String::new(); ns];
+            for (g, members) in &groups {
+                for &si in members {
+                    self.cmp.groups[si] = g.clone();
+                }
+            }
+            (self.cmp.restrict, self.cmp.metric, self.cmp.paired) = (path.clone(), mi, paired);
+            if !chan.is_empty() {
+                self.cmp.channel = chan.clone();
+            }
+            self.cmp_show_values();
+            self.cmp.result = Some((format!("{} · {}", crate::stats_table::pop_label(&path), metric.label()), c.clone()));
         }
         self.status = format!("AI agent compared groups: {} p = {:.4}.", c.test, c.p);
         Ok(out.trim_end().to_string())
@@ -216,4 +258,10 @@ impl App {
         self.set_module(m);
         Ok(format!("The app now shows {}.", m.label()))
     }
+}
+
+/// n choose k as a float (exact for the small group sizes of a comparison).
+fn binomial(n: usize, k: usize) -> f64 {
+    let k = k.min(n - k.min(n));
+    (0..k).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
 }
