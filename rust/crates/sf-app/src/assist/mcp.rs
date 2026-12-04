@@ -9,7 +9,8 @@
 //! `{"mcpServers": {"streamflow": {"command": "C:\\...\\streamflow.exe", "args": ["mcp"]}}}`
 //! Claude Code: `claude mcp add streamflow -- "C:\...\streamflow.exe" mcp`
 
-use super::bridge::{Client, Reply};
+use super::bridge::{Client, LinkError, Reply};
+use super::WhenClosed;
 use super::tools::{mcp_tools, GUIDE};
 use sf_core::json::Json;
 use std::io::{BufRead, Write};
@@ -89,43 +90,84 @@ pub fn serve(headless: bool, call: &mut dyn FnMut(&str, &Json) -> Result<Reply, 
     }
 }
 
-/// Connect to the open app, or start one (no files) and wait up to 45 s for its link.
-fn connect_or_start() -> Result<Client, String> {
-    if let Ok(c) = Client::connect(None) {
-        return Ok(c);
-    }
+/// Start StreamFLOW the way Explorer would (on Windows, Explorer itself starts it): it is not a child of the MCP
+/// client, so a client that closes and kills its process tree (Claude Code does on Windows) leaves the window open, and
+/// a Microsoft Store client does not redirect the app's settings into its own package folder.
+fn launch_app() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new(exe);
+    // a test with its own user folder (STREAMFLOW_USER_DIR) starts the app directly: Explorer would not pass the
+    // variable on, and the app would publish its link somewhere else
+    let mut cmd = if cfg!(windows) && std::env::var_os("STREAMFLOW_USER_DIR").is_none() {
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(&exe);
+        c
+    } else {
+        std::process::Command::new(&exe)
+    };
     // the app must not hold the MCP client's pipes
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    cmd.spawn().map_err(|e| format!("could not start StreamFLOW: {e}"))?;
+    cmd.spawn().map(|_| ()).map_err(|e| format!("could not start StreamFLOW: {e}"))
+}
+
+/// Wait up to 45 s for a started app to publish its link.
+fn wait_for_app() -> Result<(), String> {
     let t0 = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(300));
-        match Client::connect(None) {
-            Ok(c) => return Ok(c),
-            Err(e) if t0.elapsed() > Duration::from_secs(45) => return Err(format!("started StreamFLOW but could not reach it: {e}")),
-            Err(_) => {}
+        if Client::connect(None).is_ok() {
+            return Ok(());
+        }
+        if t0.elapsed() > Duration::from_secs(45) {
+            return Err("started StreamFLOW but its assistant link did not appear within 45 s (is \"Let AI apps use this window\" switched off?)".into());
         }
     }
 }
 
-/// `streamflow mcp`: serve, forwarding every command to the open window.
-pub fn run_bridged() {
-    let mut link: Option<Client> = None;
+/// `streamflow mcp`: serve, forwarding every command to the open window. When none is open, `when` decides: start
+/// one, run `headless` (a windowless app in this process, for the rest of the session), or refuse.
+pub fn run_bridged(when: WhenClosed, headless: &mut dyn FnMut(&str, &Json) -> Reply) {
+    let mut windowless = false;
     let mut call = |name: &str, args: &Json| -> Result<Reply, String> {
-        // one retry: the app may have been closed and reopened since the last call
-        for attempt in 0..2 {
-            if link.is_none() {
-                link = Some(connect_or_start()?);
-            }
-            match link.as_mut().unwrap().call(name, args) {
-                Ok(r) => return Ok(r),
-                Err(e) if attempt == 1 => return Err(e),
-                Err(_) => link = None,
-            }
+        if windowless {
+            return Ok(headless(name, args));
         }
-        unreachable!()
+        let mut launched = false;
+        loop {
+            let mut client = match Client::connect(None) {
+                Ok(c) => c,
+                Err(e) => {
+                    if launched {
+                        return Err(e);
+                    }
+                    match when {
+                        WhenClosed::Launch => {
+                            launch_app()?;
+                            wait_for_app()?;
+                            launched = true;
+                            continue;
+                        }
+                        WhenClosed::Headless => {
+                            windowless = true;
+                            let mut r = headless(name, args);
+                            r.text = format!("(No StreamFLOW window is open, so this session works without one: load data with open_files or open_workspace and save with save_workspace.)\n{}", r.text);
+                            return Ok(r);
+                        }
+                        WhenClosed::Refuse => return Err(format!("{e}. Open StreamFLOW, or change \"When StreamFLOW is closed\" in its AI agent panel (F2).")),
+                    }
+                }
+            };
+            return match client.call(name, args) {
+                Ok(r) => Ok(r),
+                // never sent: the app went away between reading its file and connecting; start it once
+                Err(LinkError::NotReached(e)) if !launched && when == WhenClosed::Launch && !e.contains("could not prove") => {
+                    launch_app()?;
+                    wait_for_app()?;
+                    launched = true;
+                    continue;
+                }
+                Err(e) => Err(e.to_string()),
+            };
+        }
     };
     // wait_for_job waits HERE, asking the window every second, so the window keeps drawing meanwhile
     let mut call = |name: &str, args: &Json| -> Result<Reply, String> {

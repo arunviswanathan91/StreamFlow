@@ -238,6 +238,19 @@ impl App {
                 (None, Some(e)) => ui.label(RichText::new(e).size(11.0).color(theme::warn())),
                 _ => ui.label(RichText::new("Off.").size(11.0).color(theme::muted())),
             };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("When StreamFLOW is closed").size(11.0));
+                let cur = crate::assist::when_closed();
+                egui::ComboBox::from_id_salt("when_closed").selected_text(cur.label()).show_ui(ui, |ui| {
+                    for w in crate::assist::WhenClosed::ALL {
+                        if ui.selectable_label(w == cur, w.label()).clicked() && w != cur {
+                            let _ = crate::assist::set_when_closed(w);
+                        }
+                    }
+                });
+            })
+            .response
+            .on_hover_text("What happens when an AI app sends a command and no StreamFLOW window is open: open one, work on a copy of the data with no window, or answer that StreamFLOW is closed.");
             ui.separator();
             egui::ScrollArea::vertical().id_salt("agents_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 self.ai_apps_section(ui);

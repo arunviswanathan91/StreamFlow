@@ -13,6 +13,7 @@
 
 pub mod bridge;
 pub mod clients;
+pub mod crypto;
 pub mod mcp;
 pub mod tools;
 
@@ -113,19 +114,64 @@ pub fn user_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("StreamFLOW")).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config").join("streamflow")))
 }
 
-/// Whether AI clients may drive the open window (`agents.json` in [`user_dir`]; on unless switched off).
+/// The agent settings (`agents.json` in [`user_dir`]); `{}` when there are none yet.
+fn settings() -> Json {
+    user_dir().and_then(|d| std::fs::read_to_string(d.join("agents.json")).ok()).and_then(|t| Json::parse(&t).ok()).unwrap_or_else(Json::obj)
+}
+
+fn set_setting(key: &str, v: Json) -> Result<(), String> {
+    let dir = user_dir().ok_or("no user folder (APPDATA) to keep the setting in")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(dir.join("agents.json"), settings().with(key, v).write()).map_err(|e| e.to_string())
+}
+
+/// Whether AI clients may drive the open window (on unless switched off).
 pub fn link_enabled() -> bool {
-    user_dir()
-        .and_then(|d| std::fs::read_to_string(d.join("agents.json")).ok())
-        .and_then(|t| Json::parse(&t).ok())
-        .and_then(|d| d.get("link").and_then(Json::as_bool))
-        .unwrap_or(true)
+    settings().get("link").and_then(Json::as_bool).unwrap_or(true)
 }
 
 pub fn set_link_enabled(on: bool) -> Result<(), String> {
-    let dir = user_dir().ok_or("no user folder (APPDATA) to keep the setting in")?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    std::fs::write(dir.join("agents.json"), Json::obj().with("link", Json::Bool(on)).write()).map_err(|e| e.to_string())
+    set_setting("link", Json::Bool(on))
+}
+
+/// What `streamflow mcp` does when an agent sends a command and no StreamFLOW window is open.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WhenClosed {
+    /// Start the app (the default) and drive its window.
+    Launch,
+    /// Work on a copy of the data with no window, for the rest of that agent session.
+    Headless,
+    /// Answer that StreamFLOW is not open.
+    Refuse,
+}
+
+impl WhenClosed {
+    pub const ALL: [WhenClosed; 3] = [WhenClosed::Launch, WhenClosed::Headless, WhenClosed::Refuse];
+    pub fn key(self) -> &'static str {
+        match self {
+            WhenClosed::Launch => "launch",
+            WhenClosed::Headless => "headless",
+            WhenClosed::Refuse => "refuse",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            WhenClosed::Launch => "Open StreamFLOW",
+            WhenClosed::Headless => "Work without a window",
+            WhenClosed::Refuse => "Do nothing (say it is closed)",
+        }
+    }
+    pub fn parse(s: &str) -> Option<WhenClosed> {
+        WhenClosed::ALL.into_iter().find(|w| w.key() == s.trim())
+    }
+}
+
+pub fn when_closed() -> WhenClosed {
+    settings().get("when_closed").and_then(Json::as_str).and_then(WhenClosed::parse).unwrap_or(WhenClosed::Launch)
+}
+
+pub fn set_when_closed(w: WhenClosed) -> Result<(), String> {
+    set_setting("when_closed", Json::Str(w.key().into()))
 }
 
 #[cfg(test)]

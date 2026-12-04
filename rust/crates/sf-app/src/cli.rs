@@ -20,6 +20,7 @@ const USAGE: &str = "StreamFLOW command line
 
   streamflow mcp                       MCP server for an AI app, driving the open StreamFLOW window
   streamflow mcp --headless [inputs]   MCP server with no window, on its own copy of the data
+  streamflow mcp --when-closed=launch|headless|refuse   what to do when no window is open (default: the F2 setting)
   streamflow run [inputs] --cmd NAME [--params JSON] ... [--out result.sfw] [--plots DIR]
                                        run commands in order and print what each returns
   streamflow commands [--json]         list every command and its parameters
@@ -178,7 +179,17 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                 }
                 mcp::serve(true, &mut |name, input| Ok(reply_of(app.run_tool(name, input))));
             } else {
-                mcp::run_bridged();
+                // --when-closed=launch|headless|refuse overrides the setting in the F2 panel
+                let when = rest.iter().find_map(|a| a.strip_prefix("--when-closed=")).and_then(crate::assist::WhenClosed::parse).unwrap_or_else(crate::assist::when_closed);
+                let mut app: Option<App> = None;
+                mcp::run_bridged(when, &mut |name, input| {
+                    let a = app.get_or_insert_with(|| {
+                        let mut a = App::new();
+                        a.set_headless();
+                        a
+                    });
+                    reply_of(a.run_tool(name, input))
+                });
             }
             Some(0)
         }
