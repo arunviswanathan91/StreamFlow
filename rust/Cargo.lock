@@ -2802,6 +2802,7 @@ dependencies = [
  "ab_glyph",
  "arboard",
  "eframe",
+ "getrandom 0.2.17",
  "miniz_oxide 0.8.9",
  "png",
  "rfd",

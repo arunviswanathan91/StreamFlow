@@ -123,7 +123,8 @@ pub(crate) fn settings() -> Json {
 fn set_setting(key: &str, v: Json) -> Result<(), String> {
     let dir = user_dir().ok_or("no user folder (APPDATA) to keep the setting in")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    std::fs::write(dir.join("agents.json"), settings().with(key, v).write()).map_err(|e| e.to_string())
+    // whole or not at all: a half-written file would read as no settings
+    bridge::write_atomic(&dir.join("agents.json"), &settings().with(key, v).write()).map_err(|e| e.to_string())
 }
 
 /// Whether AI clients may drive the open window (on unless switched off).
@@ -211,5 +212,5 @@ pub fn agent_folders() -> folders::Folders {
 pub fn set_agent_folders(f: &folders::Folders) -> Result<(), String> {
     let dir = user_dir().ok_or("no user folder (APPDATA) to keep the setting in")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    std::fs::write(dir.join("agents.json"), f.to_settings(settings()).write()).map_err(|e| e.to_string())
+    bridge::write_atomic(&dir.join("agents.json"), &f.to_settings(settings()).write()).map_err(|e| e.to_string())
 }

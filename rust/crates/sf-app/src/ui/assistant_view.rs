@@ -39,6 +39,14 @@ pub struct State {
     pub job_note: Option<String>,
     /// Where agents may read and write; read from the settings on first use (tests: anywhere unless set).
     pub folders: Option<crate::assist::folders::Folders>,
+    /// Files agent commands wrote in this session ([`crate::assist::folders::key`]): an agent may replace these
+    /// without `"overwrite": true`, and no other existing file.
+    pub created: std::collections::HashSet<String>,
+    /// The default folders, worked out once for the panel.
+    default_folders: Option<crate::assist::folders::Folders>,
+    /// The commands come from `streamflow run`, typed by the user in a terminal, not from an agent: its file paths are
+    /// the user's own (relative paths, any folder, replacing results of an earlier run).
+    pub script: bool,
 }
 
 struct AppRow {
@@ -59,7 +67,7 @@ fn scan_apps() -> Vec<AppRow> {
 impl Default for State {
     fn default() -> Self {
         let (hub, inbox) = channel();
-        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None, headless: false, job_note: None, folders: None }
+        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None, headless: false, job_note: None, folders: None, created: Default::default(), default_folders: None, script: false }
     }
 }
 
@@ -91,37 +99,51 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
-/// A window screenshot as PNG, halved when it is very large (an agent does not need 4K).
-fn screenshot_png(img: &egui::ColorImage) -> Result<Vec<u8>, String> {
-    let (w, h) = (img.width(), img.height());
-    let (rgba, ow, oh) = if w > 1800 {
-        let (ow, oh) = (w / 2, h / 2);
-        let mut out = Vec::with_capacity(ow * oh * 4);
-        for y in 0..oh {
-            for x in 0..ow {
-                let mut acc = [0u32; 4];
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let c = img.pixels[(2 * y + dy) * w + 2 * x + dx].to_array();
-                    for k in 0..4 {
-                        acc[k] += c[k] as u32;
-                    }
+/// RGBA pixels at half the size (each 2×2 block averaged).
+fn halve(rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+    let (ow, oh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = Vec::with_capacity(ow * oh * 4);
+    for y in 0..oh {
+        for x in 0..ow {
+            let mut acc = [0u32; 4];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (sx, sy) = ((2 * x + dx).min(w - 1), (2 * y + dy).min(h - 1));
+                for k in 0..4 {
+                    acc[k] += rgba[(sy * w + sx) * 4 + k] as u32;
                 }
-                out.extend(acc.iter().map(|v| (v / 4) as u8));
             }
+            out.extend(acc.iter().map(|v| (v / 4) as u8));
         }
-        (out, ow, oh)
-    } else {
-        (img.pixels.iter().flat_map(|c| c.to_array()).collect(), w, h)
-    };
+    }
+    (out, ow, oh)
+}
+
+fn encode_png(rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
-        let mut enc = png::Encoder::new(&mut out, ow as u32, oh as u32);
+        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut wr = enc.write_header().map_err(|e| e.to_string())?;
-        wr.write_image_data(&rgba).map_err(|e| e.to_string())?;
+        wr.write_image_data(rgba).map_err(|e| e.to_string())?;
     }
     Ok(out)
+}
+
+/// A window screenshot as PNG, halved when it is very large (an agent does not need 4K), and halved again until it is
+/// small enough to send back.
+fn screenshot_png(img: &egui::ColorImage) -> Result<Vec<u8>, String> {
+    let (mut w, mut h) = (img.width(), img.height());
+    let mut rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+    if w > 1800 {
+        (rgba, w, h) = halve(&rgba, w, h);
+    }
+    let mut png = encode_png(&rgba, w, h)?;
+    while png.len() > super::assistant_export::MAX_PREVIEW_PNG && w > 200 {
+        (rgba, w, h) = halve(&rgba, w, h);
+        png = encode_png(&rgba, w, h)?;
+    }
+    Ok(png)
 }
 
 impl App {
@@ -302,7 +324,7 @@ impl App {
                 }
             });
         });
-        ui.label(RichText::new("Works with any model the app uses: Claude, GPT, Gemini, Qwen, DeepSeek, Kimi, or a local one in LM Studio. Each button adds one entry to that app's settings (a backup is kept) and takes it out again.").size(10.5).color(theme::muted()));
+        ui.label(RichText::new("Works with any model the app uses: Claude, GPT, Gemini, Qwen, DeepSeek, Kimi, or a local one in LM Studio. Each button adds one entry to that app's settings (the rest of the file is left as it was) and takes it out again.").size(10.5).color(theme::muted()));
         if let Some((msg, err)) = &self.ai.app_msg {
             ui.label(RichText::new(msg).size(10.5).color(if *err { theme::warn() } else { theme::good() }));
         }
@@ -400,15 +422,20 @@ impl App {
     fn ai_folders_section(&mut self, ui: &mut egui::Ui) {
         let mut f = self.ai.folders.get_or_insert_with(|| if cfg!(test) { crate::assist::folders::Folders::anywhere() } else { crate::assist::agent_folders() }).clone();
         let before = f.clone();
+        let defaults = self.ai.default_folders.get_or_insert_with(crate::assist::folders::Folders::defaults).clone();
         ui.label(RichText::new("Folders AI apps may use").strong());
-        ui.label(RichText::new("Every command that opens or saves a file is checked against these. AI apps cannot change them.").size(10.5).color(theme::muted()));
+        ui.label(RichText::new("Every command that opens or saves a file is checked against these. AI apps cannot change them. By default they read from your user folder and write only to Documents\\StreamFLOW.").size(10.5).color(theme::muted()));
         for (title, write) in [("Read files from", false), ("Write files to", true)] {
             let list = if write { &mut f.write } else { &mut f.read };
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).size(11.5));
                 let mut any = list.is_none();
+                let default = if write { defaults.write.clone() } else { defaults.read.clone() };
                 if ui.checkbox(&mut any, "anywhere").changed() {
-                    *list = if any { None } else { Some(std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).into_iter().collect()) };
+                    *list = if any { None } else { default.clone() };
+                }
+                if *list != default && ui.small_button("Default").on_hover_text(if write { "Documents\\StreamFLOW only" } else { "Your user folder" }).clicked() {
+                    *list = default;
                 }
             });
             if let Some(v) = list {
@@ -437,6 +464,11 @@ impl App {
             }
             ui.add_space(4.0);
         }
+        ui.label(
+            RichText::new("Whatever is chosen here, AI apps never write into AppData, StreamFLOW's settings folder, hidden folders (.ssh, .claude …), the Start Menu or Startup folders, nor program or script files (.exe, .cmd, .ps1 …); each command saves only its own kinds of file (statistics .csv/.xlsx, workspaces .sfw …), and a file they did not write is replaced only when they ask to overwrite it.")
+                .size(10.0)
+                .color(theme::muted()),
+        );
         if f != before {
             if let Err(e) = crate::assist::set_agent_folders(&f) {
                 self.status = format!("Could not save the folder setting: {e}");

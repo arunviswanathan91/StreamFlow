@@ -7,8 +7,10 @@
 //!   * a file that does not parse is left alone, with a message, never "repaired";
 //!   * an entry called `streamflow` that does not start a streamflow.exe was not written by us and
 //!     is left alone;
-//!   * a copy of the old file is kept beside it (`*.streamflow-backup`) and the new one is written
-//!     to a temporary file and renamed over it, so a crash never leaves half a file;
+//!   * the new file is written to a temporary file and renamed over it, so a crash never leaves
+//!     half a file; no backup copy is kept (these files hold other apps' API keys, and a copy
+//!     would keep a key the user later removes); a settings file that is a link is written
+//!     through to the file it points at, so the link stays a link;
 //!   * Claude Code rewrites its own file while it runs, so it is changed through its `claude`
 //!     command, never by editing the file.
 
@@ -438,9 +440,33 @@ pub fn json_remove(text: &str, container: &str) -> Result<String, String> {
 // Codex / ChatGPT desktop: TOML
 // ------------------------------------------------------------------------------------------------
 
-fn toml_header(line: &str) -> bool {
+/// The table a header line names (`[a.b]` or `[[a.b]]`), without spaces or quotes; `None` for other lines.
+fn toml_table(line: &str) -> Option<String> {
     let t: String = line.split('#').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
-    t == "[mcp_servers.streamflow]" || t == "[mcp_servers.\"streamflow\"]" || t == "[mcp_servers.'streamflow']"
+    let inner = t.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")).or_else(|| t.strip_prefix('[').and_then(|s| s.strip_suffix(']')))?;
+    Some(inner.chars().filter(|c| *c != '"' && *c != '\'').collect())
+}
+
+fn toml_header(line: &str) -> bool {
+    toml_table(line).is_some_and(|t| t == format!("mcp_servers.{NAME}"))
+}
+
+/// Byte ranges of every table, each to the next table header: (start, end, name).
+fn toml_tables(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out: Vec<(usize, usize, String)> = Vec::new();
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with('[') {
+            if let Some(name) = toml_table(line) {
+                if let Some(last) = out.last_mut() {
+                    last.1 = pos;
+                }
+                out.push((pos, text.len(), name));
+            }
+        }
+        pos += line.len();
+    }
+    out
 }
 
 /// Byte range of our `[mcp_servers.streamflow]` table, to the next table header.
@@ -513,17 +539,27 @@ pub fn toml_upsert(text: &str, exe: &str) -> Result<String, String> {
     }
 }
 
+/// The text without our table and its sub-tables (`[mcp_servers.streamflow.env]` …).
 pub fn toml_remove(text: &str) -> Result<String, String> {
     let Some((a, b)) = toml_block(text) else { return Ok(text.to_string()) };
     if !toml_command(&text[a..b]).is_some_and(|c| is_ours(&c)) {
         return Err(format!("its [mcp_servers.{NAME}] table was not written by StreamFLOW; left alone"));
     }
-    let mut head = text[..a].to_string();
-    // drop the blank line we put before the table
-    while head.ends_with("\n\n") || head.ends_with("\r\n\r\n") {
-        head.truncate(head.len() - nl(&head).len());
+    let sub = format!("mcp_servers.{NAME}.");
+    let gone: Vec<(usize, usize)> = toml_tables(text).into_iter().filter(|(s, _, n)| *s == a || n.starts_with(&sub)).map(|(s, e, _)| (s, e)).collect();
+    let mut out = String::new();
+    let mut at = 0;
+    for (s, e) in gone {
+        let mut head = text[at..s].to_string();
+        // drop the blank line before a removed table
+        while head.ends_with("\n\n") || head.ends_with("\r\n\r\n") {
+            head.truncate(head.len() - nl(&head).len());
+        }
+        out.push_str(&head);
+        at = e;
     }
-    Ok(format!("{head}{}", &text[b..]))
+    out.push_str(&text[at..]);
+    Ok(out)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -541,21 +577,37 @@ fn read(path: &Path) -> Result<String, String> {
     }
 }
 
-/// Backup beside it, then a temporary file renamed over it.
+/// The file a settings path really is: a link (symbolic link) is followed to its target, so writing replaces the
+/// target and the link stays a link.
+fn link_target(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    for _ in 0..16 {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => match std::fs::read_link(&p) {
+                Ok(t) if t.is_absolute() => p = t,
+                Ok(t) => p = p.parent().map(|d| d.join(&t)).unwrap_or(t),
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    p
+}
+
+/// A temporary file renamed over it (through a link, onto the file the link points at). No backup copy is kept: these
+/// files hold other apps' API keys.
 fn write(path: &Path, old: &str, new: &str) -> Result<(), String> {
     if old == new {
         return Ok(());
     }
     let ctx = |e: std::io::Error| format!("{}: {e}", path.display());
-    if let Some(dir) = path.parent() {
+    let target = link_target(path);
+    if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).map_err(ctx)?;
     }
-    if path.is_file() {
-        std::fs::copy(path, path.with_extension(format!("{}.streamflow-backup", path.extension().and_then(|e| e.to_str()).unwrap_or("")))).map_err(ctx)?;
-    }
-    let tmp = path.with_extension("streamflow-tmp");
+    let tmp = target.with_extension("streamflow-tmp");
     std::fs::write(&tmp, new).map_err(ctx)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    std::fs::rename(&tmp, &target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         ctx(e)
     })
@@ -579,14 +631,19 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Characters that cmd.exe would read as its own (a variable, a quote, a new command) if they reached a batch file's
+/// command line: refused in the program path and the arguments.
+fn unsafe_for_batch(s: &str) -> bool {
+    s.contains(['%', '"', '\n', '\r'])
+}
+
+/// Run a program (a `claude.cmd` too) and return what it printed. The program is started directly, never through
+/// `cmd /C`: Rust quotes each argument of a .cmd/.bat for cmd.exe itself and refuses one it cannot pass safely.
 fn run(prog: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = if prog.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) {
-        let mut c = std::process::Command::new("cmd");
-        c.arg("/C").arg(prog);
-        c
-    } else {
-        std::process::Command::new(prog)
-    };
+    if unsafe_for_batch(&prog.display().to_string()) || args.iter().any(|a| unsafe_for_batch(a)) {
+        return Err(format!("{} (or StreamFLOW's own path) contains %, \" or a line break, which cannot be passed to it safely; use the line below in a terminal instead", prog.display()));
+    }
+    let mut cmd = std::process::Command::new(prog);
     cmd.args(args).stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -826,6 +883,51 @@ mod tests {
         assert!(toml_remove("[mcp_servers.streamflow]\ncommand = \"python\"\n").is_err());
         assert_eq!(toml_entry("", EXE), Entry::Absent);
         assert_eq!(toml_upsert("", EXE).unwrap().lines().next(), Some("[mcp_servers.streamflow]"));
+        // our sub-tables go with it; other tables stay
+        let with_env = "a = 1\n\n[mcp_servers.streamflow]\ncommand = \"C:\\\\x\\\\streamflow.exe\"\nargs = [\"mcp\"]\n\n[mcp_servers.streamflow.env]\nKEY = \"v\"\n\n[mcp_servers.other]\ncommand = \"y\"\n\n[mcp_servers.\"streamflow\".tools]\nz = 1\n";
+        let gone = toml_remove(with_env).unwrap();
+        assert!(!gone.contains("streamflow") && !gone.contains("KEY") && !gone.contains("z = 1"), "{gone}");
+        assert!(gone.starts_with("a = 1\n") && gone.contains("[mcp_servers.other]\ncommand = \"y\"\n"), "{gone}");
+        // a sub-table named like ours but of another server stays
+        let other = "[mcp_servers.streamflow]\ncommand = \"streamflow.exe\"\n[mcp_servers.streamflowx.env]\nK = 1\n";
+        assert!(toml_remove(other).unwrap().contains("[mcp_servers.streamflowx.env]\nK = 1"));
+    }
+
+    #[test]
+    fn programs_are_started_directly_and_unsafe_paths_are_refused() {
+        assert!(run(Path::new(r"C:\a%PATH%\claude.cmd"), &["mcp"]).unwrap_err().contains('%'));
+        assert!(run(Path::new(r"C:\x\claude.cmd"), &["mcp", "add", "--", "C:\\a\"&calc\\streamflow.exe"]).is_err());
+        #[cfg(windows)]
+        {
+            // a .cmd in a folder with spaces and '&' gets its arguments whole
+            let dir = std::env::temp_dir().join(format!("sf clients & run {}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let prog = dir.join("say.cmd");
+            std::fs::write(&prog, "@echo off\r\necho said %1\r\n").unwrap();
+            assert_eq!(run(&prog, &["two words & more"]).unwrap(), "said \"two words & more\"");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_linked_settings_file_stays_a_link() {
+        let base = std::env::temp_dir().join(format!("sf-clients-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::create_dir_all(base.join("app")).unwrap();
+        let (real, link) = (base.join("real").join("mcp.json"), base.join("app").join("mcp.json"));
+        std::fs::write(&real, "{}").unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&real, &link).is_ok();
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(&real, &link).is_ok();
+        if made {
+            write(&link, "{}", "{ \"x\": 1 }").unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is still a link");
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "{ \"x\": 1 }", "and the file it points at was written");
+        } // creating links needs Developer Mode on Windows; without it there is nothing to test
+        assert_eq!(link_target(&real), real);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -841,7 +943,8 @@ mod tests {
         assert!(Client::Cursor.files(&d).1);
         add(Client::Cursor, &d, EXE).unwrap();
         assert_eq!(status(Client::Cursor, &d, EXE)[0].1, Entry::Current);
-        assert!(d.home.join(".cursor/mcp.json.streamflow-backup").is_file());
+        let left: Vec<String> = std::fs::read_dir(d.home.join(".cursor")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left, vec!["mcp.json".to_string()], "no backup copy (it would keep other apps' keys) and no temporary file");
         remove(Client::Cursor, &d).unwrap();
         assert_eq!(status(Client::Cursor, &d, EXE)[0].1, Entry::Absent);
         // Claude Desktop: the normal and the Store install both get it

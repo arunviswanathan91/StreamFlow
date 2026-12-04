@@ -137,11 +137,26 @@ impl App {
 
     /// Save the figure as PDF, SVG or PNG (by the extension).
     pub fn save_strategy(&mut self, si: usize, path: &std::path::Path) -> Result<String, String> {
+        self.save_strategy_at(si, path, 300.0)
+    }
+
+    /// For an agent: a PNG of a long strategy gets a lower resolution so it stays within the agent pixel limit.
+    pub fn save_strategy_for_agent(&mut self, si: usize, path: &std::path::Path) -> Result<String, String> {
+        let fig = self.strategy_figure(si, 4, 200.0)?;
+        let dpi = super::assistant_export::max_dpi(fig.width, fig.height).min(300.0).floor().max(10.0);
+        let mut out = self.save_strategy_at(si, path, dpi)?;
+        if dpi < 300.0 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            out.push_str(&format!(" (at {dpi:.0} dpi, to stay under {} megapixels)", super::assistant_export::MAX_AGENT_PIXELS / 1e6));
+        }
+        Ok(out)
+    }
+
+    fn save_strategy_at(&mut self, si: usize, path: &std::path::Path, dpi: f32) -> Result<String, String> {
         let fig = self.strategy_figure(si, 4, 200.0)?;
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let bytes = match ext.as_str() {
             "svg" => crate::figure::to_svg(&fig).into_bytes(),
-            "png" => crate::raster::to_png(&crate::raster::rasterize(&fig, 300.0, false)?, 300.0)?,
+            "png" => crate::raster::to_png(&crate::raster::rasterize(&fig, dpi, false)?, dpi)?,
             _ => crate::figure::to_pdf(&[fig], "StreamFLOW gating strategy"),
         };
         std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;

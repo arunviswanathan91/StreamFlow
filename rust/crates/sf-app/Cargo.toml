@@ -22,6 +22,7 @@ rfd = "0.15"
 png = "0.18"
 ab_glyph = "0.2"
 miniz_oxide = "0.8"
+getrandom = "0.2"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 
 [build-dependencies]
