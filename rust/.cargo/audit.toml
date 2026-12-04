@@ -1,0 +1,10 @@
+# cargo audit (CI: .github/workflows/build-rust.yml). Every exception names the reason it cannot reach the shipped exe.
+[advisories]
+ignore = [
+    # quick-xml 0.30 (namespace allocation; duplicate-attribute check): only through accesskit_unix -> atspi ->
+    # zbus_xml, the Linux screen-reader bridge (AT-SPI over D-Bus). It is not compiled into the Windows exe, and it
+    # parses the D-Bus interface XML of the desktop session, not user files. Remove these when eframe is upgraded
+    # past 0.29 (its accesskit pulls a fixed quick-xml).
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]
