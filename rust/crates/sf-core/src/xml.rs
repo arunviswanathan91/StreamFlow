@@ -176,6 +176,7 @@ fn start_tag(s: &str, start: usize) -> Result<(Element, bool, usize), (usize, St
         return Err((start, "expected an element name".into()));
     }
     let mut el = Element { name: local(&s[ns..i]).to_string(), ..Default::default() };
+    let mut seen: Option<std::collections::HashSet<String>> = None;
     loop {
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
@@ -215,7 +216,15 @@ fn start_tag(s: &str, start: usize) -> Result<(Element, bool, usize), (usize, St
                     continue;
                 }
                 let lk = local(key).to_string();
-                if el.attrs.iter().any(|(k, _)| *k == lk) {
+                // A linear scan is cheapest for the usual handful of attributes; a tag with thousands
+                // would make it quadratic, so past a few the names go into a set.
+                let duplicate = if el.attrs.len() < 8 {
+                    el.attrs.iter().any(|(k, _)| *k == lk)
+                } else {
+                    let set = seen.get_or_insert_with(|| el.attrs.iter().map(|(k, _)| k.clone()).collect());
+                    !set.insert(lk.clone())
+                };
+                if duplicate {
                     // prefixed duplicates (a:min / b:min) would silently shadow each other
                     return Err((an, format!("duplicate attribute '{lk}'")));
                 }
@@ -291,6 +300,19 @@ mod tests {
         assert_eq!((k.attr("name"), k.attr("v")), (Some("x&y"), Some("AB")));
         assert_eq!(e.text, "t<1<raw>");
         assert_eq!(e.children.len(), 2);
+    }
+
+    #[test]
+    fn many_attributes_are_checked_for_duplicates_in_linear_time() {
+        let attrs: String = (0..100_000).map(|k| format!(" a{k}=\"1\"")).collect();
+        let t0 = std::time::Instant::now();
+        let e = parse(&format!("<r{attrs}/>")).unwrap();
+        assert_eq!(e.attrs.len(), 100_000);
+        assert!(t0.elapsed().as_secs() < 10, "took {:?}", t0.elapsed());
+        // a duplicate is still caught both before and after the switch to a set
+        assert!(parse("<r a=\"1\" b=\"2\" a=\"3\"/>").is_err());
+        let late: String = (0..20).map(|k| format!(" a{k}=\"1\"")).collect();
+        assert!(parse(&format!("<r{late} x:a3=\"2\"/>")).is_err());
     }
 
     #[test]

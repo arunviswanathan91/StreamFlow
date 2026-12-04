@@ -162,6 +162,47 @@ fn a_ten_thousand_level_chain_saves_and_loads_without_recursion() {
 }
 
 #[test]
+fn a_deep_child_first_chain_loads_in_one_pass() {
+    // Records written deepest first used to resolve one level per round (quadratic); 50,000 levels
+    // took minutes. Now each record is retried only when its parent appears.
+    let n = 50_000;
+    let recs: Vec<String> = (0..n)
+        .rev()
+        .map(|i| {
+            let parent = if i == 0 { String::new() } else { format!(r#""parent_id":"G{}","#, i - 1) };
+            format!(r#"{{"id":"G{i}",{parent}"name":"L{i}","type":"interval","x_channel":"X","xs":[0,1]}}"#)
+        })
+        .collect();
+    let doc = Json::parse(&format!("[{}]", recs.join(","))).unwrap();
+    let t0 = std::time::Instant::now();
+    let (back, w) = gates_from_json(&doc, "All Events").unwrap();
+    assert!(w.is_empty(), "{:?}", &w[..w.len().min(3)]);
+    assert_eq!(back.tree.len(), n + 1);
+    let last = back.tree.self_and_descendants(GateTree::ROOT).unwrap().pop().unwrap();
+    assert_eq!(back.tree.depth(last).unwrap(), n);
+    assert!(t0.elapsed().as_secs() < 20, "took {:?}", t0.elapsed());
+}
+
+#[test]
+fn a_cycle_and_a_dropped_parent_are_reported_per_record() {
+    let doc = Json::parse(
+        r#"[
+ {"id":"A","parent_id":"B","name":"a","type":"interval","x_channel":"X","xs":[0,1]},
+ {"id":"B","parent_id":"A","name":"b","type":"interval","x_channel":"X","xs":[0,1]},
+ {"id":"C","parent_id":"D","name":"c","type":"interval","x_channel":"X","xs":[0,1]},
+ {"id":"D","name":"d","type":"hexagon"},
+ {"id":"E","name":"e","type":"interval","x_channel":"X","xs":[0,1]}
+]"#,
+    )
+    .unwrap();
+    let (s, w) = gates_from_json(&doc, "All Events").unwrap();
+    // D is not a valid record, so C names a missing parent and hangs from the root.
+    assert_eq!(s.tree.len(), 3, "{w:?}");
+    assert!(s.tree.find(&["e"]).is_some() && s.tree.find(&["c"]).is_some());
+    assert_eq!(w.iter().filter(|m| m.contains("cycle")).count(), 2, "{w:?}");
+}
+
+#[test]
 fn a_boolean_may_reference_a_population_that_appears_later_in_the_file() {
     let doc = Json::parse(
         r#"[
