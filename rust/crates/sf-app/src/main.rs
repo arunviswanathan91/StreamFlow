@@ -336,6 +336,9 @@ fn main() -> eframe::Result<()> {
     if flag("tab").as_deref() == Some("overview") {
         app.show_overview();
     }
+    if args.iter().any(|a| a == "--agents") {
+        app.open_agents_panel();
+    }
     if let Some(p) = flag("screenshot") {
         app.request_screenshot(PathBuf::from(p), 60);
     }

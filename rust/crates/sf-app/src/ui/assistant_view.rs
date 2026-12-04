@@ -4,6 +4,7 @@
 
 use super::{theme, App};
 use crate::assist::bridge::Server;
+use crate::assist::clients::{self, Client, Dirs, Entry};
 use crate::assist::{channel, Hub, Inbox, ToolOutput};
 use eframe::egui::{self, RichText};
 use std::sync::mpsc;
@@ -28,12 +29,31 @@ pub struct State {
     /// A screenshot command waiting for the frame to be captured.
     shot: Option<(mpsc::Sender<ToolOutput>, u32)>,
     pub activity: Vec<Activity>,
+    /// The AI apps on this computer and whether each has StreamFLOW, read when the panel opens.
+    apps: Option<Vec<AppRow>>,
+    /// What the last Add / Remove did.
+    app_msg: Option<(String, bool)>,
+}
+
+struct AppRow {
+    client: Client,
+    found: bool,
+    files: Vec<(std::path::PathBuf, Entry)>,
+}
+
+fn scan_apps() -> Vec<AppRow> {
+    if cfg!(test) {
+        return Vec::new(); // tests never look at this computer's AI apps
+    }
+    let Some(d) = Dirs::from_env() else { return Vec::new() };
+    let exe = exe_path();
+    Client::ALL.iter().map(|&c| AppRow { client: c, found: c.files(&d).1, files: clients::status(c, &d, &exe) }).collect()
 }
 
 impl Default for State {
     fn default() -> Self {
         let (hub, inbox) = channel();
-        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new() }
+        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None }
     }
 }
 
@@ -54,11 +74,6 @@ impl State {
 
 fn exe_path() -> String {
     std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "streamflow.exe".into())
-}
-
-/// The Claude Desktop (and most MCP clients') config entry for this exe.
-pub fn desktop_config() -> String {
-    format!("{{\n  \"mcpServers\": {{\n    \"streamflow\": {{\n      \"command\": \"{}\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}", exe_path().replace('\\', "\\\\"))
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -156,6 +171,11 @@ impl App {
         }
     }
 
+    /// Opens the F2 panel (`--agents` on the command line, for pictures of it).
+    pub fn open_agents_panel(&mut self) {
+        self.ai.open = true;
+    }
+
     fn log_agent(&mut self, command: &str, input: &str, out: &ToolOutput) {
         self.ai.activity.push(Activity { command: command.to_string(), input: short(input, 200), result: short(&out.text, 400), is_error: out.is_error });
         if self.ai.activity.len() > 500 {
@@ -211,24 +231,7 @@ impl App {
             };
             ui.separator();
             egui::ScrollArea::vertical().id_salt("agents_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                egui::CollapsingHeader::new(RichText::new("Claude Desktop").strong()).default_open(true).show(ui, |ui| {
-                    ui.label(RichText::new("Settings ▸ Developer ▸ Edit Config, add this, then restart Claude Desktop:").size(11.0));
-                    let cfg = desktop_config();
-                    ui.add(egui::Label::new(RichText::new(&cfg).monospace().size(10.5)).wrap());
-                    if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(cfg);
-                    }
-                });
-                egui::CollapsingHeader::new(RichText::new("Claude Code").strong()).default_open(true).show(ui, |ui| {
-                    let cc = format!("claude mcp add streamflow -- \"{}\" mcp", exe_path());
-                    ui.add(egui::Label::new(RichText::new(&cc).monospace().size(10.5)).wrap());
-                    if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(cc);
-                    }
-                });
-                egui::CollapsingHeader::new(RichText::new("Other AI apps (any MCP client)").strong()).default_open(false).show(ui, |ui| {
-                    ui.label(RichText::new(format!("Add a \"stdio\" MCP server with the command\n{}\nand the argument  mcp\nIt works with any app that supports the Model Context Protocol, with whichever model that app uses.", exe_path())).size(11.0));
-                });
+                self.ai_apps_section(ui);
                 egui::CollapsingHeader::new(RichText::new("Without a window (scripts, batches)").strong()).default_open(false).show(ui, |ui| {
                     ui.label(RichText::new("streamflow mcp --headless [files]   an MCP server on its own copy of the data\nstreamflow run files.fcs --cmd NAME --params JSON ... --out result.sfw\nstreamflow commands   lists every command and its parameters").monospace().size(10.5));
                 });
@@ -246,5 +249,108 @@ impl App {
                 }
             });
         });
+    }
+}
+
+fn copy_block(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).monospace().size(10.0)).wrap());
+    if ui.small_button("Copy").clicked() {
+        ui.ctx().copy_text(text.to_string());
+    }
+}
+
+impl App {
+    /// "Add StreamFLOW to your AI apps": a button per app that can start a program on this computer,
+    /// lines to paste for the rest, and a word on the ones that cannot (website-only chats).
+    fn ai_apps_section(&mut self, ui: &mut egui::Ui) {
+        if self.ai.apps.is_none() {
+            self.ai.apps = Some(scan_apps());
+        }
+        let exe = exe_path();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Add StreamFLOW to your AI apps").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("⟳").on_hover_text("Look again for AI apps").clicked() {
+                    self.ai.apps = Some(scan_apps());
+                    self.ai.app_msg = None;
+                }
+            });
+        });
+        ui.label(RichText::new("Works with any model the app uses: Claude, GPT, Gemini, Qwen, DeepSeek, Kimi, or a local one in LM Studio. Each button adds one entry to that app's settings (a backup is kept) and takes it out again.").size(10.5).color(theme::muted()));
+        if let Some((msg, err)) = &self.ai.app_msg {
+            ui.label(RichText::new(msg).size(10.5).color(if *err { theme::warn() } else { theme::good() }));
+        }
+        let mut action: Option<(Client, bool)> = None;
+        let rows = self.ai.apps.as_ref().map(|v| v.iter().map(|r| (r.client, r.found, r.files.clone())).collect::<Vec<_>>()).unwrap_or_default();
+        let row = |ui: &mut egui::Ui, c: Client, files: &[(std::path::PathBuf, Entry)], action: &mut Option<(Client, bool)>| {
+            let has = files.iter().any(|(_, e)| *e == Entry::Current);
+            let moved = files.iter().any(|(_, e)| matches!(e, Entry::Elsewhere(_)));
+            let problem = files.iter().find_map(|(p, e)| match e {
+                Entry::Foreign => Some(format!("{} has a \"streamflow\" entry StreamFLOW did not write; left alone.", p.display())),
+                Entry::Unreadable(why) => Some(format!("{} could not be read ({why}); it will not be changed.", p.display())),
+                _ => None,
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(c.name()).size(11.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if has && !moved {
+                        if ui.small_button("Remove").clicked() {
+                            *action = Some((c, false));
+                        }
+                        ui.label(RichText::new("✔ added").size(10.5).color(theme::good()));
+                    } else if moved {
+                        if ui.small_button("Update").on_hover_text("It points at another copy of StreamFLOW; point it at this one").clicked() {
+                            *action = Some((c, true));
+                        }
+                    } else if ui.add_enabled(problem.is_none() || files.iter().any(|(_, e)| *e == Entry::Absent), egui::Button::new("Add").small()).clicked() {
+                        *action = Some((c, true));
+                    }
+                });
+            });
+            ui.label(RichText::new(c.note()).size(10.0).color(theme::muted()));
+            if let Some(p) = problem {
+                ui.label(RichText::new(p).size(10.0).color(theme::warn()));
+            }
+            ui.add_space(3.0);
+        };
+        for (c, found, files) in rows.iter().filter(|r| r.1) {
+            let _ = found;
+            row(ui, *c, files, &mut action);
+        }
+        let missing: Vec<_> = rows.iter().filter(|r| !r.1).collect();
+        if !missing.is_empty() {
+            egui::CollapsingHeader::new(RichText::new(format!("Not found on this computer ({})", missing.len())).size(11.0)).id_salt("ai_missing").default_open(false).show(ui, |ui| {
+                for (c, _, files) in &missing {
+                    row(ui, *c, files, &mut action);
+                }
+            });
+        }
+        if let Some((c, add)) = action {
+            let res = Dirs::from_env().ok_or_else(|| "no user folder".to_string()).and_then(|d| if add { clients::add(c, &d, &exe) } else { clients::remove(c, &d) });
+            self.ai.app_msg = Some(match res {
+                Ok(m) => (if add { format!("{m} {}", c.note().rsplit(". ").next().unwrap_or("")) } else { m }, false),
+                Err(e) => (e, true),
+            });
+            self.ai.apps = Some(scan_apps());
+        }
+        egui::CollapsingHeader::new(RichText::new("Other AI apps: lines to paste").strong()).id_salt("ai_paste").default_open(false).show(ui, |ui| {
+            ui.label(RichText::new("Cline, Roo Code, Cherry Studio (DeepSeek, Kimi, Qwen …), Windsurf / Devin, Kimi, Antigravity and most others take this (Cherry Studio: MCP ▸ Add ▸ Import from JSON):").size(10.5));
+            copy_block(ui, &clients::mcp_servers_json(&exe));
+            ui.label(RichText::new("Jan, AnythingLLM and apps with a form: type  stdio, command:").size(10.5));
+            copy_block(ui, &exe);
+            ui.label(RichText::new("and the argument  mcp").size(10.5));
+            ui.label(RichText::new("Zed (settings.json):").size(10.5));
+            copy_block(ui, &clients::zed_json(&exe));
+            ui.label(RichText::new("Continue (~/.continue/config.yaml):").size(10.5));
+            copy_block(ui, &clients::continue_yaml(&exe));
+            ui.label(RichText::new("Goose: open this link").size(10.5));
+            copy_block(ui, &clients::goose_link(&exe));
+            ui.label(RichText::new("Claude Code by hand:").size(10.5));
+            copy_block(ui, &format!("claude mcp add -s user streamflow -- \"{exe}\" mcp"));
+        });
+        egui::CollapsingHeader::new(RichText::new("ChatGPT, DeepSeek or Kimi websites?").strong()).id_salt("ai_web").default_open(false).show(ui, |ui| {
+            ui.label(RichText::new("Chat websites run in the provider's cloud and cannot start a program on your computer, so they cannot use StreamFLOW. Use a desktop app instead: the ChatGPT desktop app (via Codex above), or Cherry Studio, Qwen Code, Cline or LM Studio with a DeepSeek, Kimi or Qwen model.").size(10.5));
+        });
+        ui.label(RichText::new(format!("The entry starts {exe}. If you move StreamFLOW, press Update.")).size(10.0).color(theme::muted()));
     }
 }

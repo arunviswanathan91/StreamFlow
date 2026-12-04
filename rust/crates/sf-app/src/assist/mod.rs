@@ -12,6 +12,7 @@
 //! The agent never computes a number itself: every count and statistic it reports comes from a command.
 
 pub mod bridge;
+pub mod clients;
 pub mod mcp;
 pub mod tools;
 

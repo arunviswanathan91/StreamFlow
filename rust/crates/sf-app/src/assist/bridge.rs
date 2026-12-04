@@ -35,6 +35,9 @@ pub struct Server {
     token: String,
     stop: Arc<AtomicBool>,
     dir: Option<std::path::PathBuf>,
+    /// What another open StreamFLOW had published before this one replaced it; put back on stop,
+    /// so closing a second window does not cut the first one off from its agents.
+    previous: Option<String>,
 }
 
 impl Server {
@@ -47,6 +50,7 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("cannot open the assistant link: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let token = new_token();
+        let previous = dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(FILE)).ok());
         if let Some(dir) = &dir {
             let _ = std::fs::create_dir_all(dir);
             let doc = Json::obj().with("port", Json::num(port as f64)).with("token", Json::Str(token.clone())).with("pid", Json::num(std::process::id() as f64));
@@ -67,7 +71,7 @@ impl Server {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Server { port, token, stop, dir })
+        Ok(Server { port, token, stop, dir, previous })
     }
 
     pub fn token(&self) -> &str {
@@ -81,7 +85,14 @@ impl Server {
         if let Some(p) = self.dir.as_ref().map(|d| d.join(FILE)) {
             let mine = std::fs::read_to_string(&p).ok().and_then(|t| Json::parse(&t).ok()).and_then(|d| d.get("pid").and_then(Json::as_f64)) == Some(std::process::id() as f64);
             if mine {
-                let _ = std::fs::remove_file(p);
+                match &self.previous {
+                    Some(prev) => {
+                        let _ = std::fs::write(&p, prev);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
             }
         }
     }
@@ -172,6 +183,21 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_second_window_hands_the_link_back_to_the_first() {
+        let dir = std::env::temp_dir().join(format!("sf-bridge2-{}-{}", std::process::id(), new_token()));
+        let (hub, _inbox) = super::super::channel();
+        let first = Server::start_in(hub.clone(), Some(dir.clone())).unwrap();
+        let published = |d: &std::path::Path| std::fs::read_to_string(d.join(FILE)).ok().and_then(|t| Json::parse(&t).ok()).and_then(|j| j.get("port").and_then(Json::as_f64)).map(|p| p as u16);
+        assert_eq!(published(&dir), Some(first.port));
+        let second = Server::start_in(hub, Some(dir.clone())).unwrap();
+        assert_eq!(published(&dir), Some(second.port), "the newest window takes the link");
+        second.stop();
+        assert_eq!(published(&dir), Some(first.port), "and gives it back when it closes");
+        first.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_link_runs_tools_for_the_right_token_only() {
