@@ -23,6 +23,20 @@ fn pop_path(input: &Json) -> Vec<String> {
     input.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).filter(|s| s != "All Events").collect()).unwrap_or_default()
 }
 
+/// The largest picture (in pixels) an agent command renders.
+pub const MAX_AGENT_PIXELS: f64 = 30_000_000.0;
+/// A PNG larger than this is not sent back as a preview (base64 makes it a third larger; answers must stay small).
+pub const MAX_PREVIEW_PNG: usize = 3_000_000;
+
+/// The highest resolution at which a picture of `w_pt` x `h_pt` points stays within [`MAX_AGENT_PIXELS`].
+pub fn max_dpi(w_pt: f32, h_pt: f32) -> f32 {
+    let inches2 = (w_pt as f64 / 72.0) * (h_pt as f64 / 72.0);
+    if inches2 <= 0.0 {
+        return 1200.0;
+    }
+    (MAX_AGENT_PIXELS / inches2).sqrt() as f32
+}
+
 /// A tab-separated table as spreadsheet cells (numbers stay numbers; "12.5%" and "1,234" too).
 pub fn tsv_cells(table: &str) -> Vec<Vec<crate::office::Cell>> {
     use crate::office::Cell;
@@ -93,6 +107,15 @@ impl App {
                 *field = b;
             }
         }
+        // a PNG is at most MAX_AGENT_PIXELS: a larger request gets a lower resolution, and is told so
+        let mut lowered = None;
+        if format == Format::Png {
+            let fit = max_dpi(set.width_pt, set.height_pt);
+            if set.dpi > fit {
+                lowered = Some(set.dpi);
+                set.dpi = fit.floor().max(1.0);
+            }
+        }
         let _ = node;
         let yc = y.clone().unwrap_or_else(|| x.clone());
         let req = crate::layout::BatchRequest {
@@ -141,12 +164,15 @@ impl App {
             Format::Png => format!("{} x {} px at {:.0} dpi", set.pixels().0, set.pixels().1, set.dpi),
             _ => format!("{:.1} x {:.1} in", set.width_pt / 72.0, set.height_pt / 72.0),
         }, if pop.is_empty() { "All Events".to_string() } else { pop.join(" / ") }, self.session.channel_label(&x), y.as_ref().map(|c| format!(" x {}", self.session.channel_label(c))).unwrap_or_else(|| " histogram".into()));
-        // a small preview so the agent can check what it saved
-        let preview = if format == Format::Png { Some(bytes) } else { None };
+        if let Some(asked) = lowered {
+            t.push_str(&format!(" The resolution was lowered from {asked:.0} dpi so the picture stays under {} megapixels.", MAX_AGENT_PIXELS / 1e6));
+        }
+        // a preview so the agent can check what it saved, when it is small enough to send back
+        let preview = if format == Format::Png && bytes.len() <= MAX_PREVIEW_PNG { Some(bytes) } else { None };
         if preview.is_none() {
             t.push_str(" (view_plot shows the same plot)");
         }
-        Ok(ToolOutput { text: t, png: preview.filter(|b| b.len() < 4_000_000), is_error: false })
+        Ok(ToolOutput { text: t, png: preview, is_error: false })
     }
 
     /// A population's events as data files: FCS (the original channels and keywords, ready for FlowJo or another tool)
@@ -171,9 +197,12 @@ impl App {
         if files.is_empty() {
             return Err(format!("nothing to write. {}", notes.join(" ")));
         }
-        for (name, bytes) in &files {
-            let p = folder.join(name);
-            std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+        // every name is checked before anything is written: plain names in the folder, no file agents did not write
+        let overwrite = input.get("overwrite").and_then(Json::as_bool) == Some(true);
+        let targets = files.iter().map(|(name, _)| crate::assist::folders::check_generated(&folder, name, &self.ai.created, overwrite)).collect::<R<Vec<_>>>()?;
+        for (p, (_, bytes)) in targets.iter().zip(&files) {
+            std::fs::write(p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+            self.ai.created.insert(crate::assist::folders::key(p));
         }
         Ok(format!(
             "Wrote {} file(s) to {}: {}.{}",
@@ -182,5 +211,91 @@ impl App {
             files.iter().map(|f| f.0.as_str()).take(12).collect::<Vec<_>>().join(", "),
             if notes.is_empty() { String::new() } else { format!(" Notes: {}", notes.join(" ")) }
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::LoadedSample;
+
+    fn j(s: &str) -> Json {
+        Json::parse(s).unwrap()
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        let events = (0..2000).flat_map(|i| [(i * 97 % 200_000) as f32, (i * 31 % 100_000) as f32, (i % 7000) as f32, (i % 5000) as f32]).collect();
+        app.session.add_sample(LoadedSample::synthetic("t.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+        app.set_headless();
+        app
+    }
+
+    fn q(p: &std::path::Path) -> String {
+        Json::Str(p.display().to_string()).write()
+    }
+
+    #[test]
+    fn an_agent_cannot_write_a_script_or_replace_a_file_it_did_not_write() {
+        let mut app = app();
+        let base = std::env::temp_dir().join(format!("sf-agentguard-{}", crate::assist::bridge::new_token()));
+        std::fs::create_dir_all(&base).unwrap();
+        let stats = |p: String, extra: &str| j(&format!(r#"{{"path":{p},"populations":[[]],"metrics":["count"]{extra}}}"#));
+        // the attack: statistics "CSV" written as a batch file (a population name like &calc& would then run)
+        let r = app.run_tool("export_statistics", &stats(q(&base.join("x.cmd")), ""));
+        assert!(r.is_error && !base.join("x.cmd").exists(), "{}", r.text);
+        // AppData (Startup lives there) is never written, even with folders allowed anywhere
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            let p = std::path::PathBuf::from(roaming).join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Startup").join("x.csv");
+            let r = app.run_tool("export_statistics", &stats(q(&p), ""));
+            assert!(r.is_error && r.text.contains("refused") && !p.exists(), "{}", r.text);
+        }
+        // a padded path is checked and written exactly as checked
+        let r = app.run_tool("export_statistics", &stats(Json::Str(format!(" {} ", base.join("s.csv").display())).write(), ""));
+        assert!(!r.is_error && base.join("s.csv").is_file(), "{}", r.text);
+        assert!(app.run_tool("export_statistics", &stats(Json::Str(" s2.csv".into()).write(), "")).is_error, "relative paths are refused");
+        // its own file it may write again; someone else's only with overwrite
+        assert!(!app.run_tool("export_statistics", &stats(q(&base.join("s.csv")), "")).is_error);
+        std::fs::write(base.join("theirs.csv"), "keep me").unwrap();
+        let r = app.run_tool("export_statistics", &stats(q(&base.join("theirs.csv")), ""));
+        assert!(r.is_error && r.text.contains("overwrite"), "{}", r.text);
+        assert_eq!(std::fs::read_to_string(base.join("theirs.csv")).unwrap(), "keep me");
+        assert!(!app.run_tool("export_statistics", &stats(q(&base.join("theirs.csv")), r#","overwrite":true"#)).is_error);
+        // each command its own kinds of file
+        assert!(app.run_tool("gating_strategy", &j(&format!(r#"{{"path":{}}}"#, q(&base.join("g.bat"))))).is_error);
+        assert!(app.run_tool("save_gating_template", &j(&format!(r#"{{"path":{}}}"#, q(&base.join("t.csv"))))).is_error);
+        assert!(app.run_tool("export_flowjo_workspace", &j(&format!(r#"{{"path":{}}}"#, q(&base.join("w.xml"))))).is_error);
+        assert!(!app.run_tool("save_gating_template", &j(&format!(r#"{{"path":{}}}"#, q(&base.join("t.sfg"))))).is_error);
+        // events: into a folder, again into the same folder (its own files), not over a stranger's file
+        let ev = j(&format!(r#"{{"folder":{},"format":"csv"}}"#, q(&base.join("ev"))));
+        let first = app.run_tool("export_events", &ev);
+        assert!(!first.is_error, "{}", first.text);
+        assert!(!app.run_tool("export_events", &ev).is_error, "its own files may be written again");
+        let other = j(&format!(r#"{{"folder":{},"format":"csv"}}"#, q(&base.join("ev2"))));
+        std::fs::create_dir_all(base.join("ev2")).unwrap();
+        for f in std::fs::read_dir(base.join("ev")).unwrap().flatten() {
+            std::fs::write(base.join("ev2").join(f.file_name()), "theirs").unwrap();
+        }
+        assert!(app.run_tool("export_events", &other).is_error);
+        // save_workspace without a path is checked too (here: never saved)
+        assert!(app.run_tool("save_workspace", &j("{}")).text.contains("never been saved"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_command_that_panics_is_an_error_and_the_app_goes_on() {
+        let mut app = app();
+        let r = app.run_tool("__test_panic", &j("{}"));
+        assert!(r.is_error && r.text.contains("internal error") && r.text.contains("a test asked for it"), "{}", r.text);
+        let ov = app.run_tool("get_overview", &j("{}"));
+        assert!(!ov.is_error && ov.text.contains("t.fcs"), "{}", ov.text);
+    }
+
+    #[test]
+    fn agent_pictures_stay_within_the_pixel_limit() {
+        // 20 x 20 inches: 1200 dpi would be 576 megapixels
+        let d = max_dpi(20.0 * 72.0, 20.0 * 72.0);
+        assert!(d < 300.0 && (20.0 * d as f64).powi(2) <= MAX_AGENT_PIXELS * 1.001, "{d}");
+        assert!(max_dpi(4.0 * 72.0, 3.0 * 72.0) > 1200.0, "a normal figure keeps its resolution");
     }
 }

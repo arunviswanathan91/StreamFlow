@@ -78,6 +78,13 @@ pub fn proof(token: &str, who: &str, first: &str, second: &str) -> String {
     hex(&hmac_sha256(token.as_bytes(), format!("streamflow-link|{who}|{first}|{second}").as_bytes()))
 }
 
+/// The agent's proof for one request: like [`proof`], but it also covers the command and its input (as a SHA-256 of
+/// `tool + "\n" + input_json`), so a request cannot be swapped for another one under the same sign-in.
+pub fn request_proof(token: &str, server_nonce: &str, client_nonce: &str, tool: &str, input_json: &str) -> String {
+    let digest = hex(&sha256(format!("{tool}\n{input_json}").as_bytes()));
+    hex(&hmac_sha256(token.as_bytes(), format!("streamflow-link|agent|{server_nonce}|{client_nonce}|{digest}").as_bytes()))
+}
+
 /// Equal in constant time (a timing difference must not reveal how much of a proof was right).
 pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -103,5 +110,15 @@ mod tests {
         assert_eq!(hex(&hmac_sha256(&[0x0b; 20], b"Hi There")), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
         // test case 6: a key longer than the block
         assert_eq!(hex(&hmac_sha256(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First")), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    }
+
+    #[test]
+    fn a_request_proof_covers_the_command_and_its_input() {
+        let p = request_proof("k", "sn", "cn", "undo", "{}");
+        assert_eq!(p, request_proof("k", "sn", "cn", "undo", "{}"));
+        assert_ne!(p, request_proof("k", "sn", "cn", "delete_population", "{}"));
+        assert_ne!(p, request_proof("k", "sn", "cn", "undo", "{\"sample\":1}"));
+        assert_ne!(p, request_proof("k", "cn", "sn", "undo", "{}"));
+        assert_ne!(p, proof("k", "agent", "sn", "cn"));
     }
 }

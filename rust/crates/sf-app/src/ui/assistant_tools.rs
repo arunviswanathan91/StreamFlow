@@ -90,17 +90,49 @@ fn describe_gate(g: &Gate) -> String {
 
 impl App {
     /// Run one assistant tool. `ask_user` is not handled here (the panel holds it until the user answers).
+    ///
+    /// Commands run on the UI thread: a command that panics is caught and reported to the agent as an error, so the
+    /// window (or the headless session) stays usable.
     pub fn run_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
-        // files and folders only where the user lets agents read and write
-        let folders = self.ai.folders.get_or_insert_with(|| if cfg!(test) { crate::assist::folders::Folders::anywhere() } else { crate::assist::agent_folders() }).clone();
-        if name == "agent_folders" {
-            return ToolOutput::ok(folders.describe());
-        }
-        for (p, write) in crate::assist::folders::paths_of(name, input) {
-            if let Err(e) = folders.check(&p, write) {
-                return ToolOutput::err(e);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_tool_checked(name, input))) {
+            Ok(out) => out,
+            Err(p) => {
+                let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown error".into());
+                self.status = format!("An AI agent's command {name} failed with an internal error: {why}");
+                ToolOutput::err(format!(
+                    "StreamFLOW hit an internal error running {name}: {why}. The command did not finish: some of its changes may already have been made, and a file it was writing may be incomplete. Look (get_overview, get_gating_tree) before trying again."
+                ))
             }
         }
+    }
+
+    /// Files and folders only where the user lets agents read and write, of the command's own kinds, never replacing
+    /// a file agents did not write (unless asked to); then the command, on exactly the paths that were checked.
+    fn run_tool_checked(&mut self, name: &str, input: &Json) -> ToolOutput {
+        use crate::assist::folders;
+        let fs = self.ai.folders.get_or_insert_with(|| if cfg!(test) { folders::Folders::anywhere() } else { crate::assist::agent_folders() }).clone();
+        if name == "agent_folders" {
+            return ToolOutput::ok(fs.describe());
+        }
+        if self.ai.script {
+            // `streamflow run` in the user's own terminal: whoever typed it can write any file anyway
+            return self.dispatch_tool(name, input);
+        }
+        let checked = match folders::check_command(name, input, &fs, &self.ai.created, self.file.path.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let existed: Vec<bool> = checked.writes.iter().map(|p| p.exists()).collect();
+        let out = self.dispatch_tool(name, &checked.input);
+        for (p, existed) in checked.writes.iter().zip(existed) {
+            if p.is_file() && (!out.is_error || !existed) {
+                self.ai.created.insert(folders::key(p));
+            }
+        }
+        out
+    }
+
+    fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
         if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
             return out;
         }
@@ -139,6 +171,8 @@ impl App {
             "export_flowjo_workspace" => text_path(input).ok_or_else(|| "'path' is required".to_string()).and_then(|p| self.export_flowjo_workspace(&p)).map(ToolOutput::ok),
             "check_panel" => self.sample_arg(input).map(|si| ToolOutput::ok(self.panel_report(si))),
             "screenshot" => Err("there is no window to take a picture of (headless session); use view_plot".into()),
+            #[cfg(test)]
+            "__test_panic" => panic!("a test asked for it"),
             other => Err(format!("unknown command '{other}'; the commands are: {}", crate::assist::tools::names().join(", "))),
         };
         r.unwrap_or_else(ToolOutput::err)
@@ -769,7 +803,8 @@ impl App {
         let si = self.sample_arg(input)?;
         let steps = self.strategy_steps(si);
         let fig = self.strategy_figure(si, 4, 200.0)?;
-        let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 90.0, false)?, 90.0)?;
+        let dpi = super::assistant_export::max_dpi(fig.width, fig.height).min(90.0).floor().max(10.0);
+        let png = crate::raster::to_png(&crate::raster::rasterize(&fig, dpi, false)?, dpi)?;
         let mut text = format!("Gating strategy of sample {si}, {} step(s):
 ", steps.len());
         for (i, s) in steps.iter().enumerate() {
@@ -777,7 +812,7 @@ impl App {
 ", i + 1, path_text(&s.parent), s.x.0, s.y.as_ref().map(|y| format!(" × {}", y.0)).unwrap_or_default(), s.gates.join(", ")));
         }
         if let Some(p) = text_path(input) {
-            text.push_str(&self.save_strategy(si, &p)?);
+            text.push_str(&self.save_strategy_for_agent(si, &p)?);
         }
         Ok(ToolOutput { text: text.trim_end().to_string(), png: Some(png), is_error: false })
     }

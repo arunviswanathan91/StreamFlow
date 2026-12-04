@@ -203,6 +203,8 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                 Ok((inputs, cmds, out, plots)) => {
                     let mut app = App::new();
                     app.set_headless();
+                    // typed in the user's own terminal, not sent by an agent: the agent file rules do not apply
+                    app.ai.script = true;
                     if let Err(e) = load_inputs(&mut app, &inputs) {
                         eprintln!("{e}");
                         return Some(2);
