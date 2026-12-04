@@ -4961,6 +4961,83 @@ fn a_population_is_deleted_from_every_sample_in_one_call() {
 }
 
 #[test]
+fn fresh_run_fixes_gate_copies_panels_stacked_n_spillover_signs_and_control_tubes() {
+    // B5: an edit on one sample says which copies it left; all_samples moves them too
+    let mut app = app_with_sample();
+    app.session.add_sample(panel_two("p2.fcs", ["450", "220", "347", "489"], 5));
+    app.session.add_sample(panel_two("p3.fcs", ["450", "220", "347", "489"], 6));
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    run(&mut app, "create_gate", r#"{"sample":0,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000}"#);
+    run(&mut app, "apply_to_samples", r#"{"sample":0,"population":["Big"],"target":"all_samples"}"#);
+    let one = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":120000,"x_max":200000}"#);
+    assert!(one.text.contains("Only sample 0 changed") && one.text.contains("1, 2"), "{}", one.text);
+    let all = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":130000,"x_max":200000,"all_samples":true}"#);
+    assert!(all.text.contains("on 2 other sample(s)"), "{}", all.text);
+    let g0 = app.session.gate_of(0, app.session.tree(0).find(&["Big"]).unwrap()).unwrap();
+    assert!((1..3).all(|s| app.session.gate_of(s, app.session.tree(s).find(&["Big"]).unwrap()).as_ref() == Some(&g0)), "the copies moved with it");
+
+    // B7: a stacked graph knows its samples (it said n = 0)
+    run(&mut app, "create_sample_group", r#"{"name":"A","samples":[0,1]}"#);
+    let st = run(&mut app, "summary_plot", r#"{"groups":{"A":[0,1],"B":[2]},"populations":[["Big"]],"kind":"stacked"}"#);
+    assert!(st.text.contains("A\t2\t") && st.text.contains("B\t1\t") && !st.text.contains("(no values)"), "{}", st.text);
+
+    // B22: a negative estimate is not "above 0.5 %"
+    let mut sp = App::new();
+    for (si, name) in ["m1.fcs", "m2.fcs", "d1.fcs", "d2.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(90 + si as u64);
+        let dyed = si >= 2;
+        let events: Vec<f32> = (0..1000)
+            .flat_map(|_| {
+                let dye = if dyed { 3000.0 } else { 0.0 };
+                // the dye spills +10 % into PE and nothing into APC, whose tubes differ by -50 (a tube difference)
+                [120_000.0, (rng.next_f64() * 100_000.0) as f32, (100.0 + dye) as f32, (500.0 + 0.1 * dye) as f32, (800.0 - if dyed { 50.0 } else { 0.0 }) as f32]
+            })
+            .collect();
+        sp.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "FITC-A", "PE-A", "APC-A"], vec![262_144.0; 5], events));
+    }
+    sp.set_headless();
+    let est = sp.run_tool("estimate_spillover", &j(r#"{"pairs":[{"stained":2,"unstained":0},{"stained":3,"unstained":1}],"from":"FITC-A","into":["PE-A","APC-A"]}"#));
+    assert!(!est.is_error, "{}", est.text);
+    let above = est.text.lines().find(|l| l.starts_with("Above 0.5 %")).unwrap_or_default();
+    assert!(above.contains("PE-A") && !above.contains("APC-A"), "{}", est.text);
+    assert!(est.text.contains("Negative (no spillover") && est.text.contains("APC-A -1.67 %"), "{}", est.text);
+
+    // B15: two panels in one workspace are named in the overview
+    let mut two = app_with_sample();
+    let other = LoadedSample::synthetic("other panel.fcs", &["FSC-A", "SSC-A", "BV421-A"], vec![262_144.0; 3], vec![1.0; 30]);
+    two.session.add_sample(other);
+    let ov = two.run_tool("get_overview", &j("{}"));
+    assert!(ov.text.contains("2 different fluorescence channel sets") && ov.text.contains("panel 2: samples 1 - BV421-A"), "{}", ov.text);
+
+    // B1/B8: FMO tubes written without a space, and a single stain named after its one dye, are control tubes
+    let named = |n: &str| LoadedSample::synthetic(n, &["FSC-A", "FITC-A", "PE-A", "APC-A"], vec![262_144.0; 4], vec![1.0; 8]);
+    assert!(crate::positivity::is_control_sample(&named("TREG_CD48FMO_013.fcs")));
+    assert!(crate::positivity::is_control_sample(&named("TREG_CD45 FITC_008.fcs")), "a single stain named after its dye");
+    assert!(!crate::positivity::is_control_sample(&named("TREG_G1-1_014.fcs")));
+    let mut fmo = App::new();
+    fmo.session.add_sample(named("TREG_CD4 FMO_012.fcs"));
+    fmo.set_headless();
+    let f = fmo.run_tool("find_single_stain_controls", &j("{}"));
+    assert!(f.text.contains("FMO control, by its name for CD4"), "{}", f.text);
+
+    // an FMO tube's percentile becomes the channel's threshold, with the share above it in each stained sample
+    let mut ft = App::new();
+    let tube = |n: &str, pe: f32| LoadedSample::synthetic(n, &["FSC-A", "PE-A"], vec![262_144.0; 2], (0..200).flat_map(|i| [100_000.0, if i % 4 == 0 { pe } else { i as f32 }]).collect());
+    ft.session.add_sample(tube("PE FMO.fcs", 150.0));
+    ft.session.add_sample(tube("sample 1.fcs", 5000.0));
+    ft.set_headless();
+    let r = ft.run_tool("set_fmo_threshold", &j(r#"{"sample":0,"population":[],"channel":"PE-A","percentile":99}"#));
+    assert!(!r.is_error && r.text.contains("FMO threshold for PE-A") && r.text.contains("1 sample 1: 2"), "{}", r.text);
+    assert!(ft.session.fmo("PE-A").is_some(), "recorded for the app");
+    let warn = ft.run_tool("set_fmo_threshold", &j(r#"{"sample":1,"population":[],"channel":"PE-A"}"#));
+    assert!(warn.text.contains("not named as an FMO"), "{}", warn.text);
+}
+
+#[test]
 fn every_agent_call_is_logged_and_the_log_is_saved_and_old_messages_do_not_linger() {
     let ctx = egui::Context::default();
     let mut app = app_with_sample();

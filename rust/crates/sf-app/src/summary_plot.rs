@@ -150,7 +150,9 @@ pub fn figure(spec: &Spec) -> Figure {
     let col = 78.0_f32;
     let plot_w = col * k as f32;
     let plot_h = 220.0_f32;
-    let (w, h) = (left + plot_w + right, top + plot_h + bottom);
+    // the canvas is at least as wide as its title and note (a one- or two-group graph clipped a long title)
+    let title_w = crate::figure::text_width(&spec.title, 10.0, true).max(spec.note.as_deref().map_or(0.0, |n| crate::figure::text_width(n, 8.0, false)));
+    let (w, h) = ((left + plot_w + right).max(left + title_w + 16.0), top + plot_h + bottom);
     let mut fig = Figure::new(w, h);
     fig.push(Item::Rect { x: 0.0, y: 0.0, w, h, fill: Some([255, 255, 255, 255]), stroke: None });
     fig.push(Item::Text(Text::new(left, 18.0, spec.title.clone(), 10.0).bold().align(Align::Left, VAlign::Bottom)));

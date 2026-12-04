@@ -171,6 +171,22 @@ impl App {
             let by_name = detector_from_name(&s.name, &dets);
             let by_signal = detector_from_signal(s, &dets);
             let looks_unstained = { let n = s.name.to_ascii_lowercase(); n.contains("unstain") || n.contains("blank") || n.contains("neg") };
+            // an FMO (fluorescence minus one) is a control too, not a sample: it is stained with every dye but one
+            let fmo = s.name.to_ascii_lowercase().contains("fmo");
+            if fmo {
+                // the marker it leaves out, as the name says: "TREG_CD4 FMO_012" -> CD4, "TREG_CD197FMO_011" -> CD197
+                let marker = s
+                    .name
+                    .trim_end_matches(".fcs")
+                    .split(|c: char| c == '_' || c == ' ' || c == '-')
+                    .filter(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()))
+                    .map(|w| if w.to_ascii_lowercase().ends_with("fmo") { w[..w.len() - 3].to_string() } else { w.to_string() })
+                    .filter(|w| !w.is_empty())
+                    .last()
+                    .unwrap_or_default();
+                out.push_str(&format!("  {i}: {} - FMO control{} (every dye but one: a threshold control for that marker, not a single stain or a sample)\n", s.name, if marker.is_empty() { String::new() } else { format!(", by its name for {marker}") }));
+                continue;
+            }
             let verdict = match (&by_name, &by_signal) {
                 (Some(a), Some(b)) if a == b => format!("control for {a} (name and signal agree)"),
                 (Some(a), Some(b)) => format!("named for {a}, but its brightest detector is {b}: check"),
@@ -239,17 +255,44 @@ impl App {
             t.push('\n');
         }
         t.push_str("median of the pairs");
-        let mut suggested = Vec::new();
+        // only a POSITIVE estimate the pairs agree on is spillover: a negative median is noise or a difference between
+        // the tubes, and pairs that disagree in sign or spread more than the median itself make an estimate unreliable
+        let (mut suggested, mut unreliable, mut negative) = (Vec::new(), Vec::new(), Vec::new());
         for (k, d) in into.iter().enumerate() {
             let m = sf_core::stats::median(&per[k]);
             t.push_str(&format!("\t{:.2}", 100.0 * m));
-            if m.abs() >= 0.005 {
+            let (lo, hi) = (per[k].iter().copied().fold(f64::INFINITY, f64::min), per[k].iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            let agree = per[k].len() < 2 || (per[k].iter().all(|v| v.signum() == m.signum()) && hi - lo <= m.abs());
+            if m < -0.005 {
+                negative.push(format!("{d} {:.2} %", 100.0 * m));
+            } else if m >= 0.005 && agree {
                 suggested.push(format!("{from} into {d} = {:.2} %", 100.0 * m));
+            } else if m >= 0.005 {
+                unreliable.push(format!("{d} {:.2} % (pairs from {:.2} to {:.2} %)", 100.0 * m, 100.0 * lo, 100.0 * hi));
             }
         }
         t.push('\n');
         if !weak.is_empty() {
             t.push_str(&format!("Warning: the dye does not raise {from} in {} — those pairs say nothing; check which tube is stained.\n", weak.join(", ")));
+        }
+        if !unreliable.is_empty() {
+            t.push_str(&format!("Unreliable (the pairs disagree in sign or spread more than the estimate): {}. Do not apply these without a control.\n", unreliable.join(", ")));
+        }
+        if !negative.is_empty() {
+            t.push_str(&format!("Negative (no spillover: noise or a difference between the tubes, not applied): {}.\n", negative.join(", ")));
+        }
+        // the dye's own detector at another voltage within a pair changes the scale of the estimate (on the WGA blood data
+        // FITC ran at 225 V with the dye and 412 V without): the estimate then holds only for the stained tubes' setting
+        let volts = |s: &crate::sample::LoadedSample, ch: &str| -> Option<String> {
+            let n = s.keywords.iter().find(|(k, v)| k.to_ascii_uppercase().starts_with("$P") && k.to_ascii_uppercase().ends_with('N') && v.trim() == ch).map(|(k, _)| k[2..k.len() - 1].to_string())?;
+            s.keywords.iter().find(|(k, _)| k.eq_ignore_ascii_case(&format!("$P{n}V"))).map(|(_, v)| v.trim().to_string())
+        };
+        let differ: Vec<String> = pairs.iter().filter_map(|&(st, un)| match (volts(self.session.sample(st), &from), volts(self.session.sample(un), &from)) {
+            (Some(a), Some(b)) if a != b => Some(format!("{} at {a} V vs {} at {b} V", self.session.sample(st).name.trim_end_matches(".fcs"), self.session.sample(un).name.trim_end_matches(".fcs"))),
+            _ => None,
+        }).collect();
+        if !differ.is_empty() {
+            t.push_str(&format!("Note: {from} ran at different voltages within a pair ({}): the estimate holds for the stained tubes' setting, and can exceed 100 %.\n", differ.join("; ")));
         }
         t.push_str(&if suggested.is_empty() { "No spillover of 0.5 % or more.\n".to_string() } else { format!("Above 0.5 %: {}. Apply with apply_compensation (matrix custom) or set_spillover, then check: the population's compensated medians should match between the tubes of each pair.\n", suggested.join(", ")) });
         Ok(t)

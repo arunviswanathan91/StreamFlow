@@ -138,6 +138,10 @@ fn fmt_val(v: f64) -> String {
 }
 
 fn describe_gate(g: &Gate) -> String {
+    // a set of events (an approved cluster or rule, a subsample, an imported list) has no axes: say what it is
+    if let GateKind::Indexed(rows) = &g.kind {
+        return format!("event set of {} event(s): a cluster, rule, map region, subsample or import, not a drawn gate", rows.len());
+    }
     let kind = match g.kind {
         GateKind::Rectangle => "rectangle",
         GateKind::Interval => "interval",
@@ -235,6 +239,7 @@ impl App {
             "save_workspace" => self.t_save_workspace(input).map(ToolOutput::ok),
             "export_statistics" => self.t_export_stats(input).map(ToolOutput::ok),
             "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
+            "set_fmo_threshold" => self.t_set_fmo(input).map(ToolOutput::ok),
             "set_panel" => self.t_set_panel(input).map(ToolOutput::ok),
             "save_analysis_log" => self.t_save_log(input).map(ToolOutput::ok),
             "new_workspace" => self.t_new_workspace(input).map(ToolOutput::ok),
@@ -385,6 +390,10 @@ impl App {
         }
         let s0 = self.ws.tree_sample.min(self.session.samples().len() - 1);
         let (chs, ranges) = (self.session.sample(s0).channels.clone(), self.session.sample(s0).ranges.clone());
+        if let Some(p) = self.panels_text() {
+            out.push_str(&p);
+            out.push('\n');
+        }
         out.push_str(&format!("Channels (sample {s0}; name, marker, scale used for plots and gates):\n"));
         for (i, c) in chs.iter().enumerate() {
             let scale = match default_scale(c, ranges[i]) {
@@ -769,11 +778,51 @@ impl App {
         }
         g.invert = old.invert;
         g.edges = old.edges;
+        let copies = self.gate_copies(si, &path, &old);
         let before = self.session.count(si, node);
-        let after = self.session.edit_gate(si, node, g)?;
+        let after = self.session.edit_gate(si, node, g.clone())?;
         let (_, pct) = self.pct_of_parent(si, node);
         self.status = format!("AI agent changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(&path));
-        Ok(format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent).{}", path_text(&path), fmt_count(before), fmt_count(after), self.outline_note(si, node)))
+        let mut out = format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent).{}", path_text(&path), fmt_count(before), fmt_count(after), self.outline_note(si, node));
+        if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) {
+            let mut done = Vec::new();
+            for (s, n) in copies {
+                // a group-owned copy already followed through its group
+                if self.session.gate_of(s, n).as_ref() == Some(&g) {
+                    continue;
+                }
+                let b = self.session.count(s, n);
+                let a = self.session.edit_gate(s, n, g.clone())?;
+                done.push(format!("{s}: {} → {}", fmt_count(b), fmt_count(a)));
+            }
+            out.push_str(&format!("\nThe same change on {} other sample(s) with this gate{}", done.len(), if done.is_empty() { ".".to_string() } else { format!(" (events): {}", done.join(", ")) }));
+        } else {
+            out.push_str(&self.copies_note(si, &copies, &g));
+        }
+        Ok(out)
+    }
+
+    /// Other samples holding a copy of the gate at `path` (same population path, same gate type, same channels),
+    /// e.g. made by apply_to_samples: an edit on one sample does not reach them unless the agent asks for it.
+    fn gate_copies(&self, si: usize, path: &[String], old: &Gate) -> Vec<(usize, NodeId)> {
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        (0..self.session.samples().len())
+            .filter(|&s| s != si)
+            .filter_map(|s| {
+                let n = self.session.tree(s).find(&refs)?;
+                let g = self.session.gate_of(s, n)?;
+                (std::mem::discriminant(&g.kind) == std::mem::discriminant(&old.kind) && g.x_chan == old.x_chan && g.y_chan == old.y_chan).then_some((s, n))
+            })
+            .collect()
+    }
+
+    /// "Only sample N changed": the copies on other samples that still differ from the edited gate.
+    fn copies_note(&self, si: usize, copies: &[(usize, NodeId)], now: &Gate) -> String {
+        let left: Vec<String> = copies.iter().filter(|&&(s, n)| self.session.gate_of(s, n).as_ref() != Some(now)).map(|(s, _)| s.to_string()).collect();
+        if left.is_empty() {
+            return String::new();
+        }
+        format!("\nOnly sample {si} changed: sample(s) {} have their own copy of this gate and keep the old position. Pass all_samples true to make the same change on them, or apply_to_samples again.", left.join(", "))
     }
 
     /// A quadrant moves as a whole: its crosshair goes to the data values `x`, `y` (on the scales it was drawn on)
@@ -786,6 +835,7 @@ impl App {
         let (cx, cy) = (old.x_scale.build()?.forward(x), old.y_scale.build()?.forward(y));
         let set = self.session.quadrant_set(si, node);
         let before: Vec<usize> = set.iter().map(|&k| self.session.count(si, k)).collect();
+        let copies = self.gate_copies(si, path, old);
         self.session.move_quadrants(si, node, cx, cy)?;
         let parent = path[..path.len().saturating_sub(1)].to_vec();
         let mut out = format!("Moved the quadrant under \"{}\" on sample {si} to x = {x}, y = {y}:\n", path_text(&parent));
@@ -795,6 +845,20 @@ impl App {
             out.push_str(&format!("  \"{name}\": {} → {} events ({pct:.2}% of parent)\n", fmt_count(b), fmt_count(self.session.count(si, k))));
         }
         self.status = format!("AI agent moved a quadrant under '{}' on sample {si}. Ctrl+Z to undo.", path_text(&parent));
+        let now = self.session.gate_of(si, node).ok_or("the quadrant is gone")?;
+        if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) {
+            let mut done = Vec::new();
+            for (s, n) in copies {
+                if self.session.gate_of(s, n).as_ref() == Some(&now) {
+                    continue;
+                }
+                self.session.move_quadrants(s, n, cx, cy)?;
+                done.push(s.to_string());
+            }
+            out.push_str(&format!("The same crosshair on {} other sample(s){}", done.len(), if done.is_empty() { ".".to_string() } else { format!(": {}. Read their counts with population_stats.", done.join(", ")) }));
+        } else {
+            out.push_str(&self.copies_note(si, &copies, &now));
+        }
         Ok(out.trim_end().to_string())
     }
 
@@ -963,6 +1027,12 @@ impl App {
         }
         let after = self.session.samples().len();
         let mut out = format!("{} Samples now: {after} (new: {}).", notes.join(" "), (before..after).map(|i| format!("{i} {}", self.session.sample(i).name)).collect::<Vec<_>>().join(", "));
+        // files of more than one panel in the first batch: say which samples carry which channels
+        if before == 0 && after > 0 {
+            if let Some(p) = self.panels_text() {
+                out.push_str(&format!("\n{p}"));
+            }
+        }
         // another experiment added to an open one: one workspace holds one experiment (markers, gates, groups and
         // the log belong to it), so say so before the two get mixed
         if before > 0 && after > before {
@@ -973,6 +1043,74 @@ impl App {
                 out.push_str(&format!(" Note: {} of the new file(s) have other fluorescence channels than the samples already open ({}...). If they are another experiment, analyse it in its own workspace: save_workspace, then new_workspace, then open_files — markers, gates, groups and the log then stay with their own data.", foreign.len(), foreign.first().cloned().unwrap_or_default()));
             }
         }
+        Ok(out)
+    }
+
+    /// The fluorescence detector sets (panels) of the open samples, when there is more than one: which samples carry
+    /// which channels. None for a single panel. A batch of files read on two cytometers or with two naming schemes
+    /// (FITC-A vs Alexa Fluor 488-A) must be gated per panel, and nothing else told the agent so.
+    pub(super) fn panels_text(&self) -> Option<String> {
+        let mut sets: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
+        for i in 0..self.session.samples().len() {
+            let d = super::comp_view::fluor_detectors(self.session.sample(i).base_channels());
+            match sets.iter_mut().find(|(k, _)| *k == d) {
+                Some((_, v)) => v.push(i),
+                None => sets.push((d, vec![i])),
+            }
+        }
+        if sets.len() < 2 {
+            return None;
+        }
+        let ranges = |v: &[usize]| -> String {
+            let mut out: Vec<String> = Vec::new();
+            let mut k = 0;
+            while k < v.len() {
+                let mut e = k;
+                while e + 1 < v.len() && v[e + 1] == v[e] + 1 {
+                    e += 1;
+                }
+                out.push(if e == k { v[k].to_string() } else { format!("{}-{}", v[k], v[e]) });
+                k = e + 1;
+            }
+            out.join(", ")
+        };
+        Some(format!(
+            "The samples have {} different fluorescence channel sets (panels or naming schemes); gate and compensate each on its own channels:\n{}",
+            sets.len(),
+            sets.iter().enumerate().map(|(k, (d, v))| format!("  panel {}: samples {} - {}", k + 1, ranges(v), if d.is_empty() { "no fluorescence channels".to_string() } else { d.join(", ") })).collect::<Vec<_>>().join("\n")
+        ))
+    }
+
+    /// An FMO tube's percentile as the channel's positivity threshold, recorded for the app (plots draw it, get_overview
+    /// lists it, cluster naming uses it), with the share above it in the same population of every stained sample.
+    fn t_set_fmo(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let path = path_arg(input, "population")?;
+        let node = self.node_at(si, &path)?;
+        let ch = self.channel_arg(si, text(input, "channel").ok_or("'channel' is required")?)?;
+        let pct = input.get("percentile").and_then(Json::as_f64).unwrap_or(99.5);
+        let name = self.session.sample(si).name.clone();
+        let fmo_like = name.to_ascii_lowercase().contains("fmo") || crate::positivity::looks_like_control_tube(&name);
+        let level = self.session.set_fmo_from_population(si, node, &ch, pct)?;
+        let mut out = format!("FMO threshold for {} = {} (the {pct}th percentile of {} events of \"{}\" in sample {si} {name}).", self.session.channel_label(&ch), fmt_val(level), fmt_count(self.session.count(si, node)), path_text(&path));
+        if !fmo_like {
+            out.push_str(" Caution: this sample is not named as an FMO or control tube; a threshold from a stained sample is not an FMO threshold.");
+        }
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let mut rows = Vec::new();
+        for s in 0..self.session.samples().len() {
+            if s == si || crate::positivity::is_control_sample(self.session.sample(s)) || !self.session.sample(s).channels.contains(&ch) {
+                continue;
+            }
+            let Some(n) = self.session.tree(s).find(&refs) else { continue };
+            if let Some(f) = self.session.fraction_above_fmo(s, n, &ch) {
+                rows.push(format!("  {s} {}: {:.2} %", self.session.sample(s).name.trim_end_matches(".fcs"), 100.0 * f));
+            }
+        }
+        if !rows.is_empty() {
+            out.push_str(&format!("\nAbove it, in \"{}\" of each stained sample:\n{}", path_text(&path), rows.join("\n")));
+        }
+        self.status = format!("AI agent set the FMO threshold of {ch} from sample {si}.");
         Ok(out)
     }
 

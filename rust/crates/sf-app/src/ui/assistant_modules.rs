@@ -94,9 +94,18 @@ impl App {
     }
 
     fn m_classify(&mut self, input: &Json) -> R<String> {
-        let sel = self.m_samples(input)?;
         let n = self.session.samples().len();
         let labels = self.m_groups(input)?;
+        // without a sample list: the grouped samples when groups are given, otherwise every sample but the control
+        // tubes (unstained, FMO, single stains): those dominated the PCA's first components
+        let explicit = input.get("samples").and_then(Json::as_arr).is_some_and(|a| !a.is_empty());
+        let sel: Vec<usize> = if explicit {
+            self.m_samples(input)?
+        } else if input.get("groups").is_some() {
+            (0..n).filter(|&i| !labels[i].is_empty()).collect()
+        } else {
+            (0..n).filter(|&i| !crate::positivity::is_control_sample(self.session.sample(i))).collect()
+        };
         self.cmp.groups.resize(n, String::new());
         for i in 0..n {
             self.cmp.groups[i] = labels[i].clone();
@@ -111,6 +120,10 @@ impl App {
         if let (Some(m), Some(p)) = (self.xs.matrix.clone(), input.get("populations").and_then(Json::as_arr)) {
             let want: Vec<Vec<String>> = p.iter().map(|q| q.as_arr().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()).collect();
             self.xs.use_pop = m.populations.iter().map(|q| want.contains(q)).collect();
+        } else if let Some(m) = self.xs.matrix.clone() {
+            // the map's pool ("Map events") is the share of events drawn for the map, not biology
+            let pool = crate::embed::MAP_POPULATION;
+            self.xs.use_pop = m.populations.iter().map(|q| !q.iter().any(|x| x == pool)).collect();
         }
         self.run_classifier();
         let r = self.xs.class.clone().ok_or_else(|| self.status.clone())?;
@@ -127,7 +140,9 @@ impl App {
         match r.oob_accuracy {
             Some(a) => {
                 t.push_str(&format!("Random forest: out-of-bag accuracy {:.0}% (on {} of {} samples). With few samples per group this is a rough guide, not a validated classifier.\n", 100.0 * a, r.oob_counted, r.rf_samples));
-                if !r.importance.is_empty() {
+                if !r.importance.is_empty() && r.importance.iter().all(|(_, v)| v.abs() < 1e-12) {
+                    t.push_str("Population importance: every value is 0 (removing any one population does not change the out-of-bag accuracy: with so few samples the forest does not depend on one population, or several populations carry the same information).\n");
+                } else if !r.importance.is_empty() {
                     t.push_str(&format!("Most informative populations (mean accuracy drop): {}.\n", r.importance.iter().map(|(f, v)| format!("{f} {v:.3}")).collect::<Vec<_>>().join(", ")));
                 }
             }

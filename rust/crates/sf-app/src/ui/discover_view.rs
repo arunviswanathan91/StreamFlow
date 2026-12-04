@@ -239,7 +239,7 @@ impl App {
         let n = self.session.samples().len();
         // a newly loaded sample is ticked unless its name says it is a control tube (unstained, FMO, single stain...)
         for i in self.disc.sel.len()..n {
-            self.disc.sel.push(!crate::positivity::looks_like_control_tube(&self.session.samples()[i].name));
+            self.disc.sel.push(!crate::positivity::is_control_sample(&self.session.samples()[i]));
         }
         self.disc.sel.truncate(n);
         let first = (0..n).find(|&i| self.disc.sel[i]);
@@ -421,7 +421,7 @@ impl App {
             }
             if ui.small_button("Untick control tubes").on_hover_text("Unstained, FMO, isotype, beads and single-stain tubes (by name). A biological 'Control' group is kept.").clicked() {
                 for (i, s) in self.session.samples().iter().enumerate() {
-                    if crate::positivity::looks_like_control_tube(&s.name) {
+                    if crate::positivity::is_control_sample(s) {
                         self.disc.sel[i] = false;
                     }
                 }
@@ -430,7 +430,7 @@ impl App {
         egui::ScrollArea::vertical().id_salt("disc_samples").max_height(130.0).show(ui, |ui| {
             for i in 0..self.session.samples().len() {
                 let name = self.session.samples()[i].name.clone();
-                let ctl = crate::positivity::looks_like_control_tube(&name);
+                let ctl = crate::positivity::is_control_sample(&self.session.samples()[i]);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.disc.sel[i], name);
                     if ctl {

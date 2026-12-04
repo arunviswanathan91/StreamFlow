@@ -203,7 +203,7 @@ impl App {
             let (n1, n2) = (c.groups.first().map_or(0, |g| g.n), c.groups.get(1).map_or(0, |g| g.n));
             let floor = if paired { 2.0 / 2f64.powi(n1.min(n2) as i32) } else { 2.0 / binomial(n1 + n2, n1) };
             if n1 > 0 && n2 > 0 && c.p <= floor * 1.0001 + 1e-12 {
-                out.push_str(&format!("  Note: p = {:.4} is the smallest p this test can give with {} (two-sided, exact): every sample already separates the groups; more samples, not a larger difference, would lower it.\n", floor, if paired { format!("{} pairs", n1.min(n2)) } else { format!("{n1} and {n2} samples") }));
+                out.push_str(&format!("  Note: p = {:.4} is the smallest p this test can give with {} (two-sided, exact): {}; more samples, not a larger difference, would lower it.\n", floor, if paired { format!("{} pairs", n1.min(n2)) } else { format!("{n1} and {n2} samples") }, if paired { "every pair changed in the same direction (the groups' values can still overlap)" } else { "every sample of one group lies beyond every sample of the other" }));
             }
         }
         for ph in &c.posthoc {
@@ -293,8 +293,10 @@ impl App {
                 }
                 parts.push((p.last().cloned().unwrap_or_else(|| "All Events".into()), means));
             }
-            for (g, _) in &groups {
-                spec_groups.push(sp::Group { name: g.clone(), values: vec![] });
+            // each sample's total of the parts: n is the number of samples (it read 0), and the table shows them
+            for (g, members) in &groups {
+                let values = members.iter().map(|&si| (label(self, si), pops.iter().map(|p| value(self, si, p)).filter(|v| v.is_finite()).sum::<f64>())).collect();
+                spec_groups.push(sp::Group { name: g.clone(), values });
             }
             what = format!("{} of {}", metric.label(), parts.iter().map(|p| p.0.clone()).collect::<Vec<_>>().join(", "));
         } else {

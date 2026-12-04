@@ -90,8 +90,10 @@ impl App {
         let cols = cols.clamp(1, 6).min(steps.len());
         let rows = steps.len().div_ceil(cols);
         let (gap, head) = (10.0_f32, 30.0_f32);
-        let mut fig = Figure::new(gap + cols as f32 * (panel + gap), head + rows as f32 * (panel + gap));
         let name = self.session.sample(si).name.trim_end_matches(".fcs").to_string();
+        // a one-panel strategy is narrower than its title and subtitle: the canvas grows to them
+        let title_w = crate::figure::text_width(&format!("Gating strategy · {name}"), 11.0, true).max(crate::figure::text_width(&format!("{} step(s); each panel shows the parent population on the axes of the gates drawn on it", steps.len()), 7.0, false));
+        let mut fig = Figure::new((gap + cols as f32 * (panel + gap)).max(gap + title_w + 12.0), head + rows as f32 * (panel + gap));
         fig.push(Item::Text(Text::new(gap, 14.0, format!("Gating strategy · {name}"), 11.0).align(Align::Left, VAlign::Middle).bold().color([30, 30, 30, 255])));
         fig.push(Item::Text(Text::new(gap, 25.0, format!("{} step(s); each panel shows the parent population on the axes of the gates drawn on it", steps.len()), 7.0).align(Align::Left, VAlign::Middle).color([110, 110, 110, 255])));
         for (i, st) in steps.iter().enumerate() {

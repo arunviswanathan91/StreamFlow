@@ -72,10 +72,31 @@ pub fn guess_roles(names: &[String], marker: Option<&str>) -> Vec<Role> {
 pub fn looks_like_control_tube(name: &str) -> bool {
     let t = tokens(name.trim_end_matches(".fcs"));
     let has = |w: &str| t.iter().any(|x| x == w);
-    t.iter().any(|x| x.starts_with("unstain") || x == "blank" || x == "fmo" || x.starts_with("isotype") || x == "iso" || x == "beads" || x == "bead" || x == "alone" || x == "comp" || x == "compensation")
+    // "CD197FMO" and "CD48FMO" (no space before FMO) are FMO tubes too
+    t.iter().any(|x| x.starts_with("unstain") || x == "blank" || x.ends_with("fmo") || x.starts_with("fmo") || x.starts_with("isotype") || x == "iso" || x == "beads" || x == "bead" || x == "alone" || x == "comp" || x == "compensation")
         || (has("single") && (has("stain") || has("stained") || has("color") || has("colour")))
         || t.windows(2).any(|w| w[0] == "single" && w[1].starts_with("stain"))
         || has("singlestain")
+}
+
+/// A control tube: by its name (unstained, FMO, isotype, beads, compensation, "single stain"), or a single-stain
+/// tube named after its one dye ("CD45 FITC", "ZOMBIE AL700", "FOX P3 BV421": exactly one of the sample's detectors
+/// or a dye read in it is named). The one test every part of the app uses to keep control tubes out of maps, PCA and
+/// QC comparisons. A biological "Control" group is not a control tube.
+pub fn is_control_sample(s: &crate::sample::LoadedSample) -> bool {
+    if looks_like_control_tube(&s.name) {
+        return true;
+    }
+    let dets: Vec<String> = s
+        .base_channels()
+        .iter()
+        .filter(|c| {
+            let u = c.to_ascii_uppercase();
+            u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME") && !c.starts_with(crate::sample::COMP_PREFIX)
+        })
+        .cloned()
+        .collect();
+    crate::comp_auto::detector_from_name(&s.name, &dets).is_some()
 }
 
 /// One control's values on the marker, transformed like the map.
@@ -228,7 +249,7 @@ mod tests {
 
     #[test]
     fn control_tubes_are_recognised_but_a_biological_control_group_is_not() {
-        for n in ["Unstained_001.fcs", "unstained.fcs", "FMO CD25.fcs", "blank.fcs", "Isotype IgG1.fcs", "comp beads PE.fcs", "AF700 alone.fcs", "CD4 single stain.fcs", "single-stained FITC.fcs", "Compensation Controls_FITC Stained Control.fcs"] {
+        for n in ["Unstained_001.fcs", "unstained.fcs", "FMO CD25.fcs", "TREG_CD197FMO_011.fcs", "TREG_CD48FMO_013.fcs", "blank.fcs", "Isotype IgG1.fcs", "comp beads PE.fcs", "AF700 alone.fcs", "CD4 single stain.fcs", "single-stained FITC.fcs", "Compensation Controls_FITC Stained Control.fcs"] {
             assert!(looks_like_control_tube(n), "{n}");
         }
         // the user's own biological controls and ordinary samples stay in the map

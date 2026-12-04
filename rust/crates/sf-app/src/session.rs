@@ -1148,6 +1148,22 @@ impl Session {
         Ok(done)
     }
 
+    /// Record the `percentile` of a population's values on `channel` as the channel's FMO level (the same record the
+    /// window's "Set FMO" makes): read from an FMO tube that lacks that marker's dye.
+    pub fn set_fmo_from_population(&mut self, sample: usize, node: NodeId, channel: &str, percentile: f64) -> Result<f64, String> {
+        if !(0.0..=100.0).contains(&percentile) {
+            return Err("the percentile must be between 0 and 100".into());
+        }
+        let vals: Vec<f64> = self.population_values(sample, node, channel)?.into_iter().filter(|v| v.is_finite()).collect();
+        if vals.is_empty() {
+            return Err(format!("there are no events with a value for {channel} in this population"));
+        }
+        let level = sf_core::stats::percentile(&vals, percentile);
+        let source = format!("{} · {}", self.samples[sample].name, self.states[sample].tree.path(node).map(|p| if p.is_empty() { "All Events".to_string() } else { p.join(" ▸ ") }).unwrap_or_default());
+        self.fmo.insert(channel.to_string(), Fmo { level, source, n: vals.len(), percentile });
+        Ok(level)
+    }
+
     /// Fraction (0..=1) of a population's events at or above the channel's FMO level.
     pub fn fraction_above_fmo(&mut self, sample: usize, node: NodeId, channel: &str) -> Option<f64> {
         let level = self.fmo.get(channel)?.level;

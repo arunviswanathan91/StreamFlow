@@ -279,7 +279,10 @@ fn detector_base(name: &str) -> &str {
 /// event count is judged against the tubes of the same panel only (another experiment loaded beside it has other
 /// event counts).
 pub fn report_among(all: &[LoadedSample], si: usize) -> String {
-    let same: Vec<f64> = all.iter().filter(|o| o.channels == all[si].channels).map(|o| o.n_events as f64).collect();
+    // the same panel AND the same kind: control tubes (unstained, FMO, single stains) are usually shorter acquisitions,
+    // and a sample judged against them looked "65 % above the median"
+    let ctl = crate::positivity::is_control_sample(&all[si]);
+    let same: Vec<f64> = all.iter().filter(|o| o.channels == all[si].channels && crate::positivity::is_control_sample(o) == ctl).map(|o| o.n_events as f64).collect();
     let median = if same.len() >= 2 { sf_core::stats::median(&same) } else { median_events(all) };
     let r = report(&all[si], median);
     match voltage_note(all, si) {
