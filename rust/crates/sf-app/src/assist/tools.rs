@@ -84,6 +84,7 @@ const TOOLS: &str = r#"[
 {"name":"run_kinetics","description":"A signal over acquisition time (e.g. calcium flux after stimulation): the median of a channel in time bins for each sample, averaged per group with SD.","input_schema":{"type":"object","properties":{"samples":{"type":"array","items":{"type":"integer"}},"population":{"type":"array","items":{"type":"string"}},"channel":{"type":"string"},"time_channel":{"type":"string","description":"Default Time."},"bins":{"type":"integer"},"groups":{"description":"{\"name\": [sample numbers]} or a list of sample group names; default: each sample on its own."}},"required":["channel"]}},
 {"name":"run_longitudinal","description":"A statistic of a population across timepoints, one series per subject (e.g. % CD4+ in each patient at day 0, 7, 28).","input_schema":{"type":"object","properties":{"timepoints":{"type":"array","items":{"type":"object","properties":{"sample":{"type":"integer"},"subject":{"type":"string"},"time":{"type":"number"}},"required":["sample","subject","time"]}},"population":{"type":"array","items":{"type":"string"}},"metric":{"type":"string","description":"As population_stats: pct_total (default), pct_parent, count, median, mean, geomean, cv ..."},"channel":{"type":"string"}},"required":["timepoints"]}},
 {"name":"spectral_unmix","description":"Spectral unmixing: build each dye's signature from its single-stain control (by default guessed from file names such as 'PE alone' or 'FITC single'; an unstained tube adds per-cell autofluorescence), report their quality (condition number, collinearity, crosstalk, too-similar pairs, rejected controls), then unmix the samples into Unmix- channels.","input_schema":{"type":"object","properties":{"controls":{"type":"array","items":{"type":"object","properties":{"sample":{"type":"integer"},"dye":{"type":"string"}},"required":["sample","dye"]}},"unstained":{"type":"integer"},"method":{"type":"string","enum":["wls","ols","nnls"],"description":"wls (default), ols, or nnls (never negative, slower)."},"signature":{"type":"string","enum":["medians","slope","brightest"]},"autofluorescence":{"type":"boolean"},"samples":{"type":"array","items":{"type":"integer"},"description":"Default: every sample that is not a control."}}}},
+{"name":"agent_folders","description":"Where you may read files from and write files to (set by the user; any other path is refused). Check this before choosing where to save.","input_schema":{"type":"object","properties":{}}},
 {"name":"screenshot","description":"A picture of the StreamFLOW window as the user sees it right now (only with the app open, not headless).","input_schema":{"type":"object","properties":{}}}
 ]"#;
 
@@ -121,7 +122,7 @@ mod tests {
     #[test]
     fn every_tool_has_a_name_a_description_and_an_object_schema() {
         let all = all();
-        assert_eq!(all.len(), 56);
+        assert_eq!(all.len(), 57);
         for t in &all {
             let name = t.get("name").and_then(Json::as_str).unwrap();
             assert!(name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{name}");

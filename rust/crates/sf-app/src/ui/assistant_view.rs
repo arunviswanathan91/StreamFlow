@@ -37,6 +37,8 @@ pub struct State {
     pub headless: bool,
     /// What the last background job (map, clustering) reported when it finished.
     pub job_note: Option<String>,
+    /// Where agents may read and write; read from the settings on first use (tests: anywhere unless set).
+    pub folders: Option<crate::assist::folders::Folders>,
 }
 
 struct AppRow {
@@ -57,7 +59,7 @@ fn scan_apps() -> Vec<AppRow> {
 impl Default for State {
     fn default() -> Self {
         let (hub, inbox) = channel();
-        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None, headless: false, job_note: None }
+        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None, headless: false, job_note: None, folders: None }
     }
 }
 
@@ -254,6 +256,8 @@ impl App {
             ui.separator();
             egui::ScrollArea::vertical().id_salt("agents_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 self.ai_apps_section(ui);
+                ui.separator();
+                self.ai_folders_section(ui);
                 egui::CollapsingHeader::new(RichText::new("Without a window (scripts, batches)").strong()).default_open(false).show(ui, |ui| {
                     ui.label(RichText::new("streamflow mcp --headless [files]   an MCP server on its own copy of the data\nstreamflow run files.fcs --cmd NAME --params JSON ... --out result.sfw\nstreamflow commands   lists every command and its parameters").monospace().size(10.5));
                 });
@@ -374,5 +378,56 @@ impl App {
             ui.label(RichText::new("Chat websites run in the provider's cloud and cannot start a program on your computer, so they cannot use StreamFLOW. Use a desktop app instead: the ChatGPT desktop app (via Codex above), or Cherry Studio, Qwen Code, Cline or LM Studio with a DeepSeek, Kimi or Qwen model.").size(10.5));
         });
         ui.label(RichText::new(format!("The entry starts {exe}. If you move StreamFLOW, press Update.")).size(10.0).color(theme::muted()));
+    }
+}
+
+impl App {
+    /// "Folders AI apps may use": where agents may read files from and write files to. Only the user sets this.
+    fn ai_folders_section(&mut self, ui: &mut egui::Ui) {
+        let mut f = self.ai.folders.get_or_insert_with(|| if cfg!(test) { crate::assist::folders::Folders::anywhere() } else { crate::assist::agent_folders() }).clone();
+        let before = f.clone();
+        ui.label(RichText::new("Folders AI apps may use").strong());
+        ui.label(RichText::new("Every command that opens or saves a file is checked against these. AI apps cannot change them.").size(10.5).color(theme::muted()));
+        for (title, write) in [("Read files from", false), ("Write files to", true)] {
+            let list = if write { &mut f.write } else { &mut f.read };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(11.5));
+                let mut any = list.is_none();
+                if ui.checkbox(&mut any, "anywhere").changed() {
+                    *list = if any { None } else { Some(std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).into_iter().collect()) };
+                }
+            });
+            if let Some(v) = list {
+                let mut gone = None;
+                for (i, p) in v.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                            gone = Some(i);
+                        }
+                        ui.label(RichText::new(p.display().to_string()).size(10.5).monospace());
+                    });
+                }
+                if let Some(i) = gone {
+                    v.remove(i);
+                }
+                if v.is_empty() {
+                    ui.label(RichText::new("No folder: AI apps cannot read or write any file.").size(10.5).color(theme::warn()));
+                }
+                if ui.small_button("Add folder…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        if !v.contains(&p) {
+                            v.push(p);
+                        }
+                    }
+                }
+            }
+            ui.add_space(4.0);
+        }
+        if f != before {
+            if let Err(e) = crate::assist::set_agent_folders(&f) {
+                self.status = format!("Could not save the folder setting: {e}");
+            }
+            self.ai.folders = Some(f);
+        }
     }
 }

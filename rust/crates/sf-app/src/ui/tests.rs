@@ -4830,3 +4830,27 @@ fn an_agent_runs_cross_sample_classifier_kinetics_and_longitudinal() {
     assert!(l.contains("P1\t0") && l.contains("P2\t7"), "{l}");
     assert!(app.run_tool("run_longitudinal", &j("{}")).is_error);
 }
+
+#[test]
+fn an_agent_reads_and_writes_only_in_the_folders_the_user_allows() {
+    let mut app = app_with_sample();
+    let base = std::env::temp_dir().join(format!("sf-allow-{}", crate::assist::bridge::new_token()));
+    let (inbox, outbox, other) = (base.join("in"), base.join("out"), base.join("other"));
+    for d in [&inbox, &outbox, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    app.ai.folders = Some(crate::assist::folders::Folders { read: Some(vec![inbox.clone()]), write: Some(vec![outbox.clone()]) });
+    let p = |d: &std::path::Path, f: &str| sf_core::json::Json::Str(d.join(f).display().to_string()).write();
+    let told = app.run_tool("agent_folders", &j("{}"));
+    assert!(told.text.contains(&inbox.display().to_string()) && told.text.contains(&outbox.display().to_string()), "{}", told.text);
+    let refused = app.run_tool("export_statistics", &j(&format!(r#"{{"path":{},"populations":[[]],"metrics":["count"]}}"#, p(&other, "s.csv"))));
+    assert!(refused.is_error && refused.text.contains("refused") && !other.join("s.csv").exists(), "{}", refused.text);
+    let ok = app.run_tool("export_statistics", &j(&format!(r#"{{"path":{},"populations":[[]],"metrics":["count"]}}"#, p(&outbox, "s.csv"))));
+    assert!(!ok.is_error && outbox.join("s.csv").is_file(), "{}", ok.text);
+    // reading is checked against the read folders: the out folder is not readable, and .. does not climb out
+    let r = app.run_tool("open_files", &j(&format!(r#"{{"paths":[{}]}}"#, p(&outbox, "s.csv"))));
+    assert!(r.is_error && r.text.contains("read"), "{}", r.text);
+    let up = app.run_tool("open_workspace", &j(&format!(r#"{{"path":{}}}"#, p(&inbox, "../other/w.sfw"))));
+    assert!(up.is_error && up.text.contains("refused"), "{}", up.text);
+    let _ = std::fs::remove_dir_all(&base);
+}

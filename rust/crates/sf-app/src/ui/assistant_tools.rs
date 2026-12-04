@@ -91,6 +91,16 @@ fn describe_gate(g: &Gate) -> String {
 impl App {
     /// Run one assistant tool. `ask_user` is not handled here (the panel holds it until the user answers).
     pub fn run_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
+        // files and folders only where the user lets agents read and write
+        let folders = self.ai.folders.get_or_insert_with(|| if cfg!(test) { crate::assist::folders::Folders::anywhere() } else { crate::assist::agent_folders() }).clone();
+        if name == "agent_folders" {
+            return ToolOutput::ok(folders.describe());
+        }
+        for (p, write) in crate::assist::folders::paths_of(name, input) {
+            if let Err(e) = folders.check(&p, write) {
+                return ToolOutput::err(e);
+            }
+        }
         if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
             return out;
         }

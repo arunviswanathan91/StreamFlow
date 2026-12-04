@@ -14,6 +14,7 @@
 pub mod bridge;
 pub mod clients;
 pub mod crypto;
+pub mod folders;
 pub mod mcp;
 pub mod tools;
 
@@ -115,7 +116,7 @@ pub fn user_dir() -> Option<std::path::PathBuf> {
 }
 
 /// The agent settings (`agents.json` in [`user_dir`]); `{}` when there are none yet.
-fn settings() -> Json {
+pub(crate) fn settings() -> Json {
     user_dir().and_then(|d| std::fs::read_to_string(d.join("agents.json")).ok()).and_then(|t| Json::parse(&t).ok()).unwrap_or_else(Json::obj)
 }
 
@@ -200,4 +201,15 @@ mod tests {
         req.reply.send(ToolOutput::ok("done")).unwrap();
         assert_eq!(h.join().unwrap().text, "done");
     }
+}
+
+/// Where agents may read and write (see [`folders`]).
+pub fn agent_folders() -> folders::Folders {
+    folders::Folders::from_settings(&settings())
+}
+
+pub fn set_agent_folders(f: &folders::Folders) -> Result<(), String> {
+    let dir = user_dir().ok_or("no user folder (APPDATA) to keep the setting in")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(dir.join("agents.json"), f.to_settings(settings()).write()).map_err(|e| e.to_string())
 }
