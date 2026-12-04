@@ -347,8 +347,11 @@ impl App {
         doc
     }
 
-    /// Load the FCS files a workspace lists that are not loaded yet: from the saved path, or, when the folder has
-    /// moved, from beside the workspace file (`base`). Returns a note for every file that could not be found or read.
+    /// Load the FCS files a workspace lists that are not loaded yet: from beside the workspace file (`base`), by
+    /// bare file name, or else from the saved path when that is a plain local path (never a network share or a
+    /// device path: opening a workspace someone sent must not make Windows contact their server). Every candidate
+    /// is put to the session's load guard before it is touched. Returns a note for every file that could not be
+    /// found, was refused, or could not be read.
     pub fn load_workspace_samples(&mut self, j: &Json, base: Option<&std::path::Path>) -> Vec<String> {
         let mut notes = Vec::new();
         let Some(list) = j.get("samples").and_then(Json::as_arr) else { return notes };
@@ -357,14 +360,35 @@ impl App {
             if self.session.samples().iter().any(|l| l.name == name) {
                 continue;
             }
-            let saved = s.get("file").and_then(|f| f.as_str()).map(std::path::PathBuf::from);
-            let beside = saved.as_ref().and_then(|p| p.file_name()).or(Some(std::ffi::OsStr::new(name))).and_then(|f| base.map(|b| b.join(f)));
-            match saved.iter().chain(beside.iter()).find(|p| p.is_file()) {
+            let saved_text = s.get("file").and_then(|f| f.as_str());
+            let saved = saved_text.map(std::path::PathBuf::from);
+            let bare = saved_text.and_then(sf_gating::wsp::bare_file_name).or_else(|| sf_gating::wsp::bare_file_name(name));
+            let beside = bare.and_then(|f| base.map(|b| b.join(f)));
+            let mut refused = Vec::new();
+            let mut found = None;
+            let candidates = beside.iter().map(|p| (p, false)).chain(saved.iter().map(|p| (p, true)));
+            for (p, from_text) in candidates {
+                // the folder the user opened the workspace from is theirs; a path written inside the file is not
+                if from_text && !crate::session::is_plain_local_path(p) {
+                    refused.push(format!("{} is not a local file path", p.display()));
+                    continue;
+                }
+                if let Err(e) = self.session.guard_load(p) {
+                    refused.push(e);
+                    continue;
+                }
+                if p.is_file() {
+                    found = Some(p.clone());
+                    break;
+                }
+            }
+            match found {
                 Some(p) => {
-                    if let Err(e) = self.session.load_fcs(p) {
+                    if let Err(e) = self.session.load_fcs(&p) {
                         notes.push(format!("{name}: could not be read ({e})"));
                     }
                 }
+                None if !refused.is_empty() => notes.push(format!("{name}: not opened: {}", refused.join("; "))),
                 None => notes.push(format!("{name}: file not found{} — load it and open the workspace again to restore its gates", saved.map_or(String::new(), |p| format!(" at {}", p.display())))),
             }
         }
@@ -506,14 +530,24 @@ impl App {
     }
 
     pub fn import_flowjo_path(&mut self, path: &std::path::Path) {
+        let _ = self.try_import_flowjo_path(path);
+    }
+
+    /// Import a FlowJo workspace; the status line says what happened either way. `Err` when the file could not
+    /// be read or imported.
+    pub fn try_import_flowjo_path(&mut self, path: &std::path::Path) -> Result<crate::session::ImportReport, String> {
         let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        self.status = match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| self.session.import_wsp(&t, &dir)) {
+        match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| self.session.import_wsp(&t, &dir)) {
             Ok(r) => {
                 self.ws.reset();
-                r.summary()
+                self.status = r.summary();
+                Ok(r)
             }
-            Err(e) => format!("Could not import {}: {e}", path.display()),
-        };
+            Err(e) => {
+                self.status = format!("Could not import {}: {e}", path.display());
+                Err(self.status.clone())
+            }
+        }
     }
 
     // ---- analysis log -----------------------------------------------------------------------------

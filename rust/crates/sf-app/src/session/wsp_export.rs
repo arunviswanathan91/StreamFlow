@@ -17,8 +17,33 @@ use sf_gating::{BoolExpr, Gate, GateKind, GateTree, NodeId, NodeKind, Quad};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+/// Text for an XML 1.0 attribute value. Tab and line breaks are written as character references (a
+/// reader would otherwise turn them into spaces); other control characters, which XML 1.0 forbids
+/// even as references, become U+FFFD so the file stays readable by every XML reader.
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn control_characters_never_reach_the_xml() {
+    assert_eq!(esc("a\u{1}b\tc\n<&\"\u{FFFF}"), "a\u{FFFD}b&#9;c&#10;&lt;&amp;&quot;\u{FFFD}");
+    let doc = format!("<r a=\"{}\"/>", esc("x\u{7}\ty\r\nz"));
+    assert_eq!(sf_core::xml::parse(&doc).unwrap().attr("a"), Some("x\u{FFFD}\ty\r\nz"));
 }
 
 /// Percent-encode a path for a `file:` URI: a "+" left raw reads back as a space in some readers (FlowKit lost a
@@ -190,16 +215,42 @@ impl Session {
             // FlowJo names a sample node by the file's own $FIL (readers such as FlowKit match on it), else the file name
             let node_name = s.keywords.iter().find(|(k, _)| k.trim().eq_ignore_ascii_case("$FIL")).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| s.name.clone());
             let _ = write!(x, "<SampleNode name=\"{}\" annotation=\"\" owningGroup=\"\" sampleID=\"{}\" count=\"{}\">", esc(&node_name), ids[si], s.n_events);
-            // the tree, written depth first; a population that cannot be written takes what is below it along
+            // the tree, written depth first with an explicit stack (any depth: no recursion); a population that
+            // cannot be written takes what is below it along
             fn write_children(tree: &GateTree, n: NodeId, axes: &BTreeMap<String, ScaleSpec>, usable: &dyn Fn(&str) -> bool, out: &mut String, notes: &mut Vec<String>, label: &str, counts: &[usize]) {
-                let kids = tree.children(n).map(|c| c.to_vec()).unwrap_or_default();
-                if kids.is_empty() {
-                    return;
+                enum Step {
+                    /// Write the `<Subpopulations>` of a node.
+                    Kids(NodeId),
+                    /// Write one population and, after it, its children.
+                    Node(NodeId),
+                    /// Closing text; `true` also leaves the population on top of `names`.
+                    End(String, bool),
                 }
-                out.push_str("<Subpopulations>");
-                for k in kids {
+                // names of the populations currently open, so a population's path costs nothing to build
+                let mut names: Vec<String> = Vec::new();
+                let mut work = vec![Step::Kids(n)];
+                while let Some(step) = work.pop() {
+                    let k = match step {
+                        Step::Kids(p) => {
+                            let kids = tree.children(p).map(|c| c.to_vec()).unwrap_or_default();
+                            if !kids.is_empty() {
+                                out.push_str("<Subpopulations>");
+                                work.push(Step::End("</Subpopulations>".into(), false));
+                                work.extend(kids.into_iter().rev().map(Step::Node));
+                            }
+                            continue;
+                        }
+                        Step::End(text, pop) => {
+                            out.push_str(&text);
+                            if pop {
+                                names.pop();
+                            }
+                            continue;
+                        }
+                        Step::Node(k) => k,
+                    };
                     let name = tree.name(k).unwrap_or("?");
-                    let path = tree.path(k).unwrap_or_default().join("/");
+                    let path = || names.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join("/");
                     let count = counts.get(k).copied().unwrap_or(0);
                     let open = match tree.kind(k) {
                         Ok(NodeKind::Gate(g)) => {
@@ -228,20 +279,49 @@ impl Session {
                     match open {
                         Ok(head) => {
                             let tag = if head.starts_with("<Population") { "Population" } else { &head[1..head.find(' ').unwrap_or(4)] };
-                            let tag = tag.to_string();
+                            let end = format!("</{tag}>");
                             out.push_str(&head);
-                            write_children(tree, k, axes, usable, out, notes, label, counts);
-                            let _ = write!(out, "</{tag}>");
+                            names.push(name.to_string());
+                            // popped in reverse: the children, then the closing tag
+                            work.push(Step::End(end, true));
+                            work.push(Step::Kids(k));
                         }
-                        Err(e) => notes.push(format!("{label}: '{path}' not written, with what is below it: {e}")),
+                        Err(e) => notes.push(format!("{label}: '{}' not written, with what is below it: {e}", path())),
                     }
                 }
-                out.push_str("</Subpopulations>");
             }
             write_children(tree, GateTree::ROOT, &axes, &usable, &mut x, &mut notes, label, &all_counts[si]);
             x.push_str("</SampleNode>\n</Sample>\n");
         }
         x.push_str("</SampleList>\n</Workspace>\n");
         (x, notes)
+    }
+}
+
+#[cfg(test)]
+mod deep_tests {
+    use super::*;
+
+    #[test]
+    fn a_very_deep_gating_tree_exports_without_recursion() {
+        // golden invariant: any depth works; 50,000 levels overflowed the stack when each level recursed
+        let mut s = Session::new();
+        let ev: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        s.add_sample(crate::sample::LoadedSample::synthetic("d.fcs", &["FSC-A"], vec![1024.0], ev));
+        let depth = 50_000;
+        let mut cur = GateTree::ROOT;
+        for i in 0..depth {
+            cur = s.states[0].tree.add_gate(cur, &format!("L{i}"), Gate::interval("FSC-A", 0.0, 100.0).unwrap()).unwrap();
+        }
+        // one population that cannot be written: its note names its full path, built without walking the tree
+        s.states[0].tree.add_gate(cur, "Map", Gate::interval("Map-1", 0.0, 1.0).unwrap()).unwrap();
+        let (xml, notes) = s.to_wsp();
+        assert_eq!(xml.matches("<Population ").count(), depth);
+        assert_eq!(xml.matches("</Population>").count(), depth);
+        assert_eq!(xml.matches("<Subpopulations>").count(), xml.matches("</Subpopulations>").count());
+        let l0 = xml.find("name=\"L0\"").unwrap();
+        assert!(xml[l0..].contains("name=\"L1\""), "children nest inside their parent");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("'L0/L1/L2/") && notes[0].contains(&format!("L{}/Map'", depth - 1)), "{}", &notes[0][notes[0].len().saturating_sub(200)..]);
     }
 }

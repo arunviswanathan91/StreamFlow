@@ -2,6 +2,7 @@
 //! channels named `Comp-<detector>` appended after the file's own channels, so axes, gates and statistics
 //! treat them like any other channel and nothing downstream needs a special case.
 
+use crate::stats_table::{csv_field, csv_split_line};
 use sf_core::compensation::{Compensation, Mode};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,8 +42,12 @@ impl CompInfo {
 pub fn parse_spillover(text: &str) -> Result<(Vec<String>, Vec<f64>), String> {
     let parts: Vec<&str> = text.split(',').map(str::trim).collect();
     let n: usize = parts.first().and_then(|p| p.parse().ok()).ok_or("spillover does not start with a channel count")?;
-    if n == 0 || parts.len() != 1 + n + n * n {
-        return Err(format!("spillover declares {n} channels but has {} fields (expected {})", parts.len(), 1 + n + n * n));
+    // Checked: a declared count near usize::MAX would wrap `1 + n + n*n` to a small number that
+    // matches the field count, and the slices below would then panic.
+    let expected = n.checked_mul(n).and_then(|nn| nn.checked_add(n)).and_then(|v| v.checked_add(1));
+    if n == 0 || expected != Some(parts.len()) {
+        let want = expected.map_or_else(|| "an impossible number".to_string(), |e| e.to_string());
+        return Err(format!("spillover declares {n} channels but has {} fields (expected {want})", parts.len()));
     }
     let names: Vec<String> = parts[1..=n].iter().map(|s| s.to_string()).collect();
     let vals: Vec<f64> = parts[n + 1..].iter().map(|v| v.parse::<f64>().map_err(|_| format!("bad spillover value '{v}'"))).collect::<Result<_, _>>()?;
@@ -248,7 +253,9 @@ mod tests {
     fn spillover_text_parses_and_bad_text_is_rejected() {
         let (n, v) = parse_spillover("2,FITC-A,PE-A,1,0.3,0,1").unwrap();
         assert_eq!((n, v), (vec!["FITC-A".to_string(), "PE-A".to_string()], vec![1.0, 0.3, 0.0, 1.0]));
-        for bad in ["", "x,a,b", "2,a,b,1,0,0", "2,a,b,1,0,0,1,9", "0", "1,a,nan"] {
+        // 18446744073709551615 = usize::MAX: `1 + n + n*n` wraps to 1, the field count of the text
+        // itself, so an unchecked length test passed and slicing panicked.
+        for bad in ["", "x,a,b", "2,a,b,1,0,0", "2,a,b,1,0,0,1,9", "0", "1,a,nan", "18446744073709551615", "4294967296,a", "-1,a"] {
             assert!(parse_spillover(bad).is_err(), "{bad:?}");
         }
     }
@@ -318,22 +325,22 @@ mod tests {
 /// (diagonal 1) or percentages (diagonal 100); the diagonal decides.
 pub fn parse_matrix_csv(text: &str) -> Result<CompInfo, String> {
     let sep = if text.contains('\t') { '\t' } else { ',' };
-    let rows: Vec<Vec<&str>> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| l.split(sep).map(str::trim).collect()).collect();
+    let rows: Vec<Vec<String>> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| csv_split_line(l, sep)).collect();
     if rows.len() < 2 {
         return Err("a matrix file needs a header row and at least one data row".into());
     }
-    let header: Vec<String> = rows[0].iter().filter(|c| !c.is_empty()).map(|c| c.trim_matches('"').to_string()).collect();
+    let header: Vec<String> = rows[0].iter().filter(|c| !c.is_empty()).cloned().collect();
     let n = header.len();
     if n == 0 || rows.len() - 1 != n {
         return Err(format!("expected {n} data rows for {n} detectors, found {}", rows.len() - 1));
     }
     let mut vals = Vec::with_capacity(n * n);
     for (i, r) in rows[1..].iter().enumerate() {
-        let cells: Vec<&str> = if r.len() == n + 1 { r[1..].to_vec() } else { r.clone() };
+        let cells: &[String] = if r.len() == n + 1 { &r[1..] } else { &r[..] };
         if cells.len() != n {
             return Err(format!("row {} has {} values, expected {n}", i + 1, cells.len()));
         }
-        if r.len() == n + 1 && r[0].trim_matches('"') != header[i] {
+        if r.len() == n + 1 && r[0] != header[i] {
             return Err(format!("row {} is labelled '{}' but the header says '{}'", i + 1, r[0], header[i]));
         }
         for c in cells {
@@ -357,9 +364,10 @@ pub fn parse_matrix_csv(text: &str) -> Result<CompInfo, String> {
 /// CSV with a header row and a name column, values as fractions.
 pub fn matrix_to_csv(m: &CompInfo) -> String {
     let n = m.detectors.len();
-    let mut out = format!(",{}\n", m.detectors.join(","));
+    let names: Vec<String> = m.detectors.iter().map(|d| csv_field(d)).collect();
+    let mut out = format!(",{}\n", names.join(","));
     for i in 0..n {
-        out.push_str(&m.detectors[i]);
+        out.push_str(&names[i]);
         for j in 0..n {
             out.push_str(&format!(",{}", m.spill[i * n + j]));
         }
@@ -383,6 +391,15 @@ mod csv_tests {
         // quoted names and a % suffix are tolerated
         let q = parse_matrix_csv("\"A\",\"B\"\n100%,5%\n0%,100%\n").unwrap();
         assert_eq!(q.spill, vec![1.0, 0.05, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn detector_names_are_escaped_and_still_round_trip() {
+        let m = CompInfo { detectors: vec!["=1+1".into(), "B,C".into()], spill: vec![1.0, 0.1, 0.0, 1.0], source: "x".into() };
+        let csv = matrix_to_csv(&m);
+        assert!(!csv.lines().any(|l| l.starts_with('=') || l.contains(",=")), "{csv}");
+        let back = parse_matrix_csv(&csv).unwrap();
+        assert_eq!((back.detectors, back.spill), (m.detectors, m.spill));
     }
 
     #[test]

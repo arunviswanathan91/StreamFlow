@@ -49,6 +49,71 @@ fn path_text(p: &[String]) -> String {
     }
 }
 
+/// One statistic of one population.
+enum StatCell {
+    /// The sample has no such population.
+    Absent,
+    /// Defined nowhere (an empty population's median, ...).
+    Undefined,
+    Value(f64),
+}
+
+/// A statistics table before formatting: header per column, which columns are counts, and
+/// `(sample, population, cells)` rows.
+struct StatRows {
+    header: Vec<String>,
+    is_count: Vec<bool>,
+    rows: Vec<(String, String, Vec<StatCell>)>,
+}
+
+impl StatRows {
+    /// CSV: names escaped against spreadsheet formulas, numbers plain (no thousands separators,
+    /// full precision), undefined values blank.
+    fn to_csv(&self) -> String {
+        use crate::stats_table::csv_field;
+        let mut out = String::from("sample,population");
+        for h in &self.header {
+            out.push(',');
+            out.push_str(&csv_field(h));
+        }
+        out.push('\n');
+        for (sample, pop, cells) in &self.rows {
+            out.push_str(&csv_field(sample));
+            out.push(',');
+            out.push_str(&csv_field(pop));
+            for (c, &count) in cells.iter().zip(&self.is_count) {
+                out.push(',');
+                match c {
+                    StatCell::Absent => out.push_str("absent"),
+                    StatCell::Undefined => {}
+                    StatCell::Value(v) if count => out.push_str(&format!("{}", v.round())),
+                    StatCell::Value(v) => out.push_str(&format!("{v}")),
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Spreadsheet rows: names as text, every statistic as a number.
+    fn to_cells(&self) -> Vec<Vec<crate::office::Cell>> {
+        use crate::office::Cell;
+        let mut head = vec![Cell::Text("sample".into()), Cell::Text("population".into())];
+        head.extend(self.header.iter().map(|h| Cell::Text(h.clone())));
+        let mut out = vec![head];
+        for (sample, pop, cells) in &self.rows {
+            let mut row = vec![Cell::Text(sample.clone()), Cell::Text(pop.clone())];
+            row.extend(cells.iter().map(|c| match c {
+                StatCell::Absent => Cell::Text("absent".into()),
+                StatCell::Undefined => Cell::Empty,
+                StatCell::Value(v) => Cell::Num(*v),
+            }));
+            out.push(row);
+        }
+        out
+    }
+}
+
 fn fmt_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -448,6 +513,26 @@ impl App {
     }
 
     fn t_stats(&mut self, input: &Json) -> R<String> {
+        let t = self.stats_rows(input)?;
+        let mut out = format!("sample\tpopulation\t{}\n", t.header.join("\t"));
+        for (sample, pop, cells) in &t.rows {
+            let cells: Vec<String> = cells
+                .iter()
+                .zip(&t.is_count)
+                .map(|(c, &count)| match c {
+                    StatCell::Absent => "absent".to_string(),
+                    StatCell::Undefined => "-".to_string(),
+                    StatCell::Value(v) if count => fmt_count(*v as usize),
+                    StatCell::Value(v) => format!("{v:.4}"),
+                })
+                .collect();
+            out.push_str(&format!("{sample}\t{pop}\t{}\n", cells.join("\t")));
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    /// The numbers behind `population_stats` / `export_statistics`, unformatted.
+    fn stats_rows(&mut self, input: &Json) -> R<StatRows> {
         self.need_samples()?;
         let n = self.session.samples().len();
         let samples: Vec<usize> = match input.get("samples").and_then(Json::as_arr) {
@@ -479,22 +564,27 @@ impl App {
                 cols.push((m, None));
             }
         }
-        let mut out = format!("sample\tpopulation\t{}\n", cols.iter().map(|(m, c)| match c {
-            Some(c) => format!("{} {c}", m.label()),
-            None => m.label(),
-        }).collect::<Vec<_>>().join("\t"));
+        let header = cols
+            .iter()
+            .map(|(m, c)| match c {
+                Some(c) => format!("{} {c}", m.label()),
+                None => m.label(),
+            })
+            .collect();
+        let is_count = cols.iter().map(|(m, _)| matches!(m, Metric::Count)).collect();
+        let mut rows = Vec::new();
         for &si in &samples {
             for p in &pops {
                 let refs: Vec<&str> = p.iter().map(String::as_str).collect();
                 let node = if p.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(si).find(&refs) };
-                let cells: Vec<String> = match node {
-                    None => cols.iter().map(|_| "absent".to_string()).collect(),
-                    Some(node) => cols.iter().map(|(m, c)| node_stat(&mut self.session, si, node, *m, c.as_deref().unwrap_or("")).map_or("-".into(), |v| if matches!(m, Metric::Count) { fmt_count(v as usize) } else { format!("{v:.4}") })).collect(),
+                let cells: Vec<StatCell> = match node {
+                    None => cols.iter().map(|_| StatCell::Absent).collect(),
+                    Some(node) => cols.iter().map(|(m, c)| node_stat(&mut self.session, si, node, *m, c.as_deref().unwrap_or("")).map_or(StatCell::Undefined, StatCell::Value)).collect(),
                 };
-                out.push_str(&format!("{}\t{}\t{}\n", self.session.sample(si).name, path_text(p), cells.join("\t")));
+                rows.push((self.session.sample(si).name.clone(), path_text(p), cells));
             }
         }
-        Ok(out.trim_end().to_string())
+        Ok(StatRows { header, is_count, rows })
     }
 
     // ---- changing ---------------------------------------------------------------------------------
@@ -739,7 +829,17 @@ impl App {
         if self.has_unsaved_changes() {
             return Err("the open workspace has unsaved changes; save them first (save_workspace) or ask the user".into());
         }
-        let notes = self.open_workspace_path(&path)?;
+        // a file that cannot be read or is not a workspace leaves the open one as it was
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        Json::parse(&text).map_err(|e| format!("{} is not a workspace file: {e}", path.display()))?;
+        // a workspace replaces what is open, as File > Open does
+        self.new_workspace_now();
+        // the FCS files the workspace names are read only from the folders agents may read
+        let folders = self.ai.folders.clone().unwrap_or_else(crate::assist::agent_folders);
+        self.session.load_guard = Some(Box::new(move |p: &std::path::Path| folders.check(p, false)));
+        let opened = self.open_workspace_path(&path);
+        self.session.load_guard = None;
+        let notes = opened?;
         let n = self.session.samples().len();
         Ok(format!("Opened {}: {n} sample(s).{}", path.display(), if notes.is_empty() { String::new() } else { format!(" Notes: {}", notes.join("; ")) }))
     }
@@ -758,21 +858,11 @@ impl App {
 
     fn t_export_stats(&mut self, input: &Json) -> R<String> {
         let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required")?);
-        let table = self.t_stats(input)?;
+        let table = self.stats_rows(input)?;
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if ext == "xlsx" {
-            let bytes = crate::office::xlsx("Statistics", &super::assistant_export::tsv_cells(&table));
-            std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-            return Ok(format!("Wrote {} row(s) to {}.", table.lines().count().saturating_sub(1), path.display()));
-        }
-        // the table is tab-separated text; a CSV quotes every cell that needs it
-        let csv: String = table
-            .lines()
-            .map(|l| l.split('\t').map(|c| if c.contains([',', '"', '\n']) { format!("\"{}\"", c.replace('"', "\"\"")) } else { c.replace(',', "") }).collect::<Vec<_>>().join(","))
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(&path, csv + "\n").map_err(|e| format!("could not write {}: {e}", path.display()))?;
-        Ok(format!("Wrote {} row(s) to {}.", table.lines().count().saturating_sub(1), path.display()))
+        let bytes = if ext == "xlsx" { crate::office::xlsx("Statistics", &table.to_cells())? } else { table.to_csv().into_bytes() };
+        std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        Ok(format!("Wrote {} row(s) to {}.", table.rows.len(), path.display()))
     }
 
     fn t_set_marker(&mut self, input: &Json) -> R<String> {
@@ -835,4 +925,38 @@ pub fn parse_metric(m: &str) -> R<Metric> {
 #[cfg(test)]
 pub fn fmt_count_for_tests(n: usize) -> String {
     fmt_count(n)
+}
+
+#[cfg(test)]
+mod export_statistics_tests {
+    use super::*;
+
+    #[test]
+    fn exported_statistics_have_plain_numbers_and_names_that_cannot_run_as_formulas() {
+        let mut app = App::new();
+        let ev: Vec<f32> = (0..3000).flat_map(|i| [(i % 1000) as f32 * 100.0, 1.0]).collect();
+        app.session.add_sample(crate::sample::LoadedSample::synthetic("=evil.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+        let g = app.run_tool("create_gate", &Json::parse(r#"{"parent":[],"name":"+SUM(A1)","type":"interval","x_channel":"FSC-A","x_min":-1,"x_max":1000000}"#).unwrap());
+        assert!(!g.is_error, "{}", g.text);
+        let dir = std::env::temp_dir().join(format!("sf-xstats-{}", crate::assist::bridge::new_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.csv");
+        let args = |p: &std::path::Path| Json::parse(&format!(r#"{{"path":{},"populations":[["+SUM(A1)"]],"metrics":["count","mean"],"channels":["FSC-A"]}}"#, Json::Str(p.display().to_string()).write())).unwrap();
+        let r = app.run_tool("export_statistics", &args(&path));
+        assert!(!r.is_error, "{}", r.text);
+        let csv = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "sample,population,Count,Mean FSC-A");
+        assert!(lines[1].starts_with("'=evil.fcs,'+SUM(A1),3000,"), "{csv}");
+        assert!(!csv.contains("3,000") && !csv.contains('"'), "a count is a plain number: {csv}");
+        // the chat text keeps its readable thousands separator
+        let shown = app.run_tool("population_stats", &args(&path));
+        assert!(shown.text.contains("3,000"), "{}", shown.text);
+        // Excel: the count is a number cell, the names are text
+        let x = dir.join("s.xlsx");
+        assert!(!app.run_tool("export_statistics", &args(&x)).is_error);
+        let sheet = String::from_utf8_lossy(&std::fs::read(&x).unwrap()).into_owned();
+        assert!(sheet.contains("<v>3000</v>") && sheet.contains("=evil.fcs</t>"), "{sheet}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -132,10 +132,15 @@ impl Fcs {
         let mut params = Vec::with_capacity(n_params);
         for i in 1..=n_params {
             let key = |s: &str| format!("$P{i}{s}");
+            let range = text.get(&key("R")).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            // "inf", "NaN" or 1e400 would become an infinite axis, mask and scale downstream
+            if !range.is_finite() {
+                return bad(format!("$P{i}R is '{}', not a finite range", text.get(&key("R")).map_or("", |s| s.trim())));
+            }
             params.push(Param {
                 name: text.get(&key("N")).cloned().unwrap_or_else(|| format!("P{i}")),
                 stain: text.get(&key("S")).cloned().unwrap_or_default(),
-                range: text.get(&key("R")).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0),
+                range,
                 bits: kw_usize(&text, &key("B")).unwrap_or(0) as u32,
                 exponent: text.get(&key("E")).cloned().unwrap_or_else(|| "0,0".into()),
             });
@@ -183,6 +188,11 @@ impl Fcs {
                 if let (Some(Some(decades)), Some(Some(log0))) = (f.next(), f.next()) {
                     if decades > 0.0 && p.range > 0.0 && decades.is_finite() {
                         let log0 = if log0 > 0.0 { log0 } else { 1.0 };
+                        // the decoded values are f32: a range they cannot hold is a broken file, not data
+                        let decoded = 10f64.powf(decades) * log0;
+                        if !decoded.is_finite() || !(decoded as f32).is_finite() {
+                            return bad(format!("$P{}E '{}' decodes to a range too large to hold ({decoded:e})", j + 1, p.exponent.trim()));
+                        }
                         let r = p.range;
                         events.iter_mut().skip(j).step_by(np).for_each(|v| *v = (10f64.powf(decades * *v as f64 / r) * log0) as f32);
                         p.range = 10f64.powf(decades) * log0;
@@ -467,6 +477,35 @@ mod tests {
         assert!(Fcs::parse(&overflow).unwrap_err().to_string().contains("DATA"));
         let huge_par = make_declaring("I", "1,2", 16, 1024, vec![0u8; 8], 1, usize::MAX / 4, 0);
         assert!(Fcs::parse(&huge_par).unwrap_err().to_string().contains("$PAR"));
+    }
+
+    /// Replace TEXT keywords in place; the replacements together must keep TEXT's length.
+    fn swap(file: &[u8], pairs: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = file.to_vec();
+        for (from, to) in pairs {
+            let at = out.windows(from.len()).position(|w| w == from.as_bytes()).expect("keyword present");
+            out.splice(at..at + from.len(), to.bytes());
+        }
+        assert_eq!(out.len(), file.len());
+        out
+    }
+
+    #[test]
+    fn a_range_that_is_not_finite_is_refused() {
+        let ok = make("F", "1,2,3,4", 32, 1024, vec![0u8; 8], 2, 1);
+        assert!(Fcs::parse(&ok).is_ok());
+        for bad_range in ["inf ", "NaN ", "-inf"] {
+            let f = swap(&ok, &[("$P1R/1024/", &format!("$P1R/{bad_range}/"))]);
+            let e = Fcs::parse(&f).unwrap_err().to_string();
+            assert!(e.contains("$P1R") && e.contains("finite"), "{bad_range}: {e}");
+        }
+        let f = swap(&ok, &[("$P2S/marker2/", "$P2S/marker/"), ("$P2R/1024/", "$P2R/1e400/")]);
+        assert!(Fcs::parse(&f).unwrap_err().to_string().contains("$P2R"));
+        // a log decoding whose range overflows the f32 values
+        let ints = make("I", "1,2", 16, 1024, vec![0u8; 4], 2, 1);
+        let f = swap(&ints, &[("$P2S/marker2/", "$P2S/marker/"), ("$P2E/0,0/", "$P2E/39,1/")]);
+        let e = Fcs::parse(&f).unwrap_err().to_string();
+        assert!(e.contains("$P2E") && e.contains("too large"), "{e}");
     }
 
     #[test]

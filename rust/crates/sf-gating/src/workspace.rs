@@ -326,69 +326,79 @@ pub fn gates_from_json(arr: &Json, root_name: &str) -> Result<(SampleGates, Vec<
     let mut sg = SampleGates { tree: GateTree::new(root_name), meta: HashMap::new() };
     let mut made: HashMap<String, NodeId> = HashMap::new();
     let mut dead: HashSet<String> = HashSet::new(); // dropped records; their subtrees go with them
-    let mut pending: Vec<Rec> = recs;
 
-    loop {
-        let mut progress = false;
-        let mut next = Vec::new();
-        for r in pending {
-            // where does it hang?
-            let parent_node = match &r.parent {
-                None => Some(GateTree::ROOT),
-                Some(p) if dead.contains(p) => {
-                    warnings.push(format!("dropped '{}': its parent was dropped", r.name));
-                    dead.insert(r.id.clone());
-                    progress = true;
-                    continue;
-                }
-                Some(p) if !known.contains(p) => {
-                    warnings.push(format!("'{}' named a missing parent ({p}); attached to the root", r.name));
-                    Some(GateTree::ROOT)
-                }
-                Some(p) => made.get(p).copied(),
-            };
-            let Some(parent_node) = parent_node else {
-                next.push(r); // parent not built yet
+    // Records are built in document order; one whose parent (or Boolean operand) is not built yet
+    // waits on that id and is retried the moment it is resolved. Each record is attempted once plus
+    // once per dependency it waited on, so a child-first file of any depth builds in linear time.
+    let mut done = vec![false; recs.len()];
+    let mut waiting: HashMap<String, Vec<usize>> = HashMap::new();
+    for first in 0..recs.len() {
+        let mut work = vec![first];
+        while let Some(k) = work.pop() {
+            if done[k] {
                 continue;
-            };
-            let added = match &r.body {
-                Body::Gate(g) => Some(sg.tree.add_gate(parent_node, &r.name, g.clone())),
-                Body::Boolean(raw) => {
-                    let mut refs = Vec::new();
-                    raw.collect_refs(&mut refs);
-                    if refs.iter().any(|s| dead.contains(*s) || !known.contains(*s)) {
-                        warnings.push(format!("dropped Boolean gate '{}': it refers to a population that does not exist", r.name));
+            }
+            let r = &recs[k];
+            let resolved = 'attempt: {
+                // where does it hang?
+                let parent_node = match &r.parent {
+                    None => GateTree::ROOT,
+                    Some(p) if dead.contains(p) => {
+                        warnings.push(format!("dropped '{}': its parent was dropped", r.name));
                         dead.insert(r.id.clone());
-                        progress = true;
-                        continue;
+                        break 'attempt true;
                     }
-                    if refs.iter().all(|s| made.contains_key(*s)) {
-                        Some(sg.tree.add_boolean(parent_node, &r.name, raw.resolve(&made)))
-                    } else {
-                        None // a referenced population is not built yet
+                    Some(p) if !known.contains(p) => {
+                        warnings.push(format!("'{}' named a missing parent ({p}); attached to the root", r.name));
+                        GateTree::ROOT
+                    }
+                    Some(p) => match made.get(p) {
+                        Some(&n) => n,
+                        None => {
+                            waiting.entry(p.clone()).or_default().push(k); // parent not built yet
+                            break 'attempt false;
+                        }
+                    },
+                };
+                let added = match &r.body {
+                    Body::Gate(g) => sg.tree.add_gate(parent_node, &r.name, g.clone()),
+                    Body::Boolean(raw) => {
+                        let mut refs = Vec::new();
+                        raw.collect_refs(&mut refs);
+                        if refs.iter().any(|s| dead.contains(*s) || !known.contains(*s)) {
+                            warnings.push(format!("dropped Boolean gate '{}': it refers to a population that does not exist", r.name));
+                            dead.insert(r.id.clone());
+                            break 'attempt true;
+                        }
+                        if let Some(missing) = refs.iter().find(|s| !made.contains_key(**s)) {
+                            waiting.entry(missing.to_string()).or_default().push(k); // operand not built yet
+                            break 'attempt false;
+                        }
+                        sg.tree.add_boolean(parent_node, &r.name, raw.resolve(&made))
+                    }
+                };
+                match added {
+                    Ok(id) => {
+                        made.insert(r.id.clone(), id);
+                        sg.meta.insert(id, r.meta.clone());
+                    }
+                    Err(e) => {
+                        warnings.push(format!("dropped '{}': {e}", r.name));
+                        dead.insert(r.id.clone());
                     }
                 }
+                true
             };
-            match added {
-                None => next.push(r),
-                Some(Ok(id)) => {
-                    made.insert(r.id.clone(), id);
-                    sg.meta.insert(id, r.meta);
-                    progress = true;
-                }
-                Some(Err(e)) => {
-                    warnings.push(format!("dropped '{}': {e}", r.name));
-                    dead.insert(r.id.clone());
-                    progress = true;
+            if resolved {
+                done[k] = true;
+                if let Some(mut next) = waiting.remove(&recs[k].id) {
+                    next.reverse(); // retry in document order
+                    work.extend(next);
                 }
             }
         }
-        pending = next;
-        if pending.is_empty() || !progress {
-            break;
-        }
     }
-    for r in pending {
+    for (r, _) in recs.iter().zip(&done).filter(|(_, d)| !**d) {
         warnings.push(format!("dropped '{}': unresolvable parent/reference (cycle?)", r.name));
     }
     Ok((sg, warnings))

@@ -58,7 +58,11 @@ pub fn load_inputs(app: &mut App, inputs: &[PathBuf]) -> Result<(), String> {
     }
     let ext = |p: &PathBuf| p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     for w in inputs.iter().filter(|p| ext(p) == "sfw") {
-        app.open_workspace_path(w).map_err(|e| format!("{}: {e}", w.display()))?;
+        let before = app.session.samples().len();
+        let notes = app.open_workspace_path(w).map_err(|e| format!("{}: {e}", w.display()))?;
+        if app.session.samples().len() == before && !notes.is_empty() {
+            return Err(format!("{}: none of the workspace's FCS files could be opened ({})", w.display(), notes.join("; ")));
+        }
     }
     let fcs: Vec<PathBuf> = inputs.iter().filter(|p| ext(p) != "sfw" && ext(p) != "wsp").cloned().collect();
     if !fcs.is_empty() {
@@ -68,8 +72,12 @@ pub fn load_inputs(app: &mut App, inputs: &[PathBuf]) -> Result<(), String> {
             return Err(app.status_text().to_string());
         }
     }
+    // a workspace that does not import must stop the run: commands on ungated data would give wrong numbers
     for w in inputs.iter().filter(|p| ext(p) == "wsp") {
-        app.import_flowjo_path(w);
+        let r = app.try_import_flowjo_path(w)?;
+        if r.imported.is_empty() {
+            return Err(format!("{}: no sample of the workspace could be imported ({})", w.display(), r.summary()));
+        }
     }
     Ok(())
 }
@@ -248,6 +256,28 @@ mod tests {
         assert!(parse_run(&s(&["--cmd", "make_coffee"])).unwrap_err().contains("unknown command"));
         assert!(parse_run(&s(&["--cmd", "undo", "--params", "{bad"])).is_err());
         assert!(dispatch(&s(&["streamflow", "data.fcs"])).is_none(), "a file argument still opens the window");
+    }
+
+    #[test]
+    fn a_workspace_that_does_not_import_stops_the_run() {
+        let dir = std::env::temp_dir().join(format!("sf-cli-in-{}", crate::assist::bridge::new_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // not a workspace at all
+        let junk = dir.join("junk.wsp");
+        std::fs::write(&junk, "<NotAWorkspace/>").unwrap();
+        let e = load_inputs(&mut App::new(), &[junk]).unwrap_err();
+        assert!(e.contains("Could not import"), "{e}");
+        // a FlowJo workspace whose FCS files are nowhere: no sample imported, so no gating either
+        let empty = dir.join("missing.wsp");
+        std::fs::write(&empty, r#"<Workspace><SampleList><Sample><DataSet uri="file:/C:/elsewhere/gone.fcs"/><SampleNode name="gone.fcs" count="1"/></Sample></SampleList></Workspace>"#).unwrap();
+        let e = load_inputs(&mut App::new(), &[empty]).unwrap_err();
+        assert!(e.contains("no sample") && e.contains("gone.fcs"), "{e}");
+        // a StreamFLOW workspace none of whose files can be found
+        let sfw = dir.join("w.sfw");
+        std::fs::write(&sfw, r#"{"samples":[{"name":"gone.fcs","file":"C:/elsewhere/gone.fcs"}]}"#).unwrap();
+        let e = load_inputs(&mut App::new(), &[sfw]).unwrap_err();
+        assert!(e.contains("w.sfw"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

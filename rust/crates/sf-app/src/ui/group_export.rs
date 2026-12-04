@@ -5,7 +5,7 @@
 use super::{theme, App, Module};
 use crate::office::{self, Cell};
 use crate::session::ALL_SAMPLES;
-use crate::stats_table::{compute, pop_label, to_csv, Metric, Table};
+use crate::stats_table::{compute, csv_field, pop_label, to_csv, Metric, Table};
 use eframe::egui::{self, RichText};
 use sf_gating::{GateTree, NodeId};
 
@@ -55,14 +55,6 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         State { open: false, group: ALL_SAMPLES.to_string(), pop: Vec::new(), format: DataFormat::Fcs, concat: false }
-    }
-}
-
-fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
     }
 }
 
@@ -215,7 +207,7 @@ impl App {
         let t = self.group_table(group)?;
         Ok(match fmt {
             TableFormat::Csv => to_csv(&t).into_bytes(),
-            TableFormat::Excel => office::xlsx(&format!("{group} statistics"), &crate::table_export::table_rows(&t)),
+            TableFormat::Excel => office::xlsx(&format!("{group} statistics"), &crate::table_export::table_rows(&t))?,
             TableFormat::Pdf => crate::figure::to_pdf(&crate::table_export::table_pages(&t, &format!("{group}: statistics")), group),
         })
     }
@@ -231,7 +223,7 @@ impl App {
             let r = crate::raster::rasterize(f, dpi, false)?;
             slides.push(office::Slide { png: crate::raster::to_png(&r, dpi)?, title: format!("{title} — page {} of {}", i + 1, pages.len()), width_pt: f.width, height_pt: f.height });
         }
-        Ok(office::pptx(&slides))
+        office::pptx(&slides)
     }
 
     pub(crate) fn group_export_window(&mut self, ctx: &egui::Context) {

@@ -64,14 +64,24 @@ fn num(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Percent-decoding of a URI segment. Works on bytes (a `%` followed by non-ASCII must not slice a
+/// `str` mid-character) and decodes a `%XX` at the very end of the input.
 fn url_decode(s: &str) -> String {
+    fn hex(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h << 4 | l);
                 i += 3;
                 continue;
             }
@@ -80,6 +90,20 @@ fn url_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The bare file name of a workspace-stored file reference: the last segment after either kind of
+/// path separator (FlowJo writes `/`, a decoded `%5C` or a Windows sample name can hold `\`), never
+/// a directory, drive or `..`. `None` when nothing usable is left.
+pub fn bare_file_name(s: &str) -> Option<String> {
+    let last = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    // A drive-relative `C:name` or an NTFS stream `name:stream` is not a plain file name.
+    let last = last.rsplit(':').next().unwrap_or(last).trim();
+    if last.is_empty() || last == "." || last == ".." {
+        None
+    } else {
+        Some(last.to_string())
+    }
 }
 
 fn parse_transforms(el: &Element, warnings: &mut Vec<String>) -> (HashMap<String, TransformSpec>, BTreeSet<String>) {
@@ -118,6 +142,9 @@ fn parse_transforms(el: &Element, warnings: &mut Vec<String>) -> (HashMap<String
     (out, unusable)
 }
 
+/// Largest compensation matrix a workspace may declare.
+pub const MAX_COMP_DETECTORS: usize = 1024;
+
 fn parse_comp(m: &Element) -> Result<CompSpec, String> {
     let prefix = m.attr("prefix").unwrap_or("Comp-").to_string();
     let detectors: Vec<String> = match m.child("parameters") {
@@ -128,13 +155,25 @@ fn parse_comp(m: &Element) -> Result<CompSpec, String> {
     if n == 0 {
         return Err("compensation matrix has no parameters".into());
     }
-    let mut spill = vec![f64::NAN; n * n];
+    // Real cytometers have well under 100 detectors (spectral ones a few hundred); the bound keeps a
+    // hostile file from asking for an n x n allocation of terabytes.
+    if n > MAX_COMP_DETECTORS {
+        return Err(format!("compensation matrix has {n} parameters (at most {MAX_COMP_DETECTORS} are supported)"));
+    }
+    // Every cell must be given by its own <coefficient>, so the file has to be at least that large.
+    let given: usize = m.children_named("spillover").map(|r| r.children_named("coefficient").count()).sum();
+    let cells = n.checked_mul(n).ok_or("compensation matrix is too large")?;
+    if given < cells {
+        return Err("compensation matrix is incomplete".into());
+    }
+    let index: HashMap<&str, usize> = detectors.iter().enumerate().map(|(k, d)| (d.as_str(), k)).collect();
+    let mut spill = vec![f64::NAN; cells];
     for row in m.children_named("spillover") {
         let rp = row.attr("parameter").ok_or("spillover row without a parameter")?;
-        let i = detectors.iter().position(|d| d == rp).ok_or_else(|| format!("spillover row '{rp}' is not a matrix parameter"))?;
+        let i = *index.get(rp).ok_or_else(|| format!("spillover row '{rp}' is not a matrix parameter"))?;
         for c in row.children_named("coefficient") {
             let cp = c.attr("parameter").ok_or("coefficient without a parameter")?;
-            let j = detectors.iter().position(|d| d == cp).ok_or_else(|| format!("coefficient column '{cp}' is not a matrix parameter"))?;
+            let j = *index.get(cp).ok_or_else(|| format!("coefficient column '{cp}' is not a matrix parameter"))?;
             spill[i * n + j] = c.attr("value").and_then(num).ok_or_else(|| format!("bad coefficient {rp}/{cp}"))?;
         }
     }
@@ -440,7 +479,7 @@ pub fn parse_wsp(text: &str) -> Result<Vec<WspSample>, WspError> {
         let file_name = sample
             .child("DataSet")
             .and_then(|d| d.attr("uri"))
-            .map(|u| url_decode(u.rsplit('/').next().unwrap_or(u)));
+            .and_then(|u| bare_file_name(&url_decode(u.rsplit('/').next().unwrap_or(u))));
         let (transforms, unusable) = sample.child("Transformations").map(|t| parse_transforms(t, &mut warnings)).unwrap_or_default();
         let comp = match sample.child("spilloverMatrix") {
             Some(m) => match parse_comp(m) {
@@ -518,5 +557,59 @@ impl WspSample {
             }
         }
         Ok((view, names))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_decode_never_panics_and_decodes_at_the_end() {
+        assert_eq!(url_decode("%a\u{20ac}"), "%a\u{20ac}");
+        assert_eq!(url_decode("%\u{20ac}x"), "%\u{20ac}x");
+        assert_eq!(url_decode("a%41"), "aA");
+        assert_eq!(url_decode("%41"), "A");
+        assert_eq!(url_decode("a%4"), "a%4");
+        assert_eq!(url_decode("%"), "%");
+        assert_eq!(url_decode("x%20y.fcs"), "x y.fcs");
+        assert_eq!(url_decode("%e2%82%ac"), "\u{20ac}");
+    }
+
+    #[test]
+    fn bare_file_name_drops_every_directory_part() {
+        assert_eq!(bare_file_name("a.fcs").as_deref(), Some("a.fcs"));
+        assert_eq!(bare_file_name(r"\\attacker\share\x.fcs").as_deref(), Some("x.fcs"));
+        assert_eq!(bare_file_name("C:/data/x.fcs").as_deref(), Some("x.fcs"));
+        assert_eq!(bare_file_name("C:x.fcs").as_deref(), Some("x.fcs"));
+        assert_eq!(bare_file_name(".."), None);
+        assert_eq!(bare_file_name("dir/"), None);
+    }
+
+    #[test]
+    fn decoded_backslash_in_a_uri_cannot_reach_another_folder() {
+        let ws = r#"<Workspace><SampleList><Sample><DataSet uri="file:%5C%5Cattacker%5Cshare%5Cx.fcs"/><SampleNode name="s" count="1"/></Sample></SampleList></Workspace>"#;
+        let s = parse_wsp(ws).unwrap();
+        assert_eq!(s[0].file_name.as_deref(), Some("x.fcs"));
+    }
+
+    fn comp_ws(n: usize) -> String {
+        let mut ws = String::from("<Workspace><SampleList><Sample><spilloverMatrix><parameters>");
+        for k in 0..n {
+            ws.push_str(&format!("<parameter name=\"P{k}\"/>"));
+        }
+        ws.push_str(r#"</parameters></spilloverMatrix><SampleNode name="s" count="1"/></Sample></SampleList></Workspace>"#);
+        ws
+    }
+
+    #[test]
+    fn huge_compensation_matrix_is_refused_without_allocating() {
+        let s = parse_wsp(&comp_ws(200_000)).unwrap();
+        assert!(s[0].comp.is_none());
+        assert!(s[0].warnings.iter().any(|w| w.contains("at most")), "{:?}", s[0].warnings);
+        // Under the bound but with too few coefficients: refused before the n x n allocation.
+        let s = parse_wsp(&comp_ws(1000)).unwrap();
+        assert!(s[0].comp.is_none());
+        assert!(s[0].warnings.iter().any(|w| w.contains("incomplete")), "{:?}", s[0].warnings);
     }
 }

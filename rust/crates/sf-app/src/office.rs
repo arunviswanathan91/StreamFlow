@@ -26,14 +26,26 @@ fn crc32(data: &[u8]) -> u32 {
     c ^ 0xFFFF_FFFF
 }
 
-/// A ZIP archive with every file stored (no compression), which every reader accepts.
-pub fn zip_store(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+/// A size or offset as the 32-bit field of a ZIP without the ZIP64 extension, or why it does not fit.
+/// (0xFFFFFFFF itself is the ZIP64 marker, so it does not fit either.)
+fn zip32(n: usize, what: &str) -> Result<u32, String> {
+    u32::try_from(n).ok().filter(|&v| v != u32::MAX).ok_or_else(|| format!("the export is too large for a ZIP file ({what} passes 4 GiB)"))
+}
+
+/// A ZIP archive with every file stored (no compression), which every reader accepts. Plain ZIP (no ZIP64):
+/// an entry or archive past 4 GiB, more than 65,535 entries or a name over 65,535 bytes is an error rather
+/// than a file whose sizes silently wrapped.
+pub fn zip_store(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    // 0xFFFF is the ZIP64 marker for the entry count
+    let count = u16::try_from(files.len()).ok().filter(|&c| c != u16::MAX).ok_or_else(|| format!("the export has {} parts; a ZIP file holds at most 65,534", files.len()))?;
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
     let le16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
     let le32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
     for (name, data) in files {
-        let offset = out.len() as u32;
+        let offset = zip32(out.len(), "the archive")?;
+        let size = zip32(data.len(), name)?;
+        let name_len = u16::try_from(name.len()).map_err(|_| "a part name is longer than a ZIP file allows".to_string())?;
         let crc = crc32(data);
         // local file header
         le32(&mut out, 0x0403_4B50);
@@ -43,9 +55,9 @@ pub fn zip_store(files: &[(String, Vec<u8>)]) -> Vec<u8> {
         le16(&mut out, 0); // time
         le16(&mut out, 0x21); // date: 1980-01-01
         le32(&mut out, crc);
-        le32(&mut out, data.len() as u32);
-        le32(&mut out, data.len() as u32);
-        le16(&mut out, name.len() as u16);
+        le32(&mut out, size);
+        le32(&mut out, size);
+        le16(&mut out, name_len);
         le16(&mut out, 0);
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(data);
@@ -58,9 +70,9 @@ pub fn zip_store(files: &[(String, Vec<u8>)]) -> Vec<u8> {
         le16(&mut central, 0);
         le16(&mut central, 0x21);
         le32(&mut central, crc);
-        le32(&mut central, data.len() as u32);
-        le32(&mut central, data.len() as u32);
-        le16(&mut central, name.len() as u16);
+        le32(&mut central, size);
+        le32(&mut central, size);
+        le16(&mut central, name_len);
         le16(&mut central, 0);
         le16(&mut central, 0);
         le16(&mut central, 0);
@@ -69,17 +81,18 @@ pub fn zip_store(files: &[(String, Vec<u8>)]) -> Vec<u8> {
         le32(&mut central, offset);
         central.extend_from_slice(name.as_bytes());
     }
-    let cd_offset = out.len() as u32;
+    let cd_offset = zip32(out.len(), "the archive")?;
+    let cd_len = zip32(central.len(), "the directory")?;
     out.extend_from_slice(&central);
     le32(&mut out, 0x0605_4B50);
     le16(&mut out, 0);
     le16(&mut out, 0);
-    le16(&mut out, files.len() as u16);
-    le16(&mut out, files.len() as u16);
-    le32(&mut out, central.len() as u32);
+    le16(&mut out, count);
+    le16(&mut out, count);
+    le32(&mut out, cd_len);
     le32(&mut out, cd_offset);
     le16(&mut out, 0);
-    out
+    Ok(out)
 }
 
 pub fn xml_escape(s: &str) -> String {
@@ -118,7 +131,7 @@ fn col_name(mut i: usize) -> String {
 }
 
 /// A workbook with one sheet named `sheet`. The first row is written in bold and frozen; numbers keep full precision.
-pub fn xlsx(sheet: &str, rows: &[Vec<Cell>]) -> Vec<u8> {
+pub fn xlsx(sheet: &str, rows: &[Vec<Cell>]) -> Result<Vec<u8>, String> {
     let sheet_name: String = sheet.chars().filter(|c| !matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\')).take(31).collect();
     let sheet_name = if sheet_name.trim().is_empty() { "Sheet1".to_string() } else { sheet_name };
     let mut data = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews><sheetData>");
@@ -168,7 +181,7 @@ const THEME: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="StreamFLOW"><a:themeElements><a:clrScheme name="StreamFLOW"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="1F2A37"/></a:dk2><a:lt2><a:srgbClr val="EEF2F6"/></a:lt2><a:accent1><a:srgbClr val="1F6FEB"/></a:accent1><a:accent2><a:srgbClr val="C0392B"/></a:accent2><a:accent3><a:srgbClr val="2E9E5B"/></a:accent3><a:accent4><a:srgbClr val="D68200"/></a:accent4><a:accent5><a:srgbClr val="7B52AB"/></a:accent5><a:accent6><a:srgbClr val="0B3D91"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="StreamFLOW"><a:majorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme><a:fmtScheme name="StreamFLOW"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"#;
 
 /// A deck of `slides` on 16:9 slides (13.333 x 7.5 in), each with its caption as the title and the picture below.
-pub fn pptx(slides: &[Slide]) -> Vec<u8> {
+pub fn pptx(slides: &[Slide]) -> Result<Vec<u8>, String> {
     const W: i64 = 12_192_000;
     const H: i64 = 6_858_000;
     const TITLE_H: i64 = 640_080;
@@ -259,8 +272,19 @@ mod tests {
     #[test]
     fn zip_round_trips_every_file() {
         let files = vec![("a.txt".to_string(), b"hello".to_vec()), ("dir/b.bin".to_string(), (0..=255u8).collect()), ("é.txt".to_string(), vec![])];
-        let back = unzip(&zip_store(&files));
+        let back = unzip(&zip_store(&files).unwrap());
         assert_eq!(back, files);
+    }
+
+    #[test]
+    fn a_zip_that_plain_zip_cannot_describe_is_an_error_not_a_corrupt_file() {
+        let many: Vec<(String, Vec<u8>)> = (0..70_000).map(|i| (format!("{i}"), Vec::new())).collect();
+        assert!(zip_store(&many).unwrap_err().contains("65,534"));
+        assert!(zip_store(&many[..65_534]).is_ok());
+        // sizes past 4 GiB (not allocated here: the check itself)
+        assert!(zip32(u32::MAX as usize - 1, "x").is_ok());
+        assert!(zip32(u32::MAX as usize, "x").is_err());
+        assert!(zip32(1 << 32, "big.png").unwrap_err().contains("big.png"));
     }
 
     #[test]
@@ -271,7 +295,7 @@ mod tests {
     #[test]
     fn xlsx_parts_are_well_formed_and_hold_the_cells() {
         let rows = vec![vec![Cell::Text("Sample".into()), Cell::Text("Count <&>".into())], vec![Cell::Text("a.fcs".into()), Cell::Num(1234.5)], vec![Cell::Text("b".into()), Cell::Empty], vec![Cell::Text("c".into()), Cell::Num(f64::NAN)]];
-        let parts = unzip(&xlsx("Stats: [all]", &rows));
+        let parts = unzip(&xlsx("Stats: [all]", &rows).unwrap());
         let get = |n: &str| String::from_utf8(parts.iter().find(|p| p.0 == n).unwrap().1.clone()).unwrap();
         let sheet = get("xl/worksheets/sheet1.xml");
         assert!(sheet.contains("<c r=\"B2\"><v>1234.5</v></c>") && sheet.contains("Count &lt;&amp;&gt;") && sheet.contains("s=\"1\""));
@@ -286,7 +310,7 @@ mod tests {
     fn pptx_has_every_part_its_relationships_name_and_a_slide_per_picture() {
         let png = vec![0x89, b'P', b'N', b'G'];
         let slides: Vec<Slide> = (0..3).map(|i| Slide { png: png.clone(), title: format!("s{i} & <x>"), width_pt: 612.0, height_pt: 792.0 }).collect();
-        let parts = unzip(&pptx(&slides));
+        let parts = unzip(&pptx(&slides).unwrap());
         let names: Vec<&str> = parts.iter().map(|p| p.0.as_str()).collect();
         for need in ["[Content_Types].xml", "_rels/.rels", "ppt/presentation.xml", "ppt/slideMasters/slideMaster1.xml", "ppt/slideLayouts/slideLayout1.xml", "ppt/theme/theme1.xml", "ppt/slides/slide3.xml", "ppt/media/image3.png"] {
             assert!(names.contains(&need), "{need} missing");
@@ -317,8 +341,8 @@ mod tests {
         let (cx, cy): (f64, f64) = (ext.split('"').next().unwrap().parse().unwrap(), ext.split("cy=\"").nth(1).unwrap().split('"').next().unwrap().parse().unwrap());
         assert!(((cx / cy) - 612.0 / 792.0).abs() < 1e-3 && cy <= 6_858_000.0, "{cx} x {cy}");
         if let Ok(dir) = std::env::var("SF_OFFICE_DEBUG_DIR") {
-            std::fs::write(std::path::Path::new(&dir).join("t.pptx"), pptx(&slides)).unwrap();
-            std::fs::write(std::path::Path::new(&dir).join("t.xlsx"), xlsx("Stats", &[vec![Cell::Text("Sample".into()), Cell::Text("N".into())], vec![Cell::Text("a".into()), Cell::Num(3.0)]])).unwrap();
+            std::fs::write(std::path::Path::new(&dir).join("t.pptx"), pptx(&slides).unwrap()).unwrap();
+            std::fs::write(std::path::Path::new(&dir).join("t.xlsx"), xlsx("Stats", &[vec![Cell::Text("Sample".into()), Cell::Text("N".into())], vec![Cell::Text("a".into()), Cell::Num(3.0)]]).unwrap()).unwrap();
         }
     }
 }
