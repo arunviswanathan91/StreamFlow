@@ -4884,6 +4884,67 @@ fn an_agent_compares_groups_on_the_map_gates_on_it_and_approves_under_the_pooled
 }
 
 #[test]
+fn an_agent_draws_summary_graphs_names_a_panel_and_estimates_spillover_from_tube_pairs() {
+    // two donors, each with a tube without and with a bright FITC dye that spills 260 % into AmCyan (the WGA blood data)
+    let mut app = App::new();
+    for (si, name) in ["d1 mock.fcs", "d2 mock.fcs", "d1 dye.fcs", "d2 dye.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(70 + si as u64);
+        let dyed = si >= 2;
+        let events: Vec<f32> = (0..1500)
+            .flat_map(|i| {
+                let cell = i % 5 != 0; // a fifth are "debris"
+                // every cell has the same FITC background; the dye adds to it, and only the dye spills
+                let dye = if dyed { 2500.0 * (0.8 + 0.4 * rng.next_f64()) } else { 0.0 };
+                let fitc = 100.0 * (0.8 + 0.4 * rng.next_f64()) + dye;
+                let cd45 = 1000.0 * (0.9 + 0.2 * rng.next_f64());
+                let amcyan = cd45 + 2.6 * dye;
+                [if cell { 120_000.0 } else { 5_000.0 } as f32, (rng.next_f64() * 100_000.0) as f32, fitc as f32, amcyan as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "FITC-A", "AmCyan-A"], vec![262_144.0; 4], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    // the whole panel in one call; a typo changes nothing
+    assert!(app.run_tool("set_panel", &j(r#"{"markers":{"FITC-A":"WGA","AmCyn-A":"CD45"}}"#)).is_error);
+    assert_eq!(app.session.marker("FITC-A"), None, "nothing named when one channel is wrong");
+    run(&mut app, "set_panel", r#"{"markers":{"FITC-A":"WGA","AmCyan-A":"CD45"}}"#);
+    assert_eq!(app.session.marker("AmCyan-A").as_deref(), Some("CD45"));
+
+    run(&mut app, "create_gate", r#"{"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":50000,"x_max":200000,"apply_to":"all_samples"}"#);
+    let est = run(&mut app, "estimate_spillover", r#"{"pairs":[{"stained":2,"unstained":0},{"stained":3,"unstained":1}],"from":"FITC-A","into":["AmCyan-A"],"population":["Cells"]}"#);
+    let last = est.text.lines().find(|l| l.starts_with("median of the pairs")).unwrap();
+    let pct: f64 = last.split('\t').nth(1).unwrap().trim().parse().unwrap();
+    assert!((pct - 260.0).abs() < 8.0, "about 260 %: {}", est.text);
+    assert!(est.text.contains("FITC-A into AmCyan-A ="), "{}", est.text);
+
+    // summary graphs of every kind, with the test on them and the numbers returned
+    run(&mut app, "create_sample_group", r#"{"name":"Mock","samples":[0,1]}"#);
+    run(&mut app, "create_sample_group", r#"{"name":"Dye","samples":[2,3]}"#);
+    let dir = std::env::temp_dir().join(format!("sf-sum-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for kind in ["bar", "box", "dot", "paired"] {
+        let out = run(&mut app, "summary_plot", &format!(r#"{{"groups":["Mock","Dye"],"population":["Cells"],"metric":"median","channel":"WGA","kind":"{kind}"}}"#));
+        assert!(out.png.is_some() && out.text.contains("Mock\t2\t") && out.text.contains("Dye\t2\t"), "{kind}: {}", out.text);
+        assert!(out.text.contains("p ="), "{kind}: the group test is on the graph: {}", out.text);
+    }
+    let p = |f: &str| sf_core::json::Json::Str(dir.join(f).display().to_string()).write();
+    run(&mut app, "summary_plot", &format!(r#"{{"groups":["Mock","Dye"],"population":["Cells"],"kind":"bar","error":"sem","path":{}}}"#, p("cells.png")));
+    run(&mut app, "summary_plot", &format!(r#"{{"groups":["Mock","Dye"],"populations":[["Cells"]],"kind":"stacked","path":{}}}"#, p("stack.svg")));
+    run(&mut app, "summary_plot", &format!(r#"{{"groups":{{"A":[0,2],"B":[1,3]}},"population":["Cells"],"path":{}}}"#, p("numbers.csv")));
+    assert!(std::fs::read(dir.join("cells.png")).unwrap().starts_with(&[0x89, b'P', b'N', b'G']));
+    assert!(std::fs::read_to_string(dir.join("stack.svg")).unwrap().contains("<svg"));
+    assert!(std::fs::read_to_string(dir.join("numbers.csv")).unwrap().starts_with("group,n,mean,SD,SEM,median"));
+    assert!(app.run_tool("summary_plot", &j(r#"{"groups":["Mock"],"kind":"stacked"}"#)).is_error, "stacked needs populations");
+    assert!(app.run_tool("summary_plot", &j(r#"{"groups":["Nobody"]}"#)).is_error);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cluster_names_are_made_unique() {
     let n = crate::embed::unique_names(vec!["Eosinophils".into(), "Neutrophils".into(), "Eosinophils".into(), "Eosinophils".into()]);
     assert_eq!(n, vec!["Eosinophils", "Neutrophils", "Eosinophils (2)", "Eosinophils (3)"]);

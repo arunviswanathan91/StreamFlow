@@ -226,6 +226,7 @@ impl App {
             "save_workspace" => self.t_save_workspace(input).map(ToolOutput::ok),
             "export_statistics" => self.t_export_stats(input).map(ToolOutput::ok),
             "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
+            "set_panel" => self.t_set_panel(input).map(ToolOutput::ok),
             "create_boolean" => self.t_boolean(input).map(ToolOutput::ok),
             "fcs_diagnostics" => self.sample_arg(input).map(|si| ToolOutput::ok(crate::fcs_diag::report_among(self.session.samples(), si))),
             "gating_strategy" => self.t_strategy(input),
@@ -968,6 +969,30 @@ impl App {
         let bytes = if ext == "xlsx" { crate::office::xlsx("Statistics", &table.to_cells())? } else { table.to_csv().into_bytes() };
         std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
         Ok(format!("Wrote {} row(s) to {}.", table.rows.len(), path.display()))
+    }
+
+    /// Name a whole panel in one call: {"markers": {"FITC-A": "CD3", "PE-A": "CD4", ...}}. Every channel is checked
+    /// before any is named, so a typo changes nothing.
+    fn t_set_panel(&mut self, input: &Json) -> R<String> {
+        self.need_samples()?;
+        let Some(Json::Obj(m)) = input.get("markers") else {
+            return Err("'markers' is required: {\"channel\": \"marker\", ...} (an empty marker clears it)".into());
+        };
+        let mut plan = Vec::new();
+        for (asked, marker) in m.iter() {
+            let chan = match (0..self.session.samples().len()).find_map(|i| self.channel_arg(i, asked).ok()) {
+                Some(c) => c,
+                None => self.channel_arg(0, asked)?,
+            };
+            plan.push((chan, marker.as_str().unwrap_or("").trim().to_string()));
+        }
+        let mut out = Vec::new();
+        for (chan, marker) in plan {
+            self.session.set_marker(&chan, if marker.is_empty() { None } else { Some(&marker) });
+            out.push(if marker.is_empty() { format!("{chan}: cleared") } else { format!("{chan} = {marker}") });
+        }
+        self.status = format!("AI agent named {} channel(s).", out.len());
+        Ok(format!("Panel set: {}.", out.join(", ")))
     }
 
     fn t_set_marker(&mut self, input: &Json) -> R<String> {

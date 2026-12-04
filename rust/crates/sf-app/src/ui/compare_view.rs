@@ -23,7 +23,18 @@ pub struct State {
     pub k_time: String,
     pub k_bins: usize,
     pub k_result: Option<KineticRun>,
+    /// The summary graph "Save graph" writes: index into [`GRAPHS`].
+    pub graph: usize,
 }
+
+/// The summary graphs the comparison can be saved as (see `crate::summary_plot`).
+pub const GRAPHS: [(&str, crate::summary_plot::Kind, crate::summary_plot::ErrorBar); 5] = [
+    ("Dots and median", crate::summary_plot::Kind::Dot, crate::summary_plot::ErrorBar::Sd),
+    ("Bar: mean ± SD", crate::summary_plot::Kind::Bar, crate::summary_plot::ErrorBar::Sd),
+    ("Bar: mean ± SEM", crate::summary_plot::Kind::Bar, crate::summary_plot::ErrorBar::Sem),
+    ("Box plot", crate::summary_plot::Kind::Box, crate::summary_plot::ErrorBar::Sd),
+    ("Paired lines", crate::summary_plot::Kind::Paired, crate::summary_plot::ErrorBar::Sd),
+];
 
 pub struct KineticRun {
     pub channel: String,
@@ -34,7 +45,7 @@ pub struct KineticRun {
 
 impl Default for State {
     fn default() -> Self {
-        State { groups: vec![], restrict: vec![], metric: 3, channel: String::new(), paired: false, result: None, values: vec![], k_sel: vec![], k_channel: String::new(), k_time: "Time".into(), k_bins: 100, k_result: None }
+        State { groups: vec![], restrict: vec![], metric: 3, channel: String::new(), paired: false, result: None, values: vec![], k_sel: vec![], k_channel: String::new(), k_time: "Time".into(), k_bins: 100, k_result: None, graph: 0 }
     }
 }
 
@@ -340,6 +351,38 @@ impl App {
                         t += &format!("{}\t{:.5}\t{}\n", p.pair, p.p, p.stars);
                     }
                     ui.ctx().copy_text(t);
+                }
+                // the comparison as a summary graph for a paper (bar, box, dots, paired lines) with the test on it
+                let groups: Vec<crate::summary_plot::Group> = c.groups.iter().map(|g| crate::summary_plot::Group { name: g.name.clone(), values: g.values.iter().enumerate().map(|(i, v)| (format!("{}", i + 1), *v)).collect() }).collect();
+                let (title, note) = (label.clone(), format!("{}: p = {:.4} {}", c.test, c.p, c.stars));
+                let mut graph = app.cmp.graph.min(GRAPHS.len() - 1);
+                let mut save = false;
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("cmp_graph").width(170.0).selected_text(GRAPHS[graph].0).show_ui(ui, |ui| {
+                        for (i, g) in GRAPHS.iter().enumerate() {
+                            ui.selectable_value(&mut graph, i, g.0);
+                        }
+                    });
+                    save = ui.button("Save graph…").on_hover_text("A summary graph of these values with the test on it: PNG (300 dpi), SVG or PDF").clicked();
+                });
+                app.cmp.graph = graph;
+                if save {
+                    let (_, kind, error) = GRAPHS[graph];
+                    let spec = crate::summary_plot::Spec { title, y_label: Metric::COMMON[app.cmp.metric.min(Metric::COMMON.len() - 1)].label(), kind, error, groups, parts: vec![], note: Some(note) };
+                    if let Some(p) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).add_filter("SVG", &["svg"]).add_filter("PDF", &["pdf"]).set_file_name("summary.png").save_file() {
+                        let fig = crate::summary_plot::figure(&spec);
+                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+                        let bytes = match ext.as_str() {
+                            "svg" => Ok(crate::figure::to_svg(&fig).into_bytes()),
+                            "pdf" => Ok(crate::figure::to_pdf(&[fig], "StreamFLOW summary graph")),
+                            _ => crate::raster::rasterize(&fig, 300.0, false).and_then(|r| crate::raster::to_png(&r, 300.0)),
+                        };
+                        app.status = match bytes.and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())) {
+                            Ok(()) => format!("Saved the graph to {}", p.display()),
+                            Err(e) => format!("Could not save the graph: {e}"),
+                        };
+                    }
                 }
             },
         );

@@ -330,6 +330,7 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "export_flowjo_workspace" => ("path", Write, &["wsp"]),
         "export_map" => ("path", Write, &["csv", "png", "svg", "pdf"]),
         "export_plot" => ("path", Write, &["png", "svg", "pdf"]),
+        "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv"]),
         "export_events" => ("folder", Folder, &[]),
         _ => return None,
     };

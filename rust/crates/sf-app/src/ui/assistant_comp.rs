@@ -10,6 +10,7 @@ use crate::density::{PlotKind, PlotStyle, Range};
 use crate::figure::Figure;
 use crate::plot_figure::{plot_figure, PlotSpec};
 use crate::sample::{CompInfo, LoadedSample, COMP_PREFIX};
+use sf_gating::GateTree;
 use sf_core::compensation::Mode;
 use sf_core::json::Json;
 
@@ -68,6 +69,7 @@ impl App {
             "compute_compensation" => self.c_compute(input).map(ToolOutput::ok),
             "apply_compensation" => self.c_apply(input).map(ToolOutput::ok),
             "set_spillover" => self.c_set(input).map(ToolOutput::ok),
+            "estimate_spillover" => self.c_estimate(input).map(ToolOutput::ok),
             "remove_compensation" => self.c_remove(input).map(ToolOutput::ok),
             "check_compensation" => self.c_check(input),
             _ => return None,
@@ -180,6 +182,77 @@ impl App {
             out.push_str(&format!("  {i}: {} - {verdict}\n", s.name));
         }
         Ok(out.trim_end().to_string())
+    }
+
+    /// Spillover of one dye from pairs of tubes that differ only by that dye (the same donor with and without it):
+    /// for a population, (median in the receiving detector, with − without) / (median in the dye's detector, with −
+    /// without), raw values, per pair and the median of the pairs. For data without single-stain controls; it needs
+    /// the other detectors' voltages to match within each pair (fcs_diagnostics says when they do not).
+    fn c_estimate(&mut self, input: &Json) -> R<String> {
+        let n = self.session.samples().len();
+        let pairs: Vec<(usize, usize)> = input
+            .get("pairs")
+            .and_then(Json::as_arr)
+            .ok_or("'pairs' is required: [{\"stained\": sample, \"unstained\": sample}, ...] (the same cells with and without the dye)")?
+            .iter()
+            .map(|p| {
+                let get = |k: &str| p.get(k).and_then(Json::as_f64).filter(|&v| v >= 0.0 && (v as usize) < n).map(|v| v as usize).ok_or(format!("each pair needs '{k}', a sample number 0 to {}", n.saturating_sub(1)));
+                Ok((get("stained")?, get("unstained")?))
+            })
+            .collect::<R<_>>()?;
+        if pairs.is_empty() {
+            return Err("give at least one pair".into());
+        }
+        let from = self.channel_arg(pairs[0].0, input.get("from").and_then(Json::as_str).ok_or("'from' is required: the dye's own detector")?)?;
+        let into: Vec<String> = match input.get("into").and_then(Json::as_arr) {
+            Some(a) if !a.is_empty() => a.iter().filter_map(Json::as_str).map(|c| self.channel_arg(pairs[0].0, c)).collect::<R<_>>()?,
+            _ => detectors(self.session.sample(pairs[0].0).base_channels()).into_iter().filter(|d| *d != from).collect(),
+        };
+        let path: Vec<String> = input.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let median_of = |app: &mut Self, si: usize, ch: &str| -> R<f64> {
+            let node = if refs.is_empty() { GateTree::ROOT } else { app.session.tree(si).find(&refs).ok_or(format!("sample {si} has no population {}", path.join(" ▸ ")))? };
+            let v = app.session.population_values(si, node, ch)?;
+            if v.is_empty() {
+                return Err(format!("sample {si}: the population is empty"));
+            }
+            Ok(sf_core::stats::median(&v))
+        };
+        let mut t = format!("Spillover of {from} estimated from {} tube pair(s) on {} (raw medians; (into with − into without) / ({from} with − {from} without)):\npair\t{from} rise", pairs.len(), if path.is_empty() { "All Events".to_string() } else { path.join(" ▸ ") });
+        for d in &into {
+            t.push_str(&format!("\t{d} %"));
+        }
+        t.push('\n');
+        let mut per: Vec<Vec<f64>> = vec![Vec::new(); into.len()];
+        let mut weak = Vec::new();
+        for &(st, un) in &pairs {
+            let rise = median_of(self, st, &from)? - median_of(self, un, &from)?;
+            t.push_str(&format!("{} − {}\t{rise:.1}", self.session.sample(st).name.trim_end_matches(".fcs"), self.session.sample(un).name.trim_end_matches(".fcs")));
+            if rise <= 0.0 {
+                weak.push(self.session.sample(st).name.clone());
+            }
+            for (k, d) in into.iter().enumerate() {
+                let s = (median_of(self, st, d)? - median_of(self, un, d)?) / rise;
+                per[k].push(s);
+                t.push_str(&format!("\t{:.2}", 100.0 * s));
+            }
+            t.push('\n');
+        }
+        t.push_str("median of the pairs");
+        let mut suggested = Vec::new();
+        for (k, d) in into.iter().enumerate() {
+            let m = sf_core::stats::median(&per[k]);
+            t.push_str(&format!("\t{:.2}", 100.0 * m));
+            if m.abs() >= 0.005 {
+                suggested.push(format!("{from} into {d} = {:.2} %", 100.0 * m));
+            }
+        }
+        t.push('\n');
+        if !weak.is_empty() {
+            t.push_str(&format!("Warning: the dye does not raise {from} in {} — those pairs say nothing; check which tube is stained.\n", weak.join(", ")));
+        }
+        t.push_str(&if suggested.is_empty() { "No spillover of 0.5 % or more.\n".to_string() } else { format!("Above 0.5 %: {}. Apply with apply_compensation (matrix custom) or set_spillover, then check: the population's compensated medians should match between the tubes of each pair.\n", suggested.join(", ")) });
+        Ok(t)
     }
 
     fn c_compute(&mut self, input: &Json) -> R<String> {

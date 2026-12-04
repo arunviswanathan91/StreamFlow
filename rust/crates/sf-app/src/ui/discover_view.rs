@@ -833,6 +833,22 @@ impl App {
             let cells: Vec<String> = r.medians.iter().zip(&r.too_few).map(|(v, few)| format!("{}\t{}\t{}\t{few}", if v.is_empty() { String::new() } else { format!("{:.2}", stats::mean(v)) }, if v.len() > 1 { format!("{:.2}", stats::sd(v)) } else { String::new() }, v.len())).collect();
             t += &format!("{name}\t{}\t{}\t{}\t{}\n", self.session.channel_label(&feats[r.marker]), cells.join("\t"), r.p.map_or(String::new(), |p| format!("{p:.5}")), r.p_adjusted.map_or(String::new(), |p| format!("{p:.5}")));
         }
+        // one cluster can hold DIFFERENT cells in different groups (a population missing in one group is filled by its
+        // nearest neighbours): a marker level that differs several-fold between groups is a warning, not a finding
+        let mut odd = Vec::new();
+        for r in &rows {
+            let means: Vec<f64> = r.medians.iter().filter(|v| !v.is_empty()).map(|v| stats::mean(v)).collect();
+            let (lo, hi) = (means.iter().copied().fold(f64::INFINITY, f64::min), means.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            if means.len() >= 2 && lo > 0.0 && hi / lo >= 2.0 {
+                let name = self.disc.names.get(r.cluster).cloned().unwrap_or_else(|| format!("Cluster {}", r.cluster + 1));
+                odd.push(format!("{name}: {} {:.0} vs {:.0} ({:.1}-fold)", self.session.channel_label(&feats[r.marker]), hi, lo, hi / lo));
+            }
+        }
+        if !odd.is_empty() {
+            let n = odd.len();
+            odd.truncate(6);
+            t += &format!("Caution: {n} cluster/marker level(s) differ 2-fold or more between the groups — such a cluster may hold different cells in each group (look with view_map split by group, or cluster with more clusters): {}{}\n", odd.join("; "), if n > 6 { "; ..." } else { "" });
+        }
         Some(t)
     }
 

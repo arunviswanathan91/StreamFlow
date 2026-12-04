@@ -25,6 +25,7 @@ impl App {
             "run_proliferation" => self.a_prolif(input),
             "run_apoptosis" => self.a_apop(input),
             "compare_groups" => self.a_compare(input),
+            "summary_plot" => return Some(self.a_summary(input).unwrap_or_else(ToolOutput::err)),
             "create_sample_group" => self.a_group(input),
             "show_module" => self.a_show(input),
             _ => return None,
@@ -163,15 +164,7 @@ impl App {
         if n == 0 {
             return Err("No samples are loaded.".into());
         }
-        // groups: {"Control": [0, 1], "Treated": [2, 3]} or the names of sample groups
-        let groups: Vec<(String, Vec<usize>)> = match input.get("groups") {
-            Some(Json::Obj(m)) => m.iter().map(|(k, v)| Ok((k.clone(), v.as_arr().ok_or(format!("group {k}: a list of sample numbers"))?.iter().map(|x| x.as_f64().filter(|&i| i >= 0.0 && (i as usize) < n).map(|i| i as usize).ok_or(format!("group {k}: samples are numbered 0 to {}", n - 1))).collect::<R<Vec<_>>>()?))).collect::<R<_>>()?,
-            Some(Json::Arr(a)) => a.iter().filter_map(Json::as_str).map(|g| (g.to_string(), self.session.member_indices(g))).collect(),
-            _ => return Err("'groups' is required: {\"name\": [sample numbers], ...} or a list of sample group names".into()),
-        };
-        if groups.len() < 2 || groups.iter().any(|(_, m)| m.is_empty()) {
-            return Err("give at least two groups, each with samples".into());
-        }
+        let groups = self.parse_groups(input, 2)?;
         let metric = super::assistant_tools::parse_metric(text(input, "metric").unwrap_or("pct_parent"))?;
         let chan = match text(input, "channel") {
             Some(c) => self.find_channel(groups[0].1[0], c)?,
@@ -237,6 +230,112 @@ impl App {
         }
         self.status = format!("AI agent compared groups: {} p = {:.4}.", c.test, c.p);
         Ok(out.trim_end().to_string())
+    }
+
+    /// groups: {"Control": [0, 1], "Treated": [2, 3]} or the names of sample groups; at least `min` of them.
+    fn parse_groups(&self, input: &Json, min: usize) -> R<Vec<(String, Vec<usize>)>> {
+        let n = self.session.samples().len();
+        let groups: Vec<(String, Vec<usize>)> = match input.get("groups") {
+            Some(Json::Obj(m)) => m.iter().map(|(k, v)| Ok((k.clone(), v.as_arr().ok_or(format!("group {k}: a list of sample numbers"))?.iter().map(|x| x.as_f64().filter(|&i| i >= 0.0 && (i as usize) < n).map(|i| i as usize).ok_or(format!("group {k}: samples are numbered 0 to {}", n - 1))).collect::<R<Vec<_>>>()?))).collect::<R<_>>()?,
+            Some(Json::Arr(a)) => a.iter().filter_map(Json::as_str).map(|g| (g.to_string(), self.session.member_indices(g))).collect(),
+            _ => return Err("'groups' is required: {\"name\": [sample numbers], ...} or a list of sample group names".into()),
+        };
+        if groups.len() < min || groups.iter().any(|(_, m)| m.is_empty()) {
+            return Err(format!("give at least {min} group(s), each with samples (an unknown group name has none)"));
+        }
+        Ok(groups)
+    }
+
+    /// A summary graph (bar, box, dot, paired or stacked) of one statistic per sample, by group, with the group test
+    /// printed on it; saved when a path is given (.png, .svg, .pdf, or .csv for the numbers).
+    fn a_summary(&mut self, input: &Json) -> R<ToolOutput> {
+        use crate::summary_plot::{self as sp, ErrorBar, Kind};
+        if self.session.samples().is_empty() {
+            return Err("No samples are loaded.".into());
+        }
+        let kind = match text(input, "kind") {
+            Some(k) => Kind::parse(k).ok_or(format!("kind must be bar, box, dot, paired or stacked, not '{k}'"))?,
+            None => Kind::Bar,
+        };
+        let groups = self.parse_groups(input, 1)?;
+        let metric = super::assistant_tools::parse_metric(text(input, "metric").unwrap_or("pct_parent"))?;
+        let chan = match text(input, "channel") {
+            Some(c) => self.find_channel(groups[0].1[0], c)?,
+            None if metric.needs_channel() => return Err("this metric needs a 'channel'".into()),
+            None => String::new(),
+        };
+        let error = match text(input, "error").unwrap_or("sd") {
+            "sd" => ErrorBar::Sd,
+            "sem" | "se" => ErrorBar::Sem,
+            e => return Err(format!("error must be sd or sem, not '{e}'")),
+        };
+        let paired = input.get("paired").and_then(Json::as_bool).unwrap_or(kind == Kind::Paired);
+        let value = |app: &mut Self, si: usize, path: &[String]| -> f64 {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            let node = if path.is_empty() { Some(GateTree::ROOT) } else { app.session.tree(si).find(&refs) };
+            node.and_then(|nd| node_stat(&mut app.session, si, nd, metric, &chan)).unwrap_or(f64::NAN)
+        };
+        let label = |app: &Self, si: usize| app.session.sample(si).name.trim_end_matches(".fcs").to_string();
+        let mut spec_groups = Vec::new();
+        let mut parts: Vec<(String, Vec<f64>)> = Vec::new();
+        let what;
+        if kind == Kind::Stacked {
+            // several populations: each group's mean of each, stacked
+            let pops: Vec<Vec<String>> = input.get("populations").and_then(Json::as_arr).ok_or("a stacked graph needs 'populations' (a list of population paths, the parts of the stack)")?.iter().map(|p| path_of(&Json::obj().with("p", p.clone()), "p")).collect();
+            if pops.is_empty() {
+                return Err("'populations' is empty".into());
+            }
+            for p in &pops {
+                let mut means = Vec::new();
+                for (_, members) in &groups {
+                    let v: Vec<f64> = members.iter().map(|&si| value(self, si, p)).filter(|v| v.is_finite()).collect();
+                    means.push(if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 });
+                }
+                parts.push((p.last().cloned().unwrap_or_else(|| "All Events".into()), means));
+            }
+            for (g, _) in &groups {
+                spec_groups.push(sp::Group { name: g.clone(), values: vec![] });
+            }
+            what = format!("{} of {}", metric.label(), parts.iter().map(|p| p.0.clone()).collect::<Vec<_>>().join(", "));
+        } else {
+            let path = path_of(input, "population");
+            for (g, members) in &groups {
+                let values = members.iter().map(|&si| (label(self, si), value(self, si, &path))).collect();
+                spec_groups.push(sp::Group { name: g.clone(), values });
+            }
+            what = format!("{} of {}{}", metric.label(), if path.is_empty() { "All Events".to_string() } else { path.join(" ▸ ") }, if chan.is_empty() { String::new() } else { format!(" ({})", self.session.channel_label(&chan)) });
+        }
+        // the group test, on the graph (not for a composition)
+        let mut note = None;
+        if kind != Kind::Stacked && spec_groups.len() >= 2 {
+            let raw: Vec<(String, Vec<f64>)> = spec_groups.iter().map(|g| (g.name.clone(), g.values.iter().map(|v| v.1).collect())).collect();
+            if let Ok(c) = sf_core::htest::compare_groups(&raw, paired) {
+                note = Some(format!("{}: p = {:.4} {}", c.test, c.p, c.stars));
+            }
+        }
+        let title = text(input, "title").map(str::to_string).unwrap_or_else(|| what.clone());
+        let y_label = if kind == Kind::Stacked { metric.label() } else { format!("{}{}", metric.label(), if chan.is_empty() { String::new() } else { format!(" {}", self.session.channel_label(&chan)) }) };
+        let spec = sp::Spec { title, y_label, kind, error, groups: spec_groups, parts, note: note.clone() };
+        let fig = sp::figure(&spec);
+        let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 150.0, false)?, 150.0)?;
+        let numbers = sp::table(&spec);
+        let mut out = format!("{} graph of {what}{}.\n{numbers}", kind.label(), note.as_ref().map_or(String::new(), |n| format!("; {n}")));
+        if kind == Kind::Bar {
+            out.push_str(&format!("Bars: mean ± {} (sample SD, n − 1).\n", if error == ErrorBar::Sd { "SD" } else { "SEM" }));
+        }
+        if let Some(p) = text(input, "path") {
+            let path = std::path::PathBuf::from(p);
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let bytes = match ext.as_str() {
+                "svg" => crate::figure::to_svg(&fig).into_bytes(),
+                "pdf" => crate::figure::to_pdf(&[fig], "StreamFLOW summary graph"),
+                "csv" => numbers.replace('\t', ",").into_bytes(),
+                _ => crate::raster::to_png(&crate::raster::rasterize(&fig, 300.0, false)?, 300.0)?,
+            };
+            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            out.push_str(&format!("Saved {}.\n", path.display()));
+        }
+        Ok(ToolOutput { text: out.trim_end().to_string(), png: Some(png), is_error: false })
     }
 
     fn a_group(&mut self, input: &Json) -> R<String> {
