@@ -203,7 +203,7 @@ pub(super) fn channel_list(ui: &mut egui::Ui, chan: &mut String, channels: &[Str
 pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[String], labels: &[String], ranges: &[f64], chan: &mut String, scale: &mut ScaleSpec, width: f32, histogram: Option<&mut bool>) -> bool {
     let (before_c, before_s) = (chan.clone(), scale.clone());
     let shown = channels.iter().position(|c| c == chan).and_then(|i| labels.get(i)).cloned().unwrap_or_else(|| chan.clone());
-    egui::ComboBox::from_id_salt((id, "chan")).width(width).truncate().selected_text(shown).show_ui(ui, |ui| {
+    super::theme::combo((id, "chan")).width(width).truncate().selected_text(shown).show_ui(ui, |ui| {
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
             if let Some(h) = histogram {
                 if ui.selectable_label(false, "Histogram").on_hover_text("Show the X channel alone, as a histogram").clicked() {
@@ -220,7 +220,7 @@ pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[Stri
     }
     let range = channels.iter().position(|c| c == chan).map_or(262_144.0, |i| ranges[i]);
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt((id, "scale")).width(width - 34.0).selected_text(scale_name(scale)).show_ui(ui, |ui| {
+        super::theme::combo((id, "scale")).width(width - 34.0).selected_text(scale_name(scale)).show_ui(ui, |ui| {
             if ui.selectable_label(matches!(scale, ScaleSpec::Identity), "Linear").clicked() {
                 *scale = ScaleSpec::Identity;
             }
@@ -300,16 +300,20 @@ impl App {
         let Some(w) = self.session.window(id).cloned() else { return };
         self.graph_shortcuts(ctx, id, &w);
         let w = self.session.window(id).cloned().unwrap_or(w);
+        // egui's panels set their clip to their own rectangle, dropping the clip of the Ui they sit in: inside a
+        // scrolled or partly hidden graph tile the plot then painted over the toolbar, the tabs and the side docks.
+        // Every panel below starts by putting the outer clip back.
+        let outer = ui.clip_rect();
 
         if chrome {
-        egui::TopBottomPanel::top(egui::Id::new(("g_tools", id))).resizable(false).exact_height(78.0).frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_inside(ui, |ui| self.graph_toolbar(ui, id, &w));
-        egui::TopBottomPanel::top(egui::Id::new(("g_crumb", id))).frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::symmetric(12.0, 4.0))).show_inside(ui, |ui| self.breadcrumb(ui, id, &w));
-        egui::TopBottomPanel::bottom(egui::Id::new(("g_hint", id))).frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(10.0, 3.0))).show_inside(ui, |ui| {
+        egui::TopBottomPanel::top(egui::Id::new(("g_tools", id))).resizable(false).exact_height(78.0).frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_inside(ui, |ui| { clip_fill(ui, outer, theme::panel(), egui::vec2(10.0, 6.0)); self.graph_toolbar(ui, id, &w) });
+        egui::TopBottomPanel::top(egui::Id::new(("g_crumb", id))).frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 4.0))).show_inside(ui, |ui| { clip_fill(ui, outer, theme::bg(), egui::vec2(12.0, 4.0)); self.breadcrumb(ui, id, &w) });
+        egui::TopBottomPanel::bottom(egui::Id::new(("g_hint", id))).frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 3.0))).show_inside(ui, |ui| { clip_fill(ui, outer, theme::panel(), egui::vec2(10.0, 3.0)); {
             ui.add(egui::Label::new(RichText::new("P polygon · R rectangle · E ellipse · I interval · Q quadrant · N pointer · Del remove gate · Ctrl+C / Ctrl+V copy / paste gate · Ctrl+Z / Ctrl+Y undo / redo · ← → sample · wheel zoom · drag a gate or its handles to move or resize it · drag empty space to pan").size(11.0).color(theme::muted())).truncate());
-        });
+        }});
         }
         let strip_open = self.ws.graphs.get(&id).map_or(false, |g| g.strip_open);
-        egui::TopBottomPanel::bottom(egui::Id::new(("g_strip", id))).resizable(false).exact_height(236.0).frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_animated_inside(ui, strip_open, |ui| self.compare_strip(ui, ctx, id, &w));
+        egui::TopBottomPanel::bottom(egui::Id::new(("g_strip", id))).resizable(false).exact_height(236.0).frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_animated_inside(ui, strip_open, |ui| { clip_fill(ui, outer, theme::bg(), egui::vec2(10.0, 6.0)); self.compare_strip(ui, ctx, id, &w) });
         let open = self.ws.options_open && chrome;
         if open {
             // floats over the right edge instead of taking width from the plot, so showing it never reshapes the graph
@@ -322,7 +326,7 @@ impl App {
                 });
             });
         }
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(8.0))).show_inside(ui, |ui| self.graph_canvas(ui, ctx, id, chrome));
+        egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(8.0))).show_inside(ui, |ui| { clip_fill(ui, outer, theme::bg(), egui::vec2(8.0, 8.0)); self.graph_canvas(ui, ctx, id, chrome) });
     }
 
     fn graph_shortcuts(&mut self, ctx: &egui::Context, id: u64, w: &GraphWindow) {
@@ -482,7 +486,7 @@ impl App {
             }
             let name = self.session.samples()[w.sample].name.clone();
             let mut pick = w.sample;
-            egui::ComboBox::from_id_salt(("g_sample", id)).width(190.0).selected_text(name).show_ui(ui, |ui| {
+            super::theme::combo(("g_sample", id)).width(190.0).selected_text(name).show_ui(ui, |ui| {
                 for i in 0..n {
                     let nm = self.session.samples()[i].name.clone();
                     ui.selectable_value(&mut pick, i, nm);
@@ -498,7 +502,7 @@ impl App {
             }
             ui.separator();
             let mut kind = w.kind;
-            egui::ComboBox::from_id_salt(("g_kind", id)).width(110.0).selected_text(w.kind.label()).show_ui(ui, |ui| {
+            super::theme::combo(("g_kind", id)).width(110.0).selected_text(w.kind.label()).show_ui(ui, |ui| {
                 for k in PlotKind::ALL {
                     ui.selectable_value(&mut kind, k, k.label());
                 }
@@ -720,7 +724,7 @@ impl App {
                         ui.label(RichText::new("No population below this one.").size(11.0).color(theme::muted()));
                     } else {
                         let shown = g.backgate.as_ref().map_or("none".to_string(), |p| p[base.len().min(p.len())..].join(" ▸ "));
-                        egui::ComboBox::from_id_salt(("backgate", id)).width(180.0).selected_text(shown).show_ui(ui, |ui| {
+                        super::theme::combo(("backgate", id)).width(180.0).selected_text(shown).show_ui(ui, |ui| {
                             ui.selectable_value(&mut g.backgate, None, "none");
                             for p in &below {
                                 ui.selectable_value(&mut g.backgate, Some(p.clone()), p[base.len()..].join(" ▸ "));
@@ -848,7 +852,7 @@ impl App {
             ui.label(RichText::new("Y axis").size(11.0).strong().color(theme::muted()));
             if hist {
                 let mut pick = String::new();
-                egui::ComboBox::from_id_salt(("y", id, "chan_hist")).width(116.0).selected_text("Histogram").show_ui(ui, |ui| {
+                super::theme::combo(("y", id, "chan_hist")).width(116.0).selected_text("Histogram").show_ui(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         let _ = ui.selectable_label(true, "Histogram");
                         ui.separator();
@@ -871,7 +875,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("X axis").size(11.0).strong().color(theme::muted()));
                 let x_shown = channels.iter().position(|c| *c == nx).map_or_else(|| nx.clone(), |i| labels[i].clone());
-                egui::ComboBox::from_id_salt(("x", id, "chan")).width(190.0).truncate().selected_text(x_shown).show_ui(ui, |ui| {
+                super::theme::combo(("x", id, "chan")).width(190.0).truncate().selected_text(x_shown).show_ui(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| channel_list(ui, &mut nx, &channels, &labels));
                 });
                 if nx != w.x_chan {
@@ -2152,7 +2156,7 @@ pub(super) fn gate_on_axes(g: &Gate, w: &GraphWindow) -> bool {
 pub(super) fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan: &mut String, scale: &mut ScaleSpec, ranges: &[f64], channels: &[String]) -> bool {
     let before = scale.clone();
     let range = channels.first().map_or(262_144.0, |_| ranges.iter().cloned().fold(0.0, f64::max).max(262_144.0));
-    egui::ComboBox::from_id_salt((id, "scale")).width(86.0).selected_text(scale_name(scale)).show_ui(ui, |ui| {
+    super::theme::combo((id, "scale")).width(86.0).selected_text(scale_name(scale)).show_ui(ui, |ui| {
         if ui.selectable_label(matches!(scale, ScaleSpec::Identity), "Linear").clicked() {
             *scale = ScaleSpec::Identity;
         }
@@ -2452,4 +2456,12 @@ mod nan_tests {
         hw.kind = PlotKind::Histogram;
         assert_eq!(app.intercept_shares(id, &hw).unwrap(), vec![25.0, 25.0]);
     }
+}
+
+/// Start of a panel inside a graph: put back the clip of the Ui the graph sits in (egui's panels replace it with
+/// their own rectangle) and paint the panel's fill under that clip. A panel frame's own fill is painted before its
+/// contents can restore the clip, so in a scrolled tile it covered the toolbar and the tabs.
+fn clip_fill(ui: &mut egui::Ui, outer: Rect, fill: Color32, margin: egui::Vec2) {
+    ui.set_clip_rect(ui.clip_rect().intersect(outer));
+    ui.painter().rect_filled(ui.max_rect().expand2(margin), 0.0, fill);
 }

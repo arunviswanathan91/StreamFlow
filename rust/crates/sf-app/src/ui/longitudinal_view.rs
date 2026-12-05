@@ -54,14 +54,14 @@ impl App {
                 theme::section(ui, "Population");
                 let tree = app.session.tree(0).clone();
                 let paths: Vec<Vec<String>> = tree.self_and_descendants(sf_gating::GateTree::ROOT).unwrap_or_default().into_iter().filter_map(|k| tree.path(k).ok()).collect();
-                egui::ComboBox::from_id_salt("long_pop").width(290.0).selected_text(pop_label(&app.long.path)).show_ui(ui, |ui| {
+                super::theme::combo("long_pop").width(290.0).selected_text(pop_label(&app.long.path)).show_ui(ui, |ui| {
                     for p in &paths {
                         ui.selectable_value(&mut app.long.path, p.clone(), pop_label(p));
                     }
                 });
                 theme::section(ui, "Statistic");
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("long_metric").width(120.0).selected_text(app.long.metric.label()).show_ui(ui, |ui| {
+                    super::theme::combo("long_metric").width(120.0).selected_text(app.long.metric.label()).show_ui(ui, |ui| {
                         for m in CHOICES {
                             ui.selectable_value(&mut app.long.metric, m, m.label());
                         }
@@ -69,7 +69,7 @@ impl App {
                     if app.long.metric.needs_channel() {
                         let chans = app.session.sample(0).channels.clone();
                         let shown = if app.long.channel.is_empty() { "channel…".to_string() } else { app.session.channel_label(&app.long.channel) };
-                        egui::ComboBox::from_id_salt("long_chan").width(150.0).selected_text(shown).show_ui(ui, |ui| {
+                        super::theme::combo("long_chan").width(150.0).selected_text(shown).show_ui(ui, |ui| {
                             for c in &chans {
                                 ui.selectable_value(&mut app.long.channel, c.clone(), app.session.channel_label(c));
                             }

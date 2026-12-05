@@ -77,7 +77,7 @@ impl App {
     fn cmp_population_picker(&mut self, ui: &mut egui::Ui, id: &str) {
         let paths: Vec<Vec<String>> = if self.session.samples().is_empty() { vec![] } else { self.session.tree(0).self_and_descendants(GateTree::ROOT).unwrap_or_default().into_iter().skip(1).filter_map(|n| self.session.tree(0).path(n).ok()).collect() };
         let cur = if self.cmp.restrict.is_empty() { "All events".to_string() } else { self.cmp.restrict.join(" ▸ ") };
-        egui::ComboBox::from_id_salt(id.to_string()).width(260.0).selected_text(format!("Population: {cur}")).show_ui(ui, |ui| {
+        super::theme::combo(id.to_string()).width(260.0).selected_text(format!("Population: {cur}")).show_ui(ui, |ui| {
             if ui.selectable_label(self.cmp.restrict.is_empty(), "All events").clicked() {
                 self.cmp.restrict.clear();
             }
@@ -248,7 +248,7 @@ impl App {
                 theme::section(ui, "Statistic");
                 app.cmp_population_picker(ui, "cmp_pop");
                 let cur = Metric::COMMON[app.cmp.metric.min(Metric::COMMON.len() - 1)].label();
-                egui::ComboBox::from_id_salt("cmp_metric").width(260.0).selected_text(cur).show_ui(ui, |ui| {
+                super::theme::combo("cmp_metric").width(260.0).selected_text(cur).show_ui(ui, |ui| {
                     for (i, m) in Metric::COMMON.iter().enumerate() {
                         if ui.selectable_label(app.cmp.metric == i, m.label()).clicked() {
                             app.cmp.metric = i;
@@ -257,7 +257,7 @@ impl App {
                 });
                 if Metric::COMMON[app.cmp.metric.min(Metric::COMMON.len() - 1)].needs_channel() {
                     let chans = app.session.sample(0).channels.clone();
-                    egui::ComboBox::from_id_salt("cmp_chan").width(260.0).selected_text(format!("Channel: {}", app.cmp.channel)).show_ui(ui, |ui| {
+                    super::theme::combo("cmp_chan").width(260.0).selected_text(format!("Channel: {}", app.cmp.channel)).show_ui(ui, |ui| {
                         for c in &chans {
                             if ui.selectable_label(*c == app.cmp.channel, c.as_str()).clicked() {
                                 app.cmp.channel = c.clone();
@@ -359,7 +359,7 @@ impl App {
                 let mut save = false;
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("cmp_graph").width(170.0).selected_text(GRAPHS[graph].0).show_ui(ui, |ui| {
+                    super::theme::combo("cmp_graph").width(170.0).selected_text(GRAPHS[graph].0).show_ui(ui, |ui| {
                         for (i, g) in GRAPHS.iter().enumerate() {
                             ui.selectable_value(&mut graph, i, g.0);
                         }
@@ -402,7 +402,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(label);
                         let cur = if which == 0 { app.cmp.k_channel.clone() } else { app.cmp.k_time.clone() };
-                        egui::ComboBox::from_id_salt(id).width(150.0).selected_text(cur.clone()).show_ui(ui, |ui| {
+                        super::theme::combo(id).width(150.0).selected_text(cur.clone()).show_ui(ui, |ui| {
                             for c in &chans {
                                 if ui.selectable_label(*c == cur, c.as_str()).clicked() {
                                     if which == 0 {

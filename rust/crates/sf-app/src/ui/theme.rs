@@ -341,6 +341,65 @@ pub fn pill(ui: &mut Ui, kind: Pill, label: &str) -> Response {
     egui::Frame::none().fill(fill).rounding(Rounding::same(9.0)).inner_margin(egui::Margin::symmetric(7.0, 1.0)).show(ui, |ui| ui.label(RichText::new(label).size(11.0).color(ink))).response
 }
 
+/// Every drop-down of the app: a long selected value (a sample name) is cut with "…" at the space the row has,
+/// never allowed to widen its panel. The full text is in the open list.
+pub fn combo(id_salt: impl std::hash::Hash) -> egui::ComboBox {
+    egui::ComboBox::from_id_salt(id_salt).truncate()
+}
+
+/// `text` shortened in the MIDDLE to fit `max_w` points ("batch1_PBMC…live_bcells"): sample names differ at their
+/// ends, so both are kept. Unchanged when it fits.
+pub fn elide_middle(ui: &Ui, text: &str, font: &egui::FontId, max_w: f32) -> String {
+    let width = |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x);
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    // the most characters kept (half from each end) that still fit
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let (a, b) = (mid.div_ceil(2), mid / 2);
+        let s: String = chars[..a].iter().chain(std::iter::once(&'…')).chain(chars[chars.len() - b..].iter()).collect();
+        if width(&s) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let (a, b) = (lo.div_ceil(2), lo / 2);
+    chars[..a].iter().chain(std::iter::once(&'…')).chain(chars[chars.len() - b..].iter()).collect()
+}
+
+/// Sample names reduced to the part that tells them apart: ".fcs" and the prefix and suffix that EVERY name shares
+/// are dropped, cut at a separator (`_ - . space`) so no word is split. `batch1_PBMC_IC_flow_controls_A1_unstim_HC_1_
+/// unmixed_live_bcells.fcs` among its batch reads `A1_unstim_HC_1`. A name left empty (or a single name) stays whole.
+pub fn distinct_names(names: &[String]) -> Vec<String> {
+    let clean: Vec<Vec<char>> = names.iter().map(|n| n.trim_end_matches(".fcs").trim_end_matches(".FCS").chars().collect()).collect();
+    if clean.len() < 2 {
+        return clean.iter().map(|c| c.iter().collect()).collect();
+    }
+    let sep = |c: char| matches!(c, '_' | '-' | '.' | ' ');
+    let shortest = clean.iter().map(Vec::len).min().unwrap_or(0);
+    let mut pre = (0..shortest).take_while(|&i| clean.iter().all(|c| c[i] == clean[0][i])).count();
+    // back to just after a separator
+    while pre > 0 && !sep(clean[0][pre - 1]) {
+        pre -= 1;
+    }
+    let mut suf = (0..shortest - pre).take_while(|&i| clean.iter().all(|c| c[c.len() - 1 - i] == clean[0][clean[0].len() - 1 - i])).count();
+    while suf > 0 && !sep(clean[0][clean[0].len() - suf]) {
+        suf -= 1;
+    }
+    clean
+        .iter()
+        .map(|c| {
+            let mid: String = c[pre..c.len() - suf].iter().collect();
+            let mid = mid.trim_matches(sep).to_string();
+            if mid.is_empty() { c.iter().collect() } else { mid }
+        })
+        .collect()
+}
+
 /// A small muted caption.
 pub fn caption(ui: &mut Ui, text: impl Into<String>) {
     ui.label(RichText::new(text.into()).size(11.0).color(muted()));

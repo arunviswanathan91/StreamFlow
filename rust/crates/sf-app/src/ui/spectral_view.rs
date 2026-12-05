@@ -159,7 +159,7 @@ impl App {
                                 Assign::Single(_) => "Single stain",
                                 Assign::Unstained => "Unstained",
                             };
-                            egui::ComboBox::from_id_salt(("role", i)).width(110.0).selected_text(kind).show_ui(ui, |ui| {
+                            super::theme::combo(("role", i)).width(110.0).selected_text(kind).show_ui(ui, |ui| {
                                 if ui.selectable_label(app.spec.roles[i] == Assign::None, "—").clicked() {
                                     app.spec.roles[i] = Assign::None;
                                 }
@@ -185,7 +185,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("Signatures from");
-                    egui::ComboBox::from_id_salt("sig_method").width(250.0).selected_text(app.spec.sig.label()).show_ui(ui, |ui| {
+                    super::theme::combo("sig_method").width(250.0).selected_text(app.spec.sig.label()).show_ui(ui, |ui| {
                         for m in SigMethod::ALL {
                             ui.selectable_value(&mut app.spec.sig, m, m.label());
                         }

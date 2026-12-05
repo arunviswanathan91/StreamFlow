@@ -240,7 +240,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Compare");
                     let before = self.disc.cmp.by;
-                    egui::ComboBox::from_id_salt("ce_by").width(230.0).selected_text(before.label()).show_ui(ui, |ui| {
+                    super::theme::combo("ce_by").width(230.0).selected_text(before.label()).show_ui(ui, |ui| {
                         for p in Partition::ALL {
                             ui.selectable_value(&mut self.disc.cmp.by, p, p.label());
                         }
@@ -328,13 +328,13 @@ impl App {
                 } else {
                     let (mut a, mut b) = (self.disc.cmp.pair.0.min(group_names.len() - 1), self.disc.cmp.pair.1.min(group_names.len() - 1));
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("cr_a").width(160.0).selected_text(&group_names[a]).show_ui(ui, |ui| {
+                        super::theme::combo("cr_a").width(160.0).selected_text(&group_names[a]).show_ui(ui, |ui| {
                             for (i, g) in group_names.iter().enumerate() {
                                 ui.selectable_value(&mut a, i, g);
                             }
                         });
                         ui.label("against");
-                        egui::ComboBox::from_id_salt("cr_b").width(160.0).selected_text(&group_names[b]).show_ui(ui, |ui| {
+                        super::theme::combo("cr_b").width(160.0).selected_text(&group_names[b]).show_ui(ui, |ui| {
                             for (i, g) in group_names.iter().enumerate() {
                                 ui.selectable_value(&mut b, i, g);
                             }

@@ -304,7 +304,7 @@ impl App {
                     ui.label(RichText::new("Size").strong().size(12.0).color(theme::muted()));
                     ui.horizontal(|ui| {
                         let mut u = set.unit;
-                        egui::ComboBox::from_id_salt("pe_unit").width(56.0).selected_text(u.label()).show_ui(ui, |ui| {
+                        super::theme::combo("pe_unit").width(56.0).selected_text(u.label()).show_ui(ui, |ui| {
                             for x in Unit::ALL {
                                 ui.selectable_value(&mut u, x, x.label());
                             }
@@ -322,7 +322,7 @@ impl App {
                         }
                         ui.checkbox(&mut set.lock_aspect, "Lock shape").on_hover_text("Keep the shape when one side changes");
                     });
-                    egui::ComboBox::from_id_salt("pe_preset").width(240.0).selected_text("Size presets…").show_ui(ui, |ui| {
+                    super::theme::combo("pe_preset").width(240.0).selected_text("Size presets…").show_ui(ui, |ui| {
                         for (name, w, h) in PRESETS {
                             if ui.selectable_label(false, name).clicked() {
                                 set.width_pt = w;

@@ -125,7 +125,7 @@ impl App {
                 theme::section(ui, "Sample");
                 let mut pick = si;
                 let name = app.session.samples()[si].name.clone();
-                egui::ComboBox::from_id_salt("comp_sample").width(240.0).selected_text(name).show_ui(ui, |ui| {
+                super::theme::combo("comp_sample").width(240.0).selected_text(name).show_ui(ui, |ui| {
                     for i in 0..n {
                         let nm = app.session.samples()[i].name.clone();
                         ui.selectable_value(&mut pick, i, nm);
@@ -194,7 +194,7 @@ impl App {
                                 ui.label(RichText::new(nm.trim_end_matches(".fcs")).size(11.5));
                             });
                             let cur = app.comp.controls[i].clone().unwrap_or_else(|| "—".into());
-                            egui::ComboBox::from_id_salt(("ctrl", i)).width(190.0).selected_text(cur).show_ui(ui, |ui| {
+                            super::theme::combo(("ctrl", i)).width(190.0).selected_text(cur).show_ui(ui, |ui| {
                                 if ui.selectable_label(app.comp.controls[i].is_none(), "—").clicked() {
                                     app.comp.controls[i] = None;
                                 }
@@ -220,7 +220,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("Compute on");
                         let cur = if app.comp.quick_pop.is_empty() { "All events".to_string() } else { app.comp.quick_pop.join(" > ") };
-                        egui::ComboBox::from_id_salt("comp_quick_pop").width(170.0).selected_text(cur).show_ui(ui, |ui| {
+                        super::theme::combo("comp_quick_pop").width(170.0).selected_text(cur).show_ui(ui, |ui| {
                             if ui.selectable_label(app.comp.quick_pop.is_empty(), "All events").clicked() {
                                 app.comp.quick_pop.clear();
                             }
@@ -392,7 +392,7 @@ impl App {
                     for (id, which) in [("prev_x", true), ("prev_y", false)] {
                         let cur = if which { app.comp.prev_x.clone() } else { app.comp.prev_y.clone() };
                         let mut pick = cur.clone();
-                        egui::ComboBox::from_id_salt(id).width(110.0).selected_text(&pick).show_ui(ui, |ui| {
+                        super::theme::combo(id).width(110.0).selected_text(&pick).show_ui(ui, |ui| {
                             for d in &m.detectors {
                                 ui.selectable_value(&mut pick, d.clone(), d);
                             }

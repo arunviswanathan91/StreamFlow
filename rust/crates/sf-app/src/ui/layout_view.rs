@@ -403,7 +403,7 @@ impl App {
         theme::section(ui, "Plot");
         let paths: Vec<Vec<String>> = self.session.tree(0).self_and_descendants(GateTree::ROOT).unwrap_or_default().into_iter().skip(1).filter_map(|n| self.session.tree(0).path(n).ok()).collect();
         let cur = pop_label(&self.lay.population);
-        egui::ComboBox::from_id_salt("lay_pop").width(280.0).selected_text(format!("Population: {cur}")).show_ui(ui, |ui| {
+        super::theme::combo("lay_pop").width(280.0).selected_text(format!("Population: {cur}")).show_ui(ui, |ui| {
             if ui.selectable_label(self.lay.population.is_empty(), "All Events").clicked() {
                 self.lay.population.clear();
             }
@@ -418,7 +418,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(label);
                 let cur = if which == 0 { self.lay.x_chan.clone() } else { self.lay.y_chan.clone() };
-                egui::ComboBox::from_id_salt(id).width(130.0).selected_text(cur.clone()).show_ui(ui, |ui| {
+                super::theme::combo(id).width(130.0).selected_text(cur.clone()).show_ui(ui, |ui| {
                     for c in &chans {
                         if ui.selectable_label(*c == cur, c.as_str()).clicked() {
                             if which == 0 {
@@ -431,7 +431,7 @@ impl App {
                 });
             });
         }
-        egui::ComboBox::from_id_salt("lay_kind").width(190.0).selected_text(format!("Plot type: {}", self.lay.kind.label())).show_ui(ui, |ui| {
+        super::theme::combo("lay_kind").width(190.0).selected_text(format!("Plot type: {}", self.lay.kind.label())).show_ui(ui, |ui| {
             for k in PlotKind::ALL {
                 ui.selectable_value(&mut self.lay.kind, k, k.label());
             }

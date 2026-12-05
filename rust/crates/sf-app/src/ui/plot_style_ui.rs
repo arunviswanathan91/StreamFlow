@@ -11,7 +11,7 @@ pub(super) fn plot_style_controls(ui: &mut egui::Ui, kind: PlotKind, s: &mut Plo
     match kind {
         PlotKind::Histogram => {
             ui.label(RichText::new("Y axis").size(11.5).color(theme::muted()));
-            egui::ComboBox::from_id_salt((salt, "hist_y")).width(190.0).selected_text(s.hist_y.label()).show_ui(ui, |ui| {
+            super::theme::combo((salt, "hist_y")).width(190.0).selected_text(s.hist_y.label()).show_ui(ui, |ui| {
                 for y in HistY::ALL {
                     ui.selectable_value(&mut s.hist_y, y, y.label());
                 }

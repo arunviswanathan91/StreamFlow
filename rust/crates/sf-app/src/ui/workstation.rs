@@ -251,12 +251,17 @@ impl App {
                 self.ws.tree_sample -= 1;
             }
             let name = self.session.samples()[self.ws.tree_sample].name.clone();
-            egui::ComboBox::from_id_salt("tree_sample").width(ui.available_width() - 44.0).selected_text(name).show_ui(ui, |ui| {
+            // the part of the name that tells the samples apart, cut to the panel's width: it must never widen the
+            // panel; the whole name is in the tooltip and in the list
+            let distinct = theme::distinct_names(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+            let w = (ui.available_width() - 44.0).max(60.0);
+            let shown = theme::elide_middle(ui, &distinct[self.ws.tree_sample], &egui::TextStyle::Button.resolve(ui.style()), w - 40.0);
+            super::theme::combo("tree_sample").width(w).selected_text(shown).show_ui(ui, |ui| {
                 for i in 0..n {
                     let nm = self.session.samples()[i].name.clone();
                     ui.selectable_value(&mut self.ws.tree_sample, i, nm);
                 }
-            });
+            }).response.on_hover_text(&name);
             if ui.add_enabled(self.ws.tree_sample + 1 < n, egui::Button::new("▶")).clicked() {
                 self.ws.tree_sample += 1;
             }
@@ -376,16 +381,32 @@ impl App {
             Some(_) => " ◈",
             None => "",
         };
-        let shown = format!("{name}{marker}");
-        let galley = ui.painter().text(egui::pos2(x0 + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, &shown, egui::FontId::proportional(13.0), name_color);
-        if !marker.is_empty() {
-            if let Some(o) = self.session.gate_owner(si, node) {
-                resp.clone().on_hover_text(if o.edited { format!("Owned by {}; this sample's copy has been edited since", o.group) } else { format!("Owned by {}: the same gate in each member sample", o.group) });
-            }
-        }
-        let _ = galley;
+        // Numbers first, at the right; the name then gets what is left (cut with "…", whole name in the tooltip) and
+        // its group mark follows it, so a long name never runs into the mark or the count.
         let right = format!("{count}   {:.1}%", 100.0 * count as f64 / parent_count as f64);
-        ui.painter().text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, right, egui::FontId::monospace(11.5), theme::muted());
+        let num = ui.painter().text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, right, egui::FontId::monospace(11.5), theme::muted());
+        let font = egui::FontId::proportional(13.0);
+        let mark_w = if marker.is_empty() { 0.0 } else { ui.fonts(|f| f.layout_no_wrap(marker.to_string(), font.clone(), name_color).size().x) };
+        let room = (num.left() - 10.0 - (x0 + 18.0) - mark_w).max(24.0);
+        let shown = theme::elide_middle(ui, &name, &font, room);
+        let cut = shown != name;
+        let galley = ui.painter().text(egui::pos2(x0 + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, &shown, font.clone(), name_color);
+        if !marker.is_empty() {
+            ui.painter().text(egui::pos2(galley.right(), rect.center().y), egui::Align2::LEFT_CENTER, marker, font, name_color);
+        }
+        let owner = self.session.gate_owner(si, node).filter(|_| !marker.is_empty()).map(|o| if o.edited { format!("◈ owned by {}; this sample's copy has been edited since (✎)", o.group) } else { format!("◈ owned by {}: the same gate in each member sample", o.group) });
+        match (cut, owner) {
+            (true, Some(o)) => {
+                resp.clone().on_hover_text(format!("{name}\n{o}"));
+            }
+            (true, None) => {
+                resp.clone().on_hover_text(&name);
+            }
+            (false, Some(o)) => {
+                resp.clone().on_hover_text(o);
+            }
+            (false, None) => {}
+        }
         if resp.clicked() {
             self.session.selected = Some((si, node));
         }
@@ -506,6 +527,7 @@ impl App {
             ui.add_space(8.0);
             let (xc, yc) = (self.ws.overview_x.clone(), self.ws.overview_y.clone());
             let n = self.session.samples().len();
+            let distinct = theme::distinct_names(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
             let mut open: Option<(usize, NodeId)> = None;
             let cols = ((ui.available_width() / 204.0).floor() as usize).max(1);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -527,7 +549,12 @@ impl App {
                                 if resp.on_hover_text(format!("{}\nClick for the FCS diagnostics.", v.line())).clicked() {
                                     self.dlg.diag = Some((si, 0, String::new()));
                                 }
-                                ui.label(RichText::new(name.trim_end_matches(".fcs")).size(12.0).strong());
+                                // cut to the card: the card's width never depends on the sample's name
+                                // (the part that tells the samples apart; the whole name in the tooltip)
+                                let full = name.trim_end_matches(".fcs");
+                                let font = egui::FontId::proportional(12.0);
+                                let shown = theme::elide_middle(ui, &distinct[si], &font, ui.available_width());
+                                ui.add(egui::Label::new(RichText::new(shown).font(font).strong()).selectable(false)).on_hover_text(full);
                             });
                             let Some(node) = node else {
                                 ui.add_space(70.0);
@@ -607,7 +634,7 @@ impl App {
 }
 
 fn axis_pick(ui: &mut egui::Ui, id: &str, channels: &[String], value: &mut String) {
-    egui::ComboBox::from_id_salt(id).width(110.0).selected_text(value.clone()).show_ui(ui, |ui| {
+    super::theme::combo(id).width(110.0).selected_text(value.clone()).show_ui(ui, |ui| {
         for c in channels {
             ui.selectable_value(value, c.clone(), c);
         }

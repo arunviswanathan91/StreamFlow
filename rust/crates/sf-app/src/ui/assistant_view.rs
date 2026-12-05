@@ -265,7 +265,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("When StreamFLOW is closed").size(11.0));
                 let cur = crate::assist::when_closed();
-                egui::ComboBox::from_id_salt("when_closed").selected_text(cur.label()).show_ui(ui, |ui| {
+                super::theme::combo("when_closed").selected_text(cur.label()).show_ui(ui, |ui| {
                     for w in crate::assist::WhenClosed::ALL {
                         if ui.selectable_label(w == cur, w.label()).clicked() && w != cur {
                             let _ = crate::assist::set_when_closed(w);

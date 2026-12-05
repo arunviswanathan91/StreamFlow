@@ -66,7 +66,7 @@ impl App {
             theme::caption(ui, "Three channels of one population. Drag to turn, scroll to zoom. Colour follows Z.");
             theme::section(ui, "Sample");
             let name = app.session.samples()[app.s3d.sample].name.clone();
-            egui::ComboBox::from_id_salt("s3d_sample").width(230.0).selected_text(name).show_ui(ui, |ui| {
+            super::theme::combo("s3d_sample").width(230.0).selected_text(name).show_ui(ui, |ui| {
                 for i in 0..n {
                     let nm = app.session.samples()[i].name.clone();
                     ui.selectable_value(&mut app.s3d.sample, i, nm);
@@ -75,7 +75,7 @@ impl App {
             theme::section(ui, "Population");
             let tree = app.session.tree(app.s3d.sample).clone();
             let paths: Vec<Vec<String>> = tree.self_and_descendants(sf_gating::GateTree::ROOT).unwrap_or_default().into_iter().filter_map(|k| tree.path(k).ok()).collect();
-            egui::ComboBox::from_id_salt("s3d_pop").width(230.0).selected_text(pop_label(&app.s3d.path)).show_ui(ui, |ui| {
+            super::theme::combo("s3d_pop").width(230.0).selected_text(pop_label(&app.s3d.path)).show_ui(ui, |ui| {
                 for p in &paths {
                     ui.selectable_value(&mut app.s3d.path, p.clone(), pop_label(p));
                 }
@@ -84,7 +84,7 @@ impl App {
             for (k, axis) in ["X", "Y", "Z (colour)"].iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(*axis);
-                    egui::ComboBox::from_id_salt(("s3d_ch", k)).width(170.0).selected_text(app.session.channel_label(&app.s3d.chans[k])).show_ui(ui, |ui| {
+                    super::theme::combo(("s3d_ch", k)).width(170.0).selected_text(app.session.channel_label(&app.s3d.chans[k])).show_ui(ui, |ui| {
                         for c in &chans {
                             ui.selectable_value(&mut app.s3d.chans[k], c.clone(), app.session.channel_label(c));
                         }

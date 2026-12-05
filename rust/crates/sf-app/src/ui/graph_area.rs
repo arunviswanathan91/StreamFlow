@@ -108,9 +108,12 @@ impl App {
         let cell_h = ((inner.height() - gap * (fit_rows as f32 - 1.0)) / fit_rows as f32).max(220.0);
         let total_rows = shown.len().div_ceil(cols);
         let content_h = total_rows as f32 * cell_h + (total_rows.saturating_sub(1)) as f32 * gap;
-        egui::ScrollArea::vertical().id_salt("graph_grid").auto_shrink([false, false]).show(ui, |ui| {
+        // Both directions: when the graphs cannot shrink to the width left between the docks they scroll sideways
+        // instead of running under the Inspector.
+        let content_w = cols as f32 * cell_w + (cols as f32 - 1.0) * gap;
+        egui::ScrollArea::both().id_salt("graph_grid").auto_shrink([false, false]).show(ui, |ui| {
             let origin = ui.cursor().min + Vec2::splat(pad);
-            ui.allocate_space(Vec2::new(inner.width(), content_h + pad));
+            ui.allocate_space(Vec2::new(content_w.max(inner.width()), content_h + pad));
             for (k, id) in shown.iter().enumerate() {
                 let (c, r) = (k % cols, k / cols);
                 let rect = Rect::from_min_size(origin + Vec2::new(c as f32 * (cell_w + gap), r as f32 * (cell_h + gap)), Vec2::new(cell_w, cell_h));
@@ -138,14 +141,17 @@ impl App {
         p.rect_filled(rect, 5.0, theme::panel_2());
         let head_h = 28.0;
         let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), head_h));
+        // The header's drag / double-click area is registered BEFORE the header's buttons: egui gives the pointer to
+        // the widget added last, so registered after them it took every click and hover from close and maximise.
+        let head_resp = ui.interact(head, egui::Id::new(("tile_drag", id)), Sense::click_and_drag());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(Vec2::new(6.0, 2.0))).layout(Layout::left_to_right(Align::Center)).id_salt(("tile_head", id)));
+        child.set_clip_rect(head.intersect(ui.clip_rect()));
         self.tile_header(&mut child, id, &w);
         let body = Rect::from_min_max(egui::pos2(rect.left() + 1.0, head.bottom()), egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0));
         let mut gui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("tile_body", id)));
         gui.set_clip_rect(body.intersect(ui.clip_rect()));
         self.graph_view(&mut gui, ctx, id, false);
         // header drag: swap with the graph it is dropped on
-        let head_resp = ui.interact(head, egui::Id::new(("tile_drag", id)), Sense::click_and_drag());
         if head_resp.double_clicked() {
             self.ws.maxed = if self.ws.maxed == Some(id) { None } else { Some(id) };
         }
@@ -188,12 +194,22 @@ impl App {
             if icons::button(ui, if maxed { Icon::Restore } else { Icon::Maximize }, 22.0, false, if maxed { "Restore the layout (Esc)" } else { "Maximise (double-click the header)" }).clicked() {
                 self.ws.maxed = if maxed { None } else { Some(id) };
             }
-            ui.label(RichText::new(format!("{} · {pct}", super::shell::thousands(count))).size(12.0));
+            // Narrow tiles drop "of parent"; every text is cut with "…" at the space left, never drawn over its
+            // neighbour, and the whole of it is in the tooltip.
+            let pct_short = pct.trim_end_matches(" of parent").trim_end_matches(" of sample").to_string();
+            let count_txt = if ui.available_width() < 330.0 { format!("{} · {pct_short}", super::shell::thousands(count)) } else { format!("{} · {pct}", super::shell::thousands(count)) };
+            let sample = theme::distinct_names(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>()).swap_remove(w.sample);
+            let up: Vec<String> = crumbs.iter().rev().skip(1).map(|c| c.0.clone()).collect::<Vec<_>>().into_iter().rev().collect();
+            let path = if up.is_empty() { sample.clone() } else { format!("{sample} · {}", up.join(" ▸ ")) };
+            let full = format!("{name}\n{}\n{}\n{} events · {pct}", self.session.samples()[w.sample].name, crumbs.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(" ▸ "), super::shell::thousands(count));
+            if ui.available_width() > 150.0 {
+                ui.add(egui::Label::new(RichText::new(count_txt).size(12.0)).truncate()).on_hover_text(&full);
+            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.label(RichText::new(&name).strong().size(12.5));
-                let sample = self.session.samples()[w.sample].name.trim_end_matches(".fcs").to_string();
-                let up: Vec<String> = crumbs.iter().rev().skip(1).map(|c| c.0.clone()).collect::<Vec<_>>().into_iter().rev().collect();
-                let path = if up.is_empty() { sample.clone() } else { format!("{sample} · {}", up.join(" ▸ ")) };
+                ui.add(egui::Label::new(RichText::new(&name).strong().size(12.5)).truncate()).on_hover_text(&full);
+                if ui.available_width() < 40.0 {
+                    return;
+                }
                 let r = ui.add(egui::Label::new(RichText::new(path).size(11.5).color(theme::muted())).truncate().sense(Sense::click()));
                 if let Some(p) = parent {
                     if r.on_hover_text("Open the parent population").clicked() {
@@ -224,7 +240,7 @@ impl App {
         }
         let n = self.session.samples().len();
         let mut pick = w.sample;
-        egui::ComboBox::from_id_salt("tb_sample").width(200.0).truncate().selected_text(self.session.samples()[w.sample].name.clone()).show_ui(ui, |ui| {
+        super::theme::combo("tb_sample").width(200.0).truncate().selected_text(self.session.samples()[w.sample].name.clone()).show_ui(ui, |ui| {
             for i in 0..n {
                 let nm = self.session.samples()[i].name.clone();
                 ui.selectable_value(&mut pick, i, nm);
@@ -259,7 +275,7 @@ impl App {
         self.draw_target_combo(ui);
         ui.separator();
         let mut kind = w.kind;
-        egui::ComboBox::from_id_salt("tb_kind").width(104.0).selected_text(w.kind.label()).show_ui(ui, |ui| {
+        super::theme::combo("tb_kind").width(104.0).selected_text(w.kind.label()).show_ui(ui, |ui| {
             for k in PlotKind::ALL {
                 ui.selectable_value(&mut kind, k, k.label());
             }
@@ -435,7 +451,7 @@ impl App {
         ui.label(RichText::new(if hist { "Y (a histogram has none; pick a channel for a two-parameter plot)" } else { "Y" }).color(theme::muted()));
         if hist {
             let mut pick = String::new();
-            egui::ComboBox::from_id_salt(("iy_hist", id)).width(230.0).selected_text("Histogram").show_ui(ui, |ui| {
+            super::theme::combo(("iy_hist", id)).width(230.0).selected_text("Histogram").show_ui(ui, |ui| {
                 for (c, l) in channels.iter().zip(&labels) {
                     ui.selectable_value(&mut pick, c.clone(), l);
                 }

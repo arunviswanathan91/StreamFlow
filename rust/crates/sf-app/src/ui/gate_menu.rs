@@ -894,7 +894,7 @@ impl App {
                     self.dlg.stat_pct = 95.0;
                 }
                 let is_pct = matches!(STAT_CHOICES[mi], Metric::Percentile(_));
-                egui::ComboBox::from_id_salt("gs_metric").width(200.0).selected_text(if is_pct { "Percentile".to_string() } else { STAT_CHOICES[mi].label() }).show_ui(ui, |ui| {
+                super::theme::combo("gs_metric").width(200.0).selected_text(if is_pct { "Percentile".to_string() } else { STAT_CHOICES[mi].label() }).show_ui(ui, |ui| {
                     for (i, m) in STAT_CHOICES.iter().enumerate() {
                         ui.selectable_value(&mut mi, i, if matches!(m, Metric::Percentile(_)) { "Percentile".to_string() } else { m.label() });
                     }
@@ -906,7 +906,7 @@ impl App {
                     });
                 }
                 ui.add_enabled_ui(STAT_CHOICES[mi].needs_channel(), |ui| {
-                    egui::ComboBox::from_id_salt("gs_chan").width(200.0).selected_text(ch.clone()).show_ui(ui, |ui| {
+                    super::theme::combo("gs_chan").width(200.0).selected_text(ch.clone()).show_ui(ui, |ui| {
                         for c in &channels {
                             ui.selectable_value(&mut ch, c.clone(), c);
                         }
@@ -1176,7 +1176,7 @@ impl App {
             DrawTarget::ThisSample => "this sample only".to_string(),
             DrawTarget::Group(g) => g.clone(),
         };
-        egui::ComboBox::from_id_salt("draw_target").width(150.0).selected_text(format!("New gates: {label}")).show_ui(ui, |ui| {
+        super::theme::combo("draw_target").width(150.0).selected_text(format!("New gates: {label}")).show_ui(ui, |ui| {
             if ui.selectable_label(cur == DrawTarget::ThisSample, "This sample only").clicked() {
                 self.session.draw_target = DrawTarget::ThisSample;
             }
@@ -1276,7 +1276,7 @@ impl App {
                         mgr.load(&self.session, &g);
                     }
                     ui.separator();
-                    if ui.button("＋ New group…").clicked() {
+                    if ui.button("+ New group…").clicked() {
                         mgr.creating = true;
                         mgr.sel = None;
                         mgr.name = format!("Group {}", self.session.groups.len() + 1);
@@ -1290,7 +1290,7 @@ impl App {
                     }
                     ui.add_space(6.0);
                     ui.label(RichText::new("From a keyword").size(12.0).color(theme::muted()));
-                    egui::ComboBox::from_id_salt("grp_kw").width(190.0).selected_text(if mgr.keyword.is_empty() { "Choose keyword…".to_string() } else { mgr.keyword.clone() }).show_ui(ui, |ui| {
+                    super::theme::combo("grp_kw").width(190.0).selected_text(if mgr.keyword.is_empty() { "Choose keyword…".to_string() } else { mgr.keyword.clone() }).show_ui(ui, |ui| {
                         for k in &keywords {
                             ui.selectable_value(&mut mgr.keyword, k.clone(), k);
                         }
@@ -1380,7 +1380,7 @@ impl App {
                                     self.ws.cur_group = if cur { None } else { Some(old.clone()) };
                                 }
                                 let owns = self.session.applied.iter().filter(|a| a.group == old).count();
-                                egui::ComboBox::from_id_salt("grp_del_mode").width(190.0).selected_text(["Delete its gates from the samples", "Keep its gates in the first sample", "Give its gates to the samples"][mgr.del_mode.min(2)]).show_ui(ui, |ui| {
+                                super::theme::combo("grp_del_mode").width(190.0).selected_text(["Delete its gates from the samples", "Keep its gates in the first sample", "Give its gates to the samples"][mgr.del_mode.min(2)]).show_ui(ui, |ui| {
                                     for (i, t) in ["Delete its gates from the samples", "Keep its gates in the first sample", "Give its gates to the samples"].iter().enumerate() {
                                         ui.selectable_value(&mut mgr.del_mode, i, *t);
                                     }

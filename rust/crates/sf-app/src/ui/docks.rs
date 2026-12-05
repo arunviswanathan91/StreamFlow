@@ -138,12 +138,10 @@ impl App {
             if dock_header(ui, title, side) {
                 app.set_dock(side, false);
             }
-            if side == Side::Bottom {
-                f(app, ui);
-            } else {
-                // side docks scroll when their settings are taller than the window
-                egui::ScrollArea::vertical().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| f(app, ui));
-            }
+            // A dock scrolls when its content is larger than the dock, in BOTH directions. An egui panel otherwise
+            // widens to its widest row (a long sample name) and snaps back there after every drag of its edge, so
+            // the width the user drags to would never hold.
+            egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| f(app, ui));
         };
         match side {
             Side::Left => {

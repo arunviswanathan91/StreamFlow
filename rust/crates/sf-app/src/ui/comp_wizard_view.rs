@@ -381,7 +381,7 @@ impl App {
                                 wiz.sel = Some(i);
                             }
                             let cur = wiz.rows[i].detector.clone().unwrap_or_else(|| if is_un { "Unstained".into() } else { "—".into() });
-                            egui::ComboBox::from_id_salt(("wiz_det", i)).width(110.0).selected_text(cur).show_ui(ui, |ui| {
+                            super::theme::combo(("wiz_det", i)).width(110.0).selected_text(cur).show_ui(ui, |ui| {
                                 if ui.selectable_label(wiz.rows[i].detector.is_none() && !is_un, "—").clicked() {
                                     wiz.rows[i] = WizRow::default();
                                     if is_un {
@@ -486,7 +486,7 @@ impl App {
                 ui.separator();
                 ui.label(RichText::new("Method").strong());
                 // five methods: a list would push the window past a laptop screen, so a drop-down with its explanation below
-                egui::ComboBox::from_id_salt("wiz_method").width(260.0).selected_text(wiz.opt.method.label()).show_ui(ui, |ui| {
+                super::theme::combo("wiz_method").width(260.0).selected_text(wiz.opt.method.label()).show_ui(ui, |ui| {
                     for m in Method::ALL {
                         ui.selectable_value(&mut wiz.opt.method, m, m.label());
                     }
@@ -510,7 +510,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut which, 1, "Unstained tube:");
                         let cur = wiz.unstained.map_or("—".to_string(), |u| self.session.samples()[u].name.trim_end_matches(".fcs").to_string());
-                        egui::ComboBox::from_id_salt("wiz_unstained").width(150.0).selected_text(cur).show_ui(ui, |ui| {
+                        super::theme::combo("wiz_unstained").width(150.0).selected_text(cur).show_ui(ui, |ui| {
                             for i in 0..n {
                                 ui.selectable_value(&mut wiz.unstained, Some(i), self.session.samples()[i].name.trim_end_matches(".fcs").to_string());
                             }
@@ -537,7 +537,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Scatter");
                     for (id, v) in [("wiz_sx", &mut sx), ("wiz_sy", &mut sy)] {
-                        egui::ComboBox::from_id_salt(id).width(92.0).selected_text(v.clone()).show_ui(ui, |ui| {
+                        super::theme::combo(id).width(92.0).selected_text(v.clone()).show_ui(ui, |ui| {
                             for c in &chans {
                                 ui.selectable_value(v, c.clone(), c);
                             }
@@ -556,7 +556,7 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Split");
-                    egui::ComboBox::from_id_salt("wiz_split").width(170.0).selected_text(wiz.opt.split.label()).show_ui(ui, |ui| {
+                    super::theme::combo("wiz_split").width(170.0).selected_text(wiz.opt.split.label()).show_ui(ui, |ui| {
                         for s in SplitMethod::ALL {
                             ui.selectable_value(&mut wiz.opt.split, s, s.label());
                         }
@@ -598,7 +598,7 @@ impl App {
                                 Some(NegSource::TrueZero) => "true zero".into(),
                                 Some(NegSource::Unstained(u)) => format!("unstained: {}", self.session.samples()[u].name.trim_end_matches(".fcs")),
                             };
-                            egui::ComboBox::from_id_salt("wiz_row_neg_main").width(210.0).selected_text(cur).show_ui(ui, |ui| {
+                            super::theme::combo("wiz_row_neg_main").width(210.0).selected_text(cur).show_ui(ui, |ui| {
                                 ui.selectable_value(&mut wiz.rows[si].neg, None, "same as the wizard");
                                 ui.selectable_value(&mut wiz.rows[si].neg, Some(NegSource::Own), "its own negative events");
                                 ui.selectable_value(&mut wiz.rows[si].neg, Some(NegSource::TrueZero), "true zero");
@@ -614,6 +614,12 @@ impl App {
                 theme::caption(ui, "Drag the blue line (negative up to) or the red line (positive from) in any histogram. Click one to select its control.");
                 let cols = ((ui.available_width() - 14.0) / 268.0).floor().max(1.0) as usize;
                 let shown: Vec<usize> = (0..n).filter(|&i| wiz.rows[i].detector.is_some() && wiz.cache.contains_key(&i)).collect();
+                if shown.is_empty() {
+                    // never a blank half of the window: say what fills it
+                    ui.add_space(24.0);
+                    ui.label(RichText::new("No control assigned yet.").strong());
+                    theme::caption(ui, "Pick the parameter each single-stain control is for in the table (or use Guess from file names / Guess from signal). Its histogram appears here, with the negative and positive lines to adjust.");
+                }
                 egui::ScrollArea::vertical().id_salt("wiz_hists").auto_shrink([false, false]).show(ui, |ui| {
                     // wrapped by hand: a block of widgets does not wrap by itself
                     for line in shown.chunks(cols) {
@@ -622,7 +628,12 @@ impl App {
                                 let nm = self.session.samples()[i].name.trim_end_matches(".fcs").to_string();
                                 let det = wiz.rows[i].detector.clone().unwrap_or_default();
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new(format!("{nm} — {}", det.trim_end_matches("-A"))).size(11.5).color(if wiz.sel == Some(i) { theme::accent() } else { theme::muted() }));
+                                    // the title is cut to the histogram's width, never wider than it
+                                    ui.set_max_width(260.0);
+                                    let title = format!("{nm} — {}", det.trim_end_matches("-A"));
+                                    let font = egui::FontId::proportional(11.5);
+                                    let shown = theme::elide_middle(ui, &title, &font, 260.0);
+                                    ui.add(egui::Label::new(RichText::new(shown).font(font).color(if wiz.sel == Some(i) { theme::accent() } else { theme::muted() }))).on_hover_text(&title);
                                     let (c, row) = (wiz.cache.get(&i).unwrap(), &mut wiz.rows[i]);
                                     if hist_editor(ui, c, row, Vec2::new(260.0, 130.0), ("wiz_h", i)).clicked() {
                                         wiz.sel = Some(i);
@@ -804,7 +815,7 @@ impl App {
                     Some(NegSource::TrueZero) => "true zero".into(),
                     Some(NegSource::Unstained(u)) => format!("unstained: {}", self.session.samples()[u].name.trim_end_matches(".fcs")),
                 };
-                egui::ComboBox::from_id_salt("wiz_row_neg").width(220.0).selected_text(cur).show_ui(ui, |ui| {
+                super::theme::combo("wiz_row_neg").width(220.0).selected_text(cur).show_ui(ui, |ui| {
                     ui.selectable_value(&mut wiz.rows[si].neg, None, "same as the wizard");
                     ui.selectable_value(&mut wiz.rows[si].neg, Some(NegSource::Own), "its own negative events");
                     ui.selectable_value(&mut wiz.rows[si].neg, Some(NegSource::TrueZero), "true zero");
@@ -852,19 +863,19 @@ fn before_after(ui: &mut egui::Ui, r: &WizardResult, ba: &mut BaState, strength:
     let name = |i: usize| session.samples()[i].name.trim_end_matches(".fcs").to_string();
     ui.horizontal_wrapped(|ui| {
         ui.label("Sample");
-        egui::ComboBox::from_id_salt("ba_sample").width(200.0).selected_text(name(si)).show_ui(ui, |ui| {
+        super::theme::combo("ba_sample").width(200.0).selected_text(name(si)).show_ui(ui, |ui| {
             for i in 0..n {
                 ui.selectable_value(&mut ba.sample, Some(i), name(i));
             }
         });
         ui.label("X");
-        egui::ComboBox::from_id_salt("ba_x").width(130.0).selected_text(ba.x.trim_end_matches("-A")).show_ui(ui, |ui| {
+        super::theme::combo("ba_x").width(130.0).selected_text(ba.x.trim_end_matches("-A")).show_ui(ui, |ui| {
             for d in dets {
                 ui.selectable_value(&mut ba.x, d.clone(), d.trim_end_matches("-A"));
             }
         });
         ui.label("Y");
-        egui::ComboBox::from_id_salt("ba_y").width(130.0).selected_text(ba.y.trim_end_matches("-A")).show_ui(ui, |ui| {
+        super::theme::combo("ba_y").width(130.0).selected_text(ba.y.trim_end_matches("-A")).show_ui(ui, |ui| {
             for d in dets {
                 ui.selectable_value(&mut ba.y, d.clone(), d.trim_end_matches("-A"));
             }
@@ -1176,7 +1187,7 @@ pub(super) fn matrix_value(v: f64, cell_w: f32) -> String {
 }
 
 /// A heat-map table drawn to fit: compact cells, column names turned on their side when they would not fit above
-/// a cell, the row and column under the pointer picked out, and the exact value on hover. − / ＋ resize the cells.
+/// a cell, the row and column under the pointer picked out, and the exact value on hover. − / + resize the cells.
 pub(super) fn matrix_table(ui: &mut egui::Ui, id: &str, det: &[String], m: &[f64], scale: f64, col: [u8; 3], help: &str) {
     let k = det.len();
     if k == 0 || m.len() < k * k {
@@ -1188,7 +1199,7 @@ pub(super) fn matrix_table(ui: &mut egui::Ui, id: &str, det: &[String], m: &[f64
         if ui.small_button("−").on_hover_text("Smaller cells").clicked() {
             zoom = (zoom / 1.2).max(0.4);
         }
-        if ui.small_button("＋").on_hover_text("Larger cells").clicked() {
+        if ui.small_button("+").on_hover_text("Larger cells").clicked() {
             zoom = (zoom * 1.2).min(3.0);
         }
         if ui.small_button("Fit").on_hover_text("Cell size chosen for the window").clicked() {

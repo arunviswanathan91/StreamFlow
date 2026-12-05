@@ -168,7 +168,7 @@ impl App {
                             for (i, name) in names.iter().enumerate() {
                                 let role = &mut self.disc.pos.roles[i];
                                 ui.label(RichText::new(name).size(12.0).color(if *role == Role::Ignore { theme::muted() } else { theme::text() })).on_hover_text(name);
-                                egui::ComboBox::from_id_salt(("pos_role", i)).width(110.0).selected_text(RichText::new(role.label()).color(role_colour(*role))).show_ui(ui, |ui| {
+                                super::theme::combo(("pos_role", i)).width(110.0).selected_text(RichText::new(role.label()).color(role_colour(*role))).show_ui(ui, |ui| {
                                     for r in Role::ALL {
                                         ui.selectable_value(role, r, r.label());
                                     }
@@ -261,7 +261,7 @@ impl App {
                             Auto::Percentile(_) => "Percentile of the negative control".to_string(),
                             Auto::Split(m) => format!("{} split of the single stain", m.label()),
                         };
-                        egui::ComboBox::from_id_salt("pos_auto").width(240.0).selected_text(label).show_ui(ui, |ui| {
+                        super::theme::combo("pos_auto").width(240.0).selected_text(label).show_ui(ui, |ui| {
                             let pct = if let Auto::Percentile(q) = p.auto { q } else { 99.0 };
                             ui.selectable_value(&mut p.auto, Auto::Percentile(pct), "Percentile of the negative control").on_hover_text("The FMO when there is one, else the unstained tube: the standard way to set a gate from an FMO");
                             for m in ThresholdMethod::ALL {

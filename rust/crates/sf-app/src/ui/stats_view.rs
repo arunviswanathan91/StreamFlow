@@ -103,7 +103,7 @@ impl App {
                 if app.stats.channel.is_empty() || !channels.contains(&app.stats.channel) {
                     app.stats.channel = channels.first().cloned().unwrap_or_default();
                 }
-                egui::ComboBox::from_id_salt("stats_chan").width(220.0).selected_text(app.session.channel_label(&app.stats.channel)).show_ui(ui, |ui| {
+                super::theme::combo("stats_chan").width(220.0).selected_text(app.session.channel_label(&app.stats.channel)).show_ui(ui, |ui| {
                     for c in &channels {
                         ui.selectable_value(&mut app.stats.channel, c.clone(), app.session.channel_label(c));
                     }
@@ -139,7 +139,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("Correlation with");
                         let shown = if app.stats.vs.is_empty() { "choose…".to_string() } else { app.session.channel_label(&app.stats.vs) };
-                        egui::ComboBox::from_id_salt("stats_vs").width(140.0).selected_text(shown).show_ui(ui, |ui| {
+                        super::theme::combo("stats_vs").width(140.0).selected_text(shown).show_ui(ui, |ui| {
                             for c in &channels {
                                 ui.selectable_value(&mut app.stats.vs, c.clone(), app.session.channel_label(c));
                             }
@@ -153,7 +153,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("% of");
                         let shown = app.stats.of.as_ref().map_or("choose…".to_string(), |p| pop_label(p));
-                        egui::ComboBox::from_id_salt("stats_of").width(170.0).selected_text(shown).show_ui(ui, |ui| {
+                        super::theme::combo("stats_of").width(170.0).selected_text(shown).show_ui(ui, |ui| {
                             for p in &paths {
                                 ui.selectable_value(&mut app.stats.of, Some(p.clone()), pop_label(p));
                             }

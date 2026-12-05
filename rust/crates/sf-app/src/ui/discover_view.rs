@@ -448,7 +448,7 @@ impl App {
         if let Some(si) = first {
             let paths: Vec<Vec<String>> = self.session.tree(si).self_and_descendants(sf_gating::GateTree::ROOT).unwrap_or_default().into_iter().skip(1).filter_map(|n| self.session.tree(si).path(n).ok()).collect();
             let cur = if self.disc.restrict.is_empty() { "All events".to_string() } else { self.disc.restrict.join(" ▸ ") };
-            egui::ComboBox::from_id_salt("disc_restrict").width(240.0).selected_text(format!("Use: {cur}")).show_ui(ui, |ui| {
+            super::theme::combo("disc_restrict").width(240.0).selected_text(format!("Use: {cur}")).show_ui(ui, |ui| {
                 if ui.selectable_label(self.disc.restrict.is_empty(), "All events").clicked() {
                     self.disc.restrict.clear();
                 }
@@ -480,7 +480,7 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     let shown = if d.channel.is_empty() { "choose the channel…".to_string() } else { self.session.channel_label(&d.channel) };
-                    egui::ComboBox::from_id_salt("disc_dead_chan").width(150.0).selected_text(shown).show_ui(ui, |ui| {
+                    super::theme::combo("disc_dead_chan").width(150.0).selected_text(shown).show_ui(ui, |ui| {
                         for ch in &chans {
                             ui.selectable_value(&mut d.channel, ch.clone(), self.session.channel_label(ch));
                         }
@@ -567,7 +567,7 @@ impl App {
         }
         theme::section(ui, "Clusters");
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("clus_method").width(120.0).selected_text(self.disc.cluster_method.label()).show_ui(ui, |ui| {
+            super::theme::combo("clus_method").width(120.0).selected_text(self.disc.cluster_method.label()).show_ui(ui, |ui| {
                 for m in ClusterMethod::ALL {
                     ui.selectable_value(&mut self.disc.cluster_method, m, m.label());
                 }
@@ -591,7 +591,7 @@ impl App {
             self.disc_run_clustering();
         }
         let mut renamed = false;
-        egui::ComboBox::from_id_salt("name_method").width(240.0).selected_text(self.disc.name_method.label()).show_ui(ui, |ui| {
+        super::theme::combo("name_method").width(240.0).selected_text(self.disc.name_method.label()).show_ui(ui, |ui| {
             for m in NameMethod::ALL {
                 renamed |= ui.selectable_value(&mut self.disc.name_method, m, m.label()).changed();
             }
@@ -627,7 +627,8 @@ impl App {
                             ui.checkbox(p, "");
                         }
                         if let Some(nm) = self.disc.names.get_mut(c) {
-                            ui.add(egui::TextEdit::singleline(nm).desired_width(120.0));
+                            // as wide as the dock allows, so names are not cut at 15 characters
+                            ui.add(egui::TextEdit::singleline(nm).desired_width((ui.available_width() - 90.0).clamp(120.0, 320.0))).on_hover_text(nm.as_str());
                         }
                         ui.label(RichText::new(format!("{}  {:.1}%", counts[c], 100.0 * counts[c] as f64 / total as f64)).monospace().size(11.0).color(theme::muted()));
                     });
@@ -722,14 +723,17 @@ impl App {
                 self.disc_rename();
             }
             let feats = input.request.features.clone();
+            // a marker named in Channel markers is shown by its name (IgD+), the channel in the tooltip
+            let label: std::collections::HashMap<String, String> = feats.iter().map(|f| (f.clone(), self.session.marker(f).unwrap_or_else(|| short_name(f)))).collect();
+            let label_of = |c: &str| label.get(c).cloned().unwrap_or_else(|| short_name(c));
             let mut remove = None;
             for (ri, r) in self.disc.rules.iter_mut().enumerate() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut r.name).desired_width(90.0));
+                    ui.add(egui::TextEdit::singleline(&mut r.name).desired_width((ui.available_width() * 0.45).clamp(90.0, 220.0))).on_hover_text(r.name.as_str());
                     ui.label("=");
                     let mut drop_clause = None;
                     for (ci, (c, pos)) in r.clauses.iter_mut().enumerate() {
-                        if theme::toggle(ui, *pos, format!("{}{}", short_name(c), if *pos { "+" } else { "−" })).clicked() {
+                        if theme::toggle(ui, *pos, format!("{}{}", label_of(c), if *pos { "+" } else { "−" })).on_hover_text(format!("{c}: click to switch + / −")).clicked() {
                             *pos = !*pos;
                         }
                         if ui.add(egui::Button::new(RichText::new("×").color(theme::muted())).frame(false)).clicked() {
@@ -739,9 +743,9 @@ impl App {
                     if let Some(ci) = drop_clause {
                         r.clauses.remove(ci);
                     }
-                    ui.menu_button("＋ marker", |ui| {
+                    ui.menu_button("+ marker", |ui| {
                         for f in &feats {
-                            if ui.button(short_name(f)).clicked() {
+                            if ui.button(label_of(f)).on_hover_text(f.as_str()).clicked() {
                                 r.clauses.push((f.clone(), true));
                                 ui.close_menu();
                             }
@@ -859,7 +863,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Marker");
             let shown = self.disc.by_group_marker.and_then(|j| feats.get(j)).map_or("All markers".to_string(), |f| short_name(f));
-            egui::ComboBox::from_id_salt("bg_marker").width(160.0).selected_text(shown).show_ui(ui, |ui| {
+            super::theme::combo("bg_marker").width(160.0).selected_text(shown).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.disc.by_group_marker, None, "All markers");
                 for (j, f) in feats.iter().enumerate() {
                     ui.selectable_value(&mut self.disc.by_group_marker, Some(j), short_name(f));
@@ -1209,7 +1213,7 @@ impl App {
                 for (which, id) in [(0usize, "diff_a"), (1, "diff_b")] {
                     let cur = if which == 0 { self.disc.diff.0 } else { self.disc.diff.1 };
                     let mut next = cur;
-                    egui::ComboBox::from_id_salt(id).width(150.0).selected_text(panels[cur].title.clone()).show_ui(ui, |ui| {
+                    super::theme::combo(id).width(150.0).selected_text(panels[cur].title.clone()).show_ui(ui, |ui| {
                         for (k, p) in panels.iter().enumerate() {
                             ui.selectable_value(&mut next, k, p.title.as_str());
                         }
@@ -1431,7 +1435,7 @@ impl App {
         let feats: Vec<String> = self.disc.input.as_ref().map(|i| i.request.features.clone()).unwrap_or_default();
         let label = self.color_label();
         let mut next = self.disc.color;
-        egui::ComboBox::from_id_salt("disc_color").width(240.0).selected_text(label).show_ui(ui, |ui| {
+        super::theme::combo("disc_color").width(240.0).selected_text(label).show_ui(ui, |ui| {
             ui.selectable_value(&mut next, ColorBy::Density, "Density");
             ui.selectable_value(&mut next, ColorBy::Sample, "Sample");
             if self.disc.clus.is_some() {
@@ -1525,7 +1529,7 @@ impl App {
                 }
             }
             theme::caption(ui, "Draw a region to turn the events inside it into a population.");
-            egui::ComboBox::from_id_salt("map_split").width(130.0).selected_text(self.disc.split.label()).show_ui(ui, |ui| {
+            super::theme::combo("map_split").width(130.0).selected_text(self.disc.split.label()).show_ui(ui, |ui| {
                 for s in crate::map_split::SplitBy::ALL {
                     ui.selectable_value(&mut self.disc.split, s, s.label());
                 }

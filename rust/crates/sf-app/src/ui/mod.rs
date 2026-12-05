@@ -46,6 +46,10 @@ mod tests;
 #[cfg(test)]
 mod science_tests;
 #[cfg(test)]
+mod glyph_tests;
+#[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
 pub(crate) mod snapshot;
 
 pub use discover_view::ColorBy;

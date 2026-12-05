@@ -585,7 +585,7 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Gating").strong());
-            egui::ComboBox::from_id_salt(("ana_live_sample", kind as u8)).width(320.0).selected_text(self.session.samples()[si].name.clone()).show_ui(ui, |ui| {
+            super::theme::combo(("ana_live_sample", kind as u8)).width(320.0).selected_text(self.session.samples()[si].name.clone()).show_ui(ui, |ui| {
                 for &i in &with_gates {
                     if ui.selectable_label(i == si, self.session.samples()[i].name.clone()).clicked() {
                         si = i;
@@ -662,7 +662,7 @@ impl App {
         theme::section(ui, "Data");
         let cur = self.session.samples()[self.ana.sample].name.clone();
         let mut chosen = self.ana.sample;
-        egui::ComboBox::from_id_salt("ana_sample").width(260.0).selected_text(cur).show_ui(ui, |ui| {
+        super::theme::combo("ana_sample").width(260.0).selected_text(cur).show_ui(ui, |ui| {
             for i in 0..n {
                 if ui.selectable_label(i == chosen, self.session.samples()[i].name.clone()).clicked() {
                     chosen = i;
@@ -676,7 +676,7 @@ impl App {
         let si = self.ana.sample;
         let paths: Vec<Vec<String>> = self.session.tree(si).self_and_descendants(GateTree::ROOT).unwrap_or_default().into_iter().skip(1).filter_map(|id| self.session.tree(si).path(id).ok()).collect();
         let cur = if self.ana.restrict.is_empty() { "All events".to_string() } else { self.ana.restrict.join(" ▸ ") };
-        egui::ComboBox::from_id_salt("ana_pop").width(260.0).selected_text(format!("Population: {cur}")).show_ui(ui, |ui| {
+        super::theme::combo("ana_pop").width(260.0).selected_text(format!("Population: {cur}")).show_ui(ui, |ui| {
             if ui.selectable_label(self.ana.restrict.is_empty(), "All events").clicked() {
                 self.ana.restrict.clear();
             }
@@ -690,7 +690,7 @@ impl App {
         let pick = |ui: &mut egui::Ui, id: &str, label: &str, cur: &mut String| {
             ui.horizontal(|ui| {
                 ui.label(label);
-                egui::ComboBox::from_id_salt(id.to_string()).width(170.0).selected_text(cur.clone()).show_ui(ui, |ui| {
+                super::theme::combo(id.to_string()).width(170.0).selected_text(cur.clone()).show_ui(ui, |ui| {
                     for c in &chans {
                         if ui.selectable_label(c == cur, c.as_str()).clicked() {
                             *cur = c.clone();
@@ -739,7 +739,7 @@ impl App {
                 theme::section(ui, "Thresholds from");
                 let names: Vec<String> = self.session.samples().iter().enumerate().filter(|(i, _)| *i != self.ana.sample).map(|(_, s)| s.name.clone()).collect();
                 let shown = self.ana.control.clone().unwrap_or_else(|| "Automatic (a guess)".to_string());
-                egui::ComboBox::from_id_salt("ap_control").width(250.0).selected_text(shown).show_ui(ui, |ui| {
+                super::theme::combo("ap_control").width(250.0).selected_text(shown).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.ana.control, None, "Automatic (a guess)");
                     for n in &names {
                         ui.selectable_value(&mut self.ana.control, Some(n.clone()), format!("Negative control: {n}"));

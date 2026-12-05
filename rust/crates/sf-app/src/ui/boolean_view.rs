@@ -172,7 +172,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("Put under");
                 let cur = if parent.is_empty() { "All Events".to_string() } else { parent.join(" > ") };
-                egui::ComboBox::from_id_salt("bool_parent").width(220.0).selected_text(cur).show_ui(ui, |ui| {
+                super::theme::combo("bool_parent").width(220.0).selected_text(cur).show_ui(ui, |ui| {
                     if ui.selectable_label(parent.is_empty(), "All Events").clicked() {
                         self.bool_dlg.parent = Some(vec![]);
                     }

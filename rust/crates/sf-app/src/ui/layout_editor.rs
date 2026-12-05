@@ -248,7 +248,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("Keyword");
                 ui.add(egui::TextEdit::singleline(k).desired_width(110.0));
-                egui::ComboBox::from_id_salt("led_kw").width(24.0).selected_text("▾").show_ui(ui, |ui| {
+                super::theme::combo("led_kw").width(24.0).selected_text("▾").show_ui(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                         for key in &keys {
                             if ui.selectable_label(key == k, key).clicked() {
@@ -343,7 +343,7 @@ impl App {
         let paths: Vec<Vec<String>> = self.session.tree(first).self_and_descendants(GateTree::ROOT).unwrap_or_default().into_iter().skip(1).filter_map(|n| self.session.tree(first).path(n).ok()).collect();
         theme::section(ui, "Plot");
         let mut t = tile.clone();
-        egui::ComboBox::from_id_salt("led_pop").width(280.0).selected_text(format!("Population: {}", pop_label(&t.population))).show_ui(ui, |ui| {
+        super::theme::combo("led_pop").width(280.0).selected_text(format!("Population: {}", pop_label(&t.population))).show_ui(ui, |ui| {
             if ui.selectable_label(t.population.is_empty(), "All Events").clicked() {
                 t.population.clear();
             }
@@ -358,7 +358,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(label);
                 let cur = if which == 0 { shown(&t.x_chan, "FSC-A") } else { shown(&t.y_chan, "SSC-A") };
-                egui::ComboBox::from_id_salt(id_s).width(150.0).selected_text(cur.clone()).show_ui(ui, |ui| {
+                super::theme::combo(id_s).width(150.0).selected_text(cur.clone()).show_ui(ui, |ui| {
                     for c in &chans {
                         if ui.selectable_label(*c == cur, c.as_str()).clicked() {
                             if which == 0 {
@@ -373,7 +373,7 @@ impl App {
                 });
             });
         }
-        egui::ComboBox::from_id_salt("led_kind").width(190.0).selected_text(format!("Plot type: {}", t.kind.label())).show_ui(ui, |ui| {
+        super::theme::combo("led_kind").width(190.0).selected_text(format!("Plot type: {}", t.kind.label())).show_ui(ui, |ui| {
             for k in PlotKind::ALL {
                 ui.selectable_value(&mut t.kind, k, k.label());
             }

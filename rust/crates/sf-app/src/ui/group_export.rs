@@ -245,7 +245,7 @@ impl App {
         egui::Window::new("Export group").open(&mut open).collapsible(false).default_width(470.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Group");
-                egui::ComboBox::from_id_salt("gx_group").width(200.0).selected_text(format!("{} ({n_members})", self.gx.group)).show_ui(ui, |ui| {
+                super::theme::combo("gx_group").width(200.0).selected_text(format!("{} ({n_members})", self.gx.group)).show_ui(ui, |ui| {
                     for g in &groups {
                         ui.selectable_value(&mut self.gx.group, g.clone(), g);
                     }
@@ -256,7 +256,7 @@ impl App {
             theme::caption(ui, "The same population in every sample, saved as new files.");
             ui.horizontal(|ui| {
                 ui.label("Population");
-                egui::ComboBox::from_id_salt("gx_pop").width(260.0).selected_text(pop_label(&self.gx.pop)).show_ui(ui, |ui| {
+                super::theme::combo("gx_pop").width(260.0).selected_text(pop_label(&self.gx.pop)).show_ui(ui, |ui| {
                     for p in &pops {
                         ui.selectable_value(&mut self.gx.pop, p.clone(), pop_label(p));
                     }

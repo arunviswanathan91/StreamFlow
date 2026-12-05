@@ -93,7 +93,7 @@ impl App {
             card(ui, "Gates (GatingML 2.0)", "Rectangle, interval, polygon and ellipse gates on linear axes, nested; And/Or/Not gates at the top level. Opens in FlowJo, FlowKit, Cytobank, FCS Express.", |ui| {
                 ui.horizontal(|ui| {
                     let name = self.session.samples()[self.export.sample].name.clone();
-                    egui::ComboBox::from_id_salt("exp_sample").width(220.0).selected_text(name).show_ui(ui, |ui| {
+                    super::theme::combo("exp_sample").width(220.0).selected_text(name).show_ui(ui, |ui| {
                         for i in 0..n {
                             let nm = self.session.samples()[i].name.clone();
                             ui.selectable_value(&mut self.export.sample, i, nm);

@@ -36,6 +36,11 @@ impl Default for State {
 /// The names with the prefix they all share removed (cut at a `_` / space so no word is split), then shortened.
 /// Falls back to plain shortening when stripping would leave a name empty.
 pub(super) fn short_all(names: &[String]) -> Vec<String> {
+    strip_common(names).iter().map(|n| short(n)).collect()
+}
+
+/// The names with the prefix they all share removed (cut at a `_` / space), NOT shortened further.
+pub(super) fn strip_common(names: &[String]) -> Vec<String> {
     let clean: Vec<String> = names.iter().map(|n| n.trim_end_matches(".fcs").trim_end_matches(".FCS").to_string()).collect();
     let mut prefix: Vec<char> = clean.first().map(|n| n.chars().collect()).unwrap_or_default();
     for n in &clean[clean.len().min(1)..] {
@@ -46,7 +51,7 @@ pub(super) fn short_all(names: &[String]) -> Vec<String> {
         prefix.pop();
     }
     let cut = prefix.len();
-    clean.iter().map(|n| if clean.len() > 1 && cut > 0 && n.chars().count() > cut { short(&n.chars().skip(cut).collect::<String>()) } else { short(n) }).collect()
+    clean.iter().map(|n| if clean.len() > 1 && cut > 0 && n.chars().count() > cut { n.chars().skip(cut).collect::<String>() } else { n.clone() }).collect()
 }
 
 fn short(name: &str) -> String {
@@ -67,19 +72,29 @@ fn heat(z: f64) -> Color32 {
 
 /// A coloured table drawn directly: `values[row][col]`, colour from `z[row][col]`.
 fn heat_table(ui: &mut egui::Ui, id: &str, rows: &[String], cols: &[String], values: &[Vec<f64>], z: &[Vec<f64>], decimals: usize, cols_are_samples: bool) {
-    let col_labels: Vec<String> = if cols_are_samples { short_all(cols) } else { cols.iter().map(|c| short(c)).collect() };
-    let row_labels: Vec<String> = if cols_are_samples { rows.to_vec() } else { short_all(rows) };
-    let (lw, cw, rh, hh) = (230.0_f32, 74.0_f32, 22.0_f32, 36.0_f32);
+    // Column titles wrap inside their own column (up to 3 lines, then "…") so neighbours never run together; the
+    // whole name is in the tooltip. Sample columns lose only the prefix every sample shares.
+    let col_labels: Vec<String> = if cols_are_samples { theme::distinct_names(cols) } else { cols.iter().map(|c| c.trim_end_matches(".fcs").to_string()).collect() };
+    let row_labels: Vec<String> = if cols_are_samples { rows.to_vec() } else { theme::distinct_names(rows) };
+    let (lw, cw, rh, hh) = (230.0_f32, 74.0_f32, 22.0_f32, 48.0_f32);
     egui::ScrollArea::both().id_salt(id.to_string()).auto_shrink([false, false]).show(ui, |ui| {
         let size = egui::vec2(lw + cw * cols.len() as f32, hh + rh * rows.len() as f32);
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter_at(rect);
         for (c, name) in col_labels.iter().enumerate() {
-            p.text(Pos2::new(rect.left() + lw + cw * (c as f32 + 0.5), rect.top() + hh - 4.0), Align2::CENTER_BOTTOM, name, FontId::proportional(10.5), theme::muted());
+            let mut job = egui::text::LayoutJob::simple(name.clone(), FontId::proportional(10.5), theme::muted(), cw - 6.0);
+            job.wrap.max_rows = 3;
+            job.wrap.break_anywhere = true;
+            job.halign = egui::Align::Center;
+            let galley = ui.fonts(|f| f.layout_job(job));
+            let at = Pos2::new(rect.left() + lw + cw * (c as f32 + 0.5), rect.top() + hh - 4.0 - galley.size().y);
+            p.galley(at, galley, theme::muted());
         }
+        let font = FontId::proportional(12.0);
         for (r, name) in row_labels.iter().enumerate() {
             let y = rect.top() + hh + rh * r as f32;
-            p.text(Pos2::new(rect.left() + 4.0, y + rh / 2.0), Align2::LEFT_CENTER, name, FontId::proportional(12.0), theme::text());
+            let shown = theme::elide_middle(ui, name, &font, lw - 10.0);
+            p.text(Pos2::new(rect.left() + 4.0, y + rh / 2.0), Align2::LEFT_CENTER, shown, font.clone(), theme::text());
             for c in 0..cols.len() {
                 let cell = egui::Rect::from_min_size(Pos2::new(rect.left() + lw + cw * c as f32, y), egui::vec2(cw - 2.0, rh - 2.0));
                 let v = values[r][c];
@@ -91,6 +106,22 @@ fn heat_table(ui: &mut egui::Ui, id: &str, rows: &[String], cols: &[String], val
                     p.rect_filled(cell, 2.0, heat(zz));
                     p.text(cell.center(), Align2::CENTER_CENTER, format!("{v:.decimals$}"), FontId::monospace(11.0), Color32::from_rgb(20, 20, 20));
                 }
+            }
+        }
+        // the whole column and row names under the pointer
+        if let Some(h) = resp.hover_pos() {
+            let c = ((h.x - rect.left() - lw) / cw).floor();
+            let r = ((h.y - rect.top() - hh) / rh).floor();
+            let col = (c >= 0.0).then(|| cols.get(c as usize)).flatten();
+            let row = (r >= 0.0 && h.x - rect.left() < lw).then(|| rows.get(r as usize)).flatten();
+            let tip = match (col, row) {
+                (Some(cn), _) if h.y < rect.top() + hh => Some(cn.clone()),
+                (Some(cn), _) if r >= 0.0 => rows.get(r as usize).map(|rn| format!("{rn}\n{cn}")),
+                (None, Some(rn)) => Some(rn.clone()),
+                _ => None,
+            };
+            if let Some(t) = tip {
+                resp.on_hover_text_at_pointer(t);
             }
         }
     });
@@ -203,9 +234,13 @@ impl App {
             theme::section(ui, "Samples");
             app.xs_samples_panel(ui);
             egui::ScrollArea::vertical().id_salt("xs_samples").max_height(380.0).show(ui, |ui| {
-                let labels = short_all(&app.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
-                for i in 0..labels.len() {
-                    ui.checkbox(&mut app.xs.sel[i], labels[i].clone());
+                // the part of each name that tells the samples apart (whole name in the tooltip)
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let distinct = theme::distinct_names(&app.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+                for i in 0..app.session.samples().len() {
+                    let full = app.session.samples()[i].name.trim_end_matches(".fcs").to_string();
+                    let shown = theme::elide_middle(ui, &distinct[i], &font, ui.available_width() - 34.0);
+                    ui.checkbox(&mut app.xs.sel[i], shown).on_hover_text(full);
                 }
             });
             ui.add_space(8.0);
@@ -301,7 +336,7 @@ impl App {
                     let mut chosen = self.xs.drift_pop;
                     ui.horizontal(|ui| {
                         ui.label("Population");
-                        egui::ComboBox::from_id_salt("xs_drift_pop").width(260.0).selected_text(cur).show_ui(ui, |ui| {
+                        super::theme::combo("xs_drift_pop").width(260.0).selected_text(cur).show_ui(ui, |ui| {
                             for (i, n) in pops.iter().enumerate() {
                                 if ui.selectable_label(i == chosen, n).clicked() {
                                     chosen = i;
