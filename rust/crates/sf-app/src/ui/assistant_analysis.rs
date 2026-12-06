@@ -191,6 +191,62 @@ impl App {
             Some(t) => sf_core::htest::Family::parse(t).ok_or(format!("test '{t}': use 'rank' (Mann-Whitney / Wilcoxon / Kruskal-Wallis / Friedman) or 'parametric' (Welch t / paired t / Welch ANOVA / repeated-measures ANOVA)"))?,
             None => sf_core::htest::Family::Rank,
         };
+        // pairing by subject (a sample -> subject map, or an FCS keyword), not by list order
+        let subject_of: Option<Vec<Option<String>>> = match (input.get("subjects"), text(input, "subject_keyword")) {
+            (Some(Json::Obj(m)), _) => {
+                let mut v = vec![None; n];
+                for (k, s) in m {
+                    let si: usize = k.trim().parse().ok().filter(|&i: &usize| i < n).ok_or(format!("subjects: '{k}' is not a sample number 0 to {}", n - 1))?;
+                    v[si] = Some(s.as_str().map(str::to_string).or_else(|| s.as_f64().map(|x| x.to_string())).ok_or(format!("subjects: sample {si} needs a subject name"))?);
+                }
+                Some(v)
+            }
+            (Some(_), _) => return Err("subjects is an object {\"sample number\": \"subject\"}".into()),
+            (None, Some(kw)) => Some((0..n).map(|si| self.session.sample(si).keywords.iter().find(|(k, _)| k.eq_ignore_ascii_case(kw)).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty())).collect()),
+            (None, None) => None,
+        };
+        let mut pairing_note = String::new();
+        if let Some(subj) = &subject_of {
+            if !paired {
+                return Err("subjects pair the samples: give paired true as well".into());
+            }
+            // per group: subject -> values (duplicates are averaged)
+            let mut per: Vec<std::collections::BTreeMap<String, Vec<f64>>> = Vec::new();
+            let mut no_subject = Vec::new();
+            for (gi, (_, members)) in groups.iter().enumerate() {
+                let mut m: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
+                for (vi, &si) in members.iter().enumerate() {
+                    match &subj[si] {
+                        Some(s) => m.entry(s.clone()).or_default().push(raw[gi].1[vi]),
+                        None => no_subject.push(si),
+                    }
+                }
+                per.push(m);
+            }
+            let common: Vec<String> = per[0].keys().filter(|s| per.iter().all(|m| m.contains_key(*s))).cloned().collect();
+            if common.len() < 2 {
+                return Err(format!("fewer than two subjects have a sample in every group (subjects per group: {})", per.iter().zip(&groups).map(|(m, (g, _))| format!("{g}: {}", m.keys().cloned().collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join("; ")));
+            }
+            for (gi, (g, _)) in groups.iter().enumerate() {
+                raw[gi] = (g.clone(), common.iter().map(|s| { let v = &per[gi][s]; v.iter().sum::<f64>() / v.len() as f64 }).collect());
+            }
+            pairing_note = format!("  Paired by subject ({} subjects): {}
+", common.len(), common.join(", "));
+            let unmatched: Vec<String> = per.iter().zip(&groups).flat_map(|(m, (g, _))| m.keys().filter(|s| !common.contains(s)).map(move |s| format!("{s} ({g})"))).collect();
+            if !unmatched.is_empty() {
+                pairing_note.push_str(&format!("  Left out, not in every group: {}
+", unmatched.join(", ")));
+            }
+            let dup: Vec<String> = per.iter().zip(&groups).flat_map(|(m, (g, _))| m.iter().filter(|(s, v)| v.len() > 1 && common.contains(s)).map(move |(s, v)| format!("{s} in {g} ({} samples)", v.len()))).collect();
+            if !dup.is_empty() {
+                pairing_note.push_str(&format!("  Averaged, more than one sample per subject and group: {}
+", dup.join(", ")));
+            }
+            if !no_subject.is_empty() {
+                pairing_note.push_str(&format!("  Left out, no subject: sample(s) {}
+", no_subject.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")));
+            }
+        }
         let c = sf_core::htest::compare_groups_with(&raw, paired, family)?;
         // -0.0 prints as "-0.0000"
         let stat = if c.statistic == 0.0 { 0.0 } else { c.statistic };
@@ -208,8 +264,9 @@ impl App {
         for n in &c.notes {
             out.push_str(&format!("  Note: {n}\n"));
         }
+        out.push_str(&pairing_note);
         // a paired test pairs by ORDER within each group: say which samples were paired, so a wrong order is seen
-        if paired && groups.len() == 2 {
+        if paired && groups.len() == 2 && subject_of.is_none() {
             let pairs: Vec<String> = groups[0].1.iter().zip(&groups[1].1).map(|(&a, &b)| format!("{} ↔ {}", self.session.sample(a).name.trim_end_matches(".fcs"), self.session.sample(b).name.trim_end_matches(".fcs"))).collect();
             out.push_str(&format!("  Paired by order within each group: {}\n", pairs.join("; ")));
         }

@@ -5596,3 +5596,23 @@ fn check_compensation_says_when_flat_positives_sit_raised_by_their_own_autofluor
     assert!(t.contains("lie flat in every other detector"), "the right spillover leaves no tilt: {t}");
     assert!(t.contains("do not change the matrix"), "{t}");
 }
+
+#[test]
+fn a_paired_comparison_pairs_samples_by_subject_not_by_list_order() {
+    let mut app = App::new();
+    // Pre: P1 100, P2 200, P3 300. Post (listed out of order): P3 330, P1 150, P4 50 (no Pre), P2 260 and 240 (averaged)
+    let vals = [("p1 pre", 100.0), ("p2 pre", 200.0), ("p3 pre", 300.0), ("p3 post", 330.0), ("p1 post", 150.0), ("p4 post", 50.0), ("p2 post a", 260.0), ("p2 post b", 240.0)];
+    for (name, v) in vals {
+        app.session.add_sample(LoadedSample::synthetic(&format!("{name}.fcs"), &["FITC-A"], vec![262_144.0], (0..200).map(|i| v as f32 + (i % 3) as f32 - 1.0).collect()));
+    }
+    let q = r#"{"groups":{"Pre":[0,1,2],"Post":[3,4,5,6,7]},"metric":"median","channel":"FITC-A","paired":true,"subjects":{"0":"P1","1":"P2","2":"P3","3":"P3","4":"P1","5":"P4","6":"P2","7":"P2"}}"#;
+    let r = app.run_tool("compare_groups", &j(q));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Paired by subject (3 subjects): P1, P2, P3"), "{}", r.text);
+    assert!(r.text.contains("Left out, not in every group: P4 (Post)") && r.text.contains("Averaged") && r.text.contains("P2 in Post (2 samples)"), "{}", r.text);
+    assert!(!r.text.contains("Paired by order"), "{}", r.text);
+    // every subject rose: the paired differences are 50, 50, 30
+    assert!(r.text.contains("Wilcoxon"), "{}", r.text);
+    let e = app.run_tool("compare_groups", &j(&q.replace(r#""paired":true,"#, "")));
+    assert!(e.is_error && e.text.contains("paired true"), "{}", e.text);
+}
