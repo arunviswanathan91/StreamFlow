@@ -6021,6 +6021,61 @@ fn an_agent_adds_a_sample_to_a_finished_map_and_hears_when_it_holds_new_cells() 
 }
 
 #[test]
+fn an_agent_turns_a_cluster_into_gates_another_lab_can_draw() {
+    // three populations on A, B, C (D is noise): T = A+ B+ C-, U = A+ B+ C+, V = all negative
+    let mut app = App::new();
+    for (si, name) in ["a.fcs", "b.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(70 + si as u64);
+        let events: Vec<f32> = (0..1500)
+            .flat_map(|i| {
+                let (a, b, c) = match i % 3 {
+                    0 => (6000.0, 5000.0, 150.0),
+                    1 => (6000.0, 5000.0, 7000.0),
+                    _ => (150.0, 120.0, 150.0),
+                };
+                let mut v = |m: f64| (m * (0.75 + 0.5 * rng.next_f64())) as f32;
+                [v(a), v(b), v(c), v(2000.0)]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["A-A", "B-A", "C-A", "D-A"], vec![262_144.0; 4], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    assert!(app.run_tool("gate_from_cluster", &j(r#"{"cluster":1}"#)).text.contains("no clusters yet"));
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":3,"seed":2,"samples":[0,1],"markers":["A-A","B-A","C-A","D-A"],"events_per_sample":600}"#);
+    run(&mut app, "wait_for_job", "{}");
+    // the cluster of T: A and B high, C low
+    let (inp, clus) = (app.disc.input.clone().unwrap(), app.disc.clus.clone().unwrap());
+    let k = (0..3).find(|&k| {
+        let m = &clus.medians[k * 4..k * 4 + 4];
+        m[0] > m[3] && m[2] < m[0] / 2.0
+    }).expect("a cluster for T");
+    let _ = inp;
+    let r = run(&mut app, "gate_from_cluster", &format!(r#"{{"cluster":{},"apply":true,"name":"T cells"}}"#, k + 1));
+    eprintln!("{}", r.text);
+    let f1: f64 = r.text.lines().filter_map(|l| l.split("F1 ").nth(1)).last().unwrap().trim().parse().unwrap();
+    assert!(f1 >= 0.95, "{}", r.text);
+    assert!(r.text.contains("C-A") && !r.text.lines().any(|l| l.contains("D-A vs") || l.contains("vs D-A")), "C separates T from U; D is noise: {}", r.text);
+    assert!(r.text.contains("reproduce the cluster well") && r.text.contains("2 sample(s)"), "{}", r.text);
+    // on the whole files, a third of each sample
+    for si in 0..2 {
+        let t = app.session.tree(si);
+        let node = t.self_and_descendants(GateTree::ROOT).unwrap().into_iter().find(|&n| t.name(n).ok() == Some("T cells")).unwrap();
+        let c = app.session.count(si, node) as f64;
+        // each gate leaves out the cluster's outermost 2%, so recall is about 95%; nearly nothing else gets in
+        assert!(c > 0.9 * 500.0 && c < 1.02 * 500.0, "sample {si}: {c}");
+    }
+    // one undo per sample takes the whole chain back
+    assert!(app.session.undo(0));
+    assert!(app.session.tree(0).children(GateTree::ROOT).unwrap().is_empty());
+    assert!(app.run_tool("gate_from_cluster", &j(r#"{"cluster":9}"#)).is_error);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();

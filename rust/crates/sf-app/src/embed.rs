@@ -194,7 +194,7 @@ pub fn quality_text(q: &sf_core::embedmetrics::MapQuality) -> String {
     t
 }
 
-fn restrict_node(session: &Session, sample: usize, path: &[String]) -> Option<NodeId> {
+pub(crate) fn restrict_node(session: &Session, sample: usize, path: &[String]) -> Option<NodeId> {
     if path.is_empty() {
         return Some(GateTree::ROOT);
     }

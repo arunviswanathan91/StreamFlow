@@ -776,6 +776,38 @@ impl Session {
         }
     }
 
+    /// A chain of gates, each under the one before, starting under `parent`: ONE undo step. A population of the same
+    /// name already at a place in the chain is replaced. Returns the new populations, outermost first.
+    pub fn paste_gate_chain(&mut self, sample: usize, parent: NodeId, chain: &[(String, sf_gating::Gate)]) -> Result<Vec<NodeId>, String> {
+        if !self.states[sample].tree.is_alive(parent) {
+            return Err("That population no longer exists".into());
+        }
+        let have = self.sample(sample).channels.clone();
+        for (_, g) in chain {
+            if let Some(c) = std::iter::once(&g.x_chan).chain(g.y_chan.iter()).find(|c| !have.contains(c)) {
+                return Err(format!("This file has no channel '{c}'"));
+            }
+        }
+        self.snapshot(sample);
+        let mut at = parent;
+        let mut made = Vec::new();
+        for (name, g) in chain {
+            match self.states[sample].tree.replace_gate(at, name, g.clone()) {
+                Ok(n) => {
+                    made.push(n);
+                    at = n;
+                }
+                Err(e) => {
+                    self.undo(sample);
+                    self.states[sample].redo.clear();
+                    return Err(e.to_string());
+                }
+            }
+        }
+        self.touch(sample);
+        Ok(made)
+    }
+
     /// A random subsample of `n` events of a population, as a new population named `name` (seeded, so the same
     /// request gives the same events). One undo step.
     pub fn subsample(&mut self, sample: usize, node: NodeId, n: usize, seed: u64, name: &str) -> Result<NodeId, String> {

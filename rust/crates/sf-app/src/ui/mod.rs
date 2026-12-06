@@ -18,6 +18,7 @@ mod assistant_input;
 mod assistant_formula;
 mod assistant_multiverse;
 mod assistant_wand;
+mod assistant_gatepath;
 mod assistant_batch;
 mod assistant_composition;
 mod assistant_ot;
