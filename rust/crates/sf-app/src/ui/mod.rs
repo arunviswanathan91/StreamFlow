@@ -8,6 +8,7 @@ mod assistant_analysis;
 mod assistant_panel;
 mod assistant_positivity;
 mod assistant_qc;
+mod assistant_pseudotime;
 mod assistant_ds;
 mod assistant_speclib;
 mod assistant_dose;

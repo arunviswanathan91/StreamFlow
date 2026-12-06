@@ -6934,3 +6934,38 @@ fn run_qc_peacoqc_removes_an_unstable_stretch_and_gates_the_rest() {
     let bad = app.run_tool("run_qc", &j(r#"{"method":"flowai"}"#));
     assert!(bad.is_error && bad.text.contains("'score' (default) or 'peacoqc'"), "{}", bad.text);
 }
+
+/// Plan G4: a differentiation path where one marker falls and another rises; pseudotime from the high end of the
+/// first orders them, the stages become populations in one undo step, and a missing root is refused.
+#[test]
+fn run_pseudotime_orders_a_trajectory_and_makes_stage_populations() {
+    let mut rng = sf_core::rng::Rng::new(41);
+    let normal = |r: &mut sf_core::rng::Rng| {
+        let (u, v) = (r.next_f64().max(1e-300), r.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let mut r2 = sf_core::rng::Rng::new(42);
+    let mut ev: Vec<f32> = Vec::new();
+    for _ in 0..6_000 {
+        let t = rng.next_f64();
+        // in arcsinh(x/150) units the path runs 5 -> 1 on PE and 1 -> 5 on APC, with a bend on FITC
+        let pe = 150.0 * (5.0 - 4.0 * t + 0.15 * normal(&mut r2)).sinh();
+        let apc = 150.0 * (1.0 + 4.0 * t + 0.15 * normal(&mut r2)).sinh();
+        let fitc = 150.0 * (1.0 + 3.0 * (std::f64::consts::PI * t).sin() + 0.15 * normal(&mut r2)).sinh();
+        ev.extend([50_000.0, pe as f32, apc as f32, fitc as f32]);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("path.fcs", &["FSC-A", "PE-A", "APC-A", "FITC-A"], vec![262_144.0; 4], ev));
+    app.set_headless();
+    let r = app.run_tool("run_pseudotime", &j(r#"{"markers":["PE-A","APC-A","FITC-A"],"root_marker":"PE-A","root_end":"high","create_populations":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let rho = |m: &str| -> f64 { r.text.lines().find(|l| l.trim_start().starts_with(m)).and_then(|l| l.split_whitespace().last()).and_then(|v| v.parse().ok()).unwrap() };
+    assert!(rho("PE-A") < -0.95 && rho("APC-A") > 0.95, "{}", r.text);
+    let pops: Vec<usize> = (1..=5).map(|k| app.session.count(0, app.node_at(0, &[format!("Pseudotime {k}")]).unwrap())).collect();
+    assert_eq!(pops.iter().sum::<usize>(), 6_000, "{pops:?}");
+    assert!(pops.iter().all(|&c| c == 1_200), "{pops:?}");
+    let u = app.run_tool("undo", &j(r#"{"sample":0}"#));
+    assert!(!u.is_error && app.node_at(0, &["Pseudotime 1".to_string()]).is_err(), "{}", u.text);
+    let no_root = app.run_tool("run_pseudotime", &j(r#"{"markers":["PE-A","APC-A"]}"#));
+    assert!(no_root.is_error && no_root.text.contains("give the root"), "{}", no_root.text);
+}
