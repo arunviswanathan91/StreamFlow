@@ -224,7 +224,7 @@ impl App {
     }
 
     fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
             return out;
         }
         let r = match name {
@@ -1296,7 +1296,7 @@ impl App {
         for &si in &samples {
             let s = self.session.sample(si);
             let (file, hash) = match &s.path {
-                Some(p) => (p.display().to_string(), std::fs::read(p).map(|b| crate::assist::crypto::hex(&crate::assist::crypto::sha256(&b))).unwrap_or_else(|e| format!("could not read: {e}"))),
+                Some(p) => (p.display().to_string(), crate::methods_refs::file_sha256(p).unwrap_or_else(|| "could not read the file".into())),
                 None => ("(not from a file)".to_string(), String::new()),
             };
             files.push(vec![Cell::Num(si as f64), Cell::Text(s.name.clone()), Cell::Text(file), Cell::Num(s.n_events as f64), Cell::Text(hash)]);

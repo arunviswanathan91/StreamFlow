@@ -6196,6 +6196,48 @@ fn an_agent_reads_detector_quality_from_beads_and_follows_a_qc_bead_over_runs() 
 }
 
 #[test]
+fn an_agent_finds_the_marker_that_separates_conditions_given_the_others() {
+    // 8 samples (4 control, 4 treated). On the arcsinh scale pSTAT5 rises by 0.6 in treated cells; CD25 follows
+    // pSTAT5 with no effect of its own; Ki-67 is noise.
+    let mut rng = Rng::new(17);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let mut app = App::new();
+    for s in 0..8 {
+        let treated = if s >= 4 { 1.0 } else { 0.0 };
+        let donor = 0.15 * normal();
+        let ev: Vec<f32> = (0..600)
+            .flat_map(|_| {
+                let p5 = 2.0 + donor + 0.6 * treated + 0.5 * normal();
+                let cd25 = 1.0 + 0.8 * (p5 - 2.0) + 0.3 * normal();
+                let ki67 = 1.5 + 0.5 * normal();
+                [50_000.0f32, (150.0 * f64::sinh(p5)) as f32, (150.0 * f64::sinh(cd25)) as f32, (150.0 * f64::sinh(ki67)) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{s}.fcs"), &["FSC-A", "PE-A", "APC-A", "BV421-A"], vec![262_144.0; 4], ev));
+    }
+    app.set_headless();
+    app.run_tool("set_panel", &j(r#"{"markers":{"PE-A":"pSTAT5","APC-A":"CD25","BV421-A":"Ki-67"}}"#));
+    let r = app.run_tool("conditional_markers", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Treated":[4,5,6,7]},"cells_per_sample":300,"bootstrap":120}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let lines: Vec<&str> = r.text.lines().filter(|l| l.starts_with("  ")).collect();
+    assert!(lines[0].contains("pSTAT5") && lines[0].contains("higher in Treated"), "pSTAT5 first and called: {}", r.text);
+    assert!(!r.text.contains("CD25: +") || !lines.iter().any(|l| l.contains("CD25") && l.contains("higher")), "CD25 only follows pSTAT5: {}", r.text);
+    assert!(!lines.iter().any(|l| l.contains("Ki-67") && (l.contains("higher") || l.contains("lower"))), "{}", r.text);
+    assert!(r.text.contains("of 8 subject(s)") && r.text.contains("Few subjects"), "{}", r.text);
+    assert!(r.text.contains("times narrower"), "the agent hears why subjects matter: {}", r.text);
+    // paired: four donors measured in both conditions
+    let p = app.run_tool("conditional_markers", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Treated":[4,5,6,7]},"subjects":{"0":"d1","4":"d1","1":"d2","5":"d2","2":"d3","6":"d3","3":"d4","7":"d4"},"cells_per_sample":300,"bootstrap":120}"#));
+    assert!(!p.is_error && p.text.contains("of 4 subject(s)") && p.text.contains("t(3)"), "{}", p.text);
+    // the same seed gives the same answer
+    let again = app.run_tool("conditional_markers", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Treated":[4,5,6,7]},"cells_per_sample":300,"bootstrap":120}"#));
+    assert_eq!(again.text, r.text);
+    assert!(app.run_tool("conditional_markers", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3]}}"#)).is_error);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();

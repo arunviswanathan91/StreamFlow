@@ -91,7 +91,7 @@ pub fn miflowcyt_checklist(session: &Session, methods: &str) -> String {
     item(named > 0 && named == fluor.len(), format!("4. Reagents: {named} of {} fluorescence channel(s) carry a marker name.", fluor.len()));
     item(false, "4. For each reagent: clone, fluorochrome, manufacturer, catalogue number, amount; viability dye.".into());
     // 5. data analysis
-    item(n > 0, format!("5. Data files: listed above with each file's SHA-256. Software: StreamFLOW {}.", env!("CARGO_PKG_VERSION")));
+    item(n > 0, format!("5. Data files: listed above with each file's SHA-256 (also in the statistics workbook's Samples sheet). Software: StreamFLOW {}.", env!("CARGO_PKG_VERSION")));
     let comp = (0..n).any(|s| session.sample(s).comp.is_some());
     item(comp, if comp { "5. Compensation: the matrix and its source are given above.".to_string() } else { "5. Compensation: none applied; say why (e.g. a single colour, or spectral unmixing elsewhere).".to_string() });
     item(methods.contains("Gating hierarchy"), "5. Gating: the hierarchy with each gate's type, channels and axis scales is given above.".into());
