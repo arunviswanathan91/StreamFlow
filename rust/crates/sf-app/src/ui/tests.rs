@@ -5927,6 +5927,52 @@ fn an_agent_checks_whether_a_difference_survives_small_changes_to_the_gates() {
 }
 
 #[test]
+fn an_agent_gates_a_population_from_the_shape_of_the_data() {
+    // scatter: lymphocytes (2/3) and monocytes (1/3) as two clouds; CD3 on a logicle axis: 40% bright, 60% dim
+    let mut app = App::new();
+    let mut rng = Rng::new(31);
+    let mut g = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let mut lymph = vec![];
+    let ev: Vec<f32> = (0..6000)
+        .flat_map(|i| {
+            let l = i % 3 != 0;
+            lymph.push(l);
+            let (fx, sx) = if l { (60_000.0, 30_000.0) } else { (120_000.0, 90_000.0) };
+            let cd3 = if i % 5 < 2 { 5_000.0 * (1.0 + 0.3 * g()) } else { 100.0 + 80.0 * g() };
+            [(fx + 7_000.0 * g()) as f32, (sx + 7_000.0 * g()) as f32, cd3 as f32]
+        })
+        .collect();
+    app.session.add_sample(LoadedSample::synthetic("s.fcs", &["FSC-A", "SSC-A", "CD3-A"], vec![262_144.0; 3], ev));
+    let a = app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"Lymphocytes","x_channel":"FSC-A","y_channel":"SSC-A","at":[55000,28000]}"#));
+    assert!(!a.is_error, "{}", a.text);
+    assert!(a.text.contains("Magic wand") && a.text.contains("polygon"), "{}", a.text);
+    let t = app.session.tree(0);
+    let n = t.find(&["Lymphocytes"]).unwrap();
+    assert!(matches!(t.kind(n), Ok(NodeKind::Gate(g)) if matches!(g.kind, GateKind::Polygon)));
+    let c = app.session.count(0, n) as f64;
+    assert!(c > 0.9 * 4000.0 && c < 4000.0 * 1.03, "{c} of 4000 lymphocytes");
+    // 1-D: the valley between CD3- and CD3+, on the lymphocytes
+    let b = app.run_tool("auto_gate", &j(r#"{"sample":0,"parent":["Lymphocytes"],"name":"CD3+","x_channel":"CD3-A"}"#));
+    assert!(!b.is_error, "{}", b.text);
+    assert!(b.text.contains("lowest point between the two tallest peaks"), "{}", b.text);
+    let pct = app.session.count(0, app.session.tree(0).find(&["Lymphocytes", "CD3+"]).unwrap()) as f64 / c;
+    assert!((pct - 0.40).abs() < 0.03, "{pct}");
+    let neg = app.run_tool("auto_gate", &j(r#"{"sample":0,"parent":["Lymphocytes"],"name":"CD3-","x_channel":"CD3-A","side":"below"}"#));
+    assert!(!neg.is_error, "{}", neg.text);
+    let both = app.session.count(0, app.session.tree(0).find(&["Lymphocytes", "CD3-"]).unwrap()) as f64 / c + pct;
+    assert!((both - 1.0).abs() < 0.002, "above and below cover the population: {both}");
+    // refused: a taken name, a start off the plot
+    assert!(app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"Lymphocytes","x_channel":"FSC-A","y_channel":"SSC-A"}"#)).is_error);
+    assert!(app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"X","x_channel":"FSC-A","y_channel":"SSC-A","at":[9000000,0]}"#)).text.contains("outside the plot"));
+    // one undo takes the last gate back
+    assert!(!app.run_tool("undo", &j(r#"{"sample":0}"#)).is_error);
+    assert!(app.session.tree(0).find(&["Lymphocytes", "CD3-"]).is_none());
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();

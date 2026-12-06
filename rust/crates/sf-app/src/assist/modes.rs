@@ -150,7 +150,7 @@ mod tests {
     fn every_command_has_a_deliberate_kind_and_modes_nest() {
         let names = super::super::tools::names();
         // commands that fall through to Edit must be ones that really edit
-        let edits = ["create_gate", "run_qc", "edit_gate", "rename_population", "apply_to_samples", "open_files", "open_workspace", "set_panel", "set_fmo_threshold", "set_marker", "create_boolean", "create_sample_group", "apply_gating_template", "compute_compensation", "apply_compensation", "set_spillover", "approve_clusters", "approve_rules", "map_to_gating", "spectral_unmix", "normalize_batches", "adapt_gate", "create_formula_channel", "undo"];
+        let edits = ["create_gate", "run_qc", "edit_gate", "rename_population", "apply_to_samples", "open_files", "open_workspace", "set_panel", "set_fmo_threshold", "set_marker", "create_boolean", "create_sample_group", "apply_gating_template", "compute_compensation", "apply_compensation", "set_spillover", "approve_clusters", "approve_rules", "map_to_gating", "spectral_unmix", "normalize_batches", "adapt_gate", "create_formula_channel", "auto_gate", "undo"];
         for n in &names {
             if kind(n) == Kind::Edit {
                 assert!(edits.contains(&n.as_str()), "{n} has no kind: add it to modes::kind");

@@ -20,6 +20,7 @@ pub mod flowjo;
 pub mod glm;
 pub mod glmm;
 pub mod kinetics;
+pub mod wand;
 pub mod graphcluster;
 pub mod hdbscan;
 pub mod leiden;

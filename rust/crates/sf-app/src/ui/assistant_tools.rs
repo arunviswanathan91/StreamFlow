@@ -28,7 +28,7 @@ fn text<'a>(input: &'a Json, key: &str) -> Option<&'a str> {
 }
 
 /// A population path: an array of names (a string is read as one name, or as "A/B" when it has slashes).
-fn path_arg(input: &Json, key: &str) -> R<Vec<String>> {
+pub(super) fn path_arg(input: &Json, key: &str) -> R<Vec<String>> {
     match input.get(key) {
         None | Some(Json::Null) => Ok(vec![]),
         Some(Json::Arr(a)) => a.iter().map(|v| v.as_str().map(|s| s.trim().to_string()).ok_or_else(|| format!("'{key}' must be a list of population names"))).collect::<R<Vec<_>>>().map(|v| v.into_iter().filter(|s| !s.is_empty() && s != "All Events").collect()),
@@ -41,7 +41,7 @@ fn text_path(input: &Json) -> Option<std::path::PathBuf> {
     text(input, "path").map(std::path::PathBuf::from)
 }
 
-fn path_text(p: &[String]) -> String {
+pub(super) fn path_text(p: &[String]) -> String {
     if p.is_empty() {
         "All Events".into()
     } else {
@@ -114,7 +114,7 @@ impl StatRows {
     }
 }
 
-fn fmt_count(n: usize) -> String {
+pub(super) fn fmt_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -224,7 +224,7 @@ impl App {
     }
 
     fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
             return out;
         }
         let r = match name {
@@ -355,7 +355,7 @@ impl App {
     }
 
     /// How cleanly a 2-D gate's outline separates, on its parent's events: " Outline: clean (0.04)." or "".
-    fn outline_note(&mut self, si: usize, node: NodeId) -> String {
+    pub(super) fn outline_note(&mut self, si: usize, node: NodeId) -> String {
         let Some(g) = self.session.gate_of(si, node) else { return String::new() };
         let (Some(y), Some(parent)) = (g.y_chan.clone(), self.session.tree(si).parent(node).ok().flatten()) else { return String::new() };
         let Ok(pts) = self.session.population_points(si, parent, &g.x_chan, &y, &g.x_scale, &g.y_scale) else { return String::new() };
@@ -373,7 +373,7 @@ impl App {
         }
     }
 
-    fn pct_of_parent(&mut self, sample: usize, node: NodeId) -> (usize, f64) {
+    pub(super) fn pct_of_parent(&mut self, sample: usize, node: NodeId) -> (usize, f64) {
         let c = self.session.count(sample, node);
         let parent = self.session.tree(sample).parent(node).ok().flatten().map(|p| self.session.count(sample, p)).unwrap_or(self.session.sample(sample).n_events).max(1);
         (c, 100.0 * c as f64 / parent as f64)
