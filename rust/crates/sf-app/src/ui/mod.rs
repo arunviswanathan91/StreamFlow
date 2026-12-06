@@ -20,6 +20,7 @@ mod assistant_multiverse;
 mod assistant_wand;
 mod assistant_gatepath;
 mod assistant_ep17;
+mod assistant_vfmo;
 mod assistant_batch;
 mod assistant_composition;
 mod assistant_ot;

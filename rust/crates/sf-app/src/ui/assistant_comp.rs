@@ -484,6 +484,7 @@ impl App {
         }
         self.comp.use_matrix(r.matrix.clone(), r.notes.clone());
         self.comp.for_sample = Some(controls[0].0);
+        self.session.spread = Some(crate::session::Spread { detectors: used.clone(), values: r.spread.clone(), source: format!("compute_compensation, {} control(s)", controls.len()) });
         match input.get("apply_to").and_then(Json::as_str).unwrap_or("none") {
             "none" => out.push_str("\nIt is in the Compensation editor, not applied. Check it with check_compensation (matrix \"editor\") on the controls, then apply_compensation."),
             target => {

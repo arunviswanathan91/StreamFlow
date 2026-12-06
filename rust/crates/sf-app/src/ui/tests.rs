@@ -6107,6 +6107,46 @@ fn an_agent_sets_detection_limits_for_a_rare_population() {
 }
 
 #[test]
+fn an_agent_sets_a_virtual_fmo_from_the_spreading_of_the_other_dyes() {
+    // half the cells are FITC-bright (~40000) and FITC spreads into PE with s = 1.5; 10% are truly PE+ (~3000)
+    let mut rng = Rng::new(5);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let n = 6000;
+    let mut ev = Vec::with_capacity(3 * n);
+    let mut truth = Vec::with_capacity(n);
+    for i in 0..n {
+        let fitc = if i % 2 == 0 { 40_000.0 * (1.0 + 0.2 * normal()) } else { 20.0 * normal() };
+        let pos = i % 10 == 3;
+        let sd = (100.0f64.powi(2) + 1.5f64.powi(2) * f64::max(fitc, 0.0)).sqrt();
+        let pe = if pos { 3000.0 + 300.0 * normal() } else { 50.0 + sd * normal() };
+        ev.extend_from_slice(&[100_000.0f32, fitc as f32, pe as f32]);
+        truth.push(pos);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("stained.fcs", &["FSC-A", "Comp-FITC-A", "Comp-PE-A"], vec![262_144.0; 3], ev.clone()));
+    app.set_headless();
+    // nothing measured yet: the agent is told where the spreading comes from
+    let none = app.run_tool("virtual_fmo", &j(r#"{"population":[],"channel":"Comp-PE-A"}"#));
+    assert!(none.is_error && none.text.contains("compute_compensation"), "{}", none.text);
+    let r = app.run_tool("virtual_fmo", &j(r#"{"population":[],"channel":"Comp-PE-A","spreading":{"FITC-A":{"PE-A":1.5}},"set_threshold":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Spreading comes from: FITC-A 100%"), "{}", r.text);
+    let cut = app.session.fmo("Comp-PE-A").expect("recorded as the FMO level").level;
+    assert!(app.session.fmo("Comp-PE-A").unwrap().source.starts_with("virtual FMO"));
+    // the cut keeps false positives near 0.5% and keeps the true positives
+    let fp = (0..n).filter(|&i| !truth[i] && ev[3 * i + 2] as f64 >= cut).count() as f64 / (0..n).filter(|&i| !truth[i]).count() as f64;
+    let tp = (0..n).filter(|&i| truth[i] && ev[3 * i + 2] as f64 >= cut).count() as f64 / (0..n).filter(|&i| truth[i]).count() as f64;
+    assert!(fp < 0.012 && tp > 0.95, "cut {cut}: false positives {fp:.4}, true positives {tp:.3}\n{}", r.text);
+    // the spreading measured by compute_compensation is used when none is given
+    app.session.spread = Some(crate::session::Spread { detectors: vec!["FITC-A".into(), "PE-A".into()], values: vec![0.0, 1.5, 0.2, 0.0], source: "test".into() });
+    let s = app.run_tool("virtual_fmo", &j(r#"{"population":[],"channel":"Comp-PE-A"}"#));
+    assert!(!s.is_error && s.text.contains("from test") && s.text.contains("FITC-A 100%"), "{}", s.text);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();

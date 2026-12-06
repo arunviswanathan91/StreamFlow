@@ -151,6 +151,18 @@ pub struct Session {
     pub norm: Option<crate::batch_norm::NormSetup>,
     /// Formula channels (`Fx-`), computed on every sample in this order (one may read an earlier one).
     pub formulas: Vec<crate::formula::Formula>,
+    /// The spillover spreading last measured from single-stain controls (the compensation wizard), for virtual FMOs.
+    /// Kept for this session only.
+    pub spread: Option<Spread>,
+}
+
+/// Spillover spreading coefficients: `values[k * d + j]` is the noise SD detector `k`'s dye adds to detector `j`
+/// per square root of its intensity, after compensation (Nguyen et al. 2013).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spread {
+    pub detectors: Vec<String>,
+    pub values: Vec<f64>,
+    pub source: String,
 }
 
 /// Allows (`Ok`) or refuses (`Err(reason)`) a file a workspace refers to.
@@ -189,7 +201,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![] }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -1290,6 +1302,13 @@ impl Session {
         let source = format!("{} · {}", self.samples[sample].name, self.states[sample].tree.path(node).map(|p| if p.is_empty() { "All Events".to_string() } else { p.join(" ▸ ") }).unwrap_or_default());
         self.fmo.insert(channel.to_string(), Fmo { level, source, n: vals.len(), percentile });
         Ok(level)
+    }
+
+    /// Record a level computed elsewhere (a virtual FMO) as the channel's FMO level.
+    pub fn set_fmo_level(&mut self, channel: &str, level: f64, source: String, n: usize, percentile: f64) {
+        if level.is_finite() {
+            self.fmo.insert(channel.to_string(), Fmo { level, source, n, percentile });
+        }
     }
 
     /// Fraction (0..=1) of a population's events at or above the channel's FMO level.

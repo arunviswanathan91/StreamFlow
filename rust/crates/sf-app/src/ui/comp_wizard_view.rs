@@ -347,7 +347,9 @@ impl App {
         }
         if use_it {
             if let Some(Ok(r)) = &self.comp.wiz.result {
+                let spread = crate::session::Spread { detectors: r.matrix.detectors.clone(), values: r.spread.clone(), source: "compensation wizard".into() };
                 self.comp.use_matrix(r.matrix.clone(), r.notes.clone());
+                self.session.spread = Some(spread);
                 self.comp.for_sample = Some(self.comp.sample);
                 self.status = "The calculated matrix is in the Compensation screen: review it, then apply it.".into();
                 open = false;
