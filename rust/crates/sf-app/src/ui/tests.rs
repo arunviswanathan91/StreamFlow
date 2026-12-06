@@ -5698,3 +5698,20 @@ fn a_paired_comparison_pairs_samples_by_subject_not_by_list_order() {
     let e = app.run_tool("compare_groups", &j(&q.replace(r#""paired":true,"#, "")));
     assert!(e.is_error && e.text.contains("paired true"), "{}", e.text);
 }
+
+#[test]
+fn the_residuals_point_at_a_dye_without_a_control() {
+    // the multistain tube carries BV711, but no BV711 control is given: its detector keeps light the model lacks
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED: fixtures missing");
+        return;
+    }
+    let mut app = App::new();
+    let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "unstained", "multistain-bv421-pe-fitc-apc-bv711-AF700"].iter().map(|n| dir.join(format!("{n}.fcs"))).collect();
+    app.load_files(&files);
+    let r = app.run_tool("spectral_unmix", &j(r#"{"samples":[6],"method":"ols","autofluorescence":false}"#));
+    let line = r.text.lines().find(|l| l.contains("median residual")).unwrap_or_else(|| panic!("{}", r.text));
+    let bv711: f64 = line.split("BV711-A ").nth(1).unwrap().split('%').next().unwrap().parse().unwrap();
+    assert!(bv711 > 30.0, "{line}");
+}

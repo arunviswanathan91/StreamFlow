@@ -463,6 +463,36 @@ pub fn residuals(events: &[f64], n: usize, d: usize, m: &[f64], f: usize, abunda
         .collect()
 }
 
+/// Where a model leaves light unexplained.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResidualSummary {
+    /// Median over the brighter half of events (by total signal) of |residual| / |event|: the share of an event's
+    /// signal the model does not explain (the dimmer half is mostly noise, which no model explains).
+    pub relative_median: f64,
+    /// Per detector: sum of (measured - fitted) over sum of |measured|. Positive = more light than the model
+    /// accounts for (a dye or autofluorescence it lacks); negative = the model puts light there that is not measured.
+    /// Noise cancels in the sums; a systematic misfit does not.
+    pub per_detector: Vec<f64>,
+}
+
+/// [`ResidualSummary`] of `events` against the model's `fitted` values (both n x d).
+pub fn residual_summary(events: &[f64], fitted: &[f64], n: usize, d: usize) -> ResidualSummary {
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let size: Vec<f64> = (0..n).map(|i| norm(&events[i * d..(i + 1) * d])).collect();
+    let cut = stats::median(&size);
+    let rel: Vec<f64> = (0..n)
+        .filter(|&i| size[i] > 0.0 && size[i] >= cut)
+        .map(|i| norm(&(0..d).map(|j| events[i * d + j] - fitted[i * d + j]).collect::<Vec<_>>()) / size[i])
+        .collect();
+    let per_detector = (0..d)
+        .map(|j| {
+            let (num, den) = (0..n).fold((0.0, 0.0), |(a, b), i| (a + events[i * d + j] - fitted[i * d + j], b + events[i * d + j].abs()));
+            if den > 0.0 { num / den } else { 0.0 }
+        })
+        .collect();
+    ResidualSummary { relative_median: if rel.is_empty() { f64::NAN } else { stats::median(&rel) }, per_detector }
+}
+
 #[derive(Debug, Clone)]
 pub struct AfResult {
     /// `n x (f + 1)`; the last column is the autofluorescence abundance.
@@ -621,6 +651,33 @@ mod tests {
             m.extend((0..D).map(|x| (-0.5 * ((x as f64 - pk) / 1.4).powi(2)).exp()));
         }
         m
+    }
+
+    #[test]
+    fn residuals_say_which_detector_holds_light_the_model_lacks() {
+        // two dyes in the model; the events also carry a third dye (peak at detector 10) the model does not know
+        let m = sigs();
+        let model: Vec<f64> = m[..2 * D].to_vec();
+        let mut rng = Rng::new(3);
+        let n = 2000;
+        let ev: Vec<f64> = (0..n)
+            .flat_map(|_| {
+                let (a, b, c) = (1000.0 * rng.next_f64(), 1000.0 * rng.next_f64(), 300.0 * rng.next_f64());
+                (0..D).map(|j| a * m[j] + b * m[D + j] + c * m[3 * D + j] + 10.0 * (rng.next_f64() - 0.5)).collect::<Vec<f64>>()
+            })
+            .collect();
+        let (ab, _) = unmix(&ev, n, D, &model, 2, Method::Ols, None).unwrap();
+        let fitted: Vec<f64> = (0..n).flat_map(|i| (0..D).map(|j| ab[i * 2] * model[j] + ab[i * 2 + 1] * model[D + j]).collect::<Vec<f64>>()).collect();
+        let r = residual_summary(&ev, &fitted, n, D);
+        let worst = (0..D).max_by(|&a, &b| r.per_detector[a].total_cmp(&r.per_detector[b])).unwrap();
+        assert!((9..=11).contains(&worst) && r.per_detector[worst] > 0.5, "{r:?}");
+        assert!(r.relative_median > 0.05, "{r:?}");
+        // the right model explains everything but the noise
+        let full: Vec<f64> = m[..2 * D].iter().chain(&m[3 * D..4 * D]).copied().collect();
+        let (ab, _) = unmix(&ev, n, D, &full, 3, Method::Ols, None).unwrap();
+        let fitted: Vec<f64> = (0..n).flat_map(|i| (0..D).map(|j| (0..3).map(|k| ab[i * 3 + k] * full[k * D + j]).sum::<f64>()).collect::<Vec<f64>>()).collect();
+        let r = residual_summary(&ev, &fitted, n, D);
+        assert!(r.per_detector.iter().all(|x| x.abs() < 0.02) && r.relative_median < 0.02, "{r:?}");
     }
 
     #[test]

@@ -280,6 +280,8 @@ pub struct UnmixReport {
     pub n_events: usize,
     pub median_residual: f64,
     pub used_af: bool,
+    /// Where the model leaves light (`sf_core::spectral::residual_summary`); None for TRU-OLS.
+    pub residuals: Option<spectral::ResidualSummary>,
 }
 
 /// Unmix one sample and attach the results as `Unmix-` channels (replacing earlier ones).
@@ -298,17 +300,31 @@ pub fn unmix_sample(session: &mut Session, sample: usize, model: &SpectralModel,
         return Err(format!("per-cell autofluorescence is one more unknown per event, and {f} fluorochromes already use all {d} detectors; turn it off (the unstained tube is still subtracted from every signature)"));
     }
     let af = if use_af { model.af_library.as_ref() } else { None };
-    let (ab, width, resid): (Vec<f64>, usize, Vec<f64>) = match af {
+    let (ab, width, resid, af_index): (Vec<f64>, usize, Vec<f64>, Option<Vec<usize>>) = match af {
         Some((lib, counts)) => {
             let r = spectral::unmix_with_af(&ev, n, d, &model.m, f, lib, counts.len(), method, None).map_err(|e| e.to_string())?;
-            (r.abundances, f + 1, r.residual2.iter().map(|x| x.sqrt()).collect())
+            (r.abundances, f + 1, r.residual2.iter().map(|x| x.sqrt()).collect(), Some(r.af_index))
         }
         None => {
             let (ab, _) = spectral::unmix(&ev, n, d, &model.m, f, method, None).map_err(|e| e.to_string())?;
             let res = spectral::residuals(&ev, n, d, &model.m, f, &ab);
-            (ab, f, res)
+            (ab, f, res, None)
         }
     };
+    let fitted: Vec<f64> = (0..n)
+        .flat_map(|i| {
+            let row = &ab[i * width..(i + 1) * width];
+            let afi = af_index.as_ref().map(|x| x[i]);
+            (0..d).map(move |j| {
+                let mut v: f64 = (0..f).map(|k| row[k] * model.m[k * d + j]).sum();
+                if let (Some(c), Some((lib, _))) = (afi, af) {
+                    v += row[f] * lib[c * d + j];
+                }
+                v
+            })
+        })
+        .collect();
+    let residuals = Some(spectral::residual_summary(&ev, &fitted, n, d));
     let mut names: Vec<String> = model.fluors.clone();
     if width > f {
         names.push("AF".into());
@@ -318,7 +334,7 @@ pub fn unmix_sample(session: &mut Session, sample: usize, model: &SpectralModel,
     cols.push(resid.iter().map(|&v| v as f32).collect());
     let median_residual = stats::median(&resid);
     session.set_unmixed(sample, names, cols, range)?;
-    Ok(UnmixReport { sample: name, n_events: n, median_residual, used_af: width > f })
+    Ok(UnmixReport { sample: name, n_events: n, median_residual, used_af: width > f, residuals })
 }
 
 /// TRU-OLS cutoffs (Kmet & Novo 2025): each dye's 99.5th-percentile amount when the negative reference (the
@@ -351,7 +367,7 @@ pub fn unmix_sample_truols(session: &mut Session, sample: usize, model: &Spectra
     cols.push(resid.iter().map(|&v| v as f32).collect());
     let median_residual = stats::median(&resid);
     session.set_unmixed(sample, names, cols, range)?;
-    Ok((UnmixReport { sample: name, n_events: n, median_residual, used_af: false }, r.summary))
+    Ok((UnmixReport { sample: name, n_events: n, median_residual, used_af: false, residuals: None }, r.summary))
 }
 
 #[cfg(test)]

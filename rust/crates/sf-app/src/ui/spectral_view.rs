@@ -82,7 +82,19 @@ impl App {
             match unmix_sample(&mut self.session, i, &model, method, self.spec.use_af && model.af_possible()) {
                 Ok(r) => {
                     done.push(i);
-                    lines.push(format!("{}: {} events, median residual {:.1}{}", r.sample, r.n_events, r.median_residual, if r.used_af { ", per-cell autofluorescence" } else { "" }))
+                    let mut line = format!("{}: {} events, median residual {:.1}{}", r.sample, r.n_events, r.median_residual, if r.used_af { ", per-cell autofluorescence" } else { "" });
+                    if let Some(rs) = &r.residuals {
+                        line.push_str(&format!(" ({:.1}% of the brighter events' signal unexplained", 100.0 * rs.relative_median));
+                        let mut by: Vec<(f64, usize)> = rs.per_detector.iter().copied().zip(0..).collect();
+                        by.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+                        let big: Vec<String> = by.iter().filter(|(v, _)| v.abs() >= 0.05).take(3).map(|(v, j)| format!("{} {:+.0}%", model.detectors[*j], 100.0 * v)).collect();
+                        if big.is_empty() {
+                            line.push_str("; no detector left with 5% or more of its light)");
+                        } else {
+                            line.push_str(&format!("; light the model does not account for: {} of the detector's signal; + = more light than the dyes explain: a dye without a control, or autofluorescence; - = the model expects light that is not there)", big.join(", ")));
+                        }
+                    }
+                    lines.push(line)
                 }
                 Err(e) => lines.push(format!("{}: {e}", self.session.samples()[i].name)),
             }
