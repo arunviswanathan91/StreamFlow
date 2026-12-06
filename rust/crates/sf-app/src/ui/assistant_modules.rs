@@ -262,12 +262,19 @@ impl App {
                 self.spec.roles[si as usize] = Assign::Unstained;
             }
         }
+        let truols = text(input, "method") == Some("truols");
         self.spec.method = match text(input, "method").unwrap_or("wls") {
-            "ols" => sf_core::spectral::Method::Ols,
+            "ols" | "truols" => sf_core::spectral::Method::Ols,
             "wls" => sf_core::spectral::Method::Wls,
             "nnls" => sf_core::spectral::Method::Nnls,
-            m => return Err(format!("method must be ols, wls or nnls, not '{m}'")),
+            m => return Err(format!("method must be wls, ols, nnls or truols, not '{m}'")),
         };
+        if truols && input.get("autofluorescence").and_then(Json::as_bool) == Some(true) {
+            return Err("TRU-OLS is run here without per-cell autofluorescence (the unstained tube sets the cutoffs and is still subtracted from every signature); leave autofluorescence out".into());
+        }
+        if truols {
+            self.spec.use_af = false;
+        }
         self.spec.sig = match text(input, "signature").unwrap_or("medians") {
             "medians" => crate::spectral_app::SigMethod::Medians,
             "slope" => crate::spectral_app::SigMethod::Slope,
@@ -299,12 +306,51 @@ impl App {
         if !m.rejected.is_empty() {
             t.push_str(&format!("Controls not used: {}.\n", m.rejected.join("; ")));
         }
+        t.push_str(&panel_diagnostics_text(&m));
         let samples: Vec<usize> = match input.get("samples").and_then(Json::as_arr) {
             Some(a) => a.iter().filter_map(|v| v.as_f64()).filter(|&x| x >= 0.0 && (x as usize) < n).map(|x| x as usize).collect(),
             None => (0..n).filter(|&i| self.spec.roles[i] == Assign::None).collect(),
         };
         if samples.is_empty() {
             t.push_str("No samples to unmix (give 'samples').");
+            return Ok(t);
+        }
+        if truols {
+            // TRU-OLS: cutoffs from the unstained tube, then every event with only the dyes it carries
+            let reference = self.spec.roles.iter().position(|r| *r == Assign::Unstained).ok_or("TRU-OLS needs an unstained tube (give 'unstained'): its cutoffs say how much of each dye noise alone produces")?;
+            let cut = crate::spectral_app::truols_cutoffs(&self.session, reference, &m, 99.5)?;
+            t.push_str(&format!(
+                "TRU-OLS (Kmet & Novo 2025): a dye counts as present on an event only above the 99.5th percentile of its amount in the unstained tube ({} events): {}.\n",
+                cut.n_reference,
+                m.fluors.iter().zip(&cut.cutoff).map(|(f, c)| format!("{f} {}", super::assistant_tools::fmt_val(*c))).collect::<Vec<_>>().join(", ")
+            ));
+            let mut done = Vec::new();
+            for &i in &samples {
+                match crate::spectral_app::unmix_sample_truols(&mut self.session, i, &m, &cut) {
+                    Ok((r, sum)) => {
+                        done.push(i);
+                        let dropped: Vec<String> = m.fluors.iter().zip(&sum.dropped_fraction).map(|(f, p)| format!("{f} {:.0}%", 100.0 * p)).collect();
+                        t.push_str(&format!("  {}: {} events, median residual {:.1}; {:.1} dyes kept per event on average; judged absent: {}\n", r.sample, r.n_events, r.median_residual, sum.mean_relevant, dropped.join(", ")));
+                        if i == reference {
+                            t.push_str("    (the reference tube: about 99.5% of its events are below every cutoff by construction)\n");
+                        } else {
+                            for note in &sum.notes {
+                                let mut named = note.clone();
+                                for (k, f) in m.fluors.iter().enumerate().rev() {
+                                    named = named.replace(&format!("Dye {k} "), &format!("{f} "));
+                                }
+                                t.push_str(&format!("    note: {named}\n"));
+                            }
+                        }
+                    }
+                    Err(e) => t.push_str(&format!("  {}: {e}\n", self.session.sample(i).name)),
+                }
+            }
+            if let Some(&first) = done.first() {
+                let _ = self.open_unmixed_plot(first, false);
+            }
+            self.spec.done = done;
+            t.push_str("A dye judged absent is reported as exactly 0, so negative populations show a spike at 0, and a dim population close to its cutoff can be cut. Gate and analyse on the Unmix- channels.");
             return Ok(t);
         }
         self.spectral_unmix(&samples);
@@ -315,4 +361,33 @@ impl App {
         t.push_str("Gate and analyse on the Unmix- channels (view_plot, create_gate, run_dim_reduction use them like any other).");
         Ok(t)
     }
+}
+
+/// Design diagnostics of a measured signature set (`sf_core::panel`): how much independent information the dyes
+/// carry, how much each one's unmixed amount is inflated by the others, and which dyes are predicted to spread most
+/// into which (from the signatures alone, OLS, Poisson-like noise).
+fn panel_diagnostics_text(m: &crate::spectral_app::SpectralModel) -> String {
+    let (f, d) = (m.f(), m.d());
+    // the panel module works on detectors x dyes
+    let mt: Vec<f64> = (0..d).flat_map(|j| (0..f).map(move |k| (j, k))).map(|(j, k)| m.m[k * d + j]).collect();
+    let diag = match sf_core::panel::diagnose(&mt, d, f, None, Some(&m.fluors)) {
+        Ok(x) => x,
+        Err(e) => return format!("Panel diagnostics not possible: {}.\n", e.0),
+    };
+    let mut t = format!("Panel: effective rank {:.2} of {f} dyes (1 per fully independent dye); ", diag.effective_rank);
+    let mut vif: Vec<(f64, &String)> = diag.vif.iter().copied().zip(&m.fluors).collect();
+    vif.sort_by(|a, b| b.0.total_cmp(&a.0));
+    t.push_str(&format!(
+        "variance inflation (how much the other dyes widen each one's unmixed amount; 1 = none, above 10 = severe): {}.\n",
+        vif.iter().map(|(v, n)| if v.is_finite() { format!("{n} {v:.1}") } else { format!("{n} unbounded") }).collect::<Vec<_>>().join(", ")
+    ));
+    if let Ok(sp) = sf_core::panel::predict_spread(&mt, d, f, sf_core::panel::Estimator::Ols, &vec![0.0; d], 1.0, &vec![1.0; f]) {
+        let mut pairs: Vec<(f64, usize, usize)> = (0..f).flat_map(|k| (0..f).filter(move |&i| i != k).map(move |i| (k, i))).map(|(k, i)| (sp.spreading[k * f + i], k, i)).collect();
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        t.push_str(&format!(
+            "Predicted spreading from the signatures (SD added per square root of the spilling dye's amount, OLS): {}. Measured spreading can differ: signature errors and autofluorescence add to it.\n",
+            pairs.iter().take(5).map(|(v, k, i)| format!("{} into {} {v:.2}", m.fluors[*k], m.fluors[*i])).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    t
 }

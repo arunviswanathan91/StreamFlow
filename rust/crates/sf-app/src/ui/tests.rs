@@ -1158,11 +1158,16 @@ fn stats_comparison_screen_matches_the_tests_run_directly_and_reports_what_it_dr
     app.cmp.restrict = vec!["Nope".into()];
     app.run_comparison();
     assert!(app.cmp.result.is_none() && app.status.contains("at least 2 groups"), "{}", app.status);
-    // pairing needs equal sizes and exactly two groups
+    // pairing needs equal group sizes (three or more paired groups are a subjects x conditions table: Friedman)
     app.cmp.restrict.clear();
     app.cmp.paired = true;
     app.run_comparison();
-    assert!(app.status.contains("exactly two groups"), "{}", app.status);
+    assert!(app.status.contains("equal group sizes"), "{}", app.status);
+    for i in 0..8 {
+        app.cmp.groups[i] = ["A", "B"][i % 2].into();
+    }
+    app.run_comparison();
+    assert_eq!(app.cmp.result.as_ref().expect(&app.status).1.test, "Wilcoxon signed-rank (paired)", "two paired groups of four");
 }
 
 #[test]
@@ -5469,4 +5474,32 @@ fn densmap_pacmap_and_localmap_maps_run_report_their_quality_and_say_what_they_c
     let err = crate::map_compare::point_cross_entropy(&e).unwrap_err();
     assert!(err.contains("LocalMAP") && err.contains("UMAP or t-SNE"), "{err}");
     assert!(app.run_tool("run_dim_reduction", &j(r#"{"method":"phate"}"#)).text.contains("densmap, pacmap"));
+}
+
+#[test]
+fn an_agent_unmixes_by_truols_and_the_unstained_tube_comes_out_empty() {
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED: fixtures missing");
+        return;
+    }
+    let mut app = App::new();
+    let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "bv711 alone", "unstained", "multistain-bv421-pe-fitc-apc-bv711-AF700"].iter().map(|n| dir.join(format!("{n}.fcs"))).collect();
+    app.load_files(&files);
+    let r = app.run_tool("spectral_unmix", &j(r#"{"method":"truols","samples":[6,7]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("TRU-OLS (Kmet & Novo 2025)") && r.text.contains("judged absent"), "{}", r.text);
+    assert!(r.text.contains("Panel: effective rank") && r.text.contains("variance inflation") && r.text.contains("Predicted spreading from the signatures"), "{}", r.text);
+    // the reference itself: by construction about 99.5 % of its events are below every cutoff
+    let line = r.text.lines().find(|l| l.trim_start().starts_with("unstained")).expect("the unstained tube's line");
+    let shares: Vec<f64> = line.split("judged absent: ").nth(1).unwrap().split(", ").map(|p| p.rsplit(' ').next().unwrap().trim_end_matches('%').parse().unwrap()).collect();
+    assert_eq!(shares.len(), 6);
+    assert!(shares.iter().all(|&s| s >= 98.0), "{line}");
+    let s = app.session.sample(7);
+    assert!(s.channel_index("Unmix-FITC").is_some() && s.channel_index("Unmix-Residual").is_some());
+    let multi = r.text.lines().find(|l| l.contains("multistain")).unwrap();
+    assert!(multi.contains("dyes kept per event"), "{multi}");
+    assert!(!r.text.contains("Dye 0") && r.text.contains("the reference tube"), "notes name the dyes: {}", r.text);
+    assert!(app.run_tool("spectral_unmix", &j(r#"{"method":"truols","autofluorescence":true,"samples":[7]}"#)).is_error);
+    assert!(app.run_tool("spectral_unmix", &j(r#"{"method":"magic"}"#)).text.contains("truols"));
 }

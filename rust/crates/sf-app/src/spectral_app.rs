@@ -302,6 +302,39 @@ pub fn unmix_sample(session: &mut Session, sample: usize, model: &SpectralModel,
     Ok(UnmixReport { sample: name, n_events: n, median_residual, used_af: width > f })
 }
 
+/// TRU-OLS cutoffs (Kmet & Novo 2025): each dye's 99.5th-percentile amount when the negative reference (the
+/// unstained tube) is unmixed with the full matrix by ordinary least squares.
+pub fn truols_cutoffs(session: &Session, reference: usize, model: &SpectralModel, percentile: f64) -> Result<sf_core::truols::Cutoffs, String> {
+    let s = session.sample(reference);
+    let ev = detector_matrix(s, &model.detectors)?;
+    sf_core::truols::cutoffs_from_reference(&ev, s.n_events, model.d(), &model.m, model.f(), None, percentile).map_err(|e| e.to_string())
+}
+
+/// Unmix one sample by TRU-OLS: each event with only the dyes whose full-model amount exceeds the cutoff (the
+/// others are reported as 0), and attach the result as `Unmix-` channels. Returns the report and the summary
+/// (how often each dye was dropped).
+pub fn unmix_sample_truols(session: &mut Session, sample: usize, model: &SpectralModel, cutoffs: &sf_core::truols::Cutoffs) -> Result<(UnmixReport, sf_core::truols::TruOlsSummary), String> {
+    let (d, f) = (model.d(), model.f());
+    if f > d {
+        return Err(format!("{f} fluorochromes cannot be separated with {d} detectors: remove {} control(s) or add detectors", f - d));
+    }
+    let (ev, n, name, range) = {
+        let s = session.sample(sample);
+        let ev = detector_matrix(s, &model.detectors)?;
+        let range = model.detectors.iter().map(|x| s.range_of(x)).fold(0.0, f64::max);
+        (ev, s.n_events, s.name.clone(), range)
+    };
+    let r = sf_core::truols::unmix_truols(&ev, n, d, &model.m, f, None, cutoffs, &sf_core::truols::TruOlsConfig::default()).map_err(|e| e.to_string())?;
+    let resid = spectral::residuals(&ev, n, d, &model.m, f, &r.abundances);
+    let mut names: Vec<String> = model.fluors.clone();
+    let mut cols: Vec<Vec<f32>> = (0..f).map(|a| (0..n).map(|i| r.abundances[i * f + a] as f32).collect()).collect();
+    names.push("Residual".into());
+    cols.push(resid.iter().map(|&v| v as f32).collect());
+    let median_residual = stats::median(&resid);
+    session.set_unmixed(sample, names, cols, range)?;
+    Ok((UnmixReport { sample: name, n_events: n, median_residual, used_af: false }, r.summary))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
