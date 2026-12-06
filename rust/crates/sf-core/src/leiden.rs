@@ -28,7 +28,7 @@
 //! for modularity and `r = gamma` for CPM; gains (and the randomness scale theta) are in edge-weight units.
 //! Randomness comes from [`crate::rng::Rng`]: the same seed gives the same partition.
 
-use crate::graphcluster::{jaccard_graph, knn, Graph};
+use crate::graphcluster::{jaccard_graph, Graph};
 use crate::rng::Rng;
 use std::collections::VecDeque;
 
@@ -597,7 +597,8 @@ pub fn phenograph_leiden(data: &[f64], n: usize, d: usize, k: usize, min_cluster
         return Err("phenograph_leiden needs at least one Leiden run".into());
     }
     check(quality)?;
-    let nb = knn(data, n, d, k)?;
+    // exact up to 5000 events, NN-Descent above (crate::nndescent)
+    let nb = crate::nndescent::knn_graph(data, n, d, k)?;
     let graph = jaccard_graph(&nb, n, k);
     let mut best: Option<LeidenResult> = None;
     for r in 0..runs as u64 {

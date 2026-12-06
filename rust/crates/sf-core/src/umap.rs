@@ -21,7 +21,7 @@
 //! roughly uniform packing. With `dens_lambda = 0` (the default) the layout is exactly plain UMAP.
 //! [`umap_with_radii`] returns both radii for any run (umap-learn's `output_dens`).
 
-use crate::graphcluster::knn;
+use crate::nndescent::knn_graph as knn;
 use crate::rng::Rng;
 
 /// Fit `a, b` of `1 / (1 + a x^(2b))` to `1` for `x <= min_dist`, `exp(-(x - min_dist) / spread)` beyond,

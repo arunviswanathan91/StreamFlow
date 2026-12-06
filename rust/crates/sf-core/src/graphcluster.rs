@@ -281,7 +281,8 @@ pub fn phenograph(data: &[f64], n: usize, d: usize, k: usize, min_cluster_size: 
     if runs == 0 {
         return Err("phenograph needs at least one Louvain run".into());
     }
-    let nb = knn(data, n, d, k)?;
+    // exact up to 5000 events, NN-Descent above (crate::nndescent)
+    let nb = crate::nndescent::knn_graph(data, n, d, k)?;
     let graph = jaccard_graph(&nb, n, k);
     let (comm, q) = (0..runs as u64).map(|r| louvain(&graph, seed.wrapping_add(r.wrapping_mul(0x9E37_79B9)))).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap();
     let nc = comm.iter().max().map_or(0, |m| m + 1);

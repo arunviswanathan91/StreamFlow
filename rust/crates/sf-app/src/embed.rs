@@ -270,6 +270,9 @@ pub fn build_input(session: &mut Session, req: &EmbedRequest) -> Result<EmbedInp
     if rows.len() < 50 {
         return Err(format!("only {} usable events: too few to embed", rows.len()));
     }
+    if matches!(req.method, Method::Umap { .. } | Method::Densmap { .. }) && rows.len() > sf_core::nndescent::EXACT_UP_TO {
+        notes.push(format!("the map's neighbour graph uses {} ({} events)", sf_core::nndescent::knn_method(rows.len()), rows.len()));
+    }
     Ok(EmbedInput { rows, feats, request: req.clone(), notes })
 }
 
@@ -726,13 +729,16 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             (r.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::Centroids { centres: r.centers.clone(), k } }))
         }
         ClusterMethod::PhenoGraph => {
+            if n > sf_core::nndescent::EXACT_UP_TO {
+                notes.push(format!("the 30-nearest-neighbour graph uses {} ({n} events)", sf_core::nndescent::knn_method(n)));
+            }
             let r = phenograph(&x, n, d, 30.min(n - 1), 10, 5, req.seed)?;
             (r.labels, r.n_clusters, None)
         }
         ClusterMethod::Leiden => {
             let r = sf_core::leiden::phenograph_leiden(&x, n, d, 30.min(n - 1), 10, sf_core::leiden::Quality::Modularity { resolution: 1.0 }, 5, req.seed)?;
             let small = r.labels.iter().filter(|l| l.is_none()).count();
-            notes.push(format!("Leiden on the 30-nearest-neighbour Jaccard graph, modularity {:.3} (best of 5 seeded runs); every community is connected", r.quality));
+            notes.push(format!("Leiden on the 30-nearest-neighbour Jaccard graph ({}), modularity {:.3} (best of 5 seeded runs); every community is connected", sf_core::nndescent::knn_method(n), r.quality));
             if small > 0 {
                 notes.push(format!("{small} events in communities under 10 events are unclustered"));
             }
