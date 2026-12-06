@@ -329,11 +329,16 @@ pub struct TsneParams {
     pub learning_rate: Option<f64>,
     pub theta: f64,
     pub seed: u64,
+    /// opt-SNE stopping (Belkina et al. 2019, Nat Commun 10:5415): early exaggeration ends when the relative fall
+    /// of KL per iteration peaks (at most `early_exaggeration_iters`), and the run ends when KL falls by less than
+    /// KL/5000 per iteration (taken over the last 10, so one noisy step does not end it; at most `n_iter`). Off: the
+    /// fixed schedule.
+    pub opt_sne: bool,
 }
 
 impl Default for TsneParams {
     fn default() -> Self {
-        TsneParams { perplexity: 30.0, n_iter: 750, early_exaggeration_iters: 250, exaggeration: 12.0, learning_rate: None, theta: 0.5, seed: 42 }
+        TsneParams { perplexity: 30.0, n_iter: 750, early_exaggeration_iters: 250, exaggeration: 12.0, learning_rate: None, theta: 0.5, seed: 42, opt_sne: false }
     }
 }
 
@@ -343,6 +348,24 @@ pub struct TsneResult {
     pub y: Vec<f64>,
     /// `(iteration, KL estimate)` every 50 iterations after the exaggeration phase.
     pub kl_history: Vec<(usize, f64)>,
+    /// Iterations of early exaggeration, and in all (opt-SNE stops both on its own).
+    pub ee_iters: usize,
+    pub iters: usize,
+}
+
+/// KL(P || Q) with the Barnes-Hut normaliser `z` of the same layout.
+fn kl_bh(p: &Affinities, y: &[f64], z: f64) -> f64 {
+    let n = p.row_ptr.len() - 1;
+    let mut kl = 0.0;
+    for i in 0..n {
+        for e in p.row_ptr[i]..p.row_ptr[i + 1] {
+            let j = p.col[e] as usize;
+            let (dx, dy) = (y[2 * i] - y[2 * j], y[2 * i + 1] - y[2 * j + 1]);
+            let q = 1.0 / (1.0 + dx * dx + dy * dy) / z;
+            kl += p.val[e] * (p.val[e] / q.max(1e-300)).ln();
+        }
+    }
+    kl
 }
 
 /// PCA initialisation: the first two principal components, scaled so the first has SD `1e-4`.
@@ -407,11 +430,44 @@ pub fn tsne(data: &[f64], n: usize, d: usize, params: &TsneParams) -> Result<Tsn
     const MAX_STEP: f64 = 5.0;
     let (mut update, mut gains) = (vec![0.0; n * 2], vec![1.0; n * 2]);
     let mut history = Vec::new();
+    // opt-SNE: the phase ends by itself; `ee_end` is the first iteration without exaggeration
+    let mut ee_end = params.early_exaggeration_iters;
+    let (mut kl_prev, mut rc_prev, mut rose) = (f64::NAN, f64::NEG_INFINITY, false);
+    let mut kl_recent: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
+    let mut iters = params.n_iter;
     for it in 0..params.n_iter {
-        let early = it < params.early_exaggeration_iters;
+        let early = it < ee_end;
         let exag = if early { params.exaggeration } else { 1.0 };
         let lr = params.learning_rate.unwrap_or(n as f64 / exag) / 4.0;
         let (g, z) = gradient_bh(&p, &y, exag, params.theta);
+        if params.opt_sne {
+            // KL of the un-exaggerated P against this layout (z from the gradient pass is the Q normaliser)
+            let kl = kl_bh(&p, &y, z);
+            let rc = if kl_prev.is_finite() && kl_prev > 0.0 { (kl_prev - kl) / kl_prev } else { f64::NAN };
+            if early {
+                // the relative fall of KL rises, peaks and falls: leave exaggeration at the peak (after 15 iterations)
+                if rc.is_finite() {
+                    if it >= 15 && rose && rc < rc_prev {
+                        ee_end = it + 1;
+                    }
+                    if rc > rc_prev && rc > 0.0 {
+                        rose = true;
+                    }
+                    rc_prev = rc;
+                }
+            } else {
+                kl_recent.push_back(kl);
+                if kl_recent.len() > 11 {
+                    kl_recent.pop_front();
+                }
+            }
+            if !early && it >= ee_end + 50 && kl_recent.len() == 11 && (kl_recent[0] - kl) / 10.0 < kl / 5000.0 {
+                iters = it + 1;
+                history.push((it + 1, kl));
+                break;
+            }
+            kl_prev = kl;
+        }
         for q in 0..n * 2 {
             let turned = (g[q] > 0.0) == (update[q] > 0.0);
             gains[q] = if turned { gains[q] * 0.8 + 0.01 } else { gains[q] + 0.2 };
@@ -433,22 +489,13 @@ pub fn tsne(data: &[f64], n: usize, d: usize, params: &TsneParams) -> Result<Tsn
         }
         if !early && (it + 1) % 50 == 0 {
             // KL with the Barnes-Hut normaliser from this iteration's gradient pass
-            let mut kl = 0.0;
-            for i in 0..n {
-                for e in p.row_ptr[i]..p.row_ptr[i + 1] {
-                    let j = p.col[e] as usize;
-                    let (dx, dy) = (y[2 * i] - y[2 * j], y[2 * i + 1] - y[2 * j + 1]);
-                    let q = 1.0 / (1.0 + dx * dx + dy * dy) / z;
-                    kl += p.val[e] * (p.val[e] / q.max(1e-300)).ln();
-                }
-            }
-            history.push((it + 1, kl));
+            history.push((it + 1, kl_bh(&p, &y, z)));
         }
     }
     if y.iter().any(|v| !v.is_finite()) {
         return Err("t-SNE diverged (non-finite coordinates); try a smaller learning rate".into());
     }
-    Ok(TsneResult { y, kl_history: history })
+    Ok(TsneResult { y, kl_history: history, ee_iters: ee_end.min(iters), iters })
 }
 
 #[cfg(test)]
@@ -613,5 +660,34 @@ mod tests {
         bad[3] = f64::NAN;
         assert!(tsne(&bad, 60, 5, &TsneParams::default()).is_err());
         assert!(tsne(&x[..10], 60, 5, &TsneParams::default()).is_err());
+    }
+
+    /// opt-SNE (Belkina et al. 2019): the run decides for itself when to stop exaggerating and when to stop, and
+    /// ends at a KL no worse than the fixed 250 + 500 schedule.
+    #[test]
+    fn opt_sne_ends_both_phases_on_its_own_without_losing_quality() {
+        let mut rng = Rng::new(77);
+        let mut gauss = move || {
+            let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        let (k, per, d) = (5usize, 80usize, 8usize);
+        let n = k * per;
+        let x: Vec<f64> = (0..n).flat_map(|i| (0..d).map(move |j| if j == i % k { 8.0 } else { 0.0 })).map(|m| m + gauss()).collect();
+        let fixed = tsne(&x, n, d, &TsneParams { perplexity: 20.0, ..Default::default() }).unwrap();
+        let opt = tsne(&x, n, d, &TsneParams { perplexity: 20.0, n_iter: 3000, opt_sne: true, ..Default::default() }).unwrap();
+        let (kf, ko) = (kl_divergence(&kl_p(&x, n, d), &fixed.y), kl_divergence(&kl_p(&x, n, d), &opt.y));
+        eprintln!("fixed: {} iters KL {kf:.4}; opt-SNE: EE {} iters, {} in all, KL {ko:.4}", fixed.iters, opt.ee_iters, opt.iters);
+        assert_eq!((fixed.ee_iters, fixed.iters), (250, 750));
+        assert!(opt.ee_iters >= 16 && opt.ee_iters < 250, "{}", opt.ee_iters);
+        assert!(opt.iters < 3000 && opt.iters > opt.ee_iters + 50, "{}", opt.iters);
+        assert!(ko <= kf * 1.03, "opt-SNE KL {ko} vs fixed {kf}");
+        // the same seed gives the same map
+        let again = tsne(&x, n, d, &TsneParams { perplexity: 20.0, n_iter: 3000, opt_sne: true, ..Default::default() }).unwrap();
+        assert_eq!(again.y, opt.y);
+    }
+
+    fn kl_p(x: &[f64], n: usize, d: usize) -> Affinities {
+        affinities(x, n, d, 20.0).unwrap()
     }
 }

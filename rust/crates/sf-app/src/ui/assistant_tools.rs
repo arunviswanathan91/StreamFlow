@@ -261,7 +261,8 @@ impl App {
                     Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_f64()).filter(|&v| v >= 0.0 && (v as usize) < n).map(|v| v as usize).collect(),
                     _ => (0..n).collect(),
                 };
-                self.apply_gating_template(&text_path(input).ok_or("'path' is required")?, &samples, input.get("compensation").and_then(Json::as_bool).unwrap_or(true))
+                let map: std::collections::HashMap<String, String> = input.get("channel_map").and_then(Json::as_obj).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
+                self.apply_gating_template_mapped(&text_path(input).ok_or("'path' is required")?, &samples, input.get("compensation").and_then(Json::as_bool).unwrap_or(true), &map)
             })()
             .map(ToolOutput::ok),
             "export_flowjo_workspace" => text_path(input).ok_or_else(|| "'path' is required".to_string()).and_then(|p| self.export_flowjo_workspace(&p)).map(ToolOutput::ok),

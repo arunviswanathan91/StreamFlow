@@ -6,6 +6,7 @@
 //! - every gate above it 2% wider or narrower at once;
 //! - the test: the rank family (Mann-Whitney, or Wilcoxon when paired) or the parametric one (Welch, or paired t);
 //! - for an intensity, the summary: median or geometric mean.
+//!
 //! At most 64 specifications. Each one either agrees with the original conclusion (significant in the same direction,
 //! or not significant when the original was not) or not; the share that agrees is the verdict: 90% or more robust,
 //! 70-90% mostly robust, under 70% fragile. The disagreeing specifications are listed.

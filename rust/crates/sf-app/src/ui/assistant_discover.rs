@@ -174,6 +174,9 @@ impl App {
         if let Some(v) = num(input, "perplexity") {
             self.disc.perplexity = v.clamp(2.0, 200.0);
         }
+        if let Some(v) = input.get("opt_sne").and_then(|v| v.as_bool()) {
+            self.disc.opt_sne = v;
+        }
         self.status.clear();
         self.disc_run_embedding();
         if !self.disc.is_busy() {
@@ -181,7 +184,7 @@ impl App {
         }
         self.ai.job_note = None;
         let m = match (self.disc.umap, self.disc.variant) {
-            (false, _) => format!("t-SNE (perplexity {})", self.disc.perplexity),
+            (false, _) => format!("t-SNE (perplexity {}{})", self.disc.perplexity, if self.disc.opt_sne { ", opt-SNE stopping" } else { "" }),
             (true, MapVariant::Standard) => format!("UMAP (n_neighbors {}, min_dist {})", self.disc.n_neighbors, self.disc.min_dist),
             (true, MapVariant::Densmap) => format!("densMAP (n_neighbors {}, min_dist {}, density weight 2)", self.disc.n_neighbors, self.disc.min_dist),
             (true, MapVariant::Pacmap) => "PaCMAP".to_string(),

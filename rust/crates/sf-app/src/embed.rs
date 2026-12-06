@@ -20,7 +20,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Method {
     Umap { n_neighbors: usize, min_dist: f64 },
-    Tsne { perplexity: f64 },
+    /// `opt_sne`: Belkina et al. (2019) stopping, the run ends both phases itself instead of 250 + 500 iterations.
+    Tsne { perplexity: f64, opt_sne: bool },
     /// UMAP with the densMAP density term (Narayan, Berger & Cho 2021): a population's spread on the map follows
     /// its spread in the data, so a tight population stays small and a diffuse one large.
     Densmap { n_neighbors: usize, min_dist: f64 },
@@ -277,7 +278,11 @@ pub fn run_embedding(input: &EmbedInput) -> Result<Vec<f64>, String> {
     let (n, d) = (input.n(), input.d());
     match &input.request.method {
         Method::Umap { n_neighbors, min_dist } => umap(&input.feats, n, d, &UmapParams { n_neighbors: *n_neighbors, min_dist: *min_dist, seed: input.request.seed, ..Default::default() }),
-        Method::Tsne { perplexity } => tsne(&input.feats, n, d, &TsneParams { perplexity: *perplexity, seed: input.request.seed, ..Default::default() }).map(|r| r.y),
+        Method::Tsne { perplexity, opt_sne } => {
+            // opt-SNE may run longer than the fixed schedule when it is still improving, up to 3000 iterations
+            let params = if *opt_sne { TsneParams { perplexity: *perplexity, seed: input.request.seed, opt_sne: true, n_iter: 3000, ..Default::default() } } else { TsneParams { perplexity: *perplexity, seed: input.request.seed, ..Default::default() } };
+            tsne(&input.feats, n, d, &params).map(|r| r.y)
+        }
         Method::Densmap { n_neighbors, min_dist } => umap(&input.feats, n, d, &UmapParams { n_neighbors: *n_neighbors, min_dist: *min_dist, seed: input.request.seed, ..UmapParams::densmap() }),
         Method::Pacmap { local } => {
             let base = if *local { sf_core::pacmap::PacmapParams::localmap() } else { sf_core::pacmap::PacmapParams::default() };
@@ -1485,11 +1490,17 @@ mod tests {
     fn tsne_also_runs_on_the_pool() {
         let (mut s, _) = session(600);
         let mut r = req(vec![0, 1], 300);
-        r.method = Method::Tsne { perplexity: 20.0 };
+        r.method = Method::Tsne { perplexity: 20.0, opt_sne: false };
         let input = build_input(&mut s, &r).unwrap();
         let xy = run_embedding(&input).unwrap();
         assert!(xy.iter().all(|v| v.is_finite()) && xy.len() == 1200);
         assert_eq!(input.request.method.label(), "t-SNE");
+        // opt-SNE stopping: same pool, its own schedule, still a finite seeded map
+        r.method = Method::Tsne { perplexity: 20.0, opt_sne: true };
+        let input = build_input(&mut s, &r).unwrap();
+        let opt = run_embedding(&input).unwrap();
+        assert!(opt.iter().all(|v| v.is_finite()) && opt.len() == 1200 && opt != xy);
+        assert_eq!(run_embedding(&input).unwrap(), opt);
     }
 
     #[test]

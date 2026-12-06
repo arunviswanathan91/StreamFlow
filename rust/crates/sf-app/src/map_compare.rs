@@ -150,7 +150,7 @@ pub fn point_cross_entropy(emb: &Embedding) -> Result<PointCe, String> {
         return Err("the map does not match its events; run the map again".into());
     }
     match &input.request.method {
-        Method::Tsne { perplexity } => {
+        Method::Tsne { perplexity, .. } => {
             let p = sf_core::tsne::affinities(&input.feats, n, d, *perplexity)?;
             let (z, exact) = ce::tsne_normaliser(&emb.xy, n, input.request.seed)?;
             let method = format!(
@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn tsne_and_umap_maps_both_give_a_comparison_and_replicate_samples_look_alike() {
-        for method in [Method::Tsne { perplexity: 20.0 }, Method::Umap { n_neighbors: 15, min_dist: 0.1 }] {
+        for method in [Method::Tsne { perplexity: 20.0, opt_sne: false }, Method::Umap { n_neighbors: 15, min_dist: 0.1 }] {
             let input = pooled(method.clone());
             let xy = crate::embed::run_embedding(&input).unwrap();
             let emb = Embedding { input: input.clone(), xy, quality: None };
@@ -442,7 +442,7 @@ mod tests {
 
     #[test]
     fn stale_values_missing_groups_and_single_samples_are_reported_not_guessed() {
-        let input = pooled(Method::Tsne { perplexity: 20.0 });
+        let input = pooled(Method::Tsne { perplexity: 20.0, opt_sne: false });
         let values = PointCe { ce: vec![1.0; 10], method: String::new() };
         assert!(compare(&input, &values, &by_pairs_of_samples(&input), Partition::Group).unwrap_err().contains("earlier map"));
         // one sample per group: the cell-level comparison still runs, the sample-level one explains itself
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn changed_regions_follow_the_group_that_owns_a_region_and_colours_are_centred_on_the_expectation() {
-        let input = pooled(Method::Tsne { perplexity: 20.0 });
+        let input = pooled(Method::Tsne { perplexity: 20.0, opt_sne: false });
         let labels = by_pairs_of_samples(&input);
         let r = changed_regions(&labels, &input, 0, 1, 30).unwrap();
         assert!((r.expected - 0.5).abs() < 1e-12);

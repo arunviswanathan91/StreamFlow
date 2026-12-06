@@ -68,6 +68,8 @@ pub struct State {
     pub n_neighbors: usize,
     pub min_dist: f64,
     pub perplexity: f64,
+    /// t-SNE with opt-SNE stopping (Belkina et al. 2019) instead of the fixed 250 + 500 iterations.
+    pub opt_sne: bool,
     pub seed: u64,
     pub restrict: Vec<String>,
     pub clean: crate::qc_clean::CleanSpec,
@@ -142,6 +144,7 @@ impl Default for State {
             n_neighbors: 15,
             min_dist: 0.1,
             perplexity: 30.0,
+            opt_sne: false,
             seed: 42,
             restrict: vec![],
             clean: Default::default(),
@@ -329,7 +332,7 @@ impl App {
             features,
             transform: if self.disc.logicle { FeatureTransform::Logicle } else if self.disc.cofactor > 0.0 { FeatureTransform::Arcsinh(self.disc.cofactor) } else { FeatureTransform::None },
             method: match (self.disc.umap, self.disc.variant) {
-                (false, _) => Method::Tsne { perplexity: self.disc.perplexity },
+                (false, _) => Method::Tsne { perplexity: self.disc.perplexity, opt_sne: self.disc.opt_sne },
                 (true, MapVariant::Standard) => Method::Umap { n_neighbors: self.disc.n_neighbors, min_dist: self.disc.min_dist },
                 (true, MapVariant::Densmap) => Method::Densmap { n_neighbors: self.disc.n_neighbors, min_dist: self.disc.min_dist },
                 (true, MapVariant::Pacmap) => Method::Pacmap { local: false },
@@ -562,6 +565,7 @@ impl App {
                     ui.label("perplexity");
                     ui.add(egui::DragValue::new(&mut self.disc.perplexity).range(2.0..=200.0).speed(0.5));
                 });
+                ui.checkbox(&mut self.disc.opt_sne, "opt-SNE stopping").on_hover_text("Belkina et al. 2019: early exaggeration ends when the KL divergence stops falling faster, and the run ends when it stops improving (up to 3000 iterations), instead of a fixed 250 + 500. Better for large maps.");
             }
         }
         ui.horizontal(|ui| {
