@@ -5515,13 +5515,15 @@ fn an_agent_carries_a_gate_to_shifted_samples_and_it_follows_the_population() {
     // CD4: a negative and a positive peak; in samples 1 and 2 the whole channel reads brighter (staining drift)
     let mut app = App::new();
     let mut rng = Rng::new(9);
-    for (s, gain) in [1.0f64, 4.0, 4.0].iter().enumerate() {
+    // sample 3: brighter too, and a third (intermediate) population has appeared that the source has no peak for
+    for (s, gain) in [1.0f64, 4.0, 4.0, 4.0].iter().enumerate() {
         let events: Vec<f32> = (0..8000)
             .flat_map(|_| {
                 let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
                 let z = (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
-                let pos = rng.next_f64() < if s == 0 { 0.3 } else { 0.5 };
-                let base: f64 = if pos { 3000.0 } else { 150.0 };
+                let r = rng.next_f64();
+                let pos = r < if s == 0 || s == 3 { 0.3 } else { 0.5 };
+                let base: f64 = if pos { 3000.0 } else if s == 3 && r < 0.5 { 800.0 } else { 150.0 };
                 [(50_000.0 + 5000.0 * z) as f32, (gain * base * (0.25 * z).exp()) as f32]
             })
             .collect();
@@ -5538,13 +5540,19 @@ fn an_agent_carries_a_gate_to_shifted_samples_and_it_follows_the_population() {
     assert!((pct("adapted") - 50.0).abs() < 2.5, "the adapted gate finds the 50% positive: {line}");
     assert!(pct("plain copy") > 55.0, "the plain copy also takes in brightened negatives: {line}");
     assert!(line.contains("CD4-A peaks"), "{line}");
+    let conf = |line: &str| -> f64 { line.split("confidence ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+    assert!(conf(line) >= 0.8 && !line.contains("REVIEW"), "a clean two-peak shift is trusted: {line}");
+    let new_pop = r.text.lines().find(|l| l.contains("sample 3 (")).unwrap();
+    assert!(new_pop.contains("have no counterpart") && conf(new_pop) < conf(line), "{new_pop}");
     assert!(r.text.contains("Nothing was changed") && app.session.tree(1).find(&["CD4+"]).is_none(), "report only by default");
-    let a = app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"],"apply":true}"#));
+    let a = app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"],"samples":[1,2],"apply":true}"#));
     assert!(a.text.contains("Applied to 2 sample(s)"), "{}", a.text);
     let n1 = app.session.tree(1).find(&["CD4+"]).unwrap();
     let share = app.session.count(1, n1) as f64 / 8000.0;
     assert!((share - 0.5).abs() < 0.025, "{share}");
     assert!(app.session.undo(1) && app.session.tree(1).find(&["CD4+"]).is_none(), "one undo step");
+    let strict = app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"],"samples":[3],"apply":true,"min_confidence":0.99}"#));
+    assert!(strict.text.contains("[not applied: confidence below 0.99]") && app.session.tree(3).find(&["CD4+"]).is_none(), "{}", strict.text);
     assert!(app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":[]}"#)).is_error);
 }
 
