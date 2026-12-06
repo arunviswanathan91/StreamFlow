@@ -5794,6 +5794,35 @@ fn an_agent_makes_a_ratio_channel_that_follows_compensation_and_the_workspace() 
 }
 
 #[test]
+fn an_agent_reads_a_calcium_flux_response_per_sample() {
+    // 60 s baseline, a 30 s pause to add the stimulus, then 180 s; the stimulated tube rises 5-fold
+    let mut app = App::new();
+    for (name, amp) in [("stim.fcs", 400.0), ("unstim.fcs", 0.0)] {
+        let mut ev = Vec::new();
+        for i in 0..1000 {
+            ev.extend([i as f32 * 0.06, 100.0 + ((i * 37) % 21) as f32 - 10.0]);
+        }
+        for i in 0..2000 {
+            let t = i as f64 * 0.09;
+            let rise = (1.0 - (-t / 10.0).exp()) * (-t / 200.0).exp();
+            ev.extend([(90.0 + t) as f32, (100.0 + ((i * 37) % 21) as f64 - 10.0 + amp * rise) as f32]);
+        }
+        app.session.add_sample(LoadedSample::synthetic(name, &["Time", "Fluo4-A"], vec![262_144.0; 2], ev));
+    }
+    let r = app.run_tool("run_kinetics", &j(r#"{"channel":"Fluo4-A","bins":60}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let row = |name: &str| r.text.lines().find(|l| l.contains(name) && l.contains("pause")).unwrap_or_else(|| panic!("{}", r.text)).split('\t').map(str::to_string).collect::<Vec<_>>();
+    let (st, un) = (row("stim.fcs"), row("unstim.fcs"));
+    assert!(st[1].starts_with("90.00 (pause 30.1)"), "{st:?}");
+    let fold = |r: &[String]| r[4].parse::<f64>().unwrap();
+    assert!(fold(&st) > 4.0 && fold(&un) < 1.3, "{st:?} {un:?}");
+    assert!(st[8].parse::<f64>().unwrap() > 90.0 && un[8].parse::<f64>().unwrap() < 15.0, "{st:?} {un:?}");
+    // a stimulus time given by hand
+    let g = app.run_tool("run_kinetics", &j(r#"{"channel":"Fluo4-A","stimulus_time":95}"#));
+    assert!(g.text.contains("95.00 (given)"), "{}", g.text);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();

@@ -181,6 +181,30 @@ impl App {
         if !k.skipped.is_empty() {
             t.push_str(&format!("\nSkipped: {}\n", k.skipped.join("; ")));
         }
+        // the response of each sample in numbers (sf_core::kinetics): stimulus from the longest pause in acquisition
+        let stim = input.get("stimulus_time").and_then(Json::as_f64);
+        let (chan, time_ch, bins, restrict) = (self.cmp.k_channel.clone(), self.cmp.k_time.clone(), self.cmp.k_bins, self.cmp.restrict.clone());
+        t.push_str(&format!(
+            "\nResponse per sample ({}; baseline = median before it; curve = bin medians after it; % responding = events after it above the baseline's 95th percentile, 5% by chance):\nsample\tstimulus\tbaseline\tpeak\tfold\ttime to peak\thalf-max time\tAUC\t% responding\n",
+            if stim.is_some() { "stimulus at the time given" } else { "stimulus = the longest pause in acquisition when it stands out, else none and the first 10% of the run is the baseline" }
+        ));
+        for &si in &sel {
+            let name = self.session.sample(si).name.clone();
+            let row = (|| -> R<String> {
+                let node = self.node_at(si, &restrict)?;
+                let tv = self.session.population_values(si, node, &time_ch)?;
+                let vv = self.session.population_values(si, node, &chan)?;
+                let k = sf_core::kinetics::kinetics(&tv, &vv, bins, stim)?;
+                let f = |v: f64| if v.is_finite() { format!("{v:.2}") } else { "-".into() };
+                let from = match k.stimulus_from.as_str() {
+                    "pause" => format!(" (pause {:.1})", k.pause),
+                    "given" => " (given)".into(),
+                    _ => " (none found)".into(),
+                };
+                Ok(format!("{si} {name}\t{}{from}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\n", f(k.stimulus), f(k.baseline), f(k.peak), f(k.fold), f(k.time_to_peak), f(k.half_max_time), f(k.auc), k.pct_responding))
+            })();
+            t.push_str(&row.unwrap_or_else(|e| format!("{si} {name}\t{e}\n")));
+        }
         Ok(t)
     }
 
