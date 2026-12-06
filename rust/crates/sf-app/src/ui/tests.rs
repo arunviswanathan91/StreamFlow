@@ -5566,3 +5566,31 @@ fn an_agent_assigns_markers_to_dyes_and_keeps_co_expressed_markers_off_similar_d
     assert!(r.text.contains("equally bright") && r.text.contains("No co-expressed pairs"), "{}", r.text);
     assert!(app.run_tool("assign_panel", &j(&format!(r#"{{"signatures":{sig},"markers":[{{"name":"CD3","dyes":["Z"]}}]}}"#))).text.contains("no dye 'Z'"));
 }
+
+#[test]
+fn check_compensation_says_when_flat_positives_sit_raised_by_their_own_autofluorescence() {
+    // a FITC control: the stained cells spill 5 % into PE and carry +400 of their own autofluorescence in PE, APC and
+    // BV421 at every brightness (a level offset, no tilt); the negatives are other, dimmer cells
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    let dets = ["FITC-A", "PE-A", "APC-A", "BV421-A"];
+    let mut ev = Vec::new();
+    for i in 0..6000 {
+        let nz = |r: &mut Rng| (r.next_f64() - 0.5) * 150.0;
+        if i % 3 == 0 {
+            let b = 3000.0 + 30_000.0 * rng.next_f64();
+            ev.extend([b + nz(&mut rng), 300.0 + 400.0 + 0.05 * b + nz(&mut rng), 300.0 + 400.0 + nz(&mut rng), 300.0 + 400.0 + nz(&mut rng)].map(|v| v as f32));
+        } else {
+            ev.extend([300.0 + nz(&mut rng), 300.0 + nz(&mut rng), 300.0 + nz(&mut rng), 300.0 + nz(&mut rng)].map(|v| v as f32));
+        }
+    }
+    app.session.add_sample(LoadedSample::synthetic("FITC alone.fcs", &dets, vec![262_144.0; 4], ev));
+    let mut spill = vec![0.0; 16];
+    (0..4).for_each(|i| spill[i * 4 + i] = 1.0);
+    spill[1] = 0.05;
+    app.comp.matrix = Some(crate::sample::CompInfo { detectors: dets.iter().map(|d| d.to_string()).collect(), spill, source: "test".into() });
+    let t = app.run_tool("check_compensation", &j(r#"{"sample":0,"matrix":"editor"}"#)).text;
+    assert!(t.contains("Autofluorescent positives") && t.contains("in 3 detectors"), "{t}");
+    assert!(t.contains("lie flat in every other detector"), "the right spillover leaves no tilt: {t}");
+    assert!(t.contains("do not change the matrix"), "{t}");
+}

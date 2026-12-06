@@ -110,8 +110,11 @@ pub fn residual(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, threshold:
 /// as the stain goes from dim-positive to bright. That is what the eye judges on the picture (flat, tilted up or
 /// down), and it is not the medians method's own measure, so a medians matrix cannot pass it by construction. A
 /// correlation over all events misses it when the stained population is small. `(detector, residual slope, drift
-/// across the population's 5th to 95th percentile, noise)`; noise is the robust SD of y in the positives.
-pub fn bright_residuals(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, stained: &str, unstained_cut: Option<f64>) -> Result<(usize, Vec<(String, f64, f64, f64)>), String> {
+/// across the population's 5th to 95th percentile, noise, offset)`; noise is the robust SD of y in the positives;
+/// offset is how far the positives' median sits above the negatives' in y, as a fraction of the stain's own rise
+/// (positives' minus negatives' median in the stained detector): a flat but raised population is the stained cells'
+/// own autofluorescence, which no spillover value can remove.
+pub fn bright_residuals(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, stained: &str, unstained_cut: Option<f64>) -> Result<(usize, Vec<(String, f64, f64, f64, f64)>), String> {
     let k = matrix.detectors.len();
     let xi = matrix.detectors.iter().position(|d| d == stained).ok_or_else(|| format!("{stained} is not in the matrix"))?;
     let (raw, comp) = raw_and_compensated(sample, matrix, mode, MAX_EVENTS)?;
@@ -152,7 +155,8 @@ pub fn bright_residuals(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, st
         let dy: Vec<f64> = dim.iter().map(|&r| y[r]).collect();
         let m = sf_core::stats::median(&dy);
         let mad = sf_core::stats::median(&dy.iter().map(|v| (v - m).abs()).collect::<Vec<_>>()) * 1.4826;
-        out.push((matrix.detectors[j].clone(), drift / dx, drift, mad));
+        let offset = (med(&split.pos, &y) - med(&split.neg, &y)) / rise;
+        out.push((matrix.detectors[j].clone(), drift / dx, drift, mad, offset));
     }
     Ok((split.pos.len(), out))
 }

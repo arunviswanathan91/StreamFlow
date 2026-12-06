@@ -651,11 +651,15 @@ impl App {
                 // population's tilt (CD8 bright cells pulled to -300 in AF700 while |r| stayed under 0.2)
                 let bright = crate::comp_check::bright_residuals(s, &m, Mode::Standard, d, unstained_cut.get(d.as_str()).copied());
                 let mut off: Vec<(String, f64, f64)> = Vec::new();
+                // flat but raised: the positives sit above the negatives by 0.4 % of the stain's rise or more
+                let mut raised: Vec<(String, f64)> = Vec::new();
                 if let Ok((_, rows)) = &bright {
-                    for (det, res, shift, noise) in rows {
+                    for (det, res, shift, noise, offset) in rows {
                         // a tilt of 1 % or more that moves the population by more than half its own spread
                         if res.abs() >= 0.01 && shift.abs() > 0.5 * noise.max(1.0) {
                             off.push((det.clone(), *res, *shift));
+                        } else if *offset >= 0.004 {
+                            raised.push((det.clone(), *offset));
                         }
                     }
                 }
@@ -671,6 +675,14 @@ impl App {
                         }
                     }
                     Err(e) => text.push_str(&format!("(The bright population could not be judged: {e}.)\n")),
+                }
+                if raised.len() >= 3 {
+                    raised.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    text.push_str(&format!(
+                        "Autofluorescent positives: the positive {d} events lie flat but sit above the negatives in {} detectors ({}; as % of {d}'s own rise). A level offset without a tilt is the stained cells' own autofluorescence (often activated or larger cells, or another cell type than the negatives), not spillover: do not change the matrix for it. Use negatives of the same cells (an unstained tube of them, or a negative gate matched to the positives) when computing.\n",
+                        raised.len(),
+                        raised.iter().take(6).map(|(det, o)| format!("{det} {:.1} %", 100.0 * o)).collect::<Vec<_>>().join(", ")
+                    ));
                 }
                 if own.is_empty() && off.is_empty() {
                     text.push_str(&format!("No pair with {d} correlates beyond |r| = {threshold}: its spillover is removed.\n"));
