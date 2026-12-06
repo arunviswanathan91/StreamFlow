@@ -127,7 +127,7 @@ impl SpectralModel {
     }
 }
 
-fn detector_matrix(s: &LoadedSample, detectors: &[String]) -> Result<Vec<f64>, String> {
+pub fn detector_matrix(s: &LoadedSample, detectors: &[String]) -> Result<Vec<f64>, String> {
     let cols: Vec<usize> = detectors.iter().map(|d| s.channel_index(d).ok_or_else(|| format!("{}: has no detector '{d}'", s.name))).collect::<Result<_, _>>()?;
     let d = s.channels.len();
     Ok((0..s.n_events).flat_map(|r| cols.iter().map(move |&c| (r, c))).map(|(r, c)| s.events[r * d + c] as f64).collect())

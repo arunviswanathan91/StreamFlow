@@ -36,6 +36,7 @@ pub mod shape;
 pub mod signal;
 pub mod spectral;
 pub mod spectral_cell;
+pub mod spectral_compare;
 pub mod xml;
 pub mod stats;
 pub mod threshold;

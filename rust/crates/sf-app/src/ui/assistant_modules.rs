@@ -26,6 +26,7 @@ impl App {
             "run_kinetics" => self.m_kinetics(input),
             "run_longitudinal" => self.m_longitudinal(input),
             "spectral_unmix" => self.m_spectral(input),
+            "compare_unmixing" => self.m_compare_unmixing(input),
             _ => return None,
         };
         Some(r.map(ToolOutput::ok).unwrap_or_else(ToolOutput::err))
@@ -238,7 +239,8 @@ impl App {
 
     /// Spectral unmixing: signatures from single-stain controls (and an unstained tube for autofluorescence), their
     /// quality, then the samples unmixed into Unmix- channels.
-    fn m_spectral(&mut self, input: &Json) -> R<String> {
+    /// The control table for a spectral command: guessed from file names, then `controls` / `unstained` if given.
+    fn spectral_roles(&mut self, input: &Json) -> R<()> {
         use super::spectral_view::Assign;
         let n = self.session.samples().len();
         if n == 0 {
@@ -262,6 +264,19 @@ impl App {
                 self.spec.roles[si as usize] = Assign::Unstained;
             }
         }
+        self.spec.sig = match text(input, "signature").unwrap_or("medians") {
+            "medians" => crate::spectral_app::SigMethod::Medians,
+            "slope" => crate::spectral_app::SigMethod::Slope,
+            "brightest" => crate::spectral_app::SigMethod::Brightest,
+            m => return Err(format!("signature must be medians, slope or brightest, not '{m}'")),
+        };
+        Ok(())
+    }
+
+    fn m_spectral(&mut self, input: &Json) -> R<String> {
+        use super::spectral_view::Assign;
+        self.spectral_roles(input)?;
+        let n = self.session.samples().len();
         let truols = text(input, "method") == Some("truols");
         self.spec.method = match text(input, "method").unwrap_or("wls") {
             "ols" | "truols" => sf_core::spectral::Method::Ols,
@@ -275,12 +290,6 @@ impl App {
         if truols {
             self.spec.use_af = false;
         }
-        self.spec.sig = match text(input, "signature").unwrap_or("medians") {
-            "medians" => crate::spectral_app::SigMethod::Medians,
-            "slope" => crate::spectral_app::SigMethod::Slope,
-            "brightest" => crate::spectral_app::SigMethod::Brightest,
-            m => return Err(format!("signature must be medians, slope or brightest, not '{m}'")),
-        };
         if let Some(b) = input.get("autofluorescence").and_then(Json::as_bool) {
             self.spec.use_af = b;
         }
@@ -359,6 +368,124 @@ impl App {
             t.push_str(&format!("  {l}\n"));
         }
         t.push_str("Gate and analyse on the Unmix- channels (view_plot, create_gate, run_dim_reduction use them like any other).");
+        Ok(t)
+    }
+
+    /// `compare_unmixing`: every unmixing model on the control tubes, judged by how tightly each keeps a dye at zero
+    /// on events that do not carry it (`sf_core::spectral_compare`). Changes no sample.
+    fn m_compare_unmixing(&mut self, input: &Json) -> R<String> {
+        use super::spectral_view::Assign;
+        use sf_core::spectral_compare::{compare_unmixing, thin, Model, Tube};
+        self.spectral_roles(input)?;
+        let n = self.session.samples().len();
+        let refs: Vec<crate::spectral_app::Reference> = (0..n).filter_map(|i| if let Assign::Single(l) = &self.spec.roles[i] { Some(crate::spectral_app::Reference { sample: i, label: l.clone() }) } else { None }).collect();
+        if refs.len() < 2 {
+            return Err("name at least two single-stain controls ('controls', or file names such as 'FITC alone.fcs')".into());
+        }
+        let unstained = (0..n).find(|&i| self.spec.roles[i] == Assign::Unstained);
+        let detectors = crate::spectral_app::spectral_detectors(self.session.sample(refs[0].sample));
+        let af_k = input.get("af_signatures").and_then(Json::as_f64).map(|k| k.clamp(1.0, 12.0) as usize).unwrap_or(self.spec.af_k.max(1));
+        let model = crate::spectral_app::build_model_with(&self.session, &refs, unstained, &detectors, if unstained.is_some() { af_k } else { 0 }, 42, self.spec.sig)?;
+        let (d, f) = (model.d(), model.f());
+        let max_events = input.get("max_events").and_then(Json::as_f64).map(|v| v.clamp(200.0, 50_000.0) as usize).unwrap_or(3000);
+        // the tubes: the unstained one (no dye) and every control whose signature was kept (only its own dye)
+        let mut tubes_data: Vec<(String, Vec<f64>, usize, Vec<bool>)> = Vec::new();
+        if let Some(u) = unstained {
+            let s = self.session.sample(u);
+            let ev = crate::spectral_app::detector_matrix(s, &model.detectors)?;
+            let (t, k) = thin(&ev, s.n_events, d, max_events);
+            tubes_data.push((s.name.clone(), t, k, vec![true; f]));
+        }
+        for r in &refs {
+            let Some(k) = model.fluors.iter().position(|x| *x == r.label) else { continue };
+            let s = self.session.sample(r.sample);
+            let ev = crate::spectral_app::detector_matrix(s, &model.detectors)?;
+            let (t, nk) = thin(&ev, s.n_events, d, max_events);
+            tubes_data.push((s.name.clone(), t, nk, (0..f).map(|j| j != k).collect()));
+        }
+        let tubes: Vec<Tube> = tubes_data.iter().map(|(_, e, k, a)| Tube { events: e, n: *k, absent: a.clone() }).collect();
+        let mut models: Vec<Model> = Model::ALL.to_vec();
+        let mut skipped = Vec::new();
+        if !model.af_possible() {
+            models.retain(|m| !m.uses_af());
+            skipped.push(if unstained.is_none() {
+                "the autofluorescence models (no unstained tube to learn autofluorescence from: give 'unstained')".to_string()
+            } else {
+                format!("the autofluorescence models ({f} dyes already use all {d} detectors, so autofluorescence would be one unknown too many)")
+            });
+        }
+        let lib = model.af_library.as_ref().map(|(l, c)| (l.as_slice(), c.len()));
+        let scores = compare_unmixing(&tubes, d, &model.m, f, lib, &models).map_err(|e| e.to_string())?;
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_by(|&a, &b| scores[a].ratio.total_cmp(&scores[b].ratio));
+        let best = order[0];
+        let mut t = format!(
+            "Unmixing models compared on {} tube(s) ({}; up to {max_events} events each), {f} dyes over {d} detectors. Each model is judged by a dye's unmixed amount on events that do not carry it (should be 0): its spread (robust SD, p84.13 - p50) relative to OLS, geometric mean over dyes; lower is better.\n",
+            tubes_data.len(),
+            tubes_data.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        let fmt = super::assistant_tools::fmt_val;
+        for &i in &order {
+            let s = &scores[i];
+            let mut flags = Vec::new();
+            if s.model.clips() {
+                flags.push("cannot go below 0, so its spread is read from a clipped distribution".to_string());
+            }
+            if s.bright_residual.is_finite() && s.bright_residual > 1.5 {
+                flags.push(format!("the brightest events fit {:.1}x worse than under OLS", s.bright_residual));
+            }
+            if i != best && (s.ratio / scores[best].ratio - 1.0).abs() < 0.03 {
+                flags.push("about equal to the best (within 3%)".into());
+            }
+            let off: Vec<f64> = s.offset.iter().copied().filter(|x| x.is_finite()).map(f64::abs).collect();
+            t.push_str(&format!(
+                "  {}: {:.2}x the OLS spread; median offset from 0 up to {}{}\n",
+                s.model.label(),
+                s.ratio,
+                fmt(off.iter().cloned().fold(0.0, f64::max)),
+                if flags.is_empty() { String::new() } else { format!(" ({})", flags.join("; ")) }
+            ));
+        }
+        let ols = scores.iter().find(|s| s.model == Model::Ols).unwrap();
+        let b = &scores[best];
+        if b.model != Model::Ols {
+            let per: Vec<String> = (0..f).filter(|&k| b.spread[k].is_finite()).map(|k| format!("{} {} -> {}", model.fluors[k], fmt(ols.spread[k]), fmt(b.spread[k]))).collect();
+            t.push_str(&format!("Spread per dye, OLS -> {}: {}.\n", b.model.label(), per.join(", ")));
+        }
+        let how = |m: Model| -> &'static str {
+            match m {
+                Model::Ols => "spectral_unmix with method ols",
+                Model::WlsFixed => "spectral_unmix with method wls",
+                Model::Nnls => "spectral_unmix with method nnls",
+                Model::OlsCellAf => "spectral_unmix with method ols and autofluorescence true",
+                Model::NnlsCellAf => "spectral_unmix with method nnls and autofluorescence true",
+                Model::OlsAf => "spectral_unmix with method ols, autofluorescence true and one signature (not offered there yet; per-cell autofluorescence is the nearest)",
+                Model::WlsPerEvent => "not offered by spectral_unmix yet; method wls (one weight per detector) is the nearest",
+            }
+        };
+        if f == d {
+            t.push_str(&format!("With as many dyes as detectors ({d}) every least-squares model has exactly one answer, so OLS and both WLS give the same result; only a constraint (NNLS) or fewer dyes changes it.\n"));
+        }
+        // the verdict among models that report negatives as measured; a clipping model is named separately
+        let open_best = order.iter().copied().find(|&i| !scores[i].model.clips()).unwrap_or(best);
+        let ob = &scores[open_best];
+        if ob.ratio > 0.97 {
+            t.push_str("Verdict: no model that reports negative values as measured beats OLS by more than 3% here; OLS is the simplest choice.\n");
+        } else {
+            t.push_str(&format!("Verdict: {} keeps absent dyes tightest ({:.0}% less spread than OLS): {}.\n", ob.model.label(), 100.0 * (1.0 - ob.ratio), how(ob.model)));
+        }
+        if b.model.clips() && b.ratio < ob.ratio * 0.97 {
+            t.push_str(&format!(
+                "{} shows {:.0}% less spread than OLS, but partly because it cannot report a value below 0: negatives pile up at 0 instead of spreading around it, which hides spread rather than removing it, and a dim population close to 0 can be squeezed onto the negatives. Use it ({}) when negative values themselves are the problem.\n",
+                b.model.label(),
+                100.0 * (1.0 - b.ratio),
+                how(b.model)
+            ));
+        }
+        if !skipped.is_empty() {
+            t.push_str(&format!("Not compared: {}.\n", skipped.join("; ")));
+        }
+        t.push_str("The controls are what these models are judged on; a fully stained sample has no events known to lack a dye. Nothing was changed.");
         Ok(t)
     }
 }

@@ -30,7 +30,7 @@ pub fn kind(name: &str) -> Kind {
         | "find_single_stain_controls" | "check_compensation" | "check_panel" | "fcs_diagnostics" | "gating_strategy" | "cross_sample_matrix" | "agent_folders" | "screenshot"
         | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" | "review_gate" | "check_batches" | "compare_composition" | "compare_samples" | "assign_panel" | "check_cluster_stability" => Kind::Read,
         "run_cell_cycle" | "run_proliferation" | "run_apoptosis" | "show_module" | "run_dim_reduction" | "run_clustering" | "cancel_job" | "compare_on_map" | "set_cluster_naming"
-        | "classify_samples" | "run_kinetics" | "run_longitudinal" | "open_in_app" => Kind::Compute,
+        | "classify_samples" | "run_kinetics" | "run_longitudinal" | "open_in_app" | "compare_unmixing" => Kind::Compute,
         "delete_population" | "new_workspace" | "remove_compensation" => Kind::Destructive,
         "save_workspace" | "export_statistics" | "save_analysis_log" | "save_gating_template" | "export_flowjo_workspace" | "export_map" | "export_plot" | "export_events" => Kind::Files,
         _ => Kind::Edit,

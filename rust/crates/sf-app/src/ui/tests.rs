@@ -5483,6 +5483,27 @@ fn densmap_pacmap_and_localmap_maps_run_report_their_quality_and_say_what_they_c
 }
 
 #[test]
+fn an_agent_compares_unmixing_models_on_the_controls_without_changing_a_sample() {
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED: fixtures missing");
+        return;
+    }
+    let mut app = App::new();
+    let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "bv711 alone", "unstained", "multistain-bv421-pe-fitc-apc-bv711-AF700"].iter().map(|n| dir.join(format!("{n}.fcs"))).collect();
+    app.load_files(&files);
+    let r = app.run_tool("compare_unmixing", &j(r#"{"max_events":1500}"#));
+    assert!(r.text.contains("as many dyes as detectors (6)") && r.text.contains("cannot report a value below 0"), "{}", r.text);
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("7 tube(s)") && r.text.contains("OLS: 1.00x the OLS spread"), "{}", r.text);
+    assert!(r.text.contains("Verdict:") && r.text.contains("Nothing was changed"), "{}", r.text);
+    assert!(app.session.samples().iter().all(|s| s.channel_index("Unmix-FITC").is_none()), "no sample was unmixed");
+    let mut one = App::new();
+    one.load_files(&files[..1]);
+    assert!(one.run_tool("compare_unmixing", &j("{}")).is_error);
+}
+
+#[test]
 fn an_agent_unmixes_by_truols_and_the_unstained_tube_comes_out_empty() {
     let dir = sf_fcs::test_assets().join("fcs/multi stain");
     if !dir.join("fitc alone.fcs").exists() {
