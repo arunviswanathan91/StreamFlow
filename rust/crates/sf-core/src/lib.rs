@@ -23,6 +23,7 @@ pub mod kinetics;
 pub mod wand;
 pub mod nndescent;
 pub mod gatepath;
+pub mod ep17;
 pub mod graphcluster;
 pub mod hdbscan;
 pub mod leiden;

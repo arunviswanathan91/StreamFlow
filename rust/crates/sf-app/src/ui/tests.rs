@@ -5135,6 +5135,8 @@ fn every_agent_call_is_logged_and_the_log_is_saved_and_old_messages_do_not_linge
     app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Bright","type":"interval","x_channel":"CD3-A","x_min":1000,"x_max":100000}"#));
     let m = app.methods_text();
     assert!(m.to_lowercase().contains("logicle") && m.contains("[1] Parks DR") && m.contains("doi:10.1002/cyto.a.20258"), "{m}");
+    assert!(m.contains("Input files (SHA-256):
+  not from a file  t.fcs"), "a synthetic sample has no file to fingerprint: {m}");
     let _ = std::fs::remove_dir_all(&dir);
 
     // a message from one screen is not left standing on the next
@@ -6080,6 +6082,28 @@ fn an_agent_turns_a_cluster_into_gates_another_lab_can_draw() {
     assert!(app.session.undo(0));
     assert!(app.session.tree(0).children(GateTree::ROOT).unwrap().is_empty());
     assert!(app.run_tool("gate_from_cluster", &j(r#"{"cluster":9}"#)).is_error);
+}
+
+#[test]
+fn an_agent_sets_detection_limits_for_a_rare_population() {
+    // 20000 events per tube; 'Rare' = CD34 above 5000. Blanks hold 0-4 rare events, the low tubes about 20 and 60.
+    let mut app = App::new();
+    let rare_counts = [0usize, 2, 1, 4, 3, 2, 18, 22, 20, 21, 58, 62, 60, 61];
+    for (s, &k) in rare_counts.iter().enumerate() {
+        let ev: Vec<f32> = (0..20_000).flat_map(|i| [50_000.0f32, if i < k { 20_000.0 } else { 100.0 + (i % 400) as f32 }]).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("t{s}.fcs"), &["FSC-A", "CD34-A"], vec![262_144.0; 2], ev));
+        let g = app.run_tool("create_gate", &j(&format!(r#"{{"sample":{s},"parent":[],"name":"Rare","type":"interval","x_channel":"CD34-A","x_min":5000,"x_max":200000}}"#)));
+        assert!(!g.is_error, "{}", g.text);
+    }
+    let r = app.run_tool("detection_limits", &j(r#"{"population":["Rare"],"blanks":[0,1,2,3,4,5],"low":[[6,7,8,9],["t10","t11","t12","t13"]]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    // blanks 0..4 of 20000: mean 0.01%, SD 0.00707%: LoB 0.01 + 1.645 x 0.00707 = 0.0216% (parametric, 6 blanks)
+    assert!(r.text.contains("LoB 0.0216%") && r.text.contains("parametric"), "{}", r.text);
+    assert!(r.text.contains("LoD ") && r.text.contains("LoQ "), "{}", r.text);
+    // 25 events of 20000 = 0.125% for a 20% CV by counting; the 0.1% group has a CV of 8.9% and meets 20%
+    assert!(r.text.contains("counting alone needs 25 events, 0.125%"), "{}", r.text);
+    assert!(r.text.contains("LoQ 0.125%"), "LoQ is the larger of the replicate and counting limits: {}", r.text);
+    assert!(app.run_tool("detection_limits", &j(r#"{"population":["Rare"],"blanks":[0]}"#)).is_error);
 }
 
 #[test]

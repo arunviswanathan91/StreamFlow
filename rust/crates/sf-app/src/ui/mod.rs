@@ -19,6 +19,7 @@ mod assistant_formula;
 mod assistant_multiverse;
 mod assistant_wand;
 mod assistant_gatepath;
+mod assistant_ep17;
 mod assistant_batch;
 mod assistant_composition;
 mod assistant_ot;
@@ -626,6 +627,12 @@ impl App {
         }
         let events: usize = s.samples().iter().map(|x| x.n_events).sum();
         out += &format!("Data: {n} FCS file(s), {events} events in total.\n");
+        // the exact inputs (plan E4): a reader can check they hold the same files
+        out += "Input files (SHA-256):\n";
+        for x in s.samples() {
+            let h = x.path.as_deref().map(|p| crate::methods_refs::file_sha256(p).unwrap_or_else(|| format!("not readable now ({})", p.display())));
+            out += &format!("  {}  {}\n", h.unwrap_or_else(|| "not from a file".into()), x.name);
+        }
         let mut comp: std::collections::BTreeMap<String, usize> = Default::default();
         for x in s.samples() {
             *comp.entry(x.comp.as_ref().map_or("none".to_string(), |c| c.source.clone())).or_default() += 1;

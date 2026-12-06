@@ -29,6 +29,24 @@ pub const REFS: &[Ref] = &[
     Ref { triggers: &["multiverse", "robustness"], citation: "Steegen S, Tuerlinckx F, Gelman A, Vanpaemel W. Increasing transparency through a multiverse analysis. Perspect Psychol Sci 2016;11(5):702-712.", doi: Some("10.1177/1745691616658637") },
 ];
 
+/// The SHA-256 of a file as hex (plan E4), cached by path, size and modification time so a methods text for a big
+/// experiment reads each file once. `None` when the file cannot be read.
+pub fn file_sha256(path: &std::path::Path) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(h) = cache.lock().ok()?.get(&key) {
+        return Some(h.clone());
+    }
+    let h = crate::assist::crypto::hex(&crate::assist::crypto::sha256(&std::fs::read(path).ok()?));
+    cache.lock().ok()?.insert(key, h.clone());
+    Some(h)
+}
+
 /// MIFlowCyt, always cited with the checklist.
 pub const MIFLOWCYT: Ref = Ref { triggers: &[], citation: "Lee JA, Spidlen J, Boyce K, et al. MIFlowCyt: the minimum information about a Flow Cytometry Experiment. Cytometry A 2008;73(10):926-30.", doi: Some("10.1002/cyto.a.20623") };
 
@@ -73,7 +91,7 @@ pub fn miflowcyt_checklist(session: &Session, methods: &str) -> String {
     item(named > 0 && named == fluor.len(), format!("4. Reagents: {named} of {} fluorescence channel(s) carry a marker name.", fluor.len()));
     item(false, "4. For each reagent: clone, fluorochrome, manufacturer, catalogue number, amount; viability dye.".into());
     // 5. data analysis
-    item(n > 0, format!("5. Data files: listed above; the statistics workbook (.xlsx) records each file's SHA-256. Software: StreamFLOW {}.", env!("CARGO_PKG_VERSION")));
+    item(n > 0, format!("5. Data files: listed above with each file's SHA-256. Software: StreamFLOW {}.", env!("CARGO_PKG_VERSION")));
     let comp = (0..n).any(|s| session.sample(s).comp.is_some());
     item(comp, if comp { "5. Compensation: the matrix and its source are given above.".to_string() } else { "5. Compensation: none applied; say why (e.g. a single colour, or spectral unmixing elsewhere).".to_string() });
     item(methods.contains("Gating hierarchy"), "5. Gating: the hierarchy with each gate's type, channels and axis scales is given above.".into());
@@ -99,5 +117,19 @@ mod tests {
         assert!(used("nothing special").is_empty() && reference_list(&[]).is_empty());
         let list = reference_list(&used("PhenoGraph (Leiden)"));
         assert!(list.contains("[1] Levine") && list.contains("[2] Traag") && list.contains("doi:10.1038/s41598-019-41695-z"), "{list}");
+    }
+
+    #[test]
+    fn input_files_are_fingerprinted_and_a_changed_file_is_hashed_again() {
+        let dir = std::env::temp_dir().join(format!("sf-sha-{}", crate::assist::bridge::new_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("abc.fcs");
+        std::fs::write(&f, b"abc").unwrap();
+        // the FIPS 180-4 example for "abc"
+        assert_eq!(file_sha256(&f).as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        std::fs::write(&f, b"abcd").unwrap();
+        assert_ne!(file_sha256(&f).as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "a new size is a new key");
+        assert!(file_sha256(&dir.join("missing.fcs")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
