@@ -324,6 +324,12 @@ impl App {
             (m, sd)
         };
         let stats: Vec<(f64, f64)> = (0..d).map(col).collect();
+        // MEM labels (Diggins 2017): each cluster against all other events, on the clustering scale
+        let mem = if c.labels.len() == inp.n() { sf_core::mem::mem_scores(&inp.feats, inp.n(), d, &c.labels, c.n_clusters).ok() } else { None };
+        if mem.is_some() {
+            t.push_str("MEM = marker enrichment against all other events (Diggins et al. 2017: median difference plus IQR ratio, scaled so the strongest is 10; markers at |MEM| >= 2 shown, + enriched, - depleted).
+");
+        }
         for k in 0..c.n_clusters {
             let name = self.disc.names.get(k).cloned().unwrap_or_else(|| format!("Cluster {}", k + 1));
             t.push_str(&format!("\nCluster {} \"{name}\": {} events ({:.1}%)\n  ", k + 1, fmt_n(c.counts[k]), 100.0 * c.counts[k] as f64 / total as f64));
@@ -335,6 +341,11 @@ impl App {
                 })
                 .collect();
             t.push_str(&cells.join(", "));
+            if let Some(m) = &mem {
+                let label = sf_core::mem::mem_label(&m.scores[k * d..(k + 1) * d], &feats, 2.0);
+                t.push_str(&format!("
+  MEM: {}", if label.is_empty() { "no marker enriched or depleted (|MEM| < 2)".to_string() } else { label }));
+            }
         }
         if input.get("by_group").and_then(Json::as_bool).unwrap_or(false) {
             if self.session.groups.is_empty() {

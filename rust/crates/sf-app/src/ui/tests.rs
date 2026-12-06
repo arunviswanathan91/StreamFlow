@@ -4804,6 +4804,10 @@ fn an_agent_maps_clusters_names_and_approves_populations_without_a_window() {
     let pct: Vec<f64> = desc.text.lines().filter(|l| l.starts_with("Cluster ")).filter_map(|l| l.split('(').nth(1)?.split('%').next()?.parse().ok()).collect();
     assert_eq!(pct.len(), 2, "{}", desc.text);
     assert!(pct.iter().any(|&p| (p - 33.3).abs() < 3.0), "{pct:?}");
+    // MEM labels: the CD3+ CD4+ cluster is enriched (the strongest score is +10 or -10, one per cluster)
+    let mems: Vec<&str> = desc.text.lines().map(str::trim_start).filter(|l| l.starts_with("MEM:")).collect();
+    assert_eq!(mems.len(), 2, "{}", desc.text);
+    assert!(mems.iter().any(|l| l.contains("+10")) || mems.iter().any(|l| l.contains("-10")), "{mems:?}");
     let map = run(&mut app, "view_map", r#"{"color_by":"cluster"}"#);
     assert!(map.png.as_ref().is_some_and(|p| p.starts_with(&[0x89, b'P', b'N', b'G'])) && map.text.contains("Legend"), "{}", map.text);
     assert!(run(&mut app, "view_map", r#"{"color_by":"marker","marker":"CD4-A"}"#).png.is_some());

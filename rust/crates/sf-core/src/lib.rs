@@ -25,6 +25,7 @@ pub mod kmeans;
 pub mod linalg;
 pub mod ptest;
 pub mod logicle;
+pub mod mem;
 pub mod ot;
 pub mod panel;
 pub mod pacmap;
