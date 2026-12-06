@@ -76,18 +76,32 @@ impl App {
         let ch = self.ana_target(input, &["channel"])?;
         self.ana.cycle_channel = ch[0].clone();
         self.ana.dj_fox = !matches!(text(input, "model"), Some("watson"));
+        let flag = |k: &str| input.get(k).and_then(Json::as_bool).unwrap_or(false);
+        self.ana.cycle_model = sf_core::analysis::CycleOptions {
+            free_ratio: flag("free_ratio"),
+            poisson_weights: flag("poisson_weights"),
+            s_shape: if matches!(text(input, "s_phase"), Some("quadratic")) { sf_core::analysis::SShape::Quadratic } else { sf_core::analysis::SShape::Flat },
+            debris: flag("debris"),
+            ..Default::default()
+        };
         self.set_module(Module::CellCycle);
         self.run_cell_cycle();
         let (_, r) = self.ana.cycle.as_ref().ok_or_else(|| self.status.clone())?;
         Ok(format!(
-            "Cell cycle of {} on {} ({} model, {} events): G0/G1 {:.1} %, S {:.1} %, G2/M {:.1} %. G1 peak at {:.0} (CV {:.1} %), G2 at {:.0} (CV {:.1} %, ratio {:.2}). Fit R² {:.3}. The Cell Cycle screen shows the fit; a screenshot shows it to you.{}",
+            "Cell cycle of {} on {} ({} model{}, {} events): G0/G1 {:.1} %, S {:.1} %, G2/M {:.1} %{}. G1 peak at {:.0} (CV {:.1} %), G2 at {:.0} (CV {:.1} %, ratio {:.2}). Fit R² {:.3}. The Cell Cycle screen shows the fit; a screenshot shows it to you.{}",
             self.where_label(),
             ch[0],
             if self.ana.dj_fox { "Dean-Jett-Fox" } else { "Watson" },
+            {
+                let m = &self.ana.cycle_model;
+                let parts: Vec<&str> = [(m.free_ratio, "free G2/G1 ratio"), (m.poisson_weights, "Poisson weights"), (m.s_shape == sf_core::analysis::SShape::Quadratic, "quadratic S"), (m.debris, "debris")].iter().filter(|p| p.0).map(|p| p.1).collect();
+                if parts.is_empty() { String::new() } else { format!(" with {}", parts.join(", ")) }
+            },
             r.n,
             r.g1_pct,
             r.s_pct,
             r.g2_pct,
+            r.debris_pct.map(|d| format!(" of the cells; debris {d:.1} % of all events, left out")).unwrap_or_default(),
             r.mu_g1,
             r.cv_g1,
             r.mu_g2,

@@ -6847,3 +6847,60 @@ fn a_gatingml_strategy_from_flowkit_applies_with_flowkits_counts() {
     app.run_tool("undo", &j(r#"{"sample":0}"#));
     assert!(app.session.tree(0).children(GateTree::ROOT).unwrap().is_empty());
 }
+
+/// Plan D5: a walk of one detector over six voltages, the same dim bead each time (signal ~ V^7 over fixed noise),
+/// read through the tool from each file's $PnV; one file with no voltage is named, not used.
+#[test]
+fn voltage_walk_reads_pnv_and_finds_the_plateau() {
+    let mut rng = sf_core::rng::Rng::new(9);
+    let mut gauss = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        ((-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()) as f32
+    };
+    let mut app = App::new();
+    for volts in ["400", "450", "500", "550", "600", "650", "700", ""] {
+        let v: f64 = volts.parse().unwrap_or(500.0);
+        let signal = (200.0 * (v / 400.0).powi(7)) as f32;
+        let ev: Vec<f32> = (0..5_000).flat_map(|_| [50_000.0, signal * (1.0 + 0.04 * gauss()) + 40.0 * gauss()]).collect();
+        let mut s = LoadedSample::synthetic(&format!("walk_{}.fcs", if volts.is_empty() { "none" } else { volts }), &["FSC-A", "PE-A"], vec![262_144.0; 2], ev);
+        for (k, val) in [("$PAR", "2"), ("$P1N", "FSC-A"), ("$P2N", "PE-A"), ("$P1V", "300"), ("$P2V", volts)] {
+            if !val.is_empty() {
+                s.keywords.insert(k.into(), val.into());
+            }
+        }
+        app.session.add_sample(s);
+    }
+    app.set_headless();
+    let r = app.run_tool("voltage_walk", &j(r#"{"channel":"PE-A"}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Minimum voltage on the plateau: 600 V."), "{}", r.text);
+    assert!(r.text.contains("Not used: 7 (walk_none.fcs: no $PnV for PE-A)"), "{}", r.text);
+    // a walk over two voltages says why it cannot recommend one
+    let two = app.run_tool("voltage_walk", &j(r#"{"channel":"PE-A","samples":[0,1]}"#));
+    assert!(!two.is_error && two.text.contains("No voltage can be recommended") && two.text.contains("at least 3"), "{}", two.text);
+}
+
+/// Plan D6 through the tool: the options reach the fit and the answer says which model ran and how much was debris.
+#[test]
+fn run_cell_cycle_takes_the_model_options_and_reports_debris() {
+    let mut rng = sf_core::rng::Rng::new(21);
+    let mut ev: Vec<f32> = Vec::new();
+    for _ in 0..40_000 {
+        let u = rng.next_f64();
+        let n = {
+            let (a, b) = (rng.next_f64().max(1e-300), rng.next_f64());
+            (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+        };
+        let dna = if u < 0.1 { -60.0 * (1.0 - rng.next_f64()).ln() } else if u < 0.6 { 200.0 + 9.0 * n } else if u < 0.8 { 400.0 + 16.0 * n } else { 200.0 + 200.0 * rng.next_f64() + 9.0 * n };
+        ev.extend([50_000.0, dna as f32]);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("dna.fcs", &["FSC-A", "DAPI-A"], vec![1024.0, 1024.0], ev));
+    app.set_headless();
+    let r = app.run_tool("run_cell_cycle", &j(r#"{"channel":"DAPI-A","free_ratio":true,"poisson_weights":true,"s_phase":"quadratic","debris":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Dean-Jett-Fox model with free G2/G1 ratio, Poisson weights, quadratic S, debris"), "{}", r.text);
+    assert!(r.text.contains("of the cells; debris "), "{}", r.text);
+    let plain = app.run_tool("run_cell_cycle", &j(r#"{"channel":"DAPI-A"}"#));
+    assert!(!plain.is_error && plain.text.contains("(Dean-Jett-Fox model, ") && !plain.text.contains("debris "), "{}", plain.text);
+}

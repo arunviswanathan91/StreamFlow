@@ -37,6 +37,8 @@ pub struct State {
     pub annexin_channel: String,
     pub pi_channel: String,
     pub dj_fox: bool,
+    /// The optional parts of the cell-cycle model (plan D6): free G2/G1 ratio, Poisson weights, quadratic S, debris.
+    pub cycle_model: sf_core::analysis::CycleOptions,
     pub use_hint: bool,
     pub mu_hint: f64,
     /// Cell cycle: start the fit from a G2/M peak position instead (G0/G1 is then half of it).
@@ -83,6 +85,7 @@ impl Default for State {
             annexin_channel: String::new(),
             pi_channel: String::new(),
             dj_fox: true,
+            cycle_model: Default::default(),
             use_hint: false,
             mu_hint: 0.0,
             use_g2_hint: false,
@@ -193,6 +196,7 @@ impl App {
                 bins: Some(self.ana.cycle_bins.clamp(64, 1024)),
                 mu_g1_hint: if self.ana.use_hint && self.ana.mu_hint > 0.0 { Some(self.ana.mu_hint) } else { None },
                 mu_g2_hint: if self.ana.use_g2_hint && self.ana.g2_hint > 0.0 { Some(self.ana.g2_hint) } else { None },
+                ..self.ana.cycle_model.clone()
             };
             cell_cycle(&v, if self.ana.dj_fox { CycleModel::DeanJettFox } else { CycleModel::Watson }, &opt)
         });
@@ -705,6 +709,13 @@ impl App {
                 theme::section(ui, "Model");
                 ui.radio_value(&mut self.ana.dj_fox, true, "Dean–Jett–Fox (G2/M width free)");
                 ui.radio_value(&mut self.ana.dj_fox, false, "Watson pragmatic (G2/M width = 2 × G1)");
+                ui.checkbox(&mut self.ana.cycle_model.free_ratio, "Fit the G2/G1 ratio (1.6–2.4)").on_hover_text("Otherwise G2/M sits at exactly twice G0/G1; dye binding and instrument linearity often make it 1.9–2.1");
+                ui.checkbox(&mut self.ana.cycle_model.poisson_weights, "Poisson weights").on_hover_text("Weight each bin by its counting error, so the tall G0/G1 peak does not drown the S phase");
+                let mut quad = self.ana.cycle_model.s_shape == sf_core::analysis::SShape::Quadratic;
+                if ui.checkbox(&mut quad, "Curved S phase (quadratic)").on_hover_text("S phase as a non-negative second-degree polynomial between the peaks (Dean, Jett & Fox), not a flat plateau").changed() {
+                    self.ana.cycle_model.s_shape = if quad { sf_core::analysis::SShape::Quadratic } else { sf_core::analysis::SShape::Flat };
+                }
+                ui.checkbox(&mut self.ana.cycle_model.debris, "Fit debris").on_hover_text("An exponential debris component falling from zero; it is left out of the phase percentages and reported on its own");
                 ui.checkbox(&mut self.ana.use_hint, "Start from a G0/G1 peak position");
                 if self.ana.use_hint {
                     ui.add(egui::DragValue::new(&mut self.ana.mu_hint).speed(100.0).range(0.0..=1e9));
@@ -798,6 +809,9 @@ impl App {
             frame.line(ui, x, &r.g1, G1, 1.6);
             frame.line(ui, x, &r.s, S_PHASE, 1.6);
             frame.line(ui, x, &r.g2, G2, 1.6);
+            if r.debris_pct.is_some() {
+                frame.line(ui, x, &r.debris, egui::Color32::GRAY, 1.2);
+            }
             frame.line(ui, x, &r.total, FIT, 1.8);
             for (b, name) in [(r.boundaries[1], "G0/G1 | S"), (r.boundaries[2], "S | G2/M")] {
                 frame.vline(ui, b, Color32::from_gray(150), name);
@@ -809,7 +823,7 @@ impl App {
                 phase_card(ui, "G2/M", r.g2_pct, G2, Some(r.cv_g2));
             });
             ui.add_space(6.0);
-            ui.label(format!("G0/G1 peak {:.0} · G2/M peak {:.0} · R² {:.4} · RMSE {:.2}", r.mu_g1, r.mu_g2, r.r2, r.rmse));
+            ui.label(format!("G0/G1 peak {:.0} · G2/M peak {:.0} (ratio {:.2}) · R² {:.4} · RMSE {:.2}{}", r.mu_g1, r.mu_g2, r.ratio, r.r2, r.rmse, r.debris_pct.map(|d| format!(" · debris {d:.1} % of events, left out")).unwrap_or_default()));
             if r.r2 < 0.8 {
                 ui.label(RichText::new(format!("Poor fit (R² {:.2}). This histogram does not look like a DNA-content distribution with a G0/G1 and a G2/M peak, so the phase percentages are not reliable. Check the channel, gate single cells first, or place the G0/G1 peak by hand.", r.r2)).color(theme::warn()));
             }

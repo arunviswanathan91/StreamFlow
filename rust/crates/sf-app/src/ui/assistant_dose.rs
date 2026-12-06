@@ -25,6 +25,7 @@ impl App {
         let r = match name {
             "fit_dose_response" => self.dr_run(input),
             "analyze_titration" => self.ti_run(input),
+            "voltage_walk" => self.vw_run(input),
             _ => return None,
         };
         Some(r.map(ToolOutput::ok).unwrap_or_else(ToolOutput::err))
@@ -134,6 +135,76 @@ impl App {
                 Some(z) => out.push_str(&format!("Z' factor (Zhang 1999) from {} positive and {} negative control(s): {z:.3} ({}).\n", pv.len(), nv.len(), if z >= 0.5 { "excellent assay window" } else if z > 0.0 { "marginal: the controls are close for their spread" } else { "the controls overlap: no usable window" })),
                 None => out.push_str("Z' needs at least two positive and two negative control samples with a value.\n"),
             }
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    /// Detector voltage walk (plan D5): the robust CV of the population at each voltage the samples record for the
+    /// channel ($PnV), and the lowest voltage on the plateau (`sf_core::voltwalk`).
+    fn vw_run(&mut self, input: &Json) -> R<String> {
+        self.need_samples()?;
+        let mut samples = self.dr_samples(input, "samples")?;
+        if samples.is_empty() {
+            samples = (0..self.session.samples().len()).collect();
+        }
+        let chan_in = text(input, "channel").ok_or("'channel' is required (the detector walked)")?;
+        let chan = self.find_channel(samples[0], chan_in)?;
+        // the voltage is the detector's, recorded on the raw parameter
+        let det = chan.strip_prefix(crate::sample::COMP_PREFIX).unwrap_or(&chan).to_string();
+        let path: Vec<String> = input.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).filter(|s| s != "All Events").collect()).unwrap_or_default();
+        let tol = input.get("tolerance_pct").and_then(Json::as_f64).filter(|t| (1.0..=50.0).contains(t)).unwrap_or(10.0) / 100.0;
+        let (mut steps, mut skipped) = (Vec::new(), Vec::new());
+        let mut names: Vec<(f64, String)> = Vec::new();
+        for &si in &samples {
+            let s = self.session.sample(si);
+            let kw = |k: &str| s.keywords.iter().find(|(key, _)| key.trim().eq_ignore_ascii_case(k)).map(|(_, v)| v.trim().to_string());
+            let par: usize = kw("$PAR").and_then(|v| v.parse().ok()).unwrap_or(s.n_base);
+            let volt = (1..=par).find(|j| kw(&format!("$P{j}N")).as_deref() == Some(det.as_str())).and_then(|j| kw(&format!("$P{j}V"))).and_then(|v| v.parse::<f64>().ok());
+            let Some(volt) = volt else {
+                skipped.push(format!("{si} ({}: no $PnV for {det})", s.name));
+                continue;
+            };
+            let Some(c) = s.channel_index(&chan) else {
+                skipped.push(format!("{si} ({}: no channel {chan})", s.name));
+                continue;
+            };
+            let sat = s.saturation_level(c, 0.999);
+            let name = s.name.clone();
+            let node = match self.node_at(si, &path) {
+                Ok(n) => n,
+                Err(_) => {
+                    skipped.push(format!("{si} ({name}: no population {})", path.join(" > ")));
+                    continue;
+                }
+            };
+            let v = self.session.population_values(si, node, &chan)?;
+            match sf_core::voltwalk::step(volt, &v, sat) {
+                Some(st) => {
+                    steps.push(st);
+                    names.push((volt, format!("{si} {name}")));
+                }
+                None => skipped.push(format!("{si} ({name}: fewer than 50 events)")),
+            }
+        }
+        let w = sf_core::voltwalk::walk(steps, tol, 0.01);
+        let mut out = format!(
+            "Voltage walk of {det} on {} (Maecker & Trotter 2006, the peak 2 method): robust CV = (p84.13 - p15.87) / 2 / median; the plateau is the lowest voltage within {:.0} % of the smallest robust CV at it or above.\n  volts   events     median      rSD     rCV %   saturated  sample\n",
+            if path.is_empty() { "All Events".to_string() } else { path.join(" > ") },
+            100.0 * tol
+        );
+        for st in &w.steps {
+            let who = names.iter().filter(|(v, _)| *v == st.voltage).map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
+            out.push_str(&format!("  {:>5}  {:>7}  {:>9}  {:>7}  {:>7.2}  {:>8.2} %  {who}\n", st.voltage, st.n, g(st.median), g(st.rsd), st.rcv, 100.0 * st.saturated));
+        }
+        match w.recommended {
+            Some(v) => out.push_str(&format!("Minimum voltage on the plateau: {v} V. Higher voltages widen the dynamic range only if nothing bright saturates; check the brightest stained sample at the chosen voltage.\n")),
+            None => out.push_str("No voltage can be recommended from this walk.\n"),
+        }
+        for n in &w.notes {
+            out.push_str(&format!("Note: {n}.\n"));
+        }
+        if !skipped.is_empty() {
+            out.push_str(&format!("Not used: {}.\n", skipped.join("; ")));
         }
         Ok(out.trim_end().to_string())
     }
