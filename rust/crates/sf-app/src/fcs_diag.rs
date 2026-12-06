@@ -139,6 +139,74 @@ pub fn flow_rate(s: &LoadedSample, slices: usize) -> Option<FlowRate> {
     Some(FlowRate { counts, flagged, unstable })
 }
 
+/// Theil-Sen line through `(x, y)`: the median of all pairwise slopes, intercept the median of `y - slope x`
+/// (Theil 1950; Sen 1968). Robust to a few odd points, such as one time bin hit by a clog.
+pub fn theil_sen(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
+    let n = x.len().min(y.len());
+    let mut slopes = Vec::with_capacity(n * n.saturating_sub(1) / 2);
+    for i in 0..n {
+        for j in i + 1..n {
+            if x[j] != x[i] {
+                slopes.push((y[j] - y[i]) / (x[j] - x[i]));
+            }
+        }
+    }
+    if slopes.is_empty() {
+        return None;
+    }
+    let b = sf_core::stats::median(&slopes);
+    let a = sf_core::stats::median(&(0..n).map(|i| y[i] - b * x[i]).collect::<Vec<_>>());
+    Some((a, b))
+}
+
+/// A channel whose signal drifts during the run: the median of each of `bins` equal stretches of acquisition time,
+/// a Theil-Sen line through them, and the fitted level at the start and the end. Flagged when the end differs from
+/// the start by 1.2-fold or more AND by more than a quarter of the channel's robust SD (so a dim channel's noise
+/// around a small number is not called drift). Causes: a warming laser, a settling fluidics, dye leaving the cells.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drift {
+    pub channel: String,
+    pub start: f64,
+    pub end: f64,
+    /// `end / start`.
+    pub fold: f64,
+}
+
+pub fn signal_drift(s: &LoadedSample, bins: usize) -> Vec<Drift> {
+    let Some(t) = (0..s.n_base).find(|&c| s.channels[c].trim().eq_ignore_ascii_case("time")) else { return vec![] };
+    let d = s.channels.len();
+    let time: Vec<f64> = (0..s.n_events).map(|r| s.events[r * d + t] as f64).collect();
+    let (lo, hi) = time.iter().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x)));
+    if !(hi > lo) || s.n_events < 50 * bins || bins < 5 {
+        return vec![];
+    }
+    let bin_of = |x: f64| (((x - lo) / (hi - lo)) * bins as f64).min(bins as f64 - 1.0) as usize;
+    let mut out = Vec::new();
+    for c in (0..s.n_base).filter(|&c| c != t) {
+        let mut per: Vec<Vec<f64>> = vec![Vec::new(); bins];
+        let mut all = Vec::with_capacity(s.n_events);
+        for r in 0..s.n_events {
+            let (x, v) = (time[r], s.events[r * d + c] as f64);
+            if x.is_finite() && v.is_finite() {
+                per[bin_of(x)].push(v);
+                all.push(v);
+            }
+        }
+        let (xs, ys): (Vec<f64>, Vec<f64>) = per.iter().enumerate().filter(|(_, v)| v.len() >= 20).map(|(i, v)| (i as f64, sf_core::stats::median(v))).unzip();
+        if xs.len() < bins / 2 {
+            continue;
+        }
+        let Some((a, b)) = theil_sen(&xs, &ys) else { continue };
+        let (start, end) = (a + b * xs[0], a + b * xs[xs.len() - 1]);
+        let m = sf_core::stats::median(&all);
+        let rsd = 1.4826 * sf_core::stats::median(&all.iter().map(|v| (v - m).abs()).collect::<Vec<_>>());
+        if start > 0.0 && end > 0.0 && (end / start).max(start / end) >= 1.2 && (end - start).abs() > 0.25 * rsd {
+            out.push(Drift { channel: s.channels[c].clone(), start, end, fold: end / start });
+        }
+    }
+    out
+}
+
 pub fn median_events(samples: &[LoadedSample]) -> f64 {
     let v: Vec<f64> = samples.iter().map(|s| s.n_events as f64).collect();
     if v.len() < 2 {
@@ -261,6 +329,15 @@ pub fn report(s: &LoadedSample, median: f64) -> String {
     }
     if let Some(fr) = flow_rate(s, RATE_SLICES) {
         out.push_str(&format!("Flow rate: {:.0} % of the run outside half to twice the median rate ({RATE_SLICES} time slices)\n", 100.0 * fr.unstable));
+        let drift = signal_drift(s, 20);
+        if drift.is_empty() {
+            out.push_str("Signal drift: no channel's median moves 1.2-fold or more from the start of the run to its end (Theil-Sen line through 20 time bins)\n");
+        } else {
+            out.push_str(&format!(
+                "Signal drift (Theil-Sen line through the medians of 20 time bins; a warming laser, settling fluidics or dye leaving the cells): {}. Compare samples acquired at different points of such a run with care, or gate on a stable stretch of Time\n",
+                drift.iter().map(|x| format!("{} {} from {:.0} to {:.0} ({:.2}-fold)", x.channel, if x.fold > 1.0 { "rises" } else { "falls" }, x.start, x.end, x.fold)).collect::<Vec<_>>().join("; ")
+            ));
+        }
     }
     out.push_str("Parameters (n, name, marker, range, bits, amplification, voltage):\n");
     for p in parameters(s) {
@@ -297,6 +374,29 @@ pub fn report_among(all: &[LoadedSample], si: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drifting_channel_is_found_and_a_stable_one_is_not() {
+        let mut rng = sf_core::rng::Rng::new(3);
+        let n = 20_000;
+        let ev: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let t = i as f64 / n as f64;
+                let z = |r: &mut sf_core::rng::Rng| (r.next_f64() - 0.5) * 400.0;
+                // FITC drifts from 1000 to 1500 over the run (with one odd stretch a third of the way); PE stays at 2000
+                let fitc = if (6000..6400).contains(&i) { 5000.0 } else { 1000.0 + 500.0 * t } + z(&mut rng);
+                [(100.0 * t) as f32, fitc as f32, (2000.0 + z(&mut rng)) as f32]
+            })
+            .collect();
+        let s = LoadedSample::synthetic("drift.fcs", &["Time", "FITC-A", "PE-A"], vec![262_144.0; 3], ev);
+        let d = signal_drift(&s, 20);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].channel, "FITC-A");
+        assert!((d[0].fold - 1.5).abs() < 0.08, "{d:?}");
+        assert!(report(&s, 20_000.0).contains("FITC-A rises from"), "{}", report(&s, 20_000.0));
+        let (a, b) = theil_sen(&[0.0, 1.0, 2.0, 3.0, 4.0], &[1.0, 3.0, 5.0, 100.0, 9.0]).unwrap();
+        assert!((b - 2.0).abs() < 1e-12 && (a - 1.0).abs() < 1e-12, "one outlier does not move the line: {a} {b}");
+    }
 
     fn sample(n: usize, saturate_every: usize) -> LoadedSample {
         let ev: Vec<f32> = (0..n).flat_map(|i| [if saturate_every > 0 && i % saturate_every == 0 { 262_143.9 } else { 50_000.0 }, 1000.0]).collect();
