@@ -1181,7 +1181,8 @@ impl App {
             }
         }
         if let Some(shape) = finished {
-            let name = self.session.next_name(w.sample, w.node);
+            // a name from the axes and the side the gate sits on (Singlets, Live, CD4+ CD8-), else Population n
+            let name = self.session.suggest_name(id, &shape).unwrap_or_else(|| self.session.next_name(w.sample, w.node));
             match self.session.commit_shape(id, &shape, &name) {
                 Ok(nid) => {
                     let c = self.session.count(w.sample, nid);

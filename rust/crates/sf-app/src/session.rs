@@ -23,6 +23,7 @@ use std::path::Path;
 pub use crate::sample::LoadedSample;
 
 mod groups;
+mod naming;
 pub mod legacy_log;
 pub mod template;
 pub mod wsp_export;
