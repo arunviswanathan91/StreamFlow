@@ -139,6 +139,70 @@ pub fn flow_rate(s: &LoadedSample, slices: usize) -> Option<FlowRate> {
     Some(FlowRate { counts, flagged, unstable })
 }
 
+/// Flow rate judged by the generalized ESD test (Rosner 1983) on events per time slice, with a robust centre and
+/// scale (median, 1.4826 MAD) so a long clog cannot hide itself; alpha 0.01, at most a fifth of the slices.
+/// Slices are 0.1 s when `$TIMESTEP` gives the time unit, widened until the median slice holds 20 events; the
+/// first and last slice (usually partial) are not judged. A slice the test flags counts only when its rate is also
+/// at least 25 % away from the median: with thousands of events per slice the test alone calls small, harmless
+/// wobbles significant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateEsd {
+    pub slice_seconds: Option<f64>,
+    pub slices: usize,
+    pub slow: usize,
+    pub fast: usize,
+    /// Share of the events acquired in the flagged slices.
+    pub events_flagged: f64,
+    /// Per slice: flagged or not (first and last never).
+    pub flagged: Vec<bool>,
+}
+
+pub fn flow_rate_esd(s: &LoadedSample) -> Option<RateEsd> {
+    let t = (0..s.n_base).find(|&c| s.channels[c].trim().eq_ignore_ascii_case("time"))?;
+    let d = s.channels.len();
+    let v: Vec<f64> = (0..s.n_events).map(|r| s.events[r * d + t] as f64).filter(|x| x.is_finite()).collect();
+    if v.len() < 1000 {
+        return None;
+    }
+    let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x)));
+    if !(hi > lo) {
+        return None;
+    }
+    // a $TIMESTEP that makes the run shorter than half a second or longer than a day is not in seconds per unit
+    let step = kw(s, "timestep").and_then(|x| x.trim().parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0 && ((hi - lo) * x) >= 0.5 && ((hi - lo) * x) <= 86_400.0);
+    // slices of 0.1 s when the time unit is known, else 200 equal slices; widened to a median of 20 events per slice
+    let mut slices = match step {
+        Some(st) => (((hi - lo) * st) / 0.1).ceil().clamp(20.0, 5000.0) as usize,
+        None => 200,
+    };
+    let count = |k: usize| {
+        let mut c = vec![0usize; k];
+        for x in &v {
+            c[(((x - lo) / (hi - lo)) * k as f64).min(k as f64 - 1.0) as usize] += 1;
+        }
+        c
+    };
+    let mut counts = count(slices);
+    let med = sf_core::stats::median(&counts.iter().map(|&c| c as f64).collect::<Vec<_>>());
+    if med < 20.0 && slices > 20 {
+        slices = ((slices as f64 * med.max(1.0) / 20.0).floor() as usize).max(20);
+        counts = count(slices);
+    }
+    let inner: Vec<f64> = counts[1..slices - 1].iter().map(|&c| c as f64).collect();
+    let out = sf_core::esd::generalized_esd(&inner, 0.01, inner.len() / 5, true);
+    let m = sf_core::stats::median(&inner);
+    let mut flagged = vec![false; slices];
+    let (mut slow, mut fast, mut ev) = (0, 0, 0usize);
+    // statistically AND practically off: at least 25 % away from the median rate
+    for &i in out.iter().filter(|&&i| (inner[i] - m).abs() >= 0.25 * m) {
+        flagged[i + 1] = true;
+        ev += counts[i + 1];
+        if inner[i] < m { slow += 1 } else { fast += 1 }
+    }
+    let slice_seconds = step.map(|st| (hi - lo) * st / slices as f64);
+    Some(RateEsd { slice_seconds, slices, slow, fast, events_flagged: ev as f64 / v.len() as f64, flagged })
+}
+
 /// Theil-Sen line through `(x, y)`: the median of all pairwise slopes, intercept the median of `y - slope x`
 /// (Theil 1950; Sen 1968). Robust to a few odd points, such as one time bin hit by a clog.
 pub fn theil_sen(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
@@ -329,6 +393,21 @@ pub fn report(s: &LoadedSample, median: f64) -> String {
     }
     if let Some(fr) = flow_rate(s, RATE_SLICES) {
         out.push_str(&format!("Flow rate: {:.0} % of the run outside half to twice the median rate ({RATE_SLICES} time slices)\n", 100.0 * fr.unstable));
+        if let Some(e) = flow_rate_esd(s) {
+            let width = e.slice_seconds.map(|w| format!("{w:.2} s slices")).unwrap_or_else(|| format!("{} equal slices, no $TIMESTEP", e.slices));
+            if e.slow + e.fast == 0 {
+                out.push_str(&format!("Flow rate by generalized ESD (Rosner 1983, robust, alpha 0.01, {width}): no slice stands out\n"));
+            } else {
+                out.push_str(&format!(
+                    "Flow rate by generalized ESD (Rosner 1983, robust, alpha 0.01, {width}): {} of {} slices stand out, {} slow (a clog or air) and {} fast (a burst), holding {:.1} % of the events; gate them out on Time if they matter\n",
+                    e.slow + e.fast,
+                    e.slices - 2,
+                    e.slow,
+                    e.fast,
+                    100.0 * e.events_flagged
+                ));
+            }
+        }
         let drift = signal_drift(s, 20);
         if drift.is_empty() {
             out.push_str("Signal drift: no channel's median moves 1.2-fold or more from the start of the run to its end (Theil-Sen line through 20 time bins)\n");
@@ -374,6 +453,31 @@ pub fn report_among(all: &[LoadedSample], si: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clog_and_a_burst_are_found_by_the_esd_flow_rate_check() {
+        // a steady run over 0..100 time units; 30..33 nearly stops (a clog), 70..71 runs four times as fast (a burst)
+        let mut rng = sf_core::rng::Rng::new(8);
+        let mut times = Vec::new();
+        while times.len() < 40_000 {
+            let t = 100.0 * rng.next_f64();
+            let keep = if (30.0..33.0).contains(&t) { 0.05 } else if (70.0..71.0).contains(&t) { 1.0 } else { 0.25 };
+            if rng.next_f64() < keep {
+                times.push(t);
+            }
+        }
+        let ev: Vec<f32> = times.iter().flat_map(|&t| [t as f32, 1000.0]).collect();
+        let mut s = LoadedSample::synthetic("rate.fcs", &["Time", "FITC-A"], vec![262_144.0; 2], ev);
+        let e = flow_rate_esd(&s).unwrap();
+        assert_eq!(e.slices, 200, "no $TIMESTEP: 200 equal slices");
+        assert!(e.slow >= 5 && e.slow <= 7, "the clog spans 6 slices: {e:?}");
+        assert!(e.fast >= 2 && e.fast <= 3, "the burst spans 2 slices: {e:?}");
+        assert!(report(&s, 40_000.0).contains("slow (a clog or air)"));
+        // with $TIMESTEP 0.01 s per unit the run lasts 1 s: 0.1 s slices widened to keep 20 events each
+        s.keywords.insert("$TIMESTEP".into(), "0.01".into());
+        let e = flow_rate_esd(&s).unwrap();
+        assert!(e.slice_seconds.is_some() && e.slices == 20, "{e:?}");
+    }
 
     #[test]
     fn a_drifting_channel_is_found_and_a_stable_one_is_not() {

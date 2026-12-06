@@ -11,6 +11,7 @@ pub mod compositional;
 pub mod crossentropy;
 pub mod discovery;
 pub mod distrib;
+pub mod esd;
 pub mod embedmetrics;
 pub mod fitting;
 pub mod flowgrid;
