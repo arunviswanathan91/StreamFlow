@@ -73,6 +73,8 @@ pub struct State {
     pub clean: crate::qc_clean::CleanSpec,
     pub cluster_method: ClusterMethod,
     pub k: usize,
+    /// FlowSOM: choose the number of metaclusters by consensus (lowest PAC) instead of `k`.
+    pub k_auto: bool,
     /// Give every marker the same weight (z-score) before clustering. Off = cluster on the transformed values,
     /// the same distances the map is drawn from.
     pub zscore: bool,
@@ -145,6 +147,7 @@ impl Default for State {
             clean: Default::default(),
             cluster_method: ClusterMethod::FlowSom,
             k: 8,
+            k_auto: false,
             zscore: false,
             minmax: false,
             name_method: NameMethod::ZScore,
@@ -406,7 +409,8 @@ impl App {
             return;
         }
         let input = self.disc.input.clone().unwrap();
-        let req = ClusterRequest { method: self.disc.cluster_method, k: self.disc.k, scale: if self.disc.zscore { Scale::ZScore } else if self.disc.minmax { Scale::MinMax } else { Scale::None }, seed: self.disc.seed };
+        let auto = self.disc.k_auto && self.disc.cluster_method == ClusterMethod::FlowSom;
+        let req = ClusterRequest { method: self.disc.cluster_method, k: if auto { 0 } else { self.disc.k }, scale: if self.disc.zscore { Scale::ZScore } else if self.disc.minmax { Scale::MinMax } else { Scale::None }, seed: self.disc.seed };
         let label = req.method.label().to_string();
         self.disc.cluster_job = Some(jobs::spawn(label, move || embed::cluster(&input, &req)));
         self.status = "Clustering…".into();
@@ -600,7 +604,11 @@ impl App {
             });
             if self.disc.cluster_method.uses_k() {
                 ui.label("k");
-                ui.add(egui::DragValue::new(&mut self.disc.k).range(2..=100));
+                let auto = self.disc.k_auto && self.disc.cluster_method == ClusterMethod::FlowSom;
+                ui.add_enabled(!auto, egui::DragValue::new(&mut self.disc.k).range(2..=100));
+                if self.disc.cluster_method == ClusterMethod::FlowSom {
+                    ui.checkbox(&mut self.disc.k_auto, "auto").on_hover_text("Choose the number of metaclusters by consensus clustering (lowest proportion of ambiguous pairs, PAC; Şenbabaoğlu et al. 2014), from 2 to 20");
+                }
             }
         });
         ui.horizontal(|ui| {

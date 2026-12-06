@@ -4810,6 +4810,16 @@ fn an_agent_maps_clusters_names_and_approves_populations_without_a_window() {
     assert!(mems.iter().any(|l| l.contains("+10")) || mems.iter().any(|l| l.contains("-10")), "{mems:?}");
     let st = run(&mut app, "check_cluster_stability", r#"{"runs":4}"#);
     assert!(st.text.contains("re-run 4 times") && st.text.matches(": stable").count() == 2 && st.text.contains("No cluster dissolves"), "two well-separated clusters come back every time: {}", st.text);
+    // FlowSOM choosing its own number of metaclusters: the two populations
+    let started = run(&mut app, "run_clustering", r#"{"method":"flowsom","k":"auto","seed":3}"#);
+    assert!(started.text.contains("k chosen by consensus"), "{}", started.text);
+    let done = run(&mut app, "wait_for_job", "{}");
+    let desc = run(&mut app, "describe_clusters", "{}");
+    assert!(done.text.contains("FlowSOM made 2 clusters"), "two populations, two metaclusters: {}", done.text);
+    assert!(desc.text.contains("metaclusters chosen by consensus clustering") && desc.text.contains("PAC by k: 2:"), "{}", desc.text);
+    assert!(app.run_tool("run_clustering", &j(r#"{"method":"kmeans","k":"auto"}"#)).is_error);
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":3}"#);
+    run(&mut app, "wait_for_job", "{}");
     let map = run(&mut app, "view_map", r#"{"color_by":"cluster"}"#);
     assert!(map.png.as_ref().is_some_and(|p| p.starts_with(&[0x89, b'P', b'N', b'G'])) && map.text.contains("Legend"), "{}", map.text);
     assert!(run(&mut app, "view_map", r#"{"color_by":"marker","marker":"CD4-A"}"#).png.is_some());
@@ -5714,4 +5724,21 @@ fn the_residuals_point_at_a_dye_without_a_control() {
     let line = r.text.lines().find(|l| l.contains("median residual")).unwrap_or_else(|| panic!("{}", r.text));
     let bv711: f64 = line.split("BV711-A ").nth(1).unwrap().split('%').next().unwrap().parse().unwrap();
     assert!(bv711 > 30.0, "{line}");
+}
+
+#[test]
+fn flowsom_auto_k_says_when_no_number_of_clusters_stands_out() {
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED: fixtures missing");
+        return;
+    }
+    let mut app = App::new();
+    app.load_files(&[dir.join("multistain-bv421-pe-fitc-apc-bv711-AF700.fcs")]);
+    app.set_headless();
+    let r = app.run_tool("run_clustering", &j(r#"{"method":"flowsom","k":"auto","samples":[0],"events_per_sample":5000,"markers":["FITC-A","PE-A","APC-A","Alexa Fluor 700-A","BV421-A","BV711-A"]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let d = app.run_tool("wait_for_job", &j("{}"));
+    // a continuous cloud: PAC falls to the top of the range, and the report says that k is a choice
+    assert!(d.text.contains("FlowSOM made 20 clusters") && d.text.contains("Treat 20 as a choice, not a finding"), "{}", d.text);
 }

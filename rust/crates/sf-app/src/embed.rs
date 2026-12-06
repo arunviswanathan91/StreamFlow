@@ -597,6 +597,26 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
     let x = scaler.transform(&input.feats, n);
     let (mut confidence, mut notes) = (None, Vec::new());
     let (labels, k, model): (Vec<Option<usize>>, usize, Option<ClusterModel>) = match req.method {
+        ClusterMethod::FlowSom if req.k == 0 => {
+            // the number of metaclusters chosen by consensus clustering of the SOM nodes (lowest PAC)
+            let grid = if n >= 2000 { 10 } else { 6 };
+            let (fs, ck) = sf_core::cluster::flowsom_auto(&x, n, d, grid, grid, 20, 10, req.seed)?;
+            let k = fs.n_clusters;
+            let pacs: Vec<String> = ck.ks.iter().zip(&ck.pac).map(|(k, p)| format!("{k}: {p:.3}")).collect();
+            notes.push(format!(
+                "{k} metaclusters chosen by consensus clustering of the {} SOM nodes (Monti 2003; 100 resamplings of 90% of the nodes, pairs weighted by their events): the lowest proportion of ambiguous pairs, PAC (Şenbabaoğlu 2014); among tied k, more clusters only while each one separates at least 1% more of the pairs. PAC by k: {}. Monti's area rule would stop at {}.",
+                grid * grid,
+                pacs.join(", "),
+                ck.delta_k
+            ));
+            let low = ck.pac.iter().cloned().fold(f64::INFINITY, f64::min);
+            if k == *ck.ks.last().unwrap() {
+                notes.push(format!("the lowest PAC is at the top of the range ({k}): no number of clusters stands out, PAC keeps falling as the cloud is cut finer. Treat {k} as a choice, not a finding (a fixed k, or phenograph / leiden, is as defensible)"));
+            } else if low > 0.1 {
+                notes.push(format!("even the best k leaves {:.0}% of the node pairs ambiguous (PAC above 0.1): the clusters overlap", 100.0 * low));
+            }
+            (fs.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler, flowsom: fs }))
+        }
         ClusterMethod::FlowSom => {
             let grid = if n >= 2000 { 10 } else { 6 };
             let k = req.k.clamp(2, grid * grid);

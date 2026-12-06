@@ -207,8 +207,19 @@ impl App {
                 _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, bayesian, flowgrid or hdbscan, not '{m}'")),
             };
         }
-        if let Some(k) = num(input, "k") {
-            self.disc.k = (k as usize).clamp(2, 200);
+        match input.get("k") {
+            Some(v) if v.as_str() == Some("auto") => {
+                if self.disc.cluster_method != ClusterMethod::FlowSom {
+                    return Err("k \"auto\" is for flowsom (phenograph, leiden, hdbscan and flowgrid find their own number; give kmeans and bayesian a number)".into());
+                }
+                self.disc.k_auto = true;
+            }
+            Some(_) => {
+                let k = num(input, "k").ok_or("k is a number of clusters, or \"auto\" for flowsom")?;
+                self.disc.k = (k as usize).clamp(2, 200);
+                self.disc.k_auto = false;
+            }
+            None => {}
         }
         match text(input, "scale") {
             Some("zscore") => (self.disc.zscore, self.disc.minmax) = (true, false),
@@ -234,7 +245,7 @@ impl App {
         Ok(format!(
             "Started {}{} on {on}. Call wait_for_job, then describe_clusters.",
             self.disc.cluster_method.label(),
-            if self.disc.cluster_method.uses_k() { format!(" (k {})", self.disc.k) } else { String::new() }
+            if self.disc.cluster_method == ClusterMethod::FlowSom && self.disc.k_auto { " (k chosen by consensus, 2 to 20)".to_string() } else if self.disc.cluster_method.uses_k() { format!(" (k {})", self.disc.k) } else { String::new() }
         ))
     }
 
