@@ -218,7 +218,7 @@ impl App {
     }
 
     fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
             return out;
         }
         let r = match name {

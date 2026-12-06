@@ -5541,3 +5541,24 @@ fn an_agent_carries_a_gate_to_shifted_samples_and_it_follows_the_population() {
     assert!(app.session.undo(1) && app.session.tree(1).find(&["CD4+"]).is_none(), "one undo step");
     assert!(app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":[]}"#)).is_error);
 }
+
+#[test]
+fn an_agent_assigns_markers_to_dyes_and_keeps_co_expressed_markers_off_similar_dyes() {
+    let mut app = App::new();
+    // four dyes over five detectors: A and B nearly the same, C and D distinct; A is the brightest
+    let sig = r#"[{"dye":"A","signature":[1,0.8,0.1,0,0]},{"dye":"B","signature":[0.9,1,0.15,0,0]},{"dye":"C","signature":[0,0.1,1,0.2,0]},{"dye":"D","signature":[0,0,0.1,0.3,1]}]"#;
+    let q = format!(
+        r#"{{"signatures":{sig},"dye_brightness":{{"A":10,"B":8,"C":3,"D":2}},"markers":[{{"name":"CD25","expression":"dim","importance":2}},{{"name":"CD4","expression":"bright"}},{{"name":"CD8","expression":"medium","dyes":["C","D"]}}],"co_expressed":[["CD4","CD25"]]}}"#
+    );
+    let r = app.run_tool("assign_panel", &j(&q));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("CD25 -> A"), "the brightest dye on the dim, important marker: {}", r.text);
+    assert!(!r.text.contains("CD4 -> B"), "CD4 sits on the same cells as CD25: not on A's near twin: {}", r.text);
+    let cd8 = r.text.lines().find(|l| l.contains("CD8 ->")).unwrap();
+    assert!(cd8.contains("-> C") || cd8.contains("-> D"), "only C or D are available for CD8: {cd8}");
+    assert!(r.text.contains("brightness alone would score") && r.text.contains("Nothing was changed"), "{}", r.text);
+    // nothing given: says what is missing
+    let r = app.run_tool("assign_panel", &j(&format!(r#"{{"signatures":{sig},"markers":[{{"name":"CD3"}}]}}"#)));
+    assert!(r.text.contains("equally bright") && r.text.contains("No co-expressed pairs"), "{}", r.text);
+    assert!(app.run_tool("assign_panel", &j(&format!(r#"{{"signatures":{sig},"markers":[{{"name":"CD3","dyes":["Z"]}}]}}"#))).text.contains("no dye 'Z'"));
+}
