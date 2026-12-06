@@ -290,6 +290,22 @@ impl LoadedSample {
         self.drop_derived(crate::batch_norm::NORM_PREFIX);
     }
 
+    /// Remove every formula channel (`Fx-`).
+    pub fn clear_formulas(&mut self) {
+        self.drop_derived(crate::formula::FX_PREFIX);
+    }
+
+    /// Append one formula channel (computed by the session, which removes the old ones first).
+    pub fn push_formula(&mut self, name: String, label: String, data: Vec<f32>) -> Result<(), String> {
+        if data.len() != self.n_events {
+            return Err("the formula column does not match the sample's event count".into());
+        }
+        let top = data.iter().filter(|v| v.is_finite()).fold(0f32, |m, v| m.max(v.abs())) as f64;
+        let range = if top > 0.0 { top * 1.05 } else { 1.0 };
+        self.append_derived(vec![name], vec![label], vec![range], &[data]);
+        Ok(())
+    }
+
     pub fn has_map(&self) -> bool {
         self.channels.iter().any(|c| c.starts_with(MAP_PREFIX))
     }

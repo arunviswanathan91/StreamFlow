@@ -15,6 +15,7 @@ mod assistant_hyper;
 mod assistant_masc;
 mod assistant_counts;
 mod assistant_input;
+mod assistant_formula;
 mod assistant_batch;
 mod assistant_composition;
 mod assistant_ot;

@@ -148,6 +148,8 @@ pub struct Session {
     pub load_guard: Option<LoadGuard>,
     /// The batch normalisation whose `Norm-` channels the samples carry (saved with the workspace).
     pub norm: Option<crate::batch_norm::NormSetup>,
+    /// Formula channels (`Fx-`), computed on every sample in this order (one may read an earlier one).
+    pub formulas: Vec<crate::formula::Formula>,
 }
 
 /// Allows (`Ok`) or refuses (`Err(reason)`) a file a workspace refers to.
@@ -186,7 +188,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![] }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -196,7 +198,61 @@ impl Session {
     pub fn add_sample(&mut self, s: LoadedSample) -> usize {
         self.samples.push(s);
         self.states.push(SampleState { tree: GateTree::new("All Events"), meta: HashMap::new(), version: 0, cache: None, undo: vec![], redo: vec![], snaps: 0 });
-        self.samples.len() - 1
+        let i = self.samples.len() - 1;
+        if !self.formulas.is_empty() {
+            let _ = self.refresh_formulas(i);
+        }
+        i
+    }
+
+    /// A formula's reference as a column of sample `i`: a channel by name (any case), else the channel of that
+    /// marker, preferring the compensated (`Comp-`) or unmixed (`Unmix-`) one when the detector has several.
+    pub fn formula_column(&self, i: usize, r: &str) -> Result<usize, String> {
+        let s = &self.samples[i];
+        if let Some(c) = s.channels.iter().position(|c| c.eq_ignore_ascii_case(r)) {
+            return Ok(c);
+        }
+        let hits: Vec<usize> = (0..s.channels.len()).filter(|&c| self.marker(&s.channels[c]).is_some_and(|m| m.eq_ignore_ascii_case(r))).collect();
+        let pick = |pre: &str| hits.iter().copied().filter(|&c| s.channels[c].starts_with(pre)).collect::<Vec<_>>();
+        for set in [pick(crate::sample::COMP_PREFIX), pick("Unmix-"), hits.clone()] {
+            match set.len() {
+                0 => continue,
+                1 => return Ok(set[0]),
+                _ => return Err(format!("[{r}] is the marker of several channels in {} ({}); name the channel", s.name, set.iter().map(|&c| s.channels[c].as_str()).collect::<Vec<_>>().join(", "))),
+            }
+        }
+        Err(format!("{} has no channel or marker [{r}]", s.name))
+    }
+
+    /// Recompute every formula channel of sample `i` from its current channels. Returns one note per formula
+    /// that could not be made there (a channel the sample does not have).
+    pub fn refresh_formulas(&mut self, i: usize) -> Vec<String> {
+        self.samples[i].clear_formulas();
+        let mut notes = Vec::new();
+        for f in self.formulas.clone() {
+            let col = f.evaluate(&self.samples[i], &|r| self.formula_column(i, r));
+            match col.and_then(|v| self.samples[i].push_formula(f.channel(), f.expression.clone(), v)) {
+                Ok(()) => {}
+                Err(e) => notes.push(format!("{}: {} not made: {e}", self.samples[i].name, f.channel())),
+            }
+        }
+        self.touch(i);
+        notes
+    }
+
+    /// Replace the formula channels of every sample. Returns notes for samples where one could not be made.
+    pub fn set_formulas(&mut self, formulas: Vec<crate::formula::Formula>) -> Vec<String> {
+        self.formulas = formulas;
+        (0..self.samples.len()).flat_map(|i| self.refresh_formulas(i)).collect()
+    }
+
+    /// After a sample's channels change: its formula channels follow, then its gates are re-evaluated.
+    fn columns_changed(&mut self, i: usize) {
+        if self.formulas.is_empty() {
+            self.touch(i);
+        } else {
+            let _ = self.refresh_formulas(i);
+        }
     }
 
     pub fn load_fcs(&mut self, path: &Path) -> Result<usize, String> {
@@ -546,6 +602,9 @@ impl Session {
             }
             Some(None) => self.samples[sample].clear_compensation(),
             None => {}
+        }
+        if !self.formulas.is_empty() {
+            let _ = self.refresh_formulas(sample);
         }
         self.states[sample].tree = snap.tree;
         self.states[sample].meta = snap.meta;
@@ -970,14 +1029,14 @@ impl Session {
     /// Apply a spillover matrix to one sample. Gates and windows that use `Comp-` channels follow.
     pub fn set_compensation(&mut self, sample: usize, info: &CompInfo, mode: Mode) -> Result<(), String> {
         self.samples[sample].set_compensation(info, mode)?;
-        self.touch(sample);
+        self.columns_changed(sample);
         Ok(())
     }
 
     /// Attach `Unmix-` channels (`data[c][event]`) to a sample, replacing earlier ones. Gates and axes on them follow.
     pub fn set_unmixed(&mut self, sample: usize, names: Vec<String>, data: Vec<Vec<f32>>, range: f64) -> Result<(), String> {
         self.samples[sample].set_unmixed(names, data, range)?;
-        self.touch(sample);
+        self.columns_changed(sample);
         Ok(())
     }
 
@@ -1019,18 +1078,18 @@ impl Session {
     /// Attach a pooled map's coordinates to a sample as `Map-1` / `Map-2` (see [`LoadedSample::set_map`]).
     pub fn set_map(&mut self, sample: usize, x: Vec<f32>, y: Vec<f32>, range: f64) -> Result<(), String> {
         self.samples[sample].set_map(x, y, range)?;
-        self.touch(sample);
+        self.columns_changed(sample);
         Ok(())
     }
 
     pub fn clear_map(&mut self, sample: usize) {
         self.samples[sample].clear_map();
-        self.touch(sample);
+        self.columns_changed(sample);
     }
 
     pub fn clear_unmixed(&mut self, sample: usize) {
         self.samples[sample].clear_unmixed();
-        self.touch(sample);
+        self.columns_changed(sample);
     }
 
     /// Put a batch normalisation's `Norm-` channels on every sample of its batches (other samples lose theirs).
@@ -1053,7 +1112,7 @@ impl Session {
                     notes.push(e);
                 }
             }
-            self.touch(i);
+            self.columns_changed(i);
         }
         self.norm = Some(setup);
         notes
@@ -1062,14 +1121,14 @@ impl Session {
     pub fn clear_normalization(&mut self) {
         for i in 0..self.samples.len() {
             self.samples[i].clear_normalized();
-            self.touch(i);
+            self.columns_changed(i);
         }
         self.norm = None;
     }
 
     pub fn clear_compensation(&mut self, sample: usize) {
         self.samples[sample].clear_compensation();
-        self.touch(sample);
+        self.columns_changed(sample);
     }
 
     /// Apply the same matrix to every sample that has all its detectors; returns the names of the samples
@@ -1252,7 +1311,7 @@ impl Session {
                 .map(|(p, (dx, dy))| Json::obj().with("population", Json::Arr(p.iter().map(|n| Json::Str(n.clone())).collect())).with("dx", Json::num(*dx as f64)).with("dy", Json::num(*dy as f64)))
                 .collect(),
         );
-        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json()))
+        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json())).with("formulas", Json::Arr(self.formulas.iter().map(|f| Json::obj().with("name", Json::Str(f.name.clone())).with("expression", Json::Str(f.expression.clone()))).collect()))
     }
 
     fn gate_stats_json(&self) -> Json {
@@ -1345,6 +1404,16 @@ impl Session {
             },
             _ => self.clear_normalization(),
         }
+        // formula channels last: they may read Comp-, Unmix- or Norm- channels; before the gates drawn on them
+        let mut fx = Vec::new();
+        for f in doc.get("formulas").and_then(Json::as_arr).unwrap_or(&[]) {
+            let (n, e) = (f.get("name").and_then(Json::as_str).unwrap_or(""), f.get("expression").and_then(Json::as_str).unwrap_or(""));
+            match crate::formula::Formula::parse(n, e) {
+                Ok(f) => fx.push(f),
+                Err(err) => notes.push(format!("the saved formula channel {n} ({e}) could not be read: {err}")),
+            }
+        }
+        notes.extend(self.set_formulas(fx));
         let (mut loaded, mut warnings) = workspace_from_json(gates, "All Events").map_err(|e| e.to_string())?;
         warnings.extend(notes);
         self.markers.clear();

@@ -5755,6 +5755,45 @@ fn an_agent_names_samples_and_writes_population_paths_as_text() {
 }
 
 #[test]
+fn an_agent_makes_a_ratio_channel_that_follows_compensation_and_the_workspace() {
+    // true CD4 (PE) and CD8 (FITC); PE spills 20% into FITC
+    let truth = [(1000.0, 100.0), (1000.0, 500.0), (100.0, 100.0), (200.0, 1000.0)];
+    let ev: Vec<f32> = truth.iter().flat_map(|&(a, b)| [50_000.0f32, a as f32, (b + 0.2 * a) as f32]).collect();
+    let mut s = LoadedSample::synthetic("t.fcs", &["FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 3], ev);
+    s.labels = vec![String::new(), "CD4".into(), "CD8".into()];
+    let mut app = App::new();
+    app.session.add_sample(s);
+    let r = app.run_tool("create_formula_channel", &j(r#"{"name":"CD4/CD8","expression":"[CD4] / [CD8]"}"#));
+    assert!(!r.is_error && r.text.contains("Made Fx-CD4/CD8"), "{}", r.text);
+    let col = |app: &App| -> Vec<f32> { let s = app.session.sample(0); let c = s.channel_index("Fx-CD4/CD8").unwrap(); s.events.chunks_exact(s.channels.len()).map(|r| r[c]).collect() };
+    assert!((col(&app)[0] - 1000.0 / 300.0).abs() < 1e-3, "uncompensated: PE-A / FITC-A");
+    // compensation: the marker now means the Comp- channel, and the ratio is the true one
+    let info = crate::sample::CompInfo { detectors: vec!["PE-A".into(), "FITC-A".into()], spill: vec![1.0, 0.2, 0.0, 1.0], source: "test".into() };
+    app.session.set_compensation(0, &info, sf_core::compensation::Mode::Standard).unwrap();
+    let v = col(&app);
+    for (k, &(a, b)) in truth.iter().enumerate() {
+        assert!((v[k] as f64 - a / b).abs() < 1e-3, "event {k}: {} vs {}", v[k], a / b);
+    }
+    // a gate on it, by marker-free channel name
+    let g = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"CD4 high","type":"interval","x_channel":"Fx-CD4/CD8","x_min":1.5,"x_max":100}"#));
+    assert!(!g.is_error, "{}", g.text);
+    assert_eq!(app.session.count(0, app.session.tree(0).find(&["CD4 high"]).unwrap()), 2);
+    // saved and restored with the workspace
+    let doc = app.session.to_workspace_json();
+    app.session.set_formulas(vec![]);
+    assert!(app.session.sample(0).channel_index("Fx-CD4/CD8").is_none());
+    app.session.apply_workspace_json(&doc).unwrap();
+    assert_eq!(app.session.formulas.len(), 1);
+    assert_eq!(app.session.count(0, app.session.tree(0).find(&["CD4 high"]).unwrap()), 2);
+    // a formula reading a channel no sample has is refused and nothing is kept; remove takes it away
+    let bad = app.run_tool("create_formula_channel", &j(r#"{"name":"x","expression":"[CD99] * 2"}"#));
+    assert!(bad.is_error && bad.text.contains("CD99") && app.session.formulas.len() == 1, "{}", bad.text);
+    assert!(app.run_tool("create_formula_channel", &j(r#"{"name":"y","expression":"log([CD4])"}"#)).text.contains("log10 or ln"));
+    let rm = app.run_tool("create_formula_channel", &j(r#"{"name":"Fx-CD4/CD8","remove":true}"#));
+    assert!(!rm.is_error && app.session.formulas.is_empty() && app.session.sample(0).channel_index("Fx-CD4/CD8").is_none(), "{}", rm.text);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();
