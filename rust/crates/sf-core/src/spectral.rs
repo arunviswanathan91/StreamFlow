@@ -922,7 +922,7 @@ mod tests {
         let dye = [1.0, 0.4, 0.0, 0.0, 0.0, 0.0];
         let af = [0.1, 0.2, 0.5, 1.0, 0.8, 0.6];
         let mut rng = Rng::new(21);
-        let mut cell = |stained: bool, bright: bool, rng: &mut Rng| -> Vec<f64> {
+        let cell = |stained: bool, bright: bool, rng: &mut Rng| -> Vec<f64> {
             let a = if bright { 2000.0 } else { 200.0 } * (0.8 + 0.4 * rng.next_f64());
             let x = if stained && bright { 20_000.0 * (0.7 + 0.6 * rng.next_f64()) } else { 0.0 };
             (0..d).map(|j| x * dye[j] + a * af[j] + 20.0 * (rng.next_f64() - 0.5)).collect()

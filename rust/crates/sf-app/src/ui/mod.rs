@@ -12,6 +12,7 @@ mod assistant_ds;
 mod assistant_speclib;
 mod assistant_dose;
 mod assistant_hyper;
+mod assistant_masc;
 mod assistant_batch;
 mod assistant_composition;
 mod assistant_ot;

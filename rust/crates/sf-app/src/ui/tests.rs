@@ -5562,7 +5562,7 @@ fn an_agent_fits_a_dose_response_from_the_wells_and_reads_the_ec50() {
     let curve = |x: f64| 100.0 + 900.0 / (1.0 + (x / 1.0).powf(-1.2));
     let doses = [0.0, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0];
     let mut app = App::new();
-    let mut add = |app: &mut App, well: &str, level: f64, seed: u64| {
+    let add = |app: &mut App, well: &str, level: f64, seed: u64| {
         let mut rng = Rng::new(seed);
         let ev: Vec<f32> = (0..2000).flat_map(|_| [50_000.0f32, (level * (0.9 + 0.2 * rng.next_f64()) * (1.0 + 0.02 * (rng.next_f64() - 0.5))) as f32]).collect();
         let mut smp = LoadedSample::synthetic(&format!("{well}.fcs"), &["FSC-A", "CD69-A"], vec![262_144.0; 2], ev);
@@ -5631,6 +5631,44 @@ fn an_agent_finds_where_cells_became_more_or_less_abundant_without_clusters() {
     assert!(by.iter().any(|l| { let v: Vec<usize> = l.split(": ").nth(1).unwrap().split(" / ").map(|t| t.trim().split(' ').next().unwrap().parse().unwrap()).collect(); v[1] + v[2] <= v[0] / 10 }), "{by:?}");
     let e = app.run_tool("compare_hyperspheres", &j(r#"{"groups":{"C":[0,1,2],"T":[3,4,5]},"model":"magic"}"#));
     assert!(e.is_error, "{}", e.text);
+}
+
+#[test]
+fn an_agent_tests_clusters_with_a_random_effect_per_donor() {
+    // four donors, each with a control and a treated sample; donors differ a lot in their CD3+ share (20-40%), and
+    // treatment raises it by about a quarter within every donor: only the paired (subject) model sees that clearly
+    let base = [0.20, 0.35, 0.25, 0.40];
+    let mut app = App::new();
+    for s in 0..8 {
+        let (donor, treated) = (s / 2, s % 2 == 1);
+        let share = base[donor] * if treated { 1.25 } else { 1.0 };
+        let mut rng = Rng::new(800 + s as u64);
+        let events: Vec<f32> = (0..2000)
+            .flat_map(|i| {
+                let hi = (i as f64 + 0.5) / 2000.0 < share;
+                let j = 0.8 + 0.4 * rng.next_f64();
+                [(if hi { 6000.0 } else { 150.0 } * j) as f32, (300.0 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("d{donor}{}.fcs", if treated { "t" } else { "c" }), &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    app.set_headless();
+    let r = app.run_tool("run_clustering", &j(r#"{"method":"kmeans","k":2,"seed":4,"markers":["CD3-A","CD4-A"],"events_per_sample":2000}"#));
+    assert!(!r.is_error, "{}", r.text);
+    app.run_tool("wait_for_job", &j("{}"));
+    let groups = r#""groups":{"C":[0,2,4,6],"T":[1,3,5,7]}"#;
+    let paired = app.run_tool("compare_clusters_mixed", &j(&format!(r#"{{{groups},"subjects":{{"0":"a","1":"a","2":"b","3":"b","4":"c","5":"c","6":"d","7":"d"}}}}"#)));
+    let unpaired = app.run_tool("compare_clusters_mixed", &j(&format!("{{{groups}}}")));
+    assert!(!paired.is_error && !unpaired.is_error, "{}
+{}", paired.text, unpaired.text);
+    let p_of = |t: &str| -> f64 { t.lines().filter(|l| l.starts_with("  ") && !l.contains("95% CI")).map(|l| l.split_whitespace().rev().nth(if l.trim_end().ends_with('*') { 2 } else { 1 }).unwrap().parse::<f64>().unwrap()).fold(1.0, f64::min) };
+    let (pp, pu) = (p_of(&paired.text), p_of(&unpaired.text));
+    assert!(pp < 1e-3 && pp < pu / 10.0, "paired {pp} vs unpaired {pu}
+{}
+{}", paired.text, unpaired.text);
+    assert!(paired.text.contains("(1 | subject)") && paired.text.contains("4 random-effect unit(s)") && paired.text.contains("q < 0.05"), "{}", paired.text);
+    // the odds ratio of the CD3+ cluster is about 1.3 (a share 1.25x higher)
+    assert!(paired.text.lines().any(|l| l.starts_with("  ") && l.split_whitespace().nth(4).and_then(|v| v.parse::<f64>().ok()).is_some_and(|or| (or - 1.32).abs() < 0.12 || (1.0 / or - 1.32).abs() < 0.12)), "{}", paired.text);
 }
 
 #[test]
