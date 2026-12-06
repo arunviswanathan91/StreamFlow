@@ -63,6 +63,8 @@ pub struct State {
     /// Map on the standard logicle instead of arcsinh (`cofactor` is then not used).
     pub logicle: bool,
     pub umap: bool,
+    /// Which map of the UMAP family when `umap` is set.
+    pub variant: MapVariant,
     pub n_neighbors: usize,
     pub min_dist: f64,
     pub perplexity: f64,
@@ -134,6 +136,7 @@ impl Default for State {
             cofactor: 150.0,
             logicle: false,
             umap: true,
+            variant: MapVariant::Standard,
             n_neighbors: 15,
             min_dist: 0.1,
             perplexity: 30.0,
@@ -216,6 +219,15 @@ impl State {
     pub fn job_label(&self) -> Option<String> {
         self.embed_job.as_ref().map(|j| format!("{} {}s", j.label, j.elapsed().as_secs())).or_else(|| self.cluster_job.as_ref().map(|j| format!("{} {}s", j.label, j.elapsed().as_secs())))
     }
+}
+
+/// The map of the UMAP family chosen on the Dim. Reduction screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapVariant {
+    Standard,
+    Densmap,
+    Pacmap,
+    Localmap,
 }
 
 /// Default markers: unmixed channels if the sample has them, else compensated, else raw fluorescence.
@@ -313,7 +325,13 @@ impl App {
             per_sample: self.disc.per_sample,
             features,
             transform: if self.disc.logicle { FeatureTransform::Logicle } else if self.disc.cofactor > 0.0 { FeatureTransform::Arcsinh(self.disc.cofactor) } else { FeatureTransform::None },
-            method: if self.disc.umap { Method::Umap { n_neighbors: self.disc.n_neighbors, min_dist: self.disc.min_dist } } else { Method::Tsne { perplexity: self.disc.perplexity } },
+            method: match (self.disc.umap, self.disc.variant) {
+                (false, _) => Method::Tsne { perplexity: self.disc.perplexity },
+                (true, MapVariant::Standard) => Method::Umap { n_neighbors: self.disc.n_neighbors, min_dist: self.disc.min_dist },
+                (true, MapVariant::Densmap) => Method::Densmap { n_neighbors: self.disc.n_neighbors, min_dist: self.disc.min_dist },
+                (true, MapVariant::Pacmap) => Method::Pacmap { local: false },
+                (true, MapVariant::Localmap) => Method::Pacmap { local: true },
+            },
             seed: self.disc.seed,
             clean: self.disc.clean.clone(),
         })
@@ -518,11 +536,17 @@ impl App {
         }
         if with_embedding {
             theme::section(ui, "Method");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut self.disc.umap, true, "UMAP");
-                ui.radio_value(&mut self.disc.umap, false, "t-SNE");
+            ui.horizontal_wrapped(|ui| {
+                for (umap, variant, name) in [(true, MapVariant::Standard, "UMAP"), (true, MapVariant::Densmap, "densMAP"), (true, MapVariant::Pacmap, "PaCMAP"), (true, MapVariant::Localmap, "LocalMAP"), (false, MapVariant::Standard, "t-SNE")] {
+                    let on = self.disc.umap == umap && (!umap || self.disc.variant == variant);
+                    if ui.radio(on, name).clicked() {
+                        (self.disc.umap, self.disc.variant) = (umap, variant);
+                    }
+                }
             });
-            if self.disc.umap {
+            if self.disc.umap && matches!(self.disc.variant, MapVariant::Pacmap | MapVariant::Localmap) {
+                theme::caption(ui, "PaCMAP chooses its own neighbours (10 up to 10 000 events)");
+            } else if self.disc.umap {
                 ui.horizontal(|ui| {
                     ui.label("neighbours");
                     ui.add(egui::DragValue::new(&mut self.disc.n_neighbors).range(3..=200));

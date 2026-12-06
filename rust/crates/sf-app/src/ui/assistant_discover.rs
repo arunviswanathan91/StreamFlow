@@ -7,7 +7,7 @@
 //! it (in the MCP process when a window is open, so the window never freezes) and `job_status` / `cancel_job` look at
 //! or drop it.
 
-use super::discover_view::{default_features, ColorBy};
+use super::discover_view::{default_features, ColorBy, MapVariant};
 use super::App;
 use crate::assist::ToolOutput;
 use crate::embed::{self, ClusterMethod, NameMethod, Scope};
@@ -157,9 +157,12 @@ impl App {
         }
         self.d_pool_settings(input)?;
         match text(input, "method").unwrap_or("umap") {
-            "umap" => self.disc.umap = true,
-            "tsne" | "t-sne" => self.disc.umap = false,
-            m => return Err(format!("method must be umap or tsne, not '{m}'")),
+            "umap" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Standard),
+            "densmap" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Densmap),
+            "pacmap" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Pacmap),
+            "localmap" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Localmap),
+            "tsne" | "t-sne" => (self.disc.umap, self.disc.variant) = (false, MapVariant::Standard),
+            m => return Err(format!("method must be umap, densmap, pacmap, localmap or tsne, not '{m}'")),
         }
         if let Some(v) = num(input, "n_neighbors") {
             self.disc.n_neighbors = (v as usize).clamp(2, 200);
@@ -176,7 +179,13 @@ impl App {
             return Err(if self.status.is_empty() { "the map could not start".into() } else { self.status.clone() });
         }
         self.ai.job_note = None;
-        let m = if self.disc.umap { format!("UMAP (n_neighbors {}, min_dist {})", self.disc.n_neighbors, self.disc.min_dist) } else { format!("t-SNE (perplexity {})", self.disc.perplexity) };
+        let m = match (self.disc.umap, self.disc.variant) {
+            (false, _) => format!("t-SNE (perplexity {})", self.disc.perplexity),
+            (true, MapVariant::Standard) => format!("UMAP (n_neighbors {}, min_dist {})", self.disc.n_neighbors, self.disc.min_dist),
+            (true, MapVariant::Densmap) => format!("densMAP (n_neighbors {}, min_dist {}, density weight 2)", self.disc.n_neighbors, self.disc.min_dist),
+            (true, MapVariant::Pacmap) => "PaCMAP".to_string(),
+            (true, MapVariant::Localmap) => "LocalMAP".to_string(),
+        };
         Ok(format!("Started {m} on {}. It runs in the background: call wait_for_job (repeat while it says running), then describe_clusters / view_map.", self.d_pool_text()))
     }
 

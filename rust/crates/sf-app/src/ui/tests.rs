@@ -5446,3 +5446,27 @@ fn an_agent_finds_the_sample_that_stands_apart_by_optimal_transport() {
     assert!(app.run_tool("compare_samples", &j(r#"{"samples":[0]}"#)).is_error);
     assert!(app.run_tool("compare_samples", &j(r#"{"method":"magic"}"#)).is_error);
 }
+
+#[test]
+fn densmap_pacmap_and_localmap_maps_run_report_their_quality_and_say_what_they_cannot_do() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    for (method, label) in [("densmap", "densMAP"), ("pacmap", "PaCMAP"), ("localmap", "LocalMAP")] {
+        let r = app.run_tool("run_dim_reduction", &j(&format!(r#"{{"method":"{method}","events_per_sample":300}}"#)));
+        assert!(!r.is_error && r.text.contains(label), "{}", r.text);
+        wait_for(&mut app, &ctx, "the map", |a| a.disc.emb.is_some() && !a.disc.is_busy());
+        let e = app.disc.emb.as_ref().unwrap();
+        assert_eq!(e.input.request.method.label(), label, "the map is what was asked for");
+        let q = e.quality.as_ref().expect("every map is assessed");
+        assert!(q.trustworthiness > 0.85, "{label}: trustworthiness {}", q.trustworthiness);
+        let status = app.run_tool("job_status", &j("{}"));
+        assert!(status.text.contains(label), "{}", status.text);
+    }
+    // PaCMAP has no affinities: a cross-entropy comparison says so instead of computing something else
+    let e = app.disc.emb.clone().unwrap();
+    let err = crate::map_compare::point_cross_entropy(&e).unwrap_err();
+    assert!(err.contains("LocalMAP") && err.contains("UMAP or t-SNE"), "{err}");
+    assert!(app.run_tool("run_dim_reduction", &j(r#"{"method":"phate"}"#)).text.contains("densmap, pacmap"));
+}

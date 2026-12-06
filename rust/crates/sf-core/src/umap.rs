@@ -13,7 +13,13 @@
 //!    for repulsion and a linearly decaying learning rate.
 //!
 //! The graph is deterministic given the neighbours and is checked against umap-learn exactly; the layout is
-//! stochastic and is judged by neighbourhood preservation, not coordinates. densMAP is not implemented.
+//! stochastic and is judged by neighbourhood preservation, not coordinates.
+//!
+//! densMAP (Narayan, Berger & Cho 2021, Nat Biotechnol 39:765) is the option [`UmapParams::dens_lambda`]: over
+//! the last `dens_frac` of the epochs the layout also raises the correlation between each point's local radius
+//! in the data and on the map, so dense populations stay compact and diffuse ones spread out, instead of UMAP's
+//! roughly uniform packing. With `dens_lambda = 0` (the default) the layout is exactly plain UMAP.
+//! [`umap_with_radii`] returns both radii for any run (umap-learn's `output_dens`).
 
 use crate::graphcluster::knn;
 use crate::rng::Rng;
@@ -174,17 +180,64 @@ pub struct UmapParams {
     pub n_neighbors: usize,
     pub min_dist: f64,
     pub spread: f64,
-    /// `None` = 500 for up to 10,000 points, else 200 (umap-learn's rule).
+    /// `None` = 500 for up to 10,000 points, else 200 (umap-learn's rule), plus 200 when densMAP is on.
     pub n_epochs: Option<usize>,
     pub negative_sample_rate: usize,
     pub learning_rate: f64,
     pub seed: u64,
+    /// densMAP (Narayan, Berger & Cho 2021): weight `lambda` of the density-preservation term. `0` = plain UMAP
+    /// (the default here); the paper's and umap-learn's densMAP default is 2.0.
+    pub dens_lambda: f64,
+    /// densMAP: the share of epochs, at the end, during which the density term is optimised (paper: 0.3).
+    pub dens_frac: f64,
+    /// densMAP: added to the variance of the map's log radii before dividing by it, so the correlation's gradient
+    /// stays finite while the map's radii are still nearly equal (paper: 0.1).
+    pub dens_var_shift: f64,
 }
 
 impl Default for UmapParams {
     fn default() -> Self {
-        UmapParams { n_neighbors: 15, min_dist: 0.1, spread: 1.0, n_epochs: None, negative_sample_rate: 5, learning_rate: 1.0, seed: 42 }
+        UmapParams { n_neighbors: 15, min_dist: 0.1, spread: 1.0, n_epochs: None, negative_sample_rate: 5, learning_rate: 1.0, seed: 42, dens_lambda: 0.0, dens_frac: 0.3, dens_var_shift: 0.1 }
     }
+}
+
+impl UmapParams {
+    /// densMAP with the paper's settings (lambda 2, last 30 % of the epochs, variance shift 0.1).
+    pub fn densmap() -> Self {
+        UmapParams { dens_lambda: 2.0, ..Default::default() }
+    }
+}
+
+/// A map with the local radii densMAP compares (umap-learn's `output_dens`).
+#[derive(Debug, Clone)]
+pub struct UmapOutput {
+    /// `n x 2`, row-major.
+    pub embedding: Vec<f64>,
+    /// Per point, `ln(1e-8 + sum_j w_ij d_ij^2 / sum_j w_ij)` over its edges of the data's fuzzy graph: the
+    /// log of the membership-weighted mean squared distance to its neighbours, i.e. how spread out the data are
+    /// around it (large = sparse). Identical to umap-learn's `rad_orig`.
+    pub log_radius_data: Vec<f64>,
+    /// The same on the finished map, from a fuzzy graph built on the map with the same `n_neighbors`. Its
+    /// correlation with `log_radius_data` says how faithfully the map shows local density.
+    pub log_radius_map: Vec<f64>,
+}
+
+/// Log local radius of each point: `ln(1e-8 + sum_j w_ij |p_i - p_j|^2 / sum_j w_ij)` over the undirected
+/// weighted `edges` (each counts for both ends) of `points` (`n x dim`). Narayan et al. 2021, eq. (2) of the
+/// main text with the fuzzy memberships as weights; the 1e-8 is umap-learn's guard against `ln 0`.
+pub fn log_local_radii(points: &[f64], dim: usize, n: usize, edges: &[(u32, u32, f64)]) -> Vec<f64> {
+    let mut num = vec![0.0; n];
+    let mut den = vec![0.0; n];
+    for &(i, j, w) in edges {
+        let (i, j) = (i as usize, j as usize);
+        let d2: f64 = (0..dim).map(|c| (points[i * dim + c] - points[j * dim + c]).powi(2)).sum();
+        num[i] += w * d2;
+        num[j] += w * d2;
+        den[i] += w;
+        den[j] += w;
+    }
+    // a point without edges has no measurable radius; give it the smallest one rather than NaN
+    num.iter().zip(&den).map(|(&a, &b)| (1e-8 + if b > 0.0 { a / b } else { 0.0 }).ln()).collect()
 }
 
 fn clip(v: f64) -> f64 {
@@ -404,7 +457,26 @@ pub fn repulsion_coeff(d2: f64, a: f64, b: f64, gamma: f64) -> f64 {
     }
 }
 
+/// UMAP (or densMAP when `params.dens_lambda > 0`) of `data` (`n x d`, row-major); returns `n x 2` coordinates.
 pub fn umap(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<Vec<f64>, String> {
+    layout(data, n, d, params).map(|(y, _)| y)
+}
+
+/// [`umap`] plus the local radii of every point in the data and on the map (umap-learn's `output_dens`), for
+/// colouring a map by how dense the data really are around each event. Works with densMAP on or off.
+///
+/// One deliberate difference from umap-learn: the map radius uses squared distances like the data radius (and
+/// like the paper's definition), where umap-learn's `rad_emb` averages unsquared map distances.
+pub fn umap_with_radii(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<UmapOutput, String> {
+    let (embedding, kept) = layout(data, n, d, params)?;
+    let log_radius_data = log_local_radii(data, d, n, &kept);
+    let g = fuzzy_graph(&embedding, n, 2, params.n_neighbors)?;
+    let log_radius_map = log_local_radii(&embedding, 2, n, &g.edges);
+    Ok(UmapOutput { embedding, log_radius_data, log_radius_map })
+}
+
+/// The layout and the data graph's edges that took part in it (those not pruned as too weak to be sampled).
+fn layout(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<(Vec<f64>, Vec<(u32, u32, f64)>), String> {
     if data.len() != n * d || d == 0 {
         return Err("UMAP input must be a non-empty n x d matrix".into());
     }
@@ -414,9 +486,20 @@ pub fn umap(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<Vec
     if params.n_neighbors >= n {
         return Err(format!("n_neighbors ({}) must be smaller than the number of points ({n})", params.n_neighbors));
     }
+    if !(params.dens_lambda >= 0.0 && params.dens_lambda.is_finite()) {
+        return Err(format!("densMAP lambda must be 0 (off) or positive (got {})", params.dens_lambda));
+    }
+    if !(0.0..=1.0).contains(&params.dens_frac) {
+        return Err(format!("densMAP fraction of epochs must be between 0 and 1 (got {})", params.dens_frac));
+    }
+    if !(params.dens_var_shift >= 0.0 && params.dens_var_shift.is_finite()) {
+        return Err(format!("densMAP variance shift must be 0 or positive (got {})", params.dens_var_shift));
+    }
+    let densmap = params.dens_lambda > 0.0;
     let (a, b) = find_ab(params.min_dist, params.spread)?;
     let graph = fuzzy_graph(data, n, d, params.n_neighbors)?;
-    let n_epochs = params.n_epochs.unwrap_or(if n <= 10_000 { 500 } else { 200 });
+    // densMAP gets 200 more epochs by default, as in umap-learn: the density term needs time to settle
+    let n_epochs = params.n_epochs.unwrap_or((if n <= 10_000 { 500 } else { 200 }) + (if densmap { 200 } else { 0 }));
     let mut rng = Rng::new(params.seed);
     let mut y = spectral_init(data, d, &graph, &mut rng).unwrap_or_else(|| (0..n * 2).map(|_| (rng.next_f64() - 0.5) * 20.0).collect());
 
@@ -432,16 +515,78 @@ pub fn umap(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<Vec
     let mut next_pos: Vec<f64> = eps.clone();
     let neg_eps: Vec<f64> = eps.iter().map(|e| e / params.negative_sample_rate as f64).collect();
     let mut next_neg: Vec<f64> = neg_eps.clone();
+
+    // densMAP (Narayan, Berger & Cho 2021, Nat Biotechnol 39:765; supplementary note 2): during the last
+    // `dens_frac` of the epochs, add the gradient of lambda * corr(R, r) to each sampled edge's attraction, where
+    // R = the data's log local radii (standardised once) and r = the map's log radii, re-measured at the start of
+    // every such epoch with the map's own memberships q = 1 / (1 + a d^2b) as weights. Written as umap-learn
+    // implements it (layouts.py): an edge is sampled in proportion to its weight mu, so its term is divided by mu
+    // to give every edge its proper share of the unweighted sum.
+    let dens = if params.dens_lambda > 0.0 {
+        let ro = log_local_radii(data, d, n, &directed);
+        let mean = ro.iter().sum::<f64>() / n as f64;
+        let sd = (ro.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+        let big_r: Vec<f64> = ro.iter().map(|v| if sd > 0.0 { (v - mean) / sd } else { 0.0 }).collect();
+        let mu_tot: f64 = directed.iter().map(|e| e.2).sum();
+        Some((big_r, mu_tot))
+    } else {
+        None
+    };
+    let mut re = vec![0.0; if dens.is_some() { n } else { 0 }];
+    let mut phi_sum = vec![0.0; re.len()];
+
     for epoch in 0..n_epochs {
         let alpha = params.learning_rate * (1.0 - epoch as f64 / n_epochs as f64);
-        for (e, &&(i, j, _)) in edges.iter().enumerate() {
+        // (re_std, re_mean, re_cov) of this epoch when the density term is active
+        let dens_now = match &dens {
+            Some((big_r, _)) if (epoch + 1) as f64 / n_epochs as f64 > 1.0 - params.dens_frac => {
+                re.iter_mut().for_each(|v| *v = 0.0);
+                phi_sum.iter_mut().for_each(|v| *v = 0.0);
+                for &&(i, j, _) in &edges {
+                    let (i, j) = (i as usize, j as usize);
+                    let d2 = (y[2 * i] - y[2 * j]).powi(2) + (y[2 * i + 1] - y[2 * j + 1]).powi(2);
+                    let phi = 1.0 / (1.0 + a * d2.powf(b));
+                    re[i] += phi * d2;
+                    re[j] += phi * d2;
+                    phi_sum[i] += phi;
+                    phi_sum[j] += phi;
+                }
+                for (r, &p) in re.iter_mut().zip(&phi_sum) {
+                    *r = (1e-8 + if p > 0.0 { *r / p } else { 0.0 }).ln();
+                }
+                let mean = re.iter().sum::<f64>() / n as f64;
+                let var = re.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64;
+                let cov = re.iter().zip(big_r).map(|(x, r)| x * r).sum::<f64>() / (n as f64 - 1.0);
+                Some(((var + params.dens_var_shift).sqrt(), mean, cov))
+            }
+            _ => None,
+        };
+        for (e, &&(i, j, mu)) in edges.iter().enumerate() {
             if next_pos[e] > epoch as f64 {
                 continue;
             }
             let (i, j) = (i as usize, j as usize);
             let (dx, dy) = (y[2 * i] - y[2 * j], y[2 * i + 1] - y[2 * j + 1]);
-            let c = attraction_coeff(dx * dx + dy * dy, a, b);
-            let (gx, gy) = (clip(c * dx), clip(c * dy));
+            let d2 = dx * dx + dy * dy;
+            let c = attraction_coeff(d2, a, b);
+            let (mut gx, mut gy) = (clip(c * dx), clip(c * dy));
+            if let (Some((re_std, re_mean, re_cov)), Some((big_r, mu_tot))) = (dens_now, &dens) {
+                // coincident ends: d(phi)/d(d2) is unbounded for b < 1 and there is no direction anyway
+                if d2 > 0.0 {
+                    let phi = 1.0 / (1.0 + a * d2.powf(b));
+                    let dphi_term = a * b * d2.powf(b - 1.0) / (1.0 + a * d2.powf(b));
+                    let q_ij = phi / phi_sum[j];
+                    let q_ji = phi / phi_sum[i];
+                    let dr_j = q_ij * ((1.0 - b * (1.0 - phi)) / re[j].exp() + dphi_term);
+                    let dr_i = q_ji * ((1.0 - b * (1.0 - phi)) / re[i].exp() + dphi_term);
+                    let var = re_std * re_std;
+                    let w_j = big_r[j] - re_cov * (re[j] - re_mean) / var;
+                    let w_i = big_r[i] - re_cov * (re[i] - re_mean) / var;
+                    let g = params.dens_lambda * mu_tot * (w_j * dr_j + w_i * dr_i) / (mu * re_std) / n as f64;
+                    gx += clip(2.0 * g * dx);
+                    gy += clip(2.0 * g * dy);
+                }
+            }
             y[2 * i] += gx * alpha;
             y[2 * i + 1] += gy * alpha;
             y[2 * j] -= gx * alpha;
@@ -466,7 +611,8 @@ pub fn umap(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<Vec
     if y.iter().any(|v| !v.is_finite()) {
         return Err("UMAP diverged (non-finite coordinates)".into());
     }
-    Ok(y)
+    let kept: Vec<(u32, u32, f64)> = graph.edges.iter().filter(|e| e.2 >= wmax / n_epochs as f64).copied().collect();
+    Ok((y, kept))
 }
 
 #[cfg(test)]

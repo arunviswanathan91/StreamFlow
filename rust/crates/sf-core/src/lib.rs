@@ -27,6 +27,7 @@ pub mod ptest;
 pub mod logicle;
 pub mod ot;
 pub mod panel;
+pub mod pacmap;
 pub mod rng;
 pub mod scale;
 pub mod shape;

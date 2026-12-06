@@ -21,6 +21,12 @@ use std::collections::BTreeMap;
 pub enum Method {
     Umap { n_neighbors: usize, min_dist: f64 },
     Tsne { perplexity: f64 },
+    /// UMAP with the densMAP density term (Narayan, Berger & Cho 2021): a population's spread on the map follows
+    /// its spread in the data, so a tight population stays small and a diffuse one large.
+    Densmap { n_neighbors: usize, min_dist: f64 },
+    /// PaCMAP (Wang et al. 2021, JMLR): near, mid-near and far pairs keep both the local and the global layout;
+    /// `local` = LocalMAP (Wang et al. 2024), which sharpens the boundaries between neighbouring clusters.
+    Pacmap { local: bool },
 }
 
 impl Method {
@@ -28,6 +34,9 @@ impl Method {
         match self {
             Method::Umap { .. } => "UMAP",
             Method::Tsne { .. } => "t-SNE",
+            Method::Densmap { .. } => "densMAP",
+            Method::Pacmap { local: false } => "PaCMAP",
+            Method::Pacmap { local: true } => "LocalMAP",
         }
     }
 }
@@ -269,6 +278,11 @@ pub fn run_embedding(input: &EmbedInput) -> Result<Vec<f64>, String> {
     match &input.request.method {
         Method::Umap { n_neighbors, min_dist } => umap(&input.feats, n, d, &UmapParams { n_neighbors: *n_neighbors, min_dist: *min_dist, seed: input.request.seed, ..Default::default() }),
         Method::Tsne { perplexity } => tsne(&input.feats, n, d, &TsneParams { perplexity: *perplexity, seed: input.request.seed, ..Default::default() }).map(|r| r.y),
+        Method::Densmap { n_neighbors, min_dist } => umap(&input.feats, n, d, &UmapParams { n_neighbors: *n_neighbors, min_dist: *min_dist, seed: input.request.seed, ..UmapParams::densmap() }),
+        Method::Pacmap { local } => {
+            let base = if *local { sf_core::pacmap::PacmapParams::localmap() } else { sf_core::pacmap::PacmapParams::default() };
+            sf_core::pacmap::pacmap(&input.feats, n, d, &sf_core::pacmap::PacmapParams { seed: input.request.seed, ..base })
+        }
     }
 }
 

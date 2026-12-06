@@ -160,12 +160,17 @@ pub fn point_cross_entropy(emb: &Embedding) -> Result<PointCe, String> {
             );
             Ok(PointCe { ce: ce::tsne_point_cross_entropy(&p, &emb.xy, z)?, method })
         }
-        Method::Umap { n_neighbors, min_dist } => {
+        Method::Umap { n_neighbors, min_dist } | Method::Densmap { n_neighbors, min_dist } => {
             let g = sf_core::umap::fuzzy_graph(&input.feats, n, d, *n_neighbors)?;
             let (a, b) = sf_core::umap::find_ab(*min_dist, 1.0)?;
-            let method = format!("UMAP fuzzy point cross entropy (Roca et al. 2023), {n_neighbors} neighbours, min_dist {min_dist}");
+            let dens = if matches!(input.request.method, Method::Densmap { .. }) { " (of the densMAP map's UMAP graph; the density term is not part of it)" } else { "" };
+            let method = format!("UMAP fuzzy point cross entropy (Roca et al. 2023){dens}, {n_neighbors} neighbours, min_dist {min_dist}");
             Ok(PointCe { ce: ce::umap_point_cross_entropy(&g, &emb.xy, 2, a, b)?, method })
         }
+        Method::Pacmap { .. } => Err(format!(
+            "point cross entropy is defined for the affinities of t-SNE and UMAP maps; this map is {}, which has none: make a UMAP or t-SNE map to compare groups by cross entropy (inside_clusters and changed_regions work on any map)",
+            input.request.method.label()
+        )),
     }
 }
 
