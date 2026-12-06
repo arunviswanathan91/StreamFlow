@@ -5483,6 +5483,35 @@ fn densmap_pacmap_and_localmap_maps_run_report_their_quality_and_say_what_they_c
 }
 
 #[test]
+fn an_agent_reads_percent_positive_against_an_fmo_without_a_gate() {
+    // sample 0: FMO (CD25 negative only); sample 1: 40% CD25+; sample 2: like the FMO
+    let mut app = App::new();
+    let mut rng = Rng::new(21);
+    for share in [0.0, 0.4, 0.0] {
+        let events: Vec<f32> = (0..6000)
+            .flat_map(|_| {
+                let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
+                let z = (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
+                let base: f64 = if rng.next_f64() < share { 4000.0 } else { 150.0 };
+                [50_000.0f32, (base * (0.3 * z).exp()) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic("t.fcs", &["FSC-A", "CD25-A"], vec![262_144.0; 2], events));
+    }
+    let r = app.run_tool("compare_to_control", &j(r#"{"control_sample":0,"samples":[1,2,0],"channel":"CD25-A"}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let line = |k: usize| r.text.lines().find(|l| l.trim_start().starts_with(&format!("sample {k}"))).unwrap().to_string();
+    let num = |l: &str, key: &str| -> f64 { l.split(key).nth(1).unwrap().trim().split(|c: char| c == '%' || c == ' ').next().unwrap().parse().unwrap() };
+    let pos = line(1);
+    assert!((num(&pos, "Overton") - 40.0).abs() < 2.5 && (num(&pos, "binning") - 40.0).abs() < 2.5, "{pos}");
+    assert!(pos.contains("the distributions differ"), "{pos}");
+    let neg = line(2);
+    assert!(num(&neg, "Overton") < 3.0 && neg.contains("not clearly different"), "{neg}");
+    assert!(line(0).contains("the control itself"));
+    assert!(app.run_tool("compare_to_control", &j(r#"{"channel":"CD25-A"}"#)).is_error);
+}
+
+#[test]
 fn an_agent_compares_unmixing_models_on_the_controls_without_changing_a_sample() {
     let dir = sf_fcs::test_assets().join("fcs/multi stain");
     if !dir.join("fitc alone.fcs").exists() {
