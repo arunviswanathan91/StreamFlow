@@ -4063,6 +4063,10 @@ fn the_assistant_gates_reads_back_and_undoes_through_the_same_session_calls_as_a
     assert!(summary.is_error, "CD4 has no marker name here and is not a channel name: the error lists the channels");
     let summary = app.run_tool("channel_summary", &j(r#"{"population":["Big"],"channels":["CD3-A","CD4-A"]}"#));
     assert!(!summary.is_error && summary.text.contains("Otsu valley") && summary.text.contains("median"), "{}", summary.text);
+    assert!(summary.text.contains("shape: ") && summary.text.contains("bimodality coefficient"), "{}", summary.text);
+    let review = app.run_tool("review_gate", &j(r#"{"population":["Big","CD3+"]}"#));
+    assert!(!review.is_error && review.text.contains("95% CI") && review.text.contains("Edge: moving the edge by 1%") && review.text.contains("out 4%"), "{}", review.text);
+    assert!(app.run_tool("review_gate", &j(r#"{"population":[]}"#)).is_error, "All Events has no gate");
 
     let v = app.run_tool("view_plot", &j(r#"{"population":["Big"],"x_channel":"CD3-A","y_channel":"CD4-A"}"#));
     assert!(!v.is_error, "{}", v.text);

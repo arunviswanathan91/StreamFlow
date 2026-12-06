@@ -232,6 +232,7 @@ impl App {
             "delete_population" => self.t_delete(input).map(ToolOutput::ok),
             "apply_to_samples" => self.t_apply(input).map(ToolOutput::ok),
             "population_stats" => self.t_stats(input).map(ToolOutput::ok),
+            "review_gate" => self.t_review_gate(input).map(ToolOutput::ok),
             "open_in_app" => self.t_open(input).map(ToolOutput::ok),
             "undo" => self.t_undo(input).map(ToolOutput::ok),
             "open_files" => self.t_open_files(input).map(ToolOutput::ok),
@@ -545,6 +546,100 @@ impl App {
                 let above = 100.0 * v.iter().filter(|&&x| x > f.level).count() as f64 / v.len() as f64;
                 out.push_str(&format!("    control threshold {} ({}): {above:.1}% above\n", fmt_val(f.level), f.source));
             }
+            // the distribution's shape on the plot's scale: peaks, the valleys between them and how deep they are
+            if let Ok(t) = scale.build() {
+                let d: Vec<f64> = v.iter().map(|&x| t.forward(x)).collect();
+                let min_share = num(input, "min_peak_share").unwrap_or(1.0).clamp(0.0, 50.0) / 100.0;
+                if let Ok(sh) = sf_core::shape::shape(&d, 1.0, min_share, 0.1) {
+                    out.push_str(&format!("    {}\n", shape_text(&sh, &|x| fmt_val(t.inverse(x)))));
+                }
+            }
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    /// How much a gate's count depends on exactly where its edge was drawn, its count's confidence interval, and
+    /// (with the same population in other samples) whether this sample's frequency stands out.
+    fn t_review_gate(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let path = path_arg(input, "population")?;
+        if path.is_empty() {
+            return Err("All Events has no gate: name a gated population".into());
+        }
+        let node = self.node_at(si, &path)?;
+        let (gate, parent) = {
+            let tree = self.session.tree(si);
+            let gate = match tree.kind(node).map_err(|e| e.to_string())? {
+                NodeKind::Gate(g) => g.clone(),
+                NodeKind::Boolean(_) => return Err(format!("{} is a Boolean combination of other populations: review the gates it combines", path_text(&path))),
+                NodeKind::Root => return Err("All Events has no gate".into()),
+            };
+            (gate, tree.parent(node).map_err(|e| e.to_string())?.unwrap_or(GateTree::ROOT))
+        };
+        let on_scale = |app: &mut Self, chan: &str, spec: &ScaleSpec| -> R<Vec<f64>> {
+            let t = spec.build()?;
+            Ok(app.session.population_values(si, parent, chan)?.into_iter().map(|v| t.forward(v)).collect())
+        };
+        let xs = on_scale(self, &gate.x_chan, &gate.x_scale)?;
+        let ys = match &gate.y_chan {
+            Some(y) => Some(on_scale(self, y, &gate.y_scale)?),
+            None => None,
+        };
+        let spread = |v: &[f64]| {
+            let f: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+            if f.is_empty() { 0.0 } else { sf_core::stats::percentile(&f, 99.5) - sf_core::stats::percentile(&f, 0.5) }
+        };
+        let span = (spread(&xs), ys.as_deref().map_or(1.0, spread));
+        let margins = [-0.04, -0.02, -0.01, 0.01, 0.02, 0.04];
+        let r = sf_gating::review::review(&gate, &xs, ys.as_deref(), span, &margins, 200_000, 1)?;
+        let (n_in, n_parent) = (self.session.count(si, node), self.session.count(si, parent));
+        let pct = |c: f64| if n_parent > 0 { 100.0 * c / n_parent as f64 } else { 0.0 };
+        let (lo, hi) = sf_core::ptest::clopper_pearson(n_in as u64, n_parent as u64, 0.95);
+        let mut out = format!(
+            "{} in sample {si}: {} of {} parent events = {:.2}% of parent (95% CI {:.2}-{:.2}%, Clopper-Pearson: the counting error alone).\n",
+            path_text(&path),
+            fmt_count(n_in),
+            fmt_count(n_parent),
+            pct(n_in as f64),
+            100.0 * lo,
+            100.0 * hi
+        );
+        out.push_str(&format!("Edge: {}.\n", sf_gating::review::verdict(&r)));
+        let moved: Vec<String> = r.moved.iter().map(|&(m, c)| format!("{}{:.0}%: {:.2}%", if m > 0.0 { "out " } else { "in " }, 100.0 * m.abs(), pct(c))).collect();
+        out.push_str(&format!("Count with the edge moved (by % of the axis span; result as % of parent): {}.\n", moved.join(" | ")));
+        let share = |c: usize| 100.0 * c as f64 / r.looked_at.max(1) as f64;
+        out.push_str(&format!(
+            "Within 1% of the edge: {:.2}% of parent events just inside, {:.2}% just outside{}.\n",
+            share(r.edge_inside),
+            share(r.edge_outside),
+            if r.looked_at < r.parent_events { format!(" (from a seeded sample of {} of {} events)", fmt_count(r.looked_at), fmt_count(r.parent_events)) } else { String::new() }
+        ));
+        // the same population across samples: does this one stand out?
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let mut freqs: Vec<(usize, f64)> = Vec::new();
+        for s in 0..self.session.samples().len() {
+            let Some(n) = self.session.tree(s).find(&refs) else { continue };
+            let p = self.session.tree(s).parent(n).ok().flatten().unwrap_or(GateTree::ROOT);
+            let (c, cp) = (self.session.count(s, n), self.session.count(s, p));
+            if cp > 0 {
+                freqs.push((s, 100.0 * c as f64 / cp as f64));
+            }
+        }
+        if freqs.len() >= 3 {
+            let v: Vec<f64> = freqs.iter().map(|f| f.1).collect();
+            let med = sf_core::stats::median(&v);
+            let mad = 1.4826 * sf_core::stats::median(&v.iter().map(|x| (x - med).abs()).collect::<Vec<_>>());
+            let z = |x: f64| if mad > 0.0 { (x - med) / mad } else { 0.0 };
+            let mine = freqs.iter().find(|f| f.0 == si).map_or(0.0, |f| z(f.1));
+            let odd: Vec<String> = freqs.iter().filter(|f| z(f.1).abs() > 3.0).map(|f| format!("sample {} ({:.2}%, robust z {:+.1})", f.0, f.1, z(f.1))).collect();
+            out.push_str(&format!(
+                "Across {} samples with this population: median {:.2}% of parent (robust SD {:.2}); this sample's robust z {:+.1}. {}",
+                freqs.len(),
+                med,
+                mad,
+                mine,
+                if odd.is_empty() { "No sample stands out (|z| > 3).".to_string() } else { format!("Standing out (|z| > 3): {}: look at their plots: the gate may not fit them.", odd.join(", ")) }
+            ));
         }
         Ok(out.trim_end().to_string())
     }
@@ -1308,4 +1403,17 @@ mod export_statistics_tests {
         assert!(sheet.contains("<v>3000</v>") && sheet.contains("=evil.fcs</t>"), "{sheet}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// One line on a distribution's shape: its peaks with their share of events, the valleys between neighbouring
+/// peaks (where to cut, how deep the dip is, the share below) and the bimodality coefficient. `at` turns a
+/// position on the plot's scale into data values.
+pub(crate) fn shape_text(sh: &sf_core::shape::Shape, at: &dyn Fn(f64) -> String) -> String {
+    let peaks: Vec<String> = sh.peaks.iter().map(|p| format!("{} ({:.1}%)", at(p.at), 100.0 * p.share)).collect();
+    let mut t = format!("shape: {} peak{} at {}", sh.peaks.len(), if sh.peaks.len() == 1 { "" } else { "s" }, peaks.join(", "));
+    for v in &sh.valleys {
+        t.push_str(&format!("; valley at {} ({} dip, depth {:.2}; {:.1}% below)", at(v.at), sf_core::shape::depth_word(v.depth), v.depth, 100.0 * v.below));
+    }
+    t.push_str(&format!("; skewness {:.2}; bimodality coefficient {:.2} ({})", sh.skewness, sh.bimodality, if sh.bimodality > 5.0 / 9.0 { "above 0.555: two modes or a heavy tail" } else { "below 0.555: one mode" }));
+    t
 }

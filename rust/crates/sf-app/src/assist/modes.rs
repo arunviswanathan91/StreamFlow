@@ -28,7 +28,7 @@ pub fn kind(name: &str) -> Kind {
     match name {
         "get_overview" | "get_gating_tree" | "view_plot" | "channel_summary" | "population_stats" | "job_status" | "wait_for_job" | "describe_clusters" | "view_map" | "get_compensation"
         | "find_single_stain_controls" | "check_compensation" | "check_panel" | "fcs_diagnostics" | "gating_strategy" | "cross_sample_matrix" | "agent_folders" | "screenshot"
-        | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" => Kind::Read,
+        | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" | "review_gate" => Kind::Read,
         "run_cell_cycle" | "run_proliferation" | "run_apoptosis" | "show_module" | "run_dim_reduction" | "run_clustering" | "cancel_job" | "compare_on_map" | "set_cluster_naming"
         | "classify_samples" | "run_kinetics" | "run_longitudinal" | "open_in_app" => Kind::Compute,
         "delete_population" | "new_workspace" | "remove_compensation" => Kind::Destructive,

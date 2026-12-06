@@ -22,6 +22,7 @@ pub mod ptest;
 pub mod logicle;
 pub mod rng;
 pub mod scale;
+pub mod shape;
 pub mod signal;
 pub mod spectral;
 pub mod spectral_cell;

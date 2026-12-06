@@ -4,6 +4,7 @@ pub mod discover;
 pub mod gate;
 pub mod gatingml;
 pub mod mask;
+pub mod review;
 pub mod tree;
 pub mod workspace;
 pub mod wsp;
