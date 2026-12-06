@@ -183,6 +183,12 @@ impl App {
         if name == "agent_folders" {
             return ToolOutput::ok(fs.describe());
         }
+        // samples by name and population paths as one string, as an agent may write them (plan E7)
+        let normalized = match self.normalize_input(name, input) {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let input = &normalized;
         if self.ai.script {
             // `streamflow run` in the user's own terminal: whoever typed it can write any file anyway
             return self.dispatch_tool(name, input);
@@ -218,7 +224,7 @@ impl App {
     }
 
     fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
             return out;
         }
         let r = match name {

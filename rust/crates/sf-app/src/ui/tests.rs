@@ -5703,6 +5703,58 @@ fn an_agent_reads_a_titration_and_picks_the_saturating_concentration() {
 }
 
 #[test]
+fn an_agent_counts_cells_per_microlitre_from_beads_or_the_acquired_volume() {
+    // 3000 cells and 1000 beads; 50000 beads per tube in 50 uL of blood: 2% of the tube acquired = 1 uL -> 3000 cells/uL
+    let mut app = App::new();
+    let ev = |cells: usize, beads: usize| -> Vec<f32> { (0..cells).flat_map(|i| [50_000.0f32 + (i % 7) as f32, 300.0]).chain((0..beads).flat_map(|i| [5_000.0f32 + (i % 5) as f32, 200_000.0])).collect() };
+    app.session.add_sample(LoadedSample::synthetic("bead.fcs", &["FSC-A", "Bead-A"], vec![262_144.0; 2], ev(3000, 1000)));
+    let mut vol = LoadedSample::synthetic("vol.fcs", &["FSC-A", "Bead-A"], vec![262_144.0; 2], ev(3000, 0));
+    vol.keywords.insert("$VOL".into(), "2000".into()); // nL
+    app.session.add_sample(vol);
+    for si in 0..2 {
+        let gate = |name: &str, lo: f64, hi: f64| format!(r#"{{"sample":{si},"parent":[],"name":"{name}","type":"interval","x_channel":"FSC-A","x_min":{lo},"x_max":{hi}}}"#);
+        assert!(!app.run_tool("create_gate", &j(&gate("Cells", 30_000.0, 80_000.0))).is_error);
+        assert!(!app.run_tool("create_gate", &j(&gate("Beads", 1_000.0, 10_000.0))).is_error);
+    }
+    let r = app.run_tool("absolute_counts", &j(r#"{"samples":[0],"populations":[["Cells"]],"beads":["Beads"],"beads_per_test":50000,"sample_volume_ul":50}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("3000.0 cells/uL") && r.text.contains("1000 bead events"), "{}", r.text);
+    // CV = sqrt(1/3000 + 1/1000) = 3.7%
+    assert!(r.text.contains("CV 3.7%"), "{}", r.text);
+    // 2000 nL acquired: 1500 cells/uL; a dilution of 2 doubles it
+    let v = app.run_tool("absolute_counts", &j(r#"{"samples":[1],"populations":[["Cells"]],"dilution":2}"#));
+    assert!(!v.is_error && v.text.contains("2.00 uL acquired") && v.text.contains("3000.0 cells/uL"), "{}", v.text);
+    // a bead gate with no events gives no count, and beads without their number are refused
+    let none = app.run_tool("absolute_counts", &j(r#"{"samples":[1],"populations":[["Cells"]],"beads":["Beads"],"beads_per_test":50000,"sample_volume_ul":50}"#));
+    assert!(none.is_error && none.text.contains("no events in the bead gate"), "{}", none.text);
+    assert!(app.run_tool("absolute_counts", &j(r#"{"populations":[["Cells"]],"beads":["Beads"]}"#)).is_error);
+}
+
+#[test]
+fn an_agent_names_samples_and_writes_population_paths_as_text() {
+    let mut app = App::new();
+    let ev = |n: usize| -> Vec<f32> { (0..n).flat_map(|i| [if i % 2 == 0 { 50_000.0f32 } else { 5_000.0 }, if i % 4 < 2 { 9_000.0 } else { 100.0 }]).collect() };
+    for name in ["donor1_ctrl.fcs", "donor1_stim.fcs", "donor2_stim.fcs"] {
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "CD3-A"], vec![262_144.0; 2], ev(400)));
+    }
+    // a sample by name, a parent path as text, a population name containing '/'
+    let g = app.run_tool("create_gate", &j(r#"{"sample":"donor1_stim","parent":"All Events","name":"Cells","type":"interval","x_channel":"FSC-A","x_min":30000,"x_max":80000}"#));
+    assert!(!g.is_error, "{}", g.text);
+    assert!(app.session.tree(1).find(&["Cells"]).is_some() && app.session.tree(0).find(&["Cells"]).is_none());
+    let g = app.run_tool("create_gate", &j(r#"{"sample":1,"parent":"Cells","name":"CD3+/hi","type":"interval","x_channel":"CD3-A","x_min":1000,"x_max":200000}"#));
+    assert!(!g.is_error, "{}", g.text);
+    let r = app.run_tool("population_stats", &j(r#"{"samples":["donor1_stim.fcs"],"populations":["All Events > Cells > CD3+/hi", "Cells/CD3+/hi"],"metrics":["count"]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert_eq!(r.text.matches("CD3+/hi").count() >= 2, true, "{}", r.text);
+    assert!(r.text.contains("100"), "{}", r.text);
+    // an ambiguous name says which samples it could be; an unknown one lists them
+    let amb = app.run_tool("population_stats", &j(r#"{"samples":["stim"],"populations":[["Cells"]],"metrics":["count"]}"#));
+    assert!(amb.is_error && amb.text.contains("matches 2 samples") && amb.text.contains("2 donor2_stim.fcs"), "{}", amb.text);
+    let unk = app.run_tool("population_stats", &j(r#"{"samples":["donor9"],"populations":[["Cells"]],"metrics":["count"]}"#));
+    assert!(unk.is_error && unk.text.contains("no sample named"), "{}", unk.text);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();
