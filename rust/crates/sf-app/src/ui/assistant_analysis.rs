@@ -25,6 +25,7 @@ impl App {
             "run_proliferation" => self.a_prolif(input),
             "run_apoptosis" => self.a_apop(input),
             "compare_groups" => self.a_compare(input),
+            "screen_populations" => self.a_screen(input),
             "summary_plot" => return Some(self.a_summary(input).unwrap_or_else(ToolOutput::err)),
             "create_sample_group" => self.a_group(input),
             "show_module" => self.a_show(input),
@@ -186,12 +187,26 @@ impl App {
             raw.push((g.clone(), vals));
         }
         let paired = input.get("paired").and_then(Json::as_bool).unwrap_or(false);
-        let c = sf_core::htest::compare_groups(&raw, paired)?;
+        let family = match text(input, "test") {
+            Some(t) => sf_core::htest::Family::parse(t).ok_or(format!("test '{t}': use 'rank' (Mann-Whitney / Wilcoxon / Kruskal-Wallis / Friedman) or 'parametric' (Welch t / paired t / Welch ANOVA / repeated-measures ANOVA)"))?,
+            None => sf_core::htest::Family::Rank,
+        };
+        let c = sf_core::htest::compare_groups_with(&raw, paired, family)?;
         // -0.0 prints as "-0.0000"
         let stat = if c.statistic == 0.0 { 0.0 } else { c.statistic };
         let mut out = format!("{} of {}{}, per sample:\n{table}{}: statistic {:.4}, p = {:.4} {}.\n", metric.label(), if path.is_empty() { "All Events".to_string() } else { path.join(" > ") }, if chan.is_empty() { String::new() } else { format!(" ({chan})") }, c.test, stat, c.p, c.stars);
+        if let Some(s) = &c.secondary {
+            let agree = (s.p < 0.05) == (c.p < 0.05);
+            out.push_str(&format!("  Also {}: statistic {:.4}, p = {:.4}{}.\n", s.test, if s.statistic == 0.0 { 0.0 } else { s.statistic }, s.p, if agree { "" } else { " (the two tests DISAGREE at 0.05: report both and look at the values)" }));
+        }
         for g in &c.groups {
             out.push_str(&format!("  {}: n = {}, median {:.4}\n", g.name, g.n, g.median));
+        }
+        for e in &c.effects {
+            out.push_str(&format!("  {} = {:.4} (95% CI {:.4} to {:.4})\n", e.name, e.estimate, e.ci.0, e.ci.1));
+        }
+        for n in &c.notes {
+            out.push_str(&format!("  Note: {n}\n"));
         }
         // a paired test pairs by ORDER within each group: say which samples were paired, so a wrong order is seen
         if paired && groups.len() == 2 {
@@ -230,6 +245,113 @@ impl App {
         }
         self.status = format!("AI agent compared groups: {} p = {:.4}.", c.test, c.p);
         Ok(out.trim_end().to_string())
+    }
+
+    /// The same group test on many populations, p adjusted across them.
+    fn a_screen(&mut self, input: &Json) -> R<String> {
+        use sf_core::htest::{compare_groups_with, Family};
+        use sf_core::ptest::{p_adjust, Adjust};
+        if self.session.samples().is_empty() {
+            return Err("No samples are loaded.".into());
+        }
+        let groups = self.parse_groups(input, 2)?;
+        let metric = super::assistant_tools::parse_metric(text(input, "metric").unwrap_or("pct_parent"))?;
+        let chan = match text(input, "channel") {
+            Some(c) => self.find_channel(groups[0].1[0], c)?,
+            None if metric.needs_channel() => return Err("this metric needs a 'channel'".into()),
+            None => String::new(),
+        };
+        let paired = input.get("paired").and_then(Json::as_bool).unwrap_or(false);
+        let family = match text(input, "test") {
+            Some(t) => Family::parse(t).ok_or(format!("test '{t}': use 'rank' or 'parametric'"))?,
+            None => Family::Rank,
+        };
+        let adjust = match text(input, "adjust") {
+            Some(a) => Adjust::parse(a).ok_or(format!("adjust '{a}': use bh, by, holm, bonferroni or none"))?,
+            None => Adjust::BH,
+        };
+        let alpha = input.get("alpha").and_then(Json::as_f64).filter(|a| *a > 0.0 && *a < 1.0).unwrap_or(0.05);
+        let paths: Vec<Vec<String>> = match input.get("populations").and_then(Json::as_arr) {
+            Some(list) => list.iter().map(|p| p.as_arr().map(|a| a.iter().filter_map(Json::as_str).map(str::to_string).collect()).ok_or_else(|| "populations: a list of paths (lists of names)".to_string())).collect::<R<_>>()?,
+            None => {
+                let s0 = groups[0].1[0];
+                let tree = self.session.tree(s0);
+                let ids = tree.self_and_descendants(GateTree::ROOT).map_err(|e| e.to_string())?;
+                ids.into_iter().filter(|&id| id != GateTree::ROOT).filter_map(|id| tree.path(id).ok()).collect()
+            }
+        };
+        if paths.is_empty() {
+            return Err("There are no populations to screen: gate some first (or list them in 'populations').".into());
+        }
+        struct Row {
+            path: Vec<String>,
+            means: Vec<f64>,
+            lfc: f64,
+            p: f64,
+            test: String,
+            err: Option<String>,
+        }
+        let mut rows = Vec::new();
+        for path in &paths {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            let mut raw = Vec::new();
+            for (g, members) in &groups {
+                let vals: Vec<f64> = members.iter().map(|&si| self.session.tree(si).find(&refs).and_then(|nd| node_stat(&mut self.session, si, nd, metric, &chan)).unwrap_or(f64::NAN)).collect();
+                raw.push((g.clone(), vals));
+            }
+            let means: Vec<f64> = raw.iter().map(|(_, v)| {
+                let f: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+                if f.is_empty() { f64::NAN } else { f.iter().sum::<f64>() / f.len() as f64 }
+            }).collect();
+            let lfc = if means.len() == 2 && means[0] > 0.0 && means[1] > 0.0 { (means[1] / means[0]).log2() } else { f64::NAN };
+            match compare_groups_with(&raw, paired, family) {
+                Ok(c) => rows.push(Row { path: path.clone(), means, lfc, p: c.p, test: c.test, err: None }),
+                Err(e) => rows.push(Row { path: path.clone(), means, lfc, p: f64::NAN, test: String::new(), err: Some(e) }),
+            }
+        }
+        let ps: Vec<f64> = rows.iter().map(|r| r.p).collect();
+        let qs = p_adjust(&ps, adjust);
+        let tested = ps.iter().filter(|p| p.is_finite()).count();
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|&a, &b| qs[a].total_cmp(&qs[b]).then(ps[a].total_cmp(&ps[b])));
+        let names: Vec<&str> = groups.iter().map(|(g, _)| g.as_str()).collect();
+        let test_name = rows.iter().find(|r| r.err.is_none()).map(|r| r.test.clone()).unwrap_or_default();
+        let mut out = format!(
+            "{} {}by {} across {} population(s); {} tested, p adjusted by {} over those {}. Groups: {}.\npopulation | {} | log2 FC ({} / {}) | p | q\n",
+            metric.label(),
+            if chan.is_empty() { String::new() } else { format!("({chan}) ") },
+            test_name,
+            rows.len(),
+            tested,
+            adjust.label(),
+            tested,
+            names.join(", "),
+            names.iter().map(|n| format!("mean {n}")).collect::<Vec<_>>().join(" | "),
+            names.get(1).copied().unwrap_or("-"),
+            names[0]
+        );
+        let mut hits = 0;
+        for &i in &order {
+            let r = &rows[i];
+            let label = r.path.join(" > ");
+            if let Some(e) = &r.err {
+                out.push_str(&format!("{label} | not tested: {e}\n"));
+                continue;
+            }
+            let sig = qs[i] < alpha;
+            hits += sig as usize;
+            out.push_str(&format!(
+                "{label} | {} | {} | {:.4} | {:.4}{}\n",
+                r.means.iter().map(|m| if m.is_finite() { format!("{m:.4}") } else { "missing".into() }).collect::<Vec<_>>().join(" | "),
+                if r.lfc.is_finite() { format!("{:+.3}", r.lfc) } else { "-".into() },
+                r.p,
+                qs[i],
+                if sig { " *" } else { "" }
+            ));
+        }
+        out.push_str(&format!("{hits} population(s) with q < {alpha}. Populations are nested (a parent and its children are not independent), which the {} correction tolerates{}; each sample is one unit of analysis.", adjust.label(), if adjust == Adjust::BH { " under positive dependence (use 'by' for any dependence)" } else { "" }));
+        self.status = format!("AI agent screened {} populations: {hits} with q < {alpha}.", rows.len());
+        Ok(out)
     }
 
     /// groups: {"Control": [0, 1], "Treated": [2, 3]} or the names of sample groups; at least `min` of them.

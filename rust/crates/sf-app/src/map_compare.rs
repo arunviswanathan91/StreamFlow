@@ -298,7 +298,7 @@ pub fn test_inside_clusters(input: &EmbedInput, cluster_of: &[Option<usize>], na
                 return Err("only one group has events in this cluster".to_string());
             }
             let xy = crate::embed::run_embedding(&sub)?;
-            let emb = Embedding { input: sub.clone(), xy };
+            let emb = Embedding { input: sub.clone(), xy, quality: None };
             let values = point_cross_entropy(&emb)?;
             compare(&sub, &values, &sub_labels, Partition::Group)
         })();
@@ -411,7 +411,7 @@ mod tests {
         for method in [Method::Tsne { perplexity: 20.0 }, Method::Umap { n_neighbors: 15, min_dist: 0.1 }] {
             let input = pooled(method.clone());
             let xy = crate::embed::run_embedding(&input).unwrap();
-            let emb = Embedding { input: input.clone(), xy };
+            let emb = Embedding { input: input.clone(), xy, quality: None };
             let values = point_cross_entropy(&emb).unwrap();
             assert_eq!(values.ce.len(), 800);
             assert!(values.ce.iter().all(|v| v.is_finite()), "{method:?}");

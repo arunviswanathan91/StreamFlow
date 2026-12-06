@@ -188,7 +188,9 @@ impl App {
         if let Some(m) = text(input, "method") {
             self.disc.cluster_method = match m.to_ascii_lowercase().replace(['-', ' ', '_'], "").as_str() {
                 "flowsom" => ClusterMethod::FlowSom,
-                "phenograph" | "leiden" | "louvain" => ClusterMethod::PhenoGraph,
+                "phenograph" | "louvain" => ClusterMethod::PhenoGraph,
+                // never run one algorithm under another's name (requested must equal actual)
+                "leiden" => return Err("Leiden is not available yet: method 'phenograph' runs PhenoGraph with Louvain community detection.".into()),
                 "kmeans" => ClusterMethod::KMeans,
                 "bayesian" | "gmm" | "dpgmm" => ClusterMethod::Bayesian,
                 "flowgrid" => ClusterMethod::FlowGrid,
@@ -246,7 +248,13 @@ impl App {
             t.push(' ');
         }
         match (&self.disc.emb, &self.disc.clus) {
-            (Some(e), _) => t.push_str(&format!("Map: {} of {} pooled events. ", e.input.request.method.label(), fmt_n(e.input.n()))),
+            (Some(e), _) => {
+                t.push_str(&format!("Map: {} of {} pooled events. ", e.input.request.method.label(), fmt_n(e.input.n())));
+                // the quality paragraph comes once, in the job note when the map finishes; afterwards one line
+                if let (Some(q), false) = (&e.quality, self.ai.job_note.as_ref().is_some_and(|n| n.contains("Map quality"))) {
+                    t.push_str(&format!("Map quality: trustworthiness {:.3}, continuity {:.3}, {:.0}% of neighbours kept, {:.0}% unreliable (view_map color_by reliability). ", q.trustworthiness, q.continuity, 100.0 * q.preservation, 100.0 * q.unreliable_share));
+                }
+            }
             (None, _) if self.disc.input.is_some() => t.push_str(&format!("Pooled events (no map): {}. ", fmt_n(self.disc.input.as_ref().unwrap().n()))),
             _ => t.push_str("No map yet. "),
         }
@@ -354,6 +362,12 @@ impl App {
             "sample" => ColorBy::Sample,
             "population" | "backgate" => ColorBy::Population,
             "rules" => ColorBy::AllRules,
+            "reliability" => {
+                if self.disc.emb.as_ref().is_some_and(|e| e.quality.is_none()) {
+                    return Err("this map has no reliability scores (too few events to judge it)".into());
+                }
+                ColorBy::Reliability
+            }
             "changed" | "changed_regions" => {
                 if self.disc.cmp.changed.is_none() {
                     return Err("no changed regions yet: compare_on_map with test changed_regions, group_a and group_b".into());
@@ -366,7 +380,7 @@ impl App {
                 let ch = self.channel_arg(si, m)?;
                 ColorBy::Marker(feats.iter().position(|f| *f == ch).ok_or(format!("{m} is not one of the map's markers"))?)
             }
-            o => return Err(format!("color_by must be density, cluster, sample, population, rules or marker, not '{o}'")),
+            o => return Err(format!("color_by must be density, cluster, sample, population, rules, reliability or marker, not '{o}'")),
         };
         let split = match text(input, "split").unwrap_or("off") {
             "off" | "none" => SplitBy::Off,

@@ -148,6 +148,40 @@ pub struct Embedding {
     pub input: EmbedInput,
     /// `n x 2`.
     pub xy: Vec<f64>,
+    /// How faithfully the map keeps each event's neighbours ([`assess`]); `None` until assessed or when too few events.
+    pub quality: Option<sf_core::embedmetrics::MapQuality>,
+}
+
+impl Embedding {
+    /// A map with its quality assessed (CPU-heavy; call from a worker thread).
+    pub fn assessed(input: EmbedInput, xy: Vec<f64>) -> Embedding {
+        let quality = assess(&input, &xy);
+        Embedding { input, xy, quality }
+    }
+}
+
+/// Judge the map against the marker data: neighbourhood trustworthiness and continuity, kNN preservation against
+/// chance, per-event reliability and (with 2+ samples) how well the samples mix on the map versus in the data.
+pub fn assess(input: &EmbedInput, xy: &[f64]) -> Option<sf_core::embedmetrics::MapQuality> {
+    let labels: Vec<usize> = input.rows.iter().map(|r| r.0).collect();
+    let several = labels.iter().any(|&l| l != labels[0]);
+    sf_core::embedmetrics::map_quality(&input.feats, input.d(), xy, input.n(), several.then_some(&labels[..]), input.request.seed).ok()
+}
+
+/// One paragraph on the map's quality, for the status line and agents.
+pub fn quality_text(q: &sf_core::embedmetrics::MapQuality) -> String {
+    let mut t = format!(
+        "Map quality (k = {}, {} events checked): trustworthiness {:.3}, continuity {:.3}, {:.0}% of each event's {} nearest neighbours kept (chance {:.1}%); {:.0}% of events have unreliable neighbourhoods.",
+        q.k, q.queries, q.trustworthiness, q.continuity, 100.0 * q.preservation, q.k, 100.0 * q.chance, 100.0 * q.unreliable_share
+    );
+    if let Some((map, data)) = q.mixing {
+        t.push_str(&format!(" Sample mixing (LISI, 0 = apart, 1 = fully mixed): {map:.2} on the map, {data:.2} in the data."));
+    }
+    for n in &q.notes {
+        t.push(' ');
+        t.push_str(n);
+    }
+    t
 }
 
 fn restrict_node(session: &Session, sample: usize, path: &[String]) -> Option<NodeId> {

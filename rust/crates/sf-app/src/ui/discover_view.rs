@@ -45,6 +45,8 @@ pub enum ColorBy {
     Population,
     /// Every rule at once: each event in the colour of the first rule it matches (grey: none).
     AllRules,
+    /// How well each event's map neighbours match its neighbours in the marker data (red: unreliable).
+    Reliability,
 }
 
 pub struct RuleUi {
@@ -262,7 +264,7 @@ impl App {
                 self.disc.embed_job = None;
                 match r {
                     Ok(e) => {
-                        self.status = format!("Embedded {} events with {}.", e.input.n(), e.input.request.method.label());
+                        self.status = format!("Embedded {} events with {}.{}", e.input.n(), e.input.request.method.label(), e.quality.as_ref().map(|q| format!(" {}", embed::quality_text(q))).unwrap_or_default());
                         { let session = &self.session; self.disc.thresholds = self.disc.thresholds_for(&e.input, &|c| session.fmo(c).map(|f| f.level)); }
                         self.disc.input = Some(e.input.clone());
                         self.disc.range = None;
@@ -335,7 +337,7 @@ impl App {
                     self.session.log.push(n.clone());
                 }
                 let label = input.request.method.label().to_string();
-                self.disc.embed_job = Some(jobs::spawn(label, move || embed::run_embedding(&input).map(|xy| Embedding { input, xy })));
+                self.disc.embed_job = Some(jobs::spawn(label, move || embed::run_embedding(&input).map(|xy| Embedding::assessed(input, xy))));
                 self.status = "Embedding… (the interface stays usable)".into();
             }
             Err(e) => self.status = format!("Cannot embed: {e}"),
@@ -1047,6 +1049,18 @@ impl App {
                 ],
                 None => vec![],
             },
+            ColorBy::Reliability => match self.disc.emb.as_ref().and_then(|e| e.quality.as_ref()) {
+                Some(q) => {
+                    let n = q.reliability.len().max(1) as f64;
+                    let bad = q.reliability.iter().filter(|&&r| r < sf_core::embedmetrics::UNRELIABLE).count();
+                    vec![
+                        (format!("unreliable: under {:.0}% of neighbours kept ({bad} events, {:.1}%)", 100.0 * sf_core::embedmetrics::UNRELIABLE, 100.0 * bad as f64 / n), reliability_colour(0.0)),
+                        ("partly kept".into(), reliability_colour(0.7)),
+                        ("neighbours kept".into(), reliability_colour(1.0)),
+                    ]
+                }
+                None => vec![],
+            },
             // the colour scale of a marker: its 1st to 99th percentile on the map's transform
             ColorBy::Marker(j) => match self.disc.input.as_ref().and_then(|i| i.request.features.get(j).cloned()) {
                 Some(f) => {
@@ -1376,6 +1390,7 @@ impl App {
             ColorBy::Changed => self.disc.cmp.changed.as_ref().map_or("Changed regions".into(), |c| format!("Changed: {} (blue) vs {} (red)", c.1, c.2)),
             ColorBy::Population => "Gated populations (backgate)".into(),
             ColorBy::AllRules => "All rules (first match)".into(),
+            ColorBy::Reliability => "Neighbourhood reliability".into(),
         }
     }
 
@@ -1448,6 +1463,9 @@ impl App {
             if !self.rules_core().is_empty() {
                 ui.selectable_value(&mut next, ColorBy::AllRules, "All rules (first match)").on_hover_text("Every rule at once: each event takes the colour of the first rule it matches; grey matches none");
             }
+            if self.disc.emb.as_ref().is_some_and(|e| e.quality.is_some()) {
+                ui.selectable_value(&mut next, ColorBy::Reliability, "Neighbourhood reliability").on_hover_text("How many of each event's nearest neighbours in the marker data are also its neighbours on the map (red: an island or a placement the data do not support)");
+            }
             for (j, f) in feats.iter().enumerate() {
                 ui.selectable_value(&mut next, ColorBy::Marker(j), format!("Marker: {}", short_name(f)));
             }
@@ -1506,6 +1524,13 @@ impl App {
                 let member = crate::embed::rule_membership(input, &self.rules_core(), &self.disc.thresholds);
                 (0..n).map(|e| member.iter().position(|m| m.get(e).copied().unwrap_or(false)).map_or(Color32::from_gray(200), |k| PALETTE[k % PALETTE.len()])).collect()
             }
+            ColorBy::Reliability => match &emb.quality {
+                Some(q) if q.reliability.len() == n => q.reliability.iter().map(|&r| {
+                    let [r, g, b] = reliability_colour(r);
+                    Color32::from_rgb(r, g, b)
+                }).collect(),
+                _ => vec![Color32::GRAY; n],
+            },
             ColorBy::Rule(i) => {
                 let rules = self.rules_core();
                 match rules.get(i) {
@@ -1868,5 +1893,17 @@ impl App {
     /// The cluster legend (colour per name), for agents' descriptions of the map.
     pub(crate) fn disc_legend(&self) -> Vec<(String, [u8; 3])> {
         self.legend_entries()
+    }
+}
+
+/// Red (unreliable, below [`sf_core::embedmetrics::UNRELIABLE`]) through amber to grey-blue (reliable).
+pub fn reliability_colour(r: f32) -> [u8; 3] {
+    let cut = sf_core::embedmetrics::UNRELIABLE;
+    if r < cut {
+        [0xD6, 0x27, 0x28]
+    } else {
+        let t = ((r - cut) / (1.0 - cut)).clamp(0.0, 1.0);
+        let mix = |a: f32, b: f32| (a + (b - a) * t).round() as u8;
+        [mix(255.0, 0x9E as f32), mix(0xB0 as f32, 0xAE as f32), mix(0x40 as f32, 0xC8 as f32)]
     }
 }

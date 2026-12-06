@@ -140,7 +140,7 @@ pub fn stars(p: f64) -> &'static str {
 
 /// Counts of the Mann-Whitney U statistic over all arrangements of samples of size `m <= n`:
 /// the coefficients of the Gaussian binomial `prod_{i=1..m} (1 - q^(n+i)) / (1 - q^i)`.
-fn mwu_counts(m: usize, n: usize) -> Vec<f64> {
+pub(crate) fn mwu_counts(m: usize, n: usize) -> Vec<f64> {
     let deg = m * n;
     let mut p = vec![0.0; deg + 1];
     p[0] = 1.0;
@@ -361,31 +361,73 @@ pub struct Comparison {
     pub groups: Vec<GroupSummary>,
     /// `(group, how many non-finite values were left out)`.
     pub dropped: Vec<(String, usize)>,
+    /// The other family's test on the same data (the parametric test when the rank test is primary, and the other
+    /// way round), so a reader sees both and a disagreement is visible.
+    pub secondary: Option<Secondary>,
+    /// Estimates with confidence intervals (two groups only): difference of means, shift, standardized effect...
+    pub effects: Vec<crate::ptest::Effect>,
+    /// Plain notes for the reader (small groups, the smallest p a rank test can reach, values left out of a ratio).
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Secondary {
+    pub test: String,
+    pub statistic: f64,
+    pub p: f64,
+}
+
+/// Which family of test is primary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Family {
+    /// Mann-Whitney / Wilcoxon / Kruskal-Wallis + Dunn / Friedman (the default, as the engine did).
+    #[default]
+    Rank,
+    /// Welch t / paired t / Welch ANOVA + Holm-adjusted pairwise Welch t / repeated-measures ANOVA.
+    Parametric,
+}
+
+impl Family {
+    pub fn parse(s: &str) -> Option<Family> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rank" | "nonparametric" | "non-parametric" | "" => Some(Family::Rank),
+            "parametric" | "t" | "welch" | "anova" => Some(Family::Parametric),
+            _ => None,
+        }
+    }
 }
 
 /// Compare per-sample values between groups, choosing the test as the engine does. Non-finite values are removed
 /// (for a paired comparison a pair is removed as a whole so the pairing is never shifted) and reported in `dropped`.
 pub fn compare_groups(raw: &[(String, Vec<f64>)], paired: bool) -> Result<Comparison, String> {
+    compare_groups_with(raw, paired, Family::Rank)
+}
+
+/// [`compare_groups`] with a choice of primary test family. Paired data with 3+ groups are a complete
+/// subjects x conditions table (value `i` of every group belongs to subject `i`).
+pub fn compare_groups_with(raw: &[(String, Vec<f64>)], paired: bool, family: Family) -> Result<Comparison, String> {
     let mut dropped = Vec::new();
     let mut groups: Vec<(String, Vec<f64>)> = Vec::new();
     if paired {
-        if raw.len() != 2 {
-            return Err(format!("A paired comparison needs exactly two groups (got {}).", raw.len()));
+        if raw.len() < 2 {
+            return Err(format!("A paired comparison needs at least two groups (got {}).", raw.len()));
         }
-        let (a, b) = (&raw[0].1, &raw[1].1);
-        if a.len() != b.len() {
-            return Err(format!("Paired test requires equal group sizes ({} vs {}).", a.len(), b.len()));
+        let len = raw[0].1.len();
+        if let Some((name, v)) = raw.iter().find(|(_, v)| v.len() != len) {
+            return Err(format!("Paired test requires equal group sizes ({} has {}, {} has {}).", raw[0].0, len, name, v.len()));
         }
-        let keep: Vec<usize> = (0..a.len()).filter(|&i| a[i].is_finite() && b[i].is_finite()).collect();
-        if keep.len() < a.len() {
-            dropped.push((raw[0].0.clone(), a.len() - keep.len()));
-            dropped.push((raw[1].0.clone(), a.len() - keep.len()));
+        let keep: Vec<usize> = (0..len).filter(|&i| raw.iter().all(|(_, v)| v[i].is_finite())).collect();
+        if keep.len() < len {
+            for (name, _) in raw {
+                dropped.push((name.clone(), len - keep.len()));
+            }
         }
         if keep.len() < 2 {
-            return Err("Need at least 2 paired values with both sides finite.".into());
+            return Err("Need at least 2 paired values with every side finite.".into());
         }
-        groups.push((raw[0].0.clone(), keep.iter().map(|&i| a[i]).collect()));
-        groups.push((raw[1].0.clone(), keep.iter().map(|&i| b[i]).collect()));
+        for (name, v) in raw {
+            groups.push((name.clone(), keep.iter().map(|&i| v[i]).collect()));
+        }
     } else {
         for (name, vals) in raw {
             let fin: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
@@ -400,21 +442,116 @@ pub fn compare_groups(raw: &[(String, Vec<f64>)], paired: bool) -> Result<Compar
             return Err("Need at least 2 groups with at least 2 finite values each. Assign samples to groups and make sure their values are computed.".into());
         }
     }
-    let (test, result, posthoc) = if groups.len() == 2 {
+    use crate::ptest;
+    const LEVEL: f64 = 0.95;
+    let refs: Vec<&[f64]> = groups.iter().map(|(_, v)| v.as_slice()).collect();
+    let table = || -> Vec<Vec<f64>> { (0..groups[0].1.len()).map(|i| groups.iter().map(|(_, v)| v[i]).collect()).collect() };
+
+    // the rank test and the parametric test for this design (either may fail on degenerate data; the primary's
+    // failure is an error, the secondary's is a note)
+    let rank: Result<(String, TestResult, Vec<PostHoc>), String> = if groups.len() == 2 {
         if paired {
             let d: Vec<f64> = groups[0].1.iter().zip(&groups[1].1).map(|(a, b)| a - b).collect();
-            ("Wilcoxon signed-rank (paired)".to_string(), wilcoxon_signed_rank(&d)?, vec![])
+            wilcoxon_signed_rank(&d).map(|r| ("Wilcoxon signed-rank (paired)".to_string(), r, vec![]))
         } else {
-            ("Mann-Whitney U".to_string(), mann_whitney_u(&groups[0].1, &groups[1].1)?, vec![])
+            mann_whitney_u(&groups[0].1, &groups[1].1).map(|r| ("Mann-Whitney U".to_string(), r, vec![]))
         }
+    } else if paired {
+        ptest::friedman(&table()).map(|(chi, p)| ("Friedman (repeated measures)".to_string(), TestResult { statistic: chi, p, method: "asymptotic" }, vec![]))
     } else {
-        let refs: Vec<&[f64]> = groups.iter().map(|(_, v)| v.as_slice()).collect();
-        let r = kruskal_wallis(&refs)?;
-        let ph = if r.p < 0.05 { dunn_bonferroni(&groups) } else { vec![] };
-        ("Kruskal-Wallis + Dunn (Bonferroni)".to_string(), r, ph)
+        kruskal_wallis(&refs).map(|r| {
+            let ph = if r.p < 0.05 { dunn_bonferroni(&groups) } else { vec![] };
+            ("Kruskal-Wallis + Dunn (Bonferroni)".to_string(), r, ph)
+        })
     };
+    let param: Result<(String, TestResult, Vec<PostHoc>), String> = if groups.len() == 2 {
+        if paired {
+            ptest::paired_t(&groups[0].1, &groups[1].1, LEVEL).map(|t| (format!("paired t (df {:.0})", t.df), TestResult { statistic: t.t, p: t.p, method: "exact" }, vec![]))
+        } else {
+            ptest::welch_t(&groups[0].1, &groups[1].1, LEVEL).map(|t| (format!("Welch's t (df {:.1})", t.df), TestResult { statistic: t.t, p: t.p, method: "exact" }, vec![]))
+        }
+    } else if paired {
+        ptest::rm_anova(&table()).map(|f| (format!("repeated-measures ANOVA (F {:.0}, {:.0})", f.df1, f.df2), TestResult { statistic: f.f, p: f.p, method: "exact" }, vec![]))
+    } else {
+        ptest::welch_anova(&refs).map(|f| {
+            // all pairs by Welch's t, Holm-adjusted, when the omnibus test is significant (as Dunn after Kruskal-Wallis)
+            let mut ph = Vec::new();
+            if f.p < 0.05 {
+                let mut names = Vec::new();
+                let mut ps = Vec::new();
+                for a in 0..groups.len() {
+                    for b in a + 1..groups.len() {
+                        names.push(format!("{} vs {}", groups[a].0, groups[b].0));
+                        ps.push(ptest::welch_t(&groups[a].1, &groups[b].1, LEVEL).map(|t| t.p).unwrap_or(f64::NAN));
+                    }
+                }
+                for (pair, p) in names.into_iter().zip(ptest::p_adjust(&ps, ptest::Adjust::Holm)) {
+                    ph.push(PostHoc { pair, p, stars: stars(p) });
+                }
+            }
+            (format!("Welch's ANOVA (F {:.0}, {:.1}) + Welch t (Holm)", f.df1, f.df2), TestResult { statistic: f.f, p: f.p, method: "exact" }, ph)
+        })
+    };
+    let mut notes = Vec::new();
+    let ((test, result, posthoc), other) = match family {
+        Family::Rank => (rank?, param),
+        Family::Parametric => (param?, rank),
+    };
+    let secondary = match other {
+        Ok((t, r, _)) => Some(Secondary { test: t, statistic: r.statistic, p: r.p }),
+        Err(e) => {
+            notes.push(format!("The other test could not run: {e}"));
+            None
+        }
+    };
+
+    // estimates with intervals (two groups)
+    let mut effects = Vec::new();
+    if groups.len() == 2 {
+        let (a, b) = (&groups[0].1, &groups[1].1);
+        if paired {
+            if let Ok(t) = ptest::paired_t(a, b, LEVEL) {
+                effects.push(ptest::Effect { name: "mean difference (paired)", estimate: t.estimate, ci: t.ci });
+            }
+            if let Ok(e) = ptest::cohen_dz(a, b, LEVEL) {
+                effects.push(e);
+            }
+            if let Ok((e, left)) = ptest::paired_ratio(a, b, LEVEL) {
+                effects.push(e);
+                if left > 0 {
+                    notes.push(format!("{left} pair(s) with a value <= 0 were left out of the ratio of geometric means."));
+                }
+            }
+            let up = a.iter().zip(b).filter(|(x, y)| y > x).count();
+            notes.push(format!("{up} of {} pairs increased from {} to {}.", a.len(), groups[0].0, groups[1].0));
+        } else {
+            if let Ok(t) = ptest::welch_t(a, b, LEVEL) {
+                effects.push(ptest::Effect { name: "difference of means (Welch)", estimate: t.estimate, ci: t.ci });
+            }
+            if let Ok(e) = ptest::hodges_lehmann(a, b, LEVEL) {
+                effects.push(e);
+            }
+            if let Ok(e) = ptest::hedges_g(a, b, LEVEL) {
+                effects.push(e);
+            }
+        }
+    }
+    if groups.iter().any(|(_, v)| v.len() < 3) {
+        notes.push("A group has fewer than 3 samples: no test can say much at this size.".into());
+    }
+    if family == Family::Rank && groups.len() == 2 {
+        // the smallest p the exact rank test can give (Mann-Whitney 2/C(n1+n2, n1); Wilcoxon 2/2^n)
+        let min_p = if paired { 2.0 / 2f64.powi(groups[0].1.len() as i32) } else {
+            let (n1, n2) = (groups[0].1.len() as f64, groups[1].1.len() as f64);
+            2.0 * (ln_gamma(n1 + 1.0) + ln_gamma(n2 + 1.0) - ln_gamma(n1 + n2 + 1.0)).exp()
+        };
+        if min_p > 0.05 {
+            notes.push(format!("With these group sizes the rank test cannot reach p < 0.05 (smallest possible p = {min_p:.3})."));
+        }
+    }
+    notes.push("Each sample is one unit of analysis (cells are not independent replicates).".into());
     let summaries = groups.iter().map(|(name, v)| GroupSummary { name: name.clone(), n: v.len(), median: stats::percentile(v, 50.0), values: v.clone() }).collect();
-    Ok(Comparison { test, method: result.method, statistic: result.statistic, p: result.p, stars: stars(result.p), posthoc, groups: summaries, dropped })
+    Ok(Comparison { test, method: result.method, statistic: result.statistic, p: result.p, stars: stars(result.p), posthoc, groups: summaries, dropped, secondary, effects, notes })
 }
 
 // ---- kinetics (engine: run_kinetic) --------------------------------------------------------------------------------

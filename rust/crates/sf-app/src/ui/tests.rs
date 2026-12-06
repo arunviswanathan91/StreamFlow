@@ -3545,7 +3545,7 @@ fn measure_what_the_cross_entropy_test_detects() {
                 let d = emb.input.d();
                 let sub = embed::EmbedInput { rows: idx.iter().map(|&i| emb.input.rows[i]).collect(), feats: idx.iter().flat_map(|&i| emb.input.feats[i * d..(i + 1) * d].iter().copied()).collect(), request: emb.input.request.clone(), notes: vec![] };
                 let xy = embed::run_embedding(&sub).unwrap();
-                per_group.push(crate::map_compare::point_cross_entropy(&embed::Embedding { input: sub, xy }).unwrap().ce);
+                per_group.push(crate::map_compare::point_cross_entropy(&embed::Embedding { input: sub, xy, quality: None }).unwrap().ce);
             }
             let ks = sf_core::crossentropy::ks_two_sample(&per_group[0], &per_group[1]).unwrap();
             eprintln!("        separate maps per group: D {:.3} p {:.2e}", ks.d, ks.p);
