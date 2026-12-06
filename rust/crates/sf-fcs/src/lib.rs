@@ -738,4 +738,95 @@ mod tests {
         // most mutations hit the DATA segment (values change, the file still reads), so some files must still read
         assert!(ok > 500, "{ok} mutants read");
     }
+
+    /// Plan E3 fuzz test: thousands of seeded mutations of valid files (bytes changed in HEADER and TEXT, numbers
+    /// made huge, negative or zero, delimiters doubled, files cut anywhere) never panic and never hand back an
+    /// inconsistent result: the reader answers Ok with events = n_events x parameters, or Err.
+    #[test]
+    fn mutated_and_cut_files_never_panic_or_read_inconsistently() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let fdata: Vec<f32> = (0..60).map(|i| i as f32 * 1.5).collect();
+        let idata: Vec<u8> = (0..60u16).flat_map(|v| v.to_le_bytes()).collect();
+        let mut bases = vec![
+            make_with(&["FSC-A", "SSC-A", "FL1-A"], &fdata, Some(20), true, None),
+            make("I", "1,2", 16, 1024, idata, 2, 30),
+            make("F", "1,2,3,4", 32, 262144, fdata.iter().flat_map(|v| v.to_le_bytes()).collect(), 3, 20),
+        ];
+        if let Ok(dir) = std::env::var("STREAMFLOW_TEST_ASSETS") {
+            if let Ok(b) = std::fs::read(std::path::Path::new(&dir).join("fcs/multi stain/AF700 alone.fcs")) {
+                bases.push(b);
+            }
+        }
+        let huge = [&b"99999999999999999999"[..], b"-1", b"0", b"18446744073709551615", b"4294967296", b"NaN", b""];
+        let mut checked = 0;
+        for base in &bases {
+            let text_end = base.len().min(4096);
+            for _ in 0..1500 {
+                let mut b = base.clone();
+                match next() % 5 {
+                    0 => {
+                        // change 1-4 bytes in HEADER / TEXT
+                        for _ in 0..1 + next() % 4 {
+                            let at = (next() as usize) % text_end;
+                            b[at] = match next() % 4 {
+                                0 => b'0' + (next() % 10) as u8,
+                                1 => b'/',
+                                2 => b' ',
+                                _ => (next() % 256) as u8,
+                            };
+                        }
+                    }
+                    1 => {
+                        // a number in the TEXT replaced by a hostile one
+                        let digits: Vec<usize> = (0..text_end).filter(|&i| b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_digit())).collect();
+                        if let Some(&at) = digits.get((next() as usize) % digits.len().max(1)) {
+                            let mut end = at;
+                            while end < b.len() && b[end].is_ascii_digit() {
+                                end += 1;
+                            }
+                            let h = huge[(next() as usize) % huge.len()];
+                            b.splice(at..end, h.iter().copied());
+                        }
+                    }
+                    2 => {
+                        // cut anywhere
+                        let at = (next() as usize) % b.len();
+                        b.truncate(at);
+                    }
+                    3 => {
+                        // a delimiter doubled or removed
+                        let slashes: Vec<usize> = (0..text_end).filter(|&i| b[i] == b'/').collect();
+                        if let Some(&at) = slashes.get((next() as usize) % slashes.len().max(1)) {
+                            if next() % 2 == 0 { b.insert(at, b'/') } else { b.remove(at); }
+                        }
+                    }
+                    _ => {
+                        // bytes appended or the DATA segment scrambled
+                        if next() % 2 == 0 {
+                            b.extend((0..(next() % 64)).map(|_| (next() % 256) as u8));
+                        } else {
+                            let n = b.len();
+                            for _ in 0..8 {
+                                let at = n - 1 - (next() as usize) % n.min(512);
+                                b[at] = (next() % 256) as u8;
+                            }
+                        }
+                    }
+                }
+                let r = std::panic::catch_unwind(|| Fcs::parse(&b));
+                let r = r.unwrap_or_else(|_| panic!("the reader panicked on a mutation of a {}-byte file", base.len()));
+                if let Ok(f) = r {
+                    assert_eq!(f.events.len(), f.n_events * f.params.len(), "inconsistent read");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4500);
+    }
 }
