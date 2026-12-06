@@ -427,6 +427,15 @@ impl Session {
     }
 
     /// A synchronized group's gate moved in one sample: the others follow and the group's version becomes this one.
+    /// The group whose members this gate moves together in, when it is group-owned and synced.
+    pub fn synced_group(&self, sample: usize, node: NodeId) -> Option<String> {
+        let path = self.states[sample].tree.path(node).ok()?;
+        let i = self.applied_index(sample, &path)?;
+        let group = self.applied[i].group.clone();
+        let synced = if group == ALL_SAMPLES { self.all_synced } else { self.group(&group).map_or(false, |g| g.synced) };
+        synced.then_some(group)
+    }
+
     pub(super) fn propagate_if_synced(&mut self, sample: usize, node: NodeId) {
         let Some(path) = self.states[sample].tree.path(node).ok() else { return };
         let Some(i) = self.applied_index(sample, &path) else { return };

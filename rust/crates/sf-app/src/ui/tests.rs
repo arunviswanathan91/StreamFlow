@@ -5503,3 +5503,41 @@ fn an_agent_unmixes_by_truols_and_the_unstained_tube_comes_out_empty() {
     assert!(app.run_tool("spectral_unmix", &j(r#"{"method":"truols","autofluorescence":true,"samples":[7]}"#)).is_error);
     assert!(app.run_tool("spectral_unmix", &j(r#"{"method":"magic"}"#)).text.contains("truols"));
 }
+
+#[test]
+fn an_agent_carries_a_gate_to_shifted_samples_and_it_follows_the_population() {
+    // CD4: a negative and a positive peak; in samples 1 and 2 the whole channel reads brighter (staining drift)
+    let mut app = App::new();
+    let mut rng = Rng::new(9);
+    for (s, gain) in [1.0f64, 4.0, 4.0].iter().enumerate() {
+        let events: Vec<f32> = (0..8000)
+            .flat_map(|_| {
+                let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
+                let z = (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
+                let pos = rng.next_f64() < if s == 0 { 0.3 } else { 0.5 };
+                let base: f64 = if pos { 3000.0 } else { 150.0 };
+                [(50_000.0 + 5000.0 * z) as f32, (gain * base * (0.25 * z).exp()) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("d{s}.fcs"), &["FSC-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    let lg = ScaleSpec::Logicle { t: 262_144.0, w: 0.5, m: 4.5, a: 0.0 };
+    let t = lg.build().unwrap();
+    let gate = Gate::interval("CD4-A", t.forward(700.0), t.forward(200_000.0)).unwrap().with_scales(lg.clone(), ScaleSpec::Identity);
+    app.session.paste_gate(0, GateTree::ROOT, gate, "CD4+").unwrap();
+    let r = app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let line = r.text.lines().find(|l| l.contains("sample 1 (")).unwrap();
+    let pct = |key: &str| -> f64 { line.split(key).nth(1).unwrap().trim().split('%').next().unwrap().parse().unwrap() };
+    assert!((pct("adapted") - 50.0).abs() < 2.5, "the adapted gate finds the 50% positive: {line}");
+    assert!(pct("plain copy") > 55.0, "the plain copy also takes in brightened negatives: {line}");
+    assert!(line.contains("CD4-A peaks"), "{line}");
+    assert!(r.text.contains("Nothing was changed") && app.session.tree(1).find(&["CD4+"]).is_none(), "report only by default");
+    let a = app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"],"apply":true}"#));
+    assert!(a.text.contains("Applied to 2 sample(s)"), "{}", a.text);
+    let n1 = app.session.tree(1).find(&["CD4+"]).unwrap();
+    let share = app.session.count(1, n1) as f64 / 8000.0;
+    assert!((share - 0.5).abs() < 0.025, "{share}");
+    assert!(app.session.undo(1) && app.session.tree(1).find(&["CD4+"]).is_none(), "one undo step");
+    assert!(app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":[]}"#)).is_error);
+}

@@ -1,5 +1,6 @@
 //! Gates, Boolean mask gates and the depth-independent gating tree for StreamFLOW.
 
+pub mod adapt;
 pub mod discover;
 pub mod gate;
 pub mod gatingml;

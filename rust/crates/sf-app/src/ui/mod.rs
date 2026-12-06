@@ -3,6 +3,7 @@
 
 mod comp_view;
 mod analysis_view;
+mod assistant_adapt;
 mod assistant_analysis;
 mod assistant_batch;
 mod assistant_composition;
