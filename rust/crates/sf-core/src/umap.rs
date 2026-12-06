@@ -615,6 +615,152 @@ fn layout(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<(Vec<
     Ok((y, kept))
 }
 
+// ---- placing new points on a finished map (umap-learn's `transform`) ---------------------------------------------
+
+/// New points placed on a finished map.
+#[derive(Debug, Clone)]
+pub struct Placed {
+    /// `n_new x 2`, row-major.
+    pub embedding: Vec<f64>,
+    /// Per new point: the distance to its nearest reference point, divided by the 99th percentile of the reference
+    /// points' own nearest-neighbour distances. Above 1 the point is unlike anything in the map: it is placed among
+    /// its nearest reference points all the same (a transform cannot open a new island).
+    pub novelty: Vec<f64>,
+}
+
+/// The `k` nearest reference points of each query (`(index, distance)`, nearest first), brute force on all cores.
+fn knn_query(reference: &[f64], n_ref: usize, query: &[f64], n_q: usize, d: usize, k: usize) -> Vec<Vec<(u32, f64)>> {
+    let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(16).max(1);
+    let chunk = n_q.div_ceil(threads).max(1);
+    let mut out: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n_q];
+    std::thread::scope(|s| {
+        for (t, part) in out.chunks_mut(chunk).enumerate() {
+            s.spawn(move || {
+                for (o, slot) in part.iter_mut().enumerate() {
+                    let q = &query[(t * chunk + o) * d..(t * chunk + o + 1) * d];
+                    let mut best: Vec<(u32, f64)> = Vec::with_capacity(k + 1);
+                    for j in 0..n_ref {
+                        let r = &reference[j * d..(j + 1) * d];
+                        let d2: f64 = q.iter().zip(r).map(|(a, b)| (a - b) * (a - b)).sum();
+                        if best.len() < k || d2 < best[best.len() - 1].1 {
+                            let at = best.partition_point(|e| e.1 <= d2);
+                            best.insert(at, (j as u32, d2));
+                            best.truncate(k);
+                        }
+                    }
+                    *slot = best.into_iter().map(|(j, d2)| (j, d2.sqrt())).collect();
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Place `query` (`n_q x d`, the same features and transform as the map's data) on a finished map of `reference`
+/// (`n_ref x d`) laid out at `ref_embedding` (`n_ref x 2`), the way umap-learn's `transform` does: each new point's
+/// `n_neighbors` nearest reference points, memberships `exp(-d / sigma)` with no local-connectivity offset
+/// (`local_connectivity - 1 = 0`), a start at the membership-weighted mean of those points' positions, then
+/// `n_epochs / 3` epochs (100 for up to 10,000 new points, else 30, when the map's were the default) at a quarter of
+/// the learning rate, moving only the new points: the map itself does not change.
+pub fn umap_transform(reference: &[f64], n_ref: usize, d: usize, ref_embedding: &[f64], query: &[f64], n_q: usize, params: &UmapParams) -> Result<Placed, String> {
+    if reference.len() != n_ref * d || query.len() != n_q * d || ref_embedding.len() != n_ref * 2 || d == 0 {
+        return Err("the new events do not match the map's features".into());
+    }
+    if query.iter().chain(reference).any(|v| !v.is_finite()) {
+        return Err("the events contain non-finite values".into());
+    }
+    let k = params.n_neighbors.min(n_ref.saturating_sub(1)).max(1);
+    if n_ref < 2 || n_q == 0 {
+        return Err("nothing to place".into());
+    }
+    let (a, b) = find_ab(params.min_dist, params.spread)?;
+    let nb = knn_query(reference, n_ref, query, n_q, d, k);
+    // how unusual each new point is: against the reference's own nearest-neighbour distances (a seeded sample of 2000)
+    let mut rng = Rng::new(params.seed ^ 0x5EED);
+    let probe: Vec<usize> = if n_ref <= 2000 { (0..n_ref).collect() } else { (0..2000).map(|_| rng.below(n_ref)).collect() };
+    let probe_data: Vec<f64> = probe.iter().flat_map(|&i| reference[i * d..(i + 1) * d].iter().copied()).collect();
+    let own = knn_query(reference, n_ref, &probe_data, probe.len(), d, 2);
+    let mut nn: Vec<f64> = own.iter().map(|v| v.iter().find(|e| e.1 > 0.0).map_or(0.0, |e| e.1)).collect();
+    nn.sort_by(f64::total_cmp);
+    let p99 = nn[((0.99 * (nn.len() - 1) as f64).round() as usize).min(nn.len() - 1)].max(1e-12);
+    let novelty: Vec<f64> = nb.iter().map(|v| v[0].1 / p99).collect();
+    // memberships (rho = 0) and the starting positions
+    let target = (k as f64).log2();
+    let mut edges: Vec<(u32, u32, f64)> = Vec::with_capacity(n_q * k);
+    let mut y = vec![0.0; n_q * 2];
+    for (i, row) in nb.iter().enumerate() {
+        let ds: Vec<f64> = row.iter().map(|e| e.1).collect();
+        let sigma = sigma_for(&ds, target).max(1e-3 * ds.iter().sum::<f64>() / ds.len() as f64).max(1e-12);
+        let w: Vec<f64> = ds.iter().map(|&x| (-x / sigma).exp()).collect();
+        let tot: f64 = w.iter().sum();
+        for (e, &wi) in row.iter().zip(&w) {
+            let j = e.0 as usize;
+            let share = if tot > 0.0 { wi / tot } else { 1.0 / w.len() as f64 };
+            y[2 * i] += share * ref_embedding[2 * j];
+            y[2 * i + 1] += share * ref_embedding[2 * j + 1];
+            if wi > 0.0 {
+                edges.push((i as u32, e.0, wi));
+            }
+        }
+    }
+    let n_epochs = params.n_epochs.map(|e| (e / 3).max(1)).unwrap_or(if n_q <= 10_000 { 100 } else { 30 });
+    let wmax = edges.iter().map(|e| e.2).fold(0.0, f64::max);
+    edges.retain(|e| e.2 >= wmax / n_epochs as f64);
+    let eps: Vec<f64> = edges.iter().map(|e| wmax / e.2).collect();
+    let mut next_pos = eps.clone();
+    let neg_eps: Vec<f64> = eps.iter().map(|e| e / params.negative_sample_rate as f64).collect();
+    let mut next_neg = neg_eps.clone();
+    let lr = params.learning_rate / 4.0;
+    for epoch in 0..n_epochs {
+        let alpha = lr * (1.0 - epoch as f64 / n_epochs as f64);
+        for (e, &(i, j, _)) in edges.iter().enumerate() {
+            if next_pos[e] > epoch as f64 {
+                continue;
+            }
+            let (i, j) = (i as usize, j as usize);
+            let (dx, dy) = (y[2 * i] - ref_embedding[2 * j], y[2 * i + 1] - ref_embedding[2 * j + 1]);
+            let c = attraction_coeff(dx * dx + dy * dy, a, b);
+            y[2 * i] += clip(c * dx) * alpha;
+            y[2 * i + 1] += clip(c * dy) * alpha;
+            next_pos[e] += eps[e];
+            let n_neg = ((epoch as f64 - next_neg[e]) / neg_eps[e]).floor() + 1.0;
+            for _ in 0..(n_neg.max(0.0) as usize) {
+                let r = rng.below(n_ref);
+                let (dx, dy) = (y[2 * i] - ref_embedding[2 * r], y[2 * i + 1] - ref_embedding[2 * r + 1]);
+                let c = repulsion_coeff(dx * dx + dy * dy, a, b, 1.0);
+                if c > 0.0 {
+                    y[2 * i] += clip(c * dx) * alpha;
+                    y[2 * i + 1] += clip(c * dy) * alpha;
+                }
+            }
+            next_neg[e] += n_neg.max(0.0) * neg_eps[e];
+        }
+    }
+    if y.iter().any(|v| !v.is_finite()) {
+        return Err("placing the events diverged (non-finite coordinates)".into());
+    }
+    Ok(Placed { embedding: y, novelty })
+}
+
+/// `sigma` with `sum_j exp(-d_j / sigma) = target` (no offset), by bisection.
+fn sigma_for(dists: &[f64], target: f64) -> f64 {
+    let (mut lo, mut hi, mut mid) = (0.0f64, f64::INFINITY, 1.0f64);
+    for _ in 0..64 {
+        let psum: f64 = dists.iter().map(|&d| (-d / mid).exp()).sum();
+        if (psum - target).abs() < 1e-5 {
+            break;
+        }
+        if psum > target {
+            hi = mid;
+            mid = (lo + hi) / 2.0;
+        } else {
+            lo = mid;
+            mid = if hi.is_infinite() { mid * 2.0 } else { (lo + hi) / 2.0 };
+        }
+    }
+    mid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,5 +938,46 @@ mod tests {
         bad[0] = f64::INFINITY;
         assert!(umap(&bad, 30, 5, &UmapParams::default()).is_err());
         assert!(umap(&x[..7], 30, 5, &UmapParams::default()).is_err());
+    }
+
+    /// umap-learn's transform: new events from known populations land in their own population on the map, the map
+    /// does not move, and events unlike anything in it are flagged.
+    #[test]
+    fn new_events_land_in_their_own_population_and_strangers_are_flagged() {
+        let mut r = Rng::new(17);
+        let mut g = move || {
+            let (u, v) = (r.next_f64().max(1e-300), r.next_f64());
+            (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+        };
+        let d = 6;
+        let centre = |c: usize, j: usize| if j == c { 7.0 } else if j == c + 3 { -5.0 } else { 0.0 };
+        let mut make = |n: usize, off: usize| -> (Vec<f64>, Vec<usize>) {
+            let lab: Vec<usize> = (0..n).map(|i| (i + off) % 3).collect();
+            (lab.iter().flat_map(|&c| (0..d).map(move |j| centre(c, j)).collect::<Vec<_>>()).map(|m| m + g()).collect(), lab)
+        };
+        let (refd, reflab) = make(900, 0);
+        let params = UmapParams { n_epochs: Some(200), ..Default::default() };
+        let map = umap(&refd, 900, d, &params).unwrap();
+        let (newd, newlab) = make(300, 1);
+        // three strangers far from every population
+        let mut q = newd.clone();
+        for _ in 0..3 {
+            q.extend((0..d).map(|j| if j == 0 { 40.0 } else { 25.0 }));
+        }
+        let p = umap_transform(&refd, 900, d, &map, &q, 303, &params).unwrap();
+        // each population's centre on the map
+        let cen: Vec<(f64, f64)> = (0..3).map(|c| {
+            let idx: Vec<usize> = (0..900).filter(|&i| reflab[i] == c).collect();
+            (idx.iter().map(|&i| map[2 * i]).sum::<f64>() / idx.len() as f64, idx.iter().map(|&i| map[2 * i + 1]).sum::<f64>() / idx.len() as f64)
+        }).collect();
+        let nearest = |x: f64, y: f64| (0..3).min_by(|&a, &b| ((x - cen[a].0).powi(2) + (y - cen[a].1).powi(2)).total_cmp(&((x - cen[b].0).powi(2) + (y - cen[b].1).powi(2)))).unwrap();
+        let right = (0..300).filter(|&i| nearest(p.embedding[2 * i], p.embedding[2 * i + 1]) == newlab[i]).count();
+        assert!(right >= 294, "{right} of 300 in their own population");
+        let usual = (0..300).filter(|&i| p.novelty[i] <= 1.0).count();
+        assert!(usual >= 285, "{usual} of 300 ordinary events look ordinary");
+        assert!((300..303).all(|i| p.novelty[i] > 3.0), "{:?}", &p.novelty[300..]);
+        // seeded
+        assert_eq!(umap_transform(&refd, 900, d, &map, &q, 303, &params).unwrap().embedding, p.embedding);
+        assert!(umap_transform(&refd, 900, d + 1, &map, &q, 303, &params).is_err());
     }
 }

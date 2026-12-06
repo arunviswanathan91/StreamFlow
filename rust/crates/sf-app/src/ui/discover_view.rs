@@ -1322,6 +1322,32 @@ impl App {
         });
     }
 
+    /// Take a map that has had samples added ([`embed::extend_map`]): the same map, more events. Comparisons made on
+    /// the earlier events are dropped; the map is attached again when it is open for gating.
+    pub(super) fn disc_take_extended(&mut self, emb: embed::Embedding, clus: Option<ClusterResult>) -> Result<(), String> {
+        for &s in &emb.input.request.samples {
+            if let Some(x) = self.disc.sel.get_mut(s) {
+                *x = true;
+            }
+        }
+        self.disc.input = Some(emb.input.clone());
+        self.disc.range = None;
+        self.disc.tex = None;
+        self.disc.cmp.reset();
+        if self.disc.color == ColorBy::Changed {
+            self.disc.color = ColorBy::Density;
+        }
+        if clus.is_some() {
+            self.disc.clus = clus;
+        }
+        let attached = (0..self.session.samples().len()).any(|s| self.session.sample(s).has_map());
+        self.disc.emb = Some(emb.clone());
+        if attached {
+            embed::attach_map(&mut self.session, &emb)?;
+        }
+        Ok(())
+    }
+
     /// Hand the current map to the gating system and show it as an ordinary plot in the Workstation.
     pub fn disc_open_map(&mut self) {
         let Some(emb) = self.disc.emb.clone() else {

@@ -1228,6 +1228,75 @@ pub fn approve_rules(session: &mut Session, input: &EmbedInput, rules: &[Rule], 
     place_all(session, plan)
 }
 
+// ---- adding samples to a finished map (plan B7) ----------------------------------------------------------------
+
+/// What [`extend_map`] added.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapExtension {
+    pub samples: Vec<usize>,
+    pub events: usize,
+    /// New events farther from every map event than 99% of map events are from their nearest neighbour: unlike
+    /// anything in the map, placed beside their nearest map events all the same.
+    pub novel: usize,
+    /// New events given a cluster by the clustering's model (`None` = no clustering yet).
+    pub clustered: Option<usize>,
+}
+
+/// Put more samples on a finished UMAP or densMAP map without moving it: their events are pooled the same way (same
+/// population, markers, transform, events per sample unless given) and placed by umap-learn's transform; with
+/// clusters, each new event gets its cluster from the clustering's model. Returns the extended map and clusters.
+pub fn extend_map(session: &mut Session, emb: &Embedding, clus: Option<&ClusterResult>, samples: &[usize], per_sample: Option<usize>) -> Result<(Embedding, Option<ClusterResult>, MapExtension), String> {
+    let req0 = &emb.input.request;
+    let params = match req0.method {
+        Method::Umap { n_neighbors, min_dist } => UmapParams { n_neighbors, min_dist, seed: req0.seed, ..Default::default() },
+        Method::Densmap { n_neighbors, min_dist } => UmapParams { n_neighbors, min_dist, seed: req0.seed, ..UmapParams::densmap() },
+        _ => return Err(format!("only a UMAP or densMAP map can take new samples without being redrawn ({} has no transform for new events); run the map again with every sample", req0.method.label())),
+    };
+    let new: Vec<usize> = samples.iter().copied().filter(|s| !req0.samples.contains(s)).collect();
+    if new.is_empty() {
+        return Err("those samples are already on the map".into());
+    }
+    let req = EmbedRequest { samples: new.clone(), per_sample: per_sample.unwrap_or(req0.per_sample), ..req0.clone() };
+    let add = build_input(session, &req)?;
+    let (n_ref, d) = (emb.input.n(), emb.input.d());
+    if add.d() != d {
+        return Err("the new samples do not have the map's markers".into());
+    }
+    let placed = sf_core::umap::umap_transform(&emb.input.feats, n_ref, d, &emb.xy, &add.feats, add.n(), &params)?;
+    let novel = placed.novelty.iter().filter(|&&v| v > 1.0).count();
+    let mut input = emb.input.clone();
+    input.rows.extend_from_slice(&add.rows);
+    input.feats.extend_from_slice(&add.feats);
+    input.request.samples.extend_from_slice(&new);
+    input.notes.extend(add.notes.iter().map(|n| format!("added later: {n}")));
+    let mut xy = emb.xy.clone();
+    xy.extend_from_slice(&placed.embedding);
+    let out = Embedding { input, xy, quality: emb.quality.clone() };
+    let mut clustered = None;
+    let clus = match clus {
+        Some(c) => {
+            let mut c = c.clone();
+            let labels = match &c.model {
+                Some(m) => m.predict(&add.feats, add.n())?,
+                None => vec![None; add.n()],
+            };
+            clustered = Some(labels.iter().filter(|l| l.is_some()).count());
+            for &l in labels.iter().flatten() {
+                if let Some(n) = c.counts.get_mut(l) {
+                    *n += 1;
+                }
+            }
+            c.labels.extend(labels);
+            if let Some(conf) = c.confidence.as_mut() {
+                conf.extend(std::iter::repeat_n(f64::NAN, add.n()));
+            }
+            Some(c)
+        }
+        None => None,
+    };
+    Ok((out, clus, MapExtension { samples: new, events: add.n(), novel, clustered }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

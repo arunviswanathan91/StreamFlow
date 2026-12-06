@@ -49,6 +49,48 @@ fn fmt_n(n: usize) -> String {
     out
 }
 
+impl App {
+    /// `add_to_map` (plan B7): more samples on the finished UMAP / densMAP map, which does not move.
+    fn d_add_to_map(&mut self, input: &Json) -> Result<String, String> {
+        if self.disc.is_busy() {
+            return Err("a map or a clustering is still running: wait_for_job first".into());
+        }
+        let emb = self.disc.emb.clone().ok_or("there is no map yet: run_dim_reduction first")?;
+        let n = self.session.samples().len();
+        let samples: Vec<usize> = match input.get("samples").and_then(Json::as_arr) {
+            Some(a) if !a.is_empty() => a.iter().filter_map(Json::as_f64).filter(|&v| v >= 0.0 && (v as usize) < n && v.fract() == 0.0).map(|v| v as usize).collect(),
+            _ => return Err("'samples' is required: the samples to put on the map".into()),
+        };
+        let per = num(input, "events_per_sample").map(|v| v.max(1.0) as usize);
+        let (emb2, clus2, ext) = crate::embed::extend_map(&mut self.session, &emb, self.disc.clus.as_ref(), &samples, per)?;
+        let total = emb2.input.n();
+        self.disc_take_extended(emb2, clus2)?;
+        let names: Vec<String> = ext.samples.iter().map(|&s| format!("{s} ({})", self.session.sample(s).name)).collect();
+        let mut out = format!(
+            "Placed {} events of {} sample(s) on the map without moving it (umap-learn's transform: each event starts at the weighted mean of its {} nearest map events and is optimised against the fixed map): {}. The map now holds {} events.",
+            fmt_n(ext.events),
+            ext.samples.len(),
+            match emb.input.request.method { crate::embed::Method::Umap { n_neighbors, .. } | crate::embed::Method::Densmap { n_neighbors, .. } => n_neighbors, _ => 15 },
+            names.join(", "),
+            fmt_n(total)
+        );
+        let pct = 100.0 * ext.novel as f64 / ext.events.max(1) as f64;
+        out.push_str(&format!(
+            "
+{} of the new events ({pct:.1}%) are farther from every map event than 99% of map events are from their nearest neighbour.{}",
+            fmt_n(ext.novel),
+            if pct > 5.0 { " That is a lot: these samples hold cells the map was not made from, and a transform puts them beside the nearest known population instead of on an island of their own. Run the map again with all samples before reading new populations from it." } else { " Expected for samples like the map's own." }
+        ));
+        if let Some(c) = ext.clustered {
+            out.push_str(&format!("
+The clustering's model gave {} of them a cluster{}.", fmt_n(c), if c < ext.events { " (the rest fit no cluster)" } else { "" }));
+        }
+        out.push_str("
+The map quality figures still describe the original events.");
+        Ok(out)
+    }
+}
+
 /// The longest a single wait may take: MCP clients give up on a call after about a minute.
 pub const MAX_WAIT_S: f64 = 50.0;
 
@@ -57,6 +99,7 @@ impl App {
         let r = match name {
             "run_dim_reduction" => self.d_embed(input).map(ToolOutput::ok),
             "run_clustering" => self.d_cluster(input).map(ToolOutput::ok),
+            "add_to_map" => self.d_add_to_map(input).map(ToolOutput::ok),
             "job_status" => Ok(ToolOutput::ok(self.d_status())),
             "wait_for_job" => Ok(ToolOutput::ok(self.d_wait(input))),
             "cancel_job" => Ok(ToolOutput::ok(match self.disc_cancel_jobs() {

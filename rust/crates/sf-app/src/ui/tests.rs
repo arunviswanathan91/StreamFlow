@@ -5973,6 +5973,54 @@ fn an_agent_gates_a_population_from_the_shape_of_the_data() {
 }
 
 #[test]
+fn an_agent_adds_a_sample_to_a_finished_map_and_hears_when_it_holds_new_cells() {
+    // a and b: CD3- CD4- and CD3+ CD4+; c also holds CD3+ CD4- cells (a third of it) that the map never saw
+    let mut app = App::new();
+    for (si, name) in ["a.fcs", "b.fcs", "c.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(40 + si as u64);
+        let events: Vec<f32> = (0..1200)
+            .flat_map(|i| {
+                let (cd3, cd4) = match (si, i % 3) {
+                    (2, 2) => (8000.0, 200.0),
+                    (_, 0) => (8000.0, 6000.0),
+                    _ => (300.0, 200.0),
+                };
+                [(cd3 * (0.8 + 0.4 * rng.next_f64())) as f32, (cd4 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    assert!(app.run_tool("add_to_map", &j(r#"{"samples":[2]}"#)).text.contains("no map yet"));
+    run(&mut app, "run_dim_reduction", r#"{"samples":[0,1],"markers":["CD3-A","CD4-A"],"events_per_sample":300,"method":"umap","n_neighbors":10,"seed":1}"#);
+    run(&mut app, "wait_for_job", "{}");
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":3}"#);
+    run(&mut app, "wait_for_job", "{}");
+    run(&mut app, "map_to_gating", "{}");
+    let before: Vec<f64> = app.disc.emb.as_ref().unwrap().xy.clone();
+    let add = run(&mut app, "add_to_map", r#"{"samples":[2]}"#);
+    assert!(add.text.contains("Placed 300 events of 1 sample(s)") && add.text.contains("now holds 900 events"), "{}", add.text);
+    assert!(add.text.contains("That is a lot"), "a third of c is new: {}", add.text);
+    assert!(add.text.contains("gave 300 of them a cluster"), "{}", add.text);
+    let emb = app.disc.emb.as_ref().unwrap();
+    assert_eq!(&emb.xy[..before.len()], &before[..], "the map itself does not move");
+    assert_eq!(app.disc.clus.as_ref().unwrap().labels.len(), 900);
+    // c is part of the gating map now
+    assert!(app.session.sample(2).has_map());
+    assert_eq!(app.session.count(2, app.session.tree(2).find(&[crate::embed::MAP_POPULATION]).unwrap()), 300);
+    assert!(app.run_tool("add_to_map", &j(r#"{"samples":[2]}"#)).text.contains("already on the map"));
+    // a t-SNE map cannot take new samples
+    run(&mut app, "run_dim_reduction", r#"{"samples":[0],"markers":["CD3-A","CD4-A"],"events_per_sample":200,"method":"tsne","perplexity":10}"#);
+    run(&mut app, "wait_for_job", "{}");
+    assert!(app.run_tool("add_to_map", &j(r#"{"samples":[1]}"#)).text.contains("only a UMAP or densMAP map"));
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();
