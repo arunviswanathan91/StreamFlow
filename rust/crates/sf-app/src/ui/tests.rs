@@ -5111,6 +5111,17 @@ fn fresh_run_fixes_gate_copies_panels_stacked_n_spillover_signs_and_control_tube
     assert!(ft.session.fmo("PE-A").is_some(), "recorded for the app");
     let warn = ft.run_tool("set_fmo_threshold", &j(r#"{"sample":1,"population":[],"channel":"PE-A"}"#));
     assert!(warn.text.contains("not named as an FMO"), "{}", warn.text);
+    // validation C-1: a plot with the FMO line on it (dashed) aborted the whole process at view_plot's 130 dpi
+    let mut fv = App::new();
+    let spread = |n: &str, pe: f32| LoadedSample::synthetic(n, &["FSC-A", "PE-A"], vec![262_144.0; 2], (0..400).flat_map(|i| [20_000.0 + 400.0 * i as f32, pe * (1.0 + (i % 50) as f32)]).collect());
+    fv.session.add_sample(spread("PE FMO.fcs", 3.0));
+    fv.session.add_sample(spread("sample 1.fcs", 60.0));
+    fv.set_headless();
+    assert!(!fv.run_tool("set_fmo_threshold", &j(r#"{"sample":0,"population":[],"channel":"PE-A"}"#)).is_error);
+    for args in [r#"{"sample":1,"population":[],"x_channel":"PE-A","y_channel":"FSC-A"}"#, r#"{"sample":1,"population":[],"x_channel":"FSC-A","y_channel":"PE-A"}"#, r#"{"sample":1,"population":[],"x_channel":"PE-A"}"#] {
+        let v = fv.run_tool("view_plot", &j(args));
+        assert!(!v.is_error && v.png.as_ref().is_some_and(|p| p.len() > 1000), "{args}: {}", v.text);
+    }
 }
 
 #[test]

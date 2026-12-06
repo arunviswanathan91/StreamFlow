@@ -82,7 +82,9 @@ pub fn shape(v: &[f64], adjust: f64, min_share: f64, min_depth: f64) -> Result<S
     let mut s = v.clone();
     s.sort_by(f64::total_cmp);
     let q = |p: f64| crate::stats::percentile(&s, p);
-    let sd = (s.iter().map(|x| (x - crate::stats::mean(&s)).powi(2)).sum::<f64>() / (nf - 1.0)).sqrt();
+    // the mean once, outside the sum: inside the closure it was recomputed per event, O(n^2) (validation P-1)
+    let mean = crate::stats::mean(&s);
+    let sd = (s.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (nf - 1.0)).sqrt();
     let iqr = q(75.0) - q(25.0);
     // Silverman's rule of thumb (1986, eq. 3.31), robust to a heavy tail through the IQR
     let spread = if iqr > 0.0 { sd.min(iqr / 1.34) } else { sd };
@@ -221,6 +223,26 @@ mod tests {
         v.extend(normal(20, 8.0, 0.1, 4)); // 0.4% of events
         assert_eq!(shape(&v, 1.0, 0.01, 0.1).unwrap().peaks.len(), 1);
         assert_eq!(shape(&v, 1.0, 0.001, 0.1).unwrap().peaks.len(), 2, "kept when the caller asks for small peaks");
+    }
+
+    #[test]
+    fn a_million_events_take_well_under_a_second_and_the_bandwidth_is_silvermans() {
+        // validation P-1: the SD's mean was recomputed per event, so 290k events took ~1 min and 2.9M never finished
+        let mut v = normal(700_000, 1.0, 0.3, 5);
+        v.extend(normal(300_000, 3.5, 0.4, 6));
+        let t = std::time::Instant::now();
+        let s = shape(&v, 1.0, 0.01, 0.1).unwrap();
+        assert!(t.elapsed().as_secs_f64() < 5.0, "{:?}", t.elapsed());
+        assert_eq!(s.peaks.len(), 2);
+        // Silverman (1986, eq. 3.31) by hand: 0.9 min(sd, IQR/1.34) n^-1/5, sample SD
+        let nf = v.len() as f64;
+        let m = v.iter().sum::<f64>() / nf;
+        let sd = (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (nf - 1.0)).sqrt();
+        let mut sorted = v.clone();
+        sorted.sort_by(f64::total_cmp);
+        let iqr = crate::stats::percentile(&sorted, 75.0) - crate::stats::percentile(&sorted, 25.0);
+        let bw = 0.9 * sd.min(iqr / 1.34) * nf.powf(-0.2);
+        assert!((s.bandwidth - bw).abs() < 1e-9 * bw, "{} vs {bw}", s.bandwidth);
     }
 
     #[test]

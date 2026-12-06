@@ -210,7 +210,7 @@ impl Canvas {
     fn stroke_path(&mut self, pts: &[(f32, f32)], st: &Stroke, clip: Clip) {
         let wpx = (st.width * self.scale).max(self.scale * 0.35);
         let half = wpx / 2.0;
-        let mut dash_pos = 0.0f32;
+        let mut dash_pos = 0.0f64;
         for seg in pts.windows(2) {
             let (a, b) = (seg[0], seg[1]);
             let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
@@ -221,21 +221,25 @@ impl Canvas {
             let spans: Vec<(f32, f32)> = match st.dash {
                 None => vec![(0.0, len)],
                 Some((on, off)) => {
-                    let (on, off) = ((on * self.scale).max(1.0), (off * self.scale).max(1.0));
-                    let period = on + off;
+                    // dash k covers [k period, k period + on) of the path's length, so each pass moves to the next
+                    // dash by index. Accumulating t in f32 stalled: t % period came out a hair below `on`, the step
+                    // was under half an ulp and the loop pushed empty spans until memory ran out (validation C-1)
+                    let (on, off) = (((on * self.scale).max(1.0)) as f64, ((off * self.scale).max(1.0)) as f64);
+                    let (period, l) = (on + off, len as f64);
                     let mut v = Vec::new();
-                    let mut t = 0.0;
-                    while t < len {
-                        let phase = (dash_pos + t) % period;
-                        if phase < on {
-                            let run = (on - phase).min(len - t);
-                            v.push((t, t + run));
-                            t += run;
-                        } else {
-                            t += period - phase;
+                    let mut k = (dash_pos / period).floor();
+                    loop {
+                        let d0 = k * period - dash_pos;
+                        if d0 >= l {
+                            break;
                         }
+                        let (t0, t1) = (d0.max(0.0), (d0 + on).min(l));
+                        if t1 > t0 {
+                            v.push((t0 as f32, t1 as f32));
+                        }
+                        k += 1.0;
                     }
-                    dash_pos += len;
+                    dash_pos += l;
                     v
                 }
             };
@@ -342,6 +346,28 @@ mod tests {
         assert!(edge.iter().any(|&v| v > 5 && v < 250), "a diagonal edge has partial pixels");
         let row: Vec<u8> = (0..r.width).map(|x| px(&r, x, 76)[0]).collect();
         assert!(row.iter().any(|&v| v < 60) && row.iter().any(|&v| v > 200), "dashes alternate");
+    }
+
+    #[test]
+    fn dashed_lines_finish_at_every_resolution_and_keep_their_rhythm() {
+        // validation C-1: at 130 dpi (scale 3.61 with supersampling) the f32 dash loop stalled on the third dash and
+        // view_plot aborted with a 16 GiB allocation as soon as an FMO line was on the plot
+        for dpi in [72.0, 96.0, 100.0, 120.0, 130.0, 144.0, 150.0, 200.0, 250.0, 300.0, 600.0] {
+            for len in [17.0, 100.0, 287.3, 331.0] {
+                let mut f = Figure::new(360.0, 40.0);
+                f.push(Item::Line { a: (5.0, 20.0), b: (5.0 + len, 20.0), stroke: Stroke::dashed([0, 0, 0, 255], 0.9, 4.0, 2.5) });
+                f.push(Item::Poly { pts: vec![(5.0, 30.0), (60.0, 30.0), (60.0, 35.0), (200.0, 35.0)], closed: false, fill: None, stroke: Some(Stroke::dashed([0, 0, 0, 255], 0.9, 4.0, 2.5)) });
+                assert!(rasterize(&f, dpi, false).is_ok(), "{dpi} dpi, {len} pt");
+            }
+        }
+        // at 130 dpi a 200 pt line has 200 / 6.5 ≈ 31 dashes, each followed by a gap
+        let mut f = Figure::new(220.0, 20.0);
+        f.push(Item::Line { a: (10.0, 10.0), b: (210.0, 10.0), stroke: Stroke::dashed([0, 0, 0, 255], 2.0, 4.0, 2.5) });
+        let r = rasterize(&f, 130.0, false).unwrap();
+        let y = (10.0 * 130.0 / 72.0) as u32;
+        let dark: Vec<bool> = (0..r.width).map(|x| px(&r, x, y)[0] < 128).collect();
+        let dashes = dark.windows(2).filter(|w| !w[0] && w[1]).count() + usize::from(dark[0]);
+        assert!((30..=32).contains(&dashes), "{dashes} dashes");
     }
 
     fn ink(r: &Raster, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
