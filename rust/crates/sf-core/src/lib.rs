@@ -2,10 +2,12 @@
 
 
 pub mod analysis;
+pub mod batchnorm;
 pub mod bgmm;
 pub mod classify;
 pub mod cluster;
 pub mod compensation;
+pub mod compositional;
 pub mod crossentropy;
 pub mod discovery;
 pub mod distrib;
@@ -14,12 +16,16 @@ pub mod fitting;
 pub mod flowgrid;
 pub mod flowjo;
 pub mod graphcluster;
+pub mod hdbscan;
+pub mod leiden;
 pub mod htest;
 pub mod json;
 pub mod kmeans;
 pub mod linalg;
 pub mod ptest;
 pub mod logicle;
+pub mod ot;
+pub mod panel;
 pub mod rng;
 pub mod scale;
 pub mod shape;
@@ -29,6 +35,7 @@ pub mod spectral_cell;
 pub mod xml;
 pub mod stats;
 pub mod threshold;
+pub mod truols;
 pub mod tsne;
 pub mod transforms;
 pub mod umap;
