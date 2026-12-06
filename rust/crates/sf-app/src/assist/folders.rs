@@ -332,6 +332,8 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "export_plot" => ("path", Write, &["png", "svg", "pdf"]),
         "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv"]),
         "save_analysis_log" => ("path", Write, &["md", "txt"]),
+        "save_spectral_library" => ("path", Write, &["sfl"]),
+        "check_spectral_library" => ("path", Read, &["sfl"]),
         "export_events" => ("folder", Folder, &[]),
         _ => return None,
     };

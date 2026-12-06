@@ -145,6 +145,84 @@ pub fn build_model(session: &Session, refs: &[Reference], unstained: Option<usiz
     build_model_with(session, refs, unstained, detectors, af_clusters, seed, SigMethod::default())
 }
 
+/// The dye spectra of a model as a library file (`.sfl`, JSON): the instrument they were measured on, the detectors,
+/// and per dye its peak-scaled signature, the control it came from and how it was extracted.
+pub fn library_json(model: &SpectralModel, instrument: &str) -> sf_core::json::Json {
+    use sf_core::json::Json;
+    let d = model.d();
+    let mut dyes = Json::obj();
+    for (f, name) in model.fluors.iter().enumerate() {
+        let info = &model.infos[f];
+        dyes = dyes.with(
+            name,
+            Json::obj()
+                .with("signature", Json::Arr((0..d).map(|j| Json::num(model.m[f * d + j])).collect()))
+                .with("control", Json::Str(info.sample.clone()))
+                .with("method", Json::Str(info.method.to_string()))
+                .with("peak_detector", Json::Str(info.peak_detector.clone())),
+        );
+    }
+    Json::obj()
+        .with("format", Json::Str("streamflow-spectral-library".into()))
+        .with("version", Json::num(1.0))
+        .with("instrument", Json::Str(instrument.to_string()))
+        .with("detectors", Json::Arr(model.detectors.iter().map(|x| Json::Str(x.clone())).collect()))
+        .with("dyes", dyes)
+}
+
+/// One dye of a library compared with the same dye now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibraryDiff {
+    pub dye: String,
+    /// Largest absolute difference of the peak-scaled spectra over the detectors both have, and where.
+    pub max_diff: f64,
+    pub at: String,
+    pub changed: bool,
+}
+
+/// Compare a model's spectra with a library (detectors matched by name; both spectra re-scaled to peak 1 over the
+/// detectors they share). A dye whose spectra differ by more than `tol` (peak-scaled; 0.03 is the usual line) in any
+/// detector has changed: a tandem lot, a laser or a filter. Returns the per-dye differences, the library's dyes this
+/// model has no control for, and the library's instrument.
+pub fn compare_library(model: &SpectralModel, lib: &sf_core::json::Json, tol: f64) -> Result<(Vec<LibraryDiff>, Vec<String>, String), String> {
+    use sf_core::json::Json;
+    if lib.get("format").and_then(Json::as_str) != Some("streamflow-spectral-library") {
+        return Err("not a StreamFLOW spectral library (.sfl from save_spectral_library)".into());
+    }
+    let ldet: Vec<String> = lib.get("detectors").and_then(Json::as_arr).ok_or("the library has no detectors")?.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    let dyes = lib.get("dyes").and_then(Json::as_obj).ok_or("the library has no dyes")?;
+    let shared: Vec<(usize, usize)> = model.detectors.iter().enumerate().filter_map(|(j, det)| ldet.iter().position(|l| l == det).map(|lj| (j, lj))).collect();
+    if shared.len() < 2 {
+        return Err(format!("the library and this model share {} detector(s); the library was made on other detectors ({})", shared.len(), ldet.join(", ")));
+    }
+    let d = model.d();
+    let mut out = Vec::new();
+    for (f, name) in model.fluors.iter().enumerate() {
+        let Some(entry) = dyes.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|e| e.1) else { continue };
+        let lsig: Vec<f64> = entry.get("signature").and_then(Json::as_arr).ok_or(format!("library dye {name} has no signature"))?.iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect();
+        if lsig.len() != ldet.len() {
+            return Err(format!("library dye {name} has {} values for {} detectors", lsig.len(), ldet.len()));
+        }
+        let now: Vec<f64> = shared.iter().map(|&(j, _)| model.m[f * d + j]).collect();
+        let then: Vec<f64> = shared.iter().map(|&(_, lj)| lsig[lj]).collect();
+        let (pn, pt) = (now.iter().cloned().fold(0.0, f64::max), then.iter().cloned().fold(0.0, f64::max));
+        if !(pn > 0.0) || !(pt > 0.0) {
+            continue;
+        }
+        let (mut worst, mut at) = (0.0f64, 0usize);
+        for k in 0..shared.len() {
+            let diff = (now[k] / pn - then[k] / pt).abs();
+            if diff > worst {
+                worst = diff;
+                at = k;
+            }
+        }
+        out.push(LibraryDiff { dye: name.clone(), max_diff: worst, at: model.detectors[shared[at].0].clone(), changed: worst > tol });
+    }
+    let only_lib: Vec<String> = dyes.keys().filter(|k| !model.fluors.iter().any(|f| f.eq_ignore_ascii_case(k))).cloned().collect();
+    Ok((out, only_lib, lib.get("instrument").and_then(Json::as_str).unwrap_or("").to_string()))
+}
+
 /// How a control's signature is extracted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SigMethod {

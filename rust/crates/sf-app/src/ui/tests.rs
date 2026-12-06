@@ -5805,6 +5805,33 @@ fn the_residuals_point_at_a_dye_without_a_control() {
     let line = r.text.lines().find(|l| l.contains("median residual")).unwrap_or_else(|| panic!("{}", r.text));
     let bv711: f64 = line.split("BV711-A ").nth(1).unwrap().split('%').next().unwrap().parse().unwrap();
     assert!(bv711 > 30.0, "{line}");
+    // the spectra as a library, and a later run checked against it
+    let dir = std::env::temp_dir().join(format!("sf-lib-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("multistain.sfl");
+    let p = Json::Str(path.display().to_string()).write();
+    let saved = app.run_tool("save_spectral_library", &j(&format!(r#"{{"path":{p}}}"#)));
+    assert!(!saved.is_error && saved.text.contains("Saved 5 dye spectra"), "{}", saved.text);
+    let same = app.run_tool("check_spectral_library", &j(&format!(r#"{{"path":{p}}}"#)));
+    assert!(same.text.contains("5 dye(s) compared, 0 changed"), "{}", same.text);
+    // a library whose FITC spectrum differs by 0.1 in one detector, and that holds a dye with no control today
+    let mut lib = Json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    if let Json::Obj(top) = &mut lib {
+        if let Some(Json::Obj(dyes)) = top.get_mut("dyes") {
+            let fitc = dyes.get("FITC").cloned().unwrap();
+            let mut sig: Vec<f64> = fitc.get("signature").and_then(Json::as_arr).unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let low = (0..sig.len()).find(|&k| sig[k] < 0.5).unwrap();
+            sig[low] += 0.1;
+            dyes.insert("FITC".into(), fitc.with("signature", Json::Arr(sig.into_iter().map(Json::num).collect())));
+            dyes.insert("BV605".into(), dyes.get("PE").cloned().unwrap());
+        }
+    }
+    std::fs::write(&path, lib.write()).unwrap();
+    let moved = app.run_tool("check_spectral_library", &j(&format!(r#"{{"path":{p}}}"#)));
+    let fitc = moved.text.lines().find(|l| l.trim_start().starts_with("FITC")).unwrap_or_else(|| panic!("{}", moved.text));
+    assert!(fitc.contains("CHANGED") && moved.text.contains("1 changed") && moved.text.contains("without a control this time: BV605"), "{}", moved.text);
+    let none = App::new().run_tool("save_spectral_library", &j(&format!(r#"{{"path":{}}}"#, Json::Str(dir.join("none.sfl").display().to_string()).write())));
+    assert!(none.is_error && none.text.contains("no unmixing model"), "{}", none.text);
 }
 
 #[test]
