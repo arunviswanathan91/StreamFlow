@@ -5855,6 +5855,47 @@ fn an_exported_workbook_says_what_each_number_is_and_which_file_it_came_from() {
 }
 
 #[test]
+fn an_agent_checks_whether_a_difference_survives_small_changes_to_the_gates() {
+    // 5 control and 5 treated samples, 2000 events. On A the treated have twice the positives, far from the gate edge:
+    // robust. On B both groups have 30% bright positives; the treated also have 20% sitting just inside the gate's
+    // lower edge (1070) where the controls have them just outside (935): significant as drawn, gone when the gate
+    // moves 2% of the parent's spread on its logicle axis (about 9% in data units) either way, kept at 1% (4.6%).
+    let mut app = App::new();
+    for s in 0..10 {
+        let treated = s >= 5;
+        let mut rng = Rng::new(900 + s as u64);
+        let wobble = 0.02 * (s % 5) as f64 - 0.04;
+        let (pa, pb) = (if treated { 0.40 } else { 0.20 } + wobble, 0.30 + wobble);
+        let ev: Vec<f32> = (0..2000)
+            .flat_map(|i| {
+                let u = (i as f64 + 0.5) / 2000.0;
+                let jit = 1.0 + 0.01 * (rng.next_f64() - 0.5);
+                let a = if u < pa { 10_000.0 } else { 100.0 };
+                let b = if u < pb { 10_000.0 } else if u < pb + 0.20 { if treated { 1070.0 } else { 935.0 } } else { 100.0 };
+                [(a * jit) as f32, (b * jit) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{s}.fcs"), &["A-A", "B-A"], vec![262_144.0; 2], ev));
+        for (name, ch) in [("A+", "A-A"), ("B+", "B-A")] {
+            let g = app.run_tool("create_gate", &j(&format!(r#"{{"sample":{s},"parent":[],"name":"{name}","type":"interval","x_channel":"{ch}","x_min":1000,"x_max":100000}}"#)));
+            assert!(!g.is_error, "{}", g.text);
+        }
+    }
+    let groups = r#""groups":{"Control":[0,1,2,3,4],"Treated":[5,6,7,8,9]}"#;
+    let a = app.run_tool("check_robustness", &j(&format!(r#"{{"population":["A+"],"metric":"pct_parent",{groups}}}"#)));
+    assert!(!a.is_error, "{}", a.text);
+    assert!(a.text.contains("ROBUST: 10 of 10") && a.text.contains("significant at 0.05") && a.text.contains("higher in Treated"), "{}", a.text);
+    let b = app.run_tool("check_robustness", &j(&format!(r#"{{"population":["B+"],"metric":"pct_parent",{groups}}}"#)));
+    assert!(!b.is_error, "{}", b.text);
+    assert!(b.text.contains("FRAGILE: 6 of 10") && b.text.contains("B+ wider 2%") && b.text.contains("B+ narrower 2%"), "{}", b.text);
+    assert!(!b.text.contains("B+ wider 1%;"), "a 1% move keeps the result: {}", b.text);
+    // an intensity adds the median / geometric-mean choice
+    let m = app.run_tool("check_robustness", &j(&format!(r#"{{"population":["A+"],"metric":"median","channel":"A-A",{groups}}}"#)));
+    assert!(!m.is_error && m.text.contains("median and geometric mean"), "{}", m.text);
+    assert!(app.run_tool("check_robustness", &j(r#"{"population":["A+"],"metric":"pct_parent","groups":{"X":[0,1]}}"#)).is_error);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();
