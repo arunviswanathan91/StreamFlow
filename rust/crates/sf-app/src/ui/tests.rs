@@ -5637,6 +5637,9 @@ fn an_agent_compares_unmixing_models_on_the_controls_without_changing_a_sample()
     let u = app.run_tool("spectral_unmix", &j(r#"{"af_signatures":"auto","samples":[7]}"#));
     assert!(u.text.contains("Autofluorescence: 3 signature(s), chosen from the unstained tube") && app.spec.af_k == 3, "{}", u.text);
     assert!(app.run_tool("spectral_unmix", &j(r#"{"af_signatures":0}"#)).is_error);
+    // autofluorescence-matched negatives: every control keeps a signature, named by its method
+    let am = app.run_tool("spectral_unmix", &j(r#"{"signature":"af_matched","samples":[7]}"#));
+    assert!(!am.is_error && am.text.contains("autofluorescence-matched unstained") && !am.text.contains("rejected"), "{}", am.text);
     let mut one = App::new();
     one.load_files(&files[..1]);
     assert!(one.run_tool("compare_unmixing", &j("{}")).is_error);

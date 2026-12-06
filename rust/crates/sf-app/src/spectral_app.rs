@@ -86,6 +86,9 @@ pub const SIG_MEDIANS: &str = "median positive − median negative";
 /// Slope of every detector against the peak detector across the positive events
 /// (`sf_core::spectral_cell::build_signature_slope`).
 pub const SIG_SLOPE: &str = "slope across the positive events";
+/// Median of (each positive minus the unstained events most like it in the detectors the dye leaves dark)
+/// (`sf_core::spectral::build_signature_af_matched`).
+pub const SIG_AF_MATCHED: &str = "median positive − autofluorescence-matched unstained";
 
 /// The area scatter channels two samples share (FSC-A, SSC-A, ...), used to match cells of the same size and
 /// granularity. Empty when either lacks them.
@@ -156,15 +159,20 @@ pub enum SigMethod {
     /// Brightest events minus scatter-matched unstained cells (needs an unstained tube). Best in a clean
     /// simulation, worst on real tubes: debris, dead cells and aggregates are exactly what it selects.
     Brightest,
+    /// Each positive minus the 5 unstained events nearest to it in the detectors the dye leaves dark (below 10% of
+    /// its peak), so a dye on a cell type brighter or dimmer in autofluorescence than the tube's average is not
+    /// charged with the difference. Needs an unstained tube.
+    AfMatched,
 }
 
 impl SigMethod {
-    pub const ALL: [SigMethod; 3] = [SigMethod::Medians, SigMethod::Slope, SigMethod::Brightest];
+    pub const ALL: [SigMethod; 4] = [SigMethod::Medians, SigMethod::Slope, SigMethod::Brightest, SigMethod::AfMatched];
     pub fn label(self) -> &'static str {
         match self {
             SigMethod::Medians => "Median of positives − negative (default)",
             SigMethod::Slope => "Slope across the positive events",
             SigMethod::Brightest => "Brightest events − matched unstained",
+            SigMethod::AfMatched => "Positives − autofluorescence-matched unstained",
         }
     }
 }
@@ -220,6 +228,12 @@ pub fn build_model_with(session: &Session, refs: &[Reference], unstained: Option
                 (sig, if scatter.is_empty() { SIG_BRIGHTEST_NO_SCATTER } else { SIG_BRIGHTEST })
             }
             (SigMethod::Brightest, None) => return Err("the brightest-events method needs an unstained tube".into()),
+            (SigMethod::AfMatched, Some(u)) => {
+                let us = session.sample(u);
+                let um = detector_matrix(us, detectors)?;
+                (spectral::build_signature_af_matched(&ev, s.n_events, d, &um, us.n_events, 50, Some(&ceiling), 0.1, 5).0, SIG_AF_MATCHED)
+            }
+            (SigMethod::AfMatched, None) => return Err("autofluorescence-matched negatives need an unstained tube".into()),
             (SigMethod::Medians, _) => (spectral::build_signature(&ev, s.n_events, d, baseline.as_deref(), 50, Some(&ceiling)), SIG_MEDIANS),
         };
         if !sig.ok {
@@ -596,7 +610,7 @@ mod tests {
         let det = spectral_detectors(s.sample(0));
         assert_eq!(det.len(), 6, "{det:?}");
         // every method on the same real controls, for the record (run with --nocapture)
-        for how in [SigMethod::Medians, SigMethod::Brightest, SigMethod::Slope] {
+        for how in [SigMethod::Medians, SigMethod::Brightest, SigMethod::Slope, SigMethod::AfMatched] {
             let Ok(m) = build_model_with(&s, &refs, Some(un), &det, 0, 1, how) else {
                 eprintln!("{how:?}: could not build a model");
                 continue;

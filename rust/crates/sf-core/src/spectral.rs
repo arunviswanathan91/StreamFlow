@@ -225,6 +225,73 @@ pub fn build_signature(events: &[f64], n: usize, d: usize, negative: Option<&[f6
     out
 }
 
+/// Signature of a single-stain control with autofluorescence-matched negatives (the idea of AutoSpectral's matched
+/// negatives, written from its published description): a dye lights only some detectors, and in the rest ("dark"
+/// detectors) a positive cell shows its own autofluorescence. So every positive is paired with the `k` unstained
+/// events nearest to it in the dark detectors (asinh, cofactor 150), their mean spectrum is its own background, and
+/// the signature is the per-detector median of (positive - its background), negatives set to 0, scaled to peak 1.
+/// Dark detectors are those where the plain signature ([`build_signature`] against the unstained median) is below
+/// `dark_max` of the peak; at least two are needed. Positives are thinned to 1000 and the unstained events to 5000,
+/// evenly by index (no randomness). Returns the signature and the dark detectors used.
+#[allow(clippy::too_many_arguments)]
+pub fn build_signature_af_matched(events: &[f64], n: usize, d: usize, unstained: &[f64], nu: usize, min_pos: usize, saturation: Option<&[f64]>, dark_max: f64, k: usize) -> (Signature, Vec<usize>) {
+    let base: Vec<f64> = (0..d).map(|j| stats::median(&(0..nu).map(|i| unstained[i * d + j]).collect::<Vec<_>>())).collect();
+    let mut out = build_signature(events, n, d, Some(&base), min_pos, saturation);
+    if !out.ok || nu < k.max(1) * 10 {
+        if out.ok {
+            out.ok = false;
+            out.signature = None;
+            out.reason = format!("the unstained tube has too few events ({nu}) to match negatives");
+        }
+        return (out, vec![]);
+    }
+    let plain = out.signature.clone().unwrap();
+    let pk = out.peak.unwrap_or(0);
+    let dark: Vec<usize> = (0..d).filter(|&j| j != pk && plain[j] < dark_max).collect();
+    if dark.len() < 2 {
+        out.ok = false;
+        out.signature = None;
+        out.reason = format!("only {} detector(s) below {:.0}% of the peak: nothing dark to match autofluorescence on", dark.len(), 100.0 * dark_max);
+        return (out, dark);
+    }
+    let (ev, n2, _) = without_saturated(events, n, d, saturation, min_pos);
+    let thr = out.threshold.unwrap_or(f64::INFINITY);
+    let pos: Vec<usize> = (0..n2).filter(|&i| ev[i * d + pk] > thr).collect();
+    let thin = |len: usize, max: usize| -> Vec<usize> { if len <= max { (0..len).collect() } else { (0..max).map(|t| t * len / max).collect() } };
+    let pos: Vec<usize> = thin(pos.len(), 1000).into_iter().map(|t| pos[t]).collect();
+    let uidx = thin(nu, 5000);
+    let a = |x: f64| (x / 150.0).asinh();
+    let udark: Vec<Vec<f64>> = uidx.iter().map(|&i| dark.iter().map(|&j| a(unstained[i * d + j])).collect()).collect();
+    let k = k.max(1).min(uidx.len());
+    let mut diffs: Vec<Vec<f64>> = vec![Vec::with_capacity(pos.len()); d];
+    let mut best: Vec<(f64, usize)> = Vec::with_capacity(k + 1);
+    for &i in &pos {
+        let q: Vec<f64> = dark.iter().map(|&j| a(ev[i * d + j])).collect();
+        best.clear();
+        for (u, ud) in udark.iter().enumerate() {
+            let dist: f64 = q.iter().zip(ud).map(|(x, y)| (x - y) * (x - y)).sum();
+            if best.len() < k || dist < best[best.len() - 1].0 {
+                let at = best.partition_point(|b| b.0 <= dist);
+                best.insert(at, (dist, u));
+                best.truncate(k);
+            }
+        }
+        for j in 0..d {
+            let bg = best.iter().map(|&(_, u)| unstained[uidx[u] * d + j]).sum::<f64>() / best.len() as f64;
+            diffs[j].push(ev[i * d + j] - bg);
+        }
+    }
+    let sig: Vec<f64> = diffs.iter().map(|v| stats::median(v).max(0.0)).collect();
+    if !(sig[pk] > 0.0) {
+        out.ok = false;
+        out.signature = None;
+        out.reason = "positives are not brighter than their matched negatives".into();
+        return (out, dark);
+    }
+    out.signature = Some(sig.iter().map(|v| v / sig[pk]).collect());
+    (out, dark)
+}
+
 /// The events without those pinned at a detector's ceiling (kept as they are if too few would remain).
 /// Returns (events, n, how many were saturated).
 fn without_saturated(events: &[f64], n: usize, d: usize, saturation: Option<&[f64]>, min_pos: usize) -> (Vec<f64>, usize, usize) {
@@ -845,5 +912,34 @@ mod tests {
         let af = unmix_with_af(&ev, n, d, &m, f, &lib, 1, Method::Nnls, None).unwrap();
         assert!(af.abundances.iter().all(|&v| v >= 0.0) && af.residual2.len() == n);
         let _ = truth;
+    }
+
+    #[test]
+    fn af_matched_negatives_remove_the_stained_cell_types_own_autofluorescence() {
+        // two cell types: dim (AF 200) and bright (AF 2000), same AF spectrum shape; the dye stains only the bright
+        // type. Against the unstained median the signature keeps the bright type's extra AF; matched negatives do not.
+        let d = 6;
+        let dye = [1.0, 0.4, 0.0, 0.0, 0.0, 0.0];
+        let af = [0.1, 0.2, 0.5, 1.0, 0.8, 0.6];
+        let mut rng = Rng::new(21);
+        let mut cell = |stained: bool, bright: bool, rng: &mut Rng| -> Vec<f64> {
+            let a = if bright { 2000.0 } else { 200.0 } * (0.8 + 0.4 * rng.next_f64());
+            let x = if stained && bright { 20_000.0 * (0.7 + 0.6 * rng.next_f64()) } else { 0.0 };
+            (0..d).map(|j| x * dye[j] + a * af[j] + 20.0 * (rng.next_f64() - 0.5)).collect()
+        };
+        let unstained: Vec<f64> = (0..4000).flat_map(|i| cell(false, i % 2 == 0, &mut rng)).collect();
+        let control: Vec<f64> = (0..4000).flat_map(|i| cell(true, i % 2 == 0, &mut rng)).collect();
+        let err = |sig: &[f64]| (0..d).map(|j| (sig[j] - dye[j]).abs()).fold(0.0, f64::max);
+        let base: Vec<f64> = (0..d).map(|j| stats::median(&(0..4000).map(|i| unstained[i * d + j]).collect::<Vec<_>>())).collect();
+        let plain = build_signature(&control, 4000, d, Some(&base), 50, None);
+        let (matched, dark) = build_signature_af_matched(&control, 4000, d, &unstained, 4000, 50, None, 0.1, 5);
+        assert!(plain.ok && matched.ok, "{} / {}", plain.reason, matched.reason);
+        assert_eq!(dark, vec![2, 3, 4, 5]);
+        let (ep, em) = (err(plain.signature.as_ref().unwrap()), err(matched.signature.as_ref().unwrap()));
+        assert!(ep > 0.03 && em < 0.01 && em < ep / 4.0, "plain {ep:.4} ({:?}), matched {em:.4} ({:?})", plain.signature, matched.signature);
+        // a dye that lights every detector leaves nothing to match on
+        let flat: Vec<f64> = (0..2000).flat_map(|i| (0..d).map(move |_| if i % 2 == 0 { 5000.0 } else { 10.0 })).collect();
+        let (none, _) = build_signature_af_matched(&flat, 2000, d, &unstained, 4000, 50, None, 0.1, 5);
+        assert!(!none.ok && none.reason.contains("nothing dark"), "{}", none.reason);
     }
 }

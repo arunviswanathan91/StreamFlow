@@ -268,7 +268,8 @@ impl App {
             "medians" => crate::spectral_app::SigMethod::Medians,
             "slope" => crate::spectral_app::SigMethod::Slope,
             "brightest" => crate::spectral_app::SigMethod::Brightest,
-            m => return Err(format!("signature must be medians, slope or brightest, not '{m}'")),
+            "af_matched" => crate::spectral_app::SigMethod::AfMatched,
+            m => return Err(format!("signature must be medians, slope, brightest or af_matched, not '{m}'")),
         };
         Ok(())
     }
