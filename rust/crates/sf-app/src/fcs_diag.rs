@@ -203,6 +203,68 @@ pub fn flow_rate_esd(s: &LoadedSample) -> Option<RateEsd> {
     Some(RateEsd { slice_seconds, slices, slow, fast, events_flagged: ev as f64 / v.len() as f64, flagged })
 }
 
+/// Per event: whether it was acquired in a slice that [`flow_rate_esd`] flagged (same slices, same time range).
+pub fn esd_flagged_events(s: &LoadedSample, r: &RateEsd) -> Vec<bool> {
+    let Some(t) = (0..s.n_base).find(|&c| s.channels[c].trim().eq_ignore_ascii_case("time")) else { return vec![false; s.n_events] };
+    let d = s.channels.len();
+    let time: Vec<f64> = (0..s.n_events).map(|row| s.events[row * d + t] as f64).collect();
+    let (lo, hi) = time.iter().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x)));
+    if !(hi > lo) {
+        return vec![false; s.n_events];
+    }
+    let k = r.slices;
+    time.iter().map(|&x| x.is_finite() && r.flagged[(((x - lo) / (hi - lo)) * k as f64).min(k as f64 - 1.0) as usize]).collect()
+}
+
+/// One acquisition's quality as a 0-100 score with its main cause (our own summary, its formula stated):
+/// 100 - % margin/saturated events - % events in flow-rate slices the ESD test flags - 5 per drifting channel
+/// (at most 20), floored at 0.
+#[derive(Debug, Clone)]
+pub struct QcScore {
+    pub score: f64,
+    pub margin: f64,
+    pub flow: f64,
+    pub slow: usize,
+    pub fast: usize,
+    pub drifting: Vec<String>,
+    /// The largest deduction in words, or "none".
+    pub cause: String,
+    /// Events that pass (not margin, not in a flagged slice).
+    pub keep: Vec<bool>,
+    /// The flow rate could not be judged (no Time channel or too few events).
+    pub no_time: bool,
+}
+
+pub fn qc_score(s: &LoadedSample) -> QcScore {
+    let n = s.n_events.max(1) as f64;
+    let (mut keep, steps) = crate::qc_clean::keep_mask(s, &crate::qc_clean::CleanSpec { margins: true, ..Default::default() });
+    let margin = steps.first().map_or(0.0, |x| x.1 as f64 / n);
+    let esd = flow_rate_esd(s);
+    let (mut flow, mut slow, mut fast) = (0.0, 0, 0);
+    if let Some(r) = &esd {
+        let bad = esd_flagged_events(s, r);
+        let mut removed = 0usize;
+        for (k, b) in keep.iter_mut().zip(&bad) {
+            if *k && *b {
+                *k = false;
+                removed += 1;
+            }
+        }
+        flow = removed as f64 / n;
+        (slow, fast) = (r.slow, r.fast);
+    }
+    let drifting: Vec<String> = signal_drift(s, 20).into_iter().map(|d| d.channel).collect();
+    let drift_pen = (5.0 * drifting.len() as f64).min(20.0);
+    let score = (100.0 - 100.0 * margin - 100.0 * flow - drift_pen).max(0.0);
+    let mut causes = vec![(100.0 * margin, "margin / saturated events (the detector or digitiser ran out of range: lower the voltage, or dilute)".to_string())];
+    let flow_why = if slow >= fast { "flow rate: slow stretches (a partial clog or a drop in pressure is the usual cause)" } else { "flow rate: fast stretches (a burst after a clog, or a bubble)" };
+    causes.push((100.0 * flow, flow_why.to_string()));
+    causes.push((drift_pen, format!("signal drift over the run on {} (warming lasers, a settling sample, or a slow clog)", drifting.join(", "))));
+    causes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let cause = if causes[0].0 >= 1.0 { causes[0].1.clone() } else { "none".to_string() };
+    QcScore { score, margin, flow, slow, fast, drifting, cause, keep, no_time: esd.is_none() }
+}
+
 /// Theil-Sen line through `(x, y)`: the median of all pairwise slopes, intercept the median of `y - slope x`
 /// (Theil 1950; Sen 1968). Robust to a few odd points, such as one time bin hit by a clog.
 pub fn theil_sen(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {

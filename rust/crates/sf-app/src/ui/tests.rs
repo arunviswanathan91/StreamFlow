@@ -5511,6 +5511,39 @@ fn densmap_pacmap_and_localmap_maps_run_report_their_quality_and_say_what_they_c
 }
 
 #[test]
+fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
+    // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
+    let mut app = App::new();
+    let mut rng = Rng::new(31);
+    for s in 0..2 {
+        let mut ev: Vec<f32> = Vec::new();
+        let mut i = 0;
+        while ev.len() / 3 < 20_000 {
+            let t = rng.next_f64() * 1000.0;
+            i += 1;
+            if s == 1 && (400.0..450.0).contains(&t) && i % 10 != 0 {
+                continue;
+            }
+            let fsc = if s == 1 && rng.next_f64() < 0.02 { 262_143.9 } else { 50_000.0 + 5000.0 * rng.next_f64() };
+            ev.extend([fsc as f32, (1000.0 * (0.8 + 0.4 * rng.next_f64())) as f32, t as f32]);
+        }
+        app.session.add_sample(LoadedSample::synthetic(&format!("q{s}.fcs"), &["FSC-A", "CD3-A", "Time"], vec![262_144.0, 262_144.0, 1000.0], ev));
+    }
+    let r = app.run_tool("run_qc", &j("{}"));
+    assert!(!r.is_error, "{}", r.text);
+    let score = |k: usize| -> f64 { r.text.lines().find(|l| l.trim_start().starts_with(&format!("sample {k} "))).unwrap().split("score ").nth(1).unwrap().split(';').next().unwrap().parse().unwrap() };
+    assert!(score(0) >= 99.0 && score(1) < 98.0, "{}", r.text);
+    let bad = r.text.lines().find(|l| l.contains("sample 1 ")).unwrap();
+    assert!(bad.contains("slow") && bad.contains("margin 2."), "{bad}");
+    assert!(r.text.contains("Nothing was changed") && app.session.tree(1).find(&["QC pass"]).is_none());
+    let g = app.run_tool("run_qc", &j(r#"{"samples":[1],"create_gate":true}"#));
+    let node = app.session.tree(1).find(&["QC pass"]).unwrap_or_else(|| panic!("{}", g.text));
+    let kept = app.session.count(1, node);
+    assert!(kept < 20_000 && kept > 18_500, "{kept}: {}", g.text);
+    assert!(app.session.undo(1) && app.session.tree(1).find(&["QC pass"]).is_none(), "one undo step");
+}
+
+#[test]
 fn an_agent_reads_percent_positive_against_an_fmo_without_a_gate() {
     // sample 0: FMO (CD25 negative only); sample 1: 40% CD25+; sample 2: like the FMO
     let mut app = App::new();
