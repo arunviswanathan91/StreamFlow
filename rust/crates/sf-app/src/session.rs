@@ -64,6 +64,9 @@ struct Snap {
     /// For a step that also changed the sample's compensation: the compensation to go back to (`None` inside =
     /// not compensated). Steps that leave compensation alone carry `None`.
     comp: Option<Option<(CompInfo, Mode)>>,
+    /// When the step was made, counted across every sample: the newest step of the whole session is the one with the
+    /// largest number (what an agent's undo without a sample takes back).
+    seq: u64,
 }
 
 const HISTORY: usize = 60;
@@ -154,6 +157,8 @@ pub struct Session {
     /// The spillover spreading last measured from single-stain controls (the compensation wizard), for virtual FMOs.
     /// Kept for this session only.
     pub spread: Option<Spread>,
+    /// The number of the last undo step made on any sample (see `Snap::seq`).
+    undo_seq: u64,
 }
 
 /// Spillover spreading coefficients: `values[k * d + j]` is the noise SD detector `k`'s dye adds to detector `j`
@@ -201,7 +206,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0 }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -272,6 +277,10 @@ impl Session {
         let s = LoadedSample::from_fcs(path)?;
         if let Some(i) = self.samples.iter().position(|x| x.name == s.name) {
             return Err(format!("a sample named '{}' is already loaded (#{i})", s.name));
+        }
+        // a repaired file is read, and the repair is said where every later step can see it (plan E3)
+        for r in &s.repairs {
+            self.log.push(format!("{}: {r}", s.name));
         }
         Ok(self.add_sample(s))
     }
@@ -550,8 +559,10 @@ impl Session {
 
     /// Record the sample's current gating so the next change can be undone. Any redo history is dropped.
     fn snapshot(&mut self, sample: usize) {
+        self.undo_seq += 1;
+        let seq = self.undo_seq;
         let st = &mut self.states[sample];
-        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp: None });
+        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp: None, seq });
         st.snaps += 1;
         if st.undo.len() > HISTORY {
             st.undo.remove(0);
@@ -594,9 +605,19 @@ impl Session {
     pub fn squash_undo(&mut self, sample: usize, steps: usize) {
         let st = &mut self.states[sample];
         if steps > 1 && st.undo.len() >= steps {
+            // the folded step is as new as the newest step folded into it
+            let newest = st.undo[st.undo.len() - steps..].iter().map(|s| s.seq).max().unwrap_or(0);
             st.undo.truncate(st.undo.len() - (steps - 1));
+            if let Some(last) = st.undo.last_mut() {
+                last.seq = newest;
+            }
             st.snaps = st.snaps.saturating_sub(steps as u64 - 1);
         }
+    }
+
+    /// The sample whose last undo step is the newest of the session, if any sample has one.
+    pub fn last_changed_sample(&self) -> Option<usize> {
+        self.states.iter().enumerate().filter_map(|(i, s)| s.undo.last().map(|u| (u.seq, i))).max().map(|(_, i)| i)
     }
 
     pub fn can_undo(&self, sample: usize) -> bool {
@@ -889,7 +910,7 @@ impl Session {
         let comp = prev.comp.as_ref().map(|_| self.comp_state(sample));
         let st = &mut self.states[sample];
         st.snaps = st.snaps.saturating_sub(1);
-        st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp });
+        st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp, seq: prev.seq });
         self.restore(sample, prev);
         true
     }
@@ -897,9 +918,11 @@ impl Session {
     pub fn redo(&mut self, sample: usize) -> bool {
         let Some(next) = self.states.get_mut(sample).and_then(|s| s.redo.pop()) else { return false };
         let comp = next.comp.as_ref().map(|_| self.comp_state(sample));
+        self.undo_seq += 1;
+        let seq = self.undo_seq;
         let st = &mut self.states[sample];
         st.snaps += 1;
-        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp });
+        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp, seq });
         self.restore(sample, next);
         true
     }
@@ -1640,6 +1663,14 @@ impl Session {
         let wsamples = sf_gating::wsp::parse_wsp(text).map_err(|e| e.to_string())?;
         let mut rep = ImportReport::default();
         let mut diff_sum = 0.0;
+        // the folders searched: the workspace's own, then each folder directly inside it (FlowKit keeps the files in
+        // `fcs_files/`, a lab often in a run folder); never a folder the workspace's text names
+        let mut folders = vec![dir.to_path_buf()];
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut subs: Vec<std::path::PathBuf> = rd.filter_map(Result::ok).filter(|e| e.file_type().map_or(false, |t| t.is_dir())).map(|e| e.path()).collect();
+            subs.sort();
+            folders.extend(subs);
+        }
         for ws in wsamples {
             // Only a bare file name, looked for next to the workspace: the workspace's own text (a URI with a
             // decoded `%5C`, a sample name with a drive or `..`) never chooses a folder, let alone a network share.
@@ -1652,12 +1683,21 @@ impl Session {
             let idx = match self.samples.iter().position(|s| s.name.eq_ignore_ascii_case(&label) || s.name.eq_ignore_ascii_case(&ws.name) || s.name.eq_ignore_ascii_case(&spaced)) {
                 Some(i) => i,
                 None => {
-                    let (plain, alt) = (dir.join(&label), dir.join(&spaced));
-                    if let Err(e) = self.guard_load(&plain).and_then(|_| self.guard_load(&alt)) {
+                    // next to the workspace first; else the one folder directly inside it that holds the file
+                    let found: Vec<std::path::PathBuf> = folders.iter().filter_map(|f| [f.join(&label), f.join(&spaced)].into_iter().find(|c| c.is_file())).collect();
+                    let p = match (found.first(), found.len()) {
+                        (Some(first), _) if first.parent() == Some(dir) => first.clone(),
+                        (Some(only), 1) => only.clone(),
+                        (Some(_), n) => {
+                            rep.skipped.push(format!("{label}: {n} folders inside the workspace's folder hold a file of this name; move the right one next to the workspace"));
+                            continue;
+                        }
+                        (None, _) => dir.join(&label),
+                    };
+                    if let Err(e) = self.guard_load(&p) {
                         rep.skipped.push(format!("{label}: not opened: {e}"));
                         continue;
                     }
-                    let p = if plain.is_file() { plain } else { alt };
                     if p.is_file() {
                         match self.load_fcs(&p) {
                             Ok(i) => {
@@ -1670,7 +1710,7 @@ impl Session {
                             }
                         }
                     } else {
-                        rep.skipped.push(format!("{label}: FCS file not found next to the workspace"));
+                        rep.skipped.push(format!("{label}: FCS file not found next to the workspace or in a folder directly inside its folder"));
                         continue;
                     }
                 }

@@ -265,6 +265,8 @@ impl App {
                 self.apply_gating_template_mapped(&text_path(input).ok_or("'path' is required")?, &samples, input.get("compensation").and_then(Json::as_bool).unwrap_or(true), &map)
             })()
             .map(ToolOutput::ok),
+            "save_certificate" => text_path(input).ok_or_else(|| "'path' is required (.json)".to_string()).and_then(|p| self.write_certificate(&p)).map(ToolOutput::ok),
+            "verify_certificate" => self.t_verify_certificate(input).map(ToolOutput::ok),
             "export_flowjo_workspace" => text_path(input).ok_or_else(|| "'path' is required".to_string()).and_then(|p| self.export_flowjo_workspace(&p)).map(ToolOutput::ok),
             "check_panel" => self.sample_arg(input).map(|si| ToolOutput::ok(self.panel_report(si))),
             "screenshot" => Err("there is no window to take a picture of (headless session); use view_plot".into()),
@@ -394,6 +396,17 @@ impl App {
                 if s.comp.is_some() { ", compensated" } else { "" },
                 if s.unmixed { ", unmixed" } else { "" },
                 if groups.is_empty() { String::new() } else { format!(", groups: {}", groups.join(", ")) }
+            ));
+        }
+        // FlowJo applies a file's own $SPILLOVER on opening; StreamFLOW does not, so say so where it is seen first
+        let raw: Vec<usize> = (0..self.session.samples().len()).filter(|&i| self.session.sample(i).comp.is_none() && !self.session.sample(i).unmixed).collect();
+        let with_matrix = raw.iter().filter(|&&i| matches!(self.session.sample(i).embedded_spillover(), Some(Ok(_)))).count();
+        if !raw.is_empty() {
+            out.push_str(&format!(
+                "NOT COMPENSATED: {} of {} sample(s) show raw fluorescence{}. Compensate before gating on fluorescence (apply_compensation embedded uses the files' own matrices; compute_compensation builds one from single-stain controls).\n",
+                raw.len(),
+                self.session.samples().len(),
+                if with_matrix > 0 { format!("; {with_matrix} of them carry a matrix in the file ($SPILLOVER) that is not applied") } else { String::new() }
             ));
         }
         let s0 = self.ws.tree_sample.min(self.session.samples().len() - 1);
@@ -1054,7 +1067,52 @@ impl App {
         if !skipped.is_empty() {
             out.push_str(&format!(" Not placed: {}.", skipped.join("; ")));
         }
+        // the copies whose share of the parent is far from the source's: a control tube, another panel, or a gate
+        // that does not fit that sample (validation 2026-12-06: CD69 tubes at 9% against 65% went unnoticed)
+        let mut paths = vec![path.to_vec()];
+        if children {
+            let tree = self.session.tree(si);
+            let mut stack = tree.children(node).map(|c| c.to_vec()).unwrap_or_default();
+            while let Some(c) = stack.pop() {
+                if let Ok(p) = tree.path(c) {
+                    paths.push(p);
+                }
+                stack.extend(tree.children(c).map(|k| k.to_vec()).unwrap_or_default());
+            }
+        }
+        let members = self.session.member_indices(&group);
+        let far = self.share_outliers(si, &paths, &members);
+        if !far.is_empty() {
+            const SHOWN: usize = 12;
+            let more = if far.len() > SHOWN { format!(" and {} more", far.len() - SHOWN) } else { String::new() };
+            out.push_str(&format!(
+                " Check these copies: their share of the parent is far from sample {si}'s (20 points or 3-fold apart): {}{more}. A control tube, another panel or a gate that does not fit the sample are the usual causes; view_plot them.",
+                far.into_iter().take(SHOWN).collect::<Vec<_>>().join("; ")
+            ));
+        }
         Ok(out)
+    }
+
+    /// For each population path, the member samples where it holds a share of its parent far from the source
+    /// sample's: 20 percentage points apart, or 3-fold apart when the larger share is at least 1%.
+    fn share_outliers(&mut self, si: usize, paths: &[Vec<String>], members: &[usize]) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in paths {
+            let Ok(src) = self.node_at(si, p) else { continue };
+            let (_, ref_pct) = self.pct_of_parent(si, src);
+            for &s in members {
+                if s == si {
+                    continue;
+                }
+                let Ok(n) = self.node_at(s, p) else { continue };
+                let (_, pct) = self.pct_of_parent(s, n);
+                let (hi, lo) = (pct.max(ref_pct), pct.min(ref_pct));
+                if (pct - ref_pct).abs() >= 20.0 || (hi >= 1.0 && hi / lo.max(0.01) >= 3.0) {
+                    out.push(format!("sample {s} ({}) {} {pct:.1}% against {ref_pct:.1}%", self.session.sample(s).name, path_text(p)));
+                }
+            }
+        }
+        out
     }
 
     fn t_apply(&mut self, input: &Json) -> R<String> {
@@ -1376,6 +1434,21 @@ impl App {
 
     /// The whole Analysis Log as a file: the methods paragraph (files, compensation, markers, gating hierarchy, every
     /// step with its time, the agent's calls included) and the app's warnings.
+    /// Check a certificate in a fresh session of its own (the open analysis is not touched); the FCS files it reads
+    /// must be in the folders agents may read.
+    fn t_verify_certificate(&mut self, input: &Json) -> R<String> {
+        let path = text_path(input).ok_or("'path' is required (the certificate, .json)")?;
+        let data = text(input, "data_folder").map(std::path::PathBuf::from);
+        let mut fresh = super::App::new();
+        fresh.set_headless();
+        if !self.ai.script {
+            let folders = self.ai.folders.clone().unwrap_or_else(crate::assist::agent_folders);
+            fresh.session.load_guard = Some(Box::new(move |p: &std::path::Path| folders.check(p, false)));
+        }
+        let v = fresh.verify_certificate(&path, data.as_deref())?;
+        Ok(v.report)
+    }
+
     fn t_save_log(&mut self, input: &Json) -> R<String> {
         let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.md or .txt)")?);
         let mut doc = String::from("StreamFLOW analysis log\n=======================\n\n");
@@ -1465,7 +1538,14 @@ impl App {
     }
 
     fn t_undo(&mut self, input: &Json) -> R<String> {
-        let si = self.sample_arg(input)?;
+        // without a sample: the newest change of the session, wherever it was made (the sample shown in the app's
+        // tree is often not the one the agent just changed)
+        let si = if input.get("sample").is_none() {
+            self.need_samples()?;
+            self.session.last_changed_sample().ok_or("nothing to undo: no sample has a change to take back")?
+        } else {
+            self.sample_arg(input)?
+        };
         if !self.session.can_undo(si) {
             return Err(format!("nothing to undo on sample {si}"));
         }

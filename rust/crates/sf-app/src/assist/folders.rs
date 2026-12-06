@@ -322,7 +322,7 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
     let (key, access, exts): (&'static str, Access, &'static [&'static str]) = match tool {
         "open_files" => ("paths", Read, &["fcs", "lmd", "wsp"]),
         "open_workspace" => ("path", Read, &["sfw", "wsp"]),
-        "apply_gating_template" => ("path", Read, &["sfg"]),
+        "apply_gating_template" => ("path", Read, &["sfg", "xml"]),
         "save_workspace" => ("path", Write, &["sfw"]),
         "export_statistics" => ("path", Write, &["csv", "xlsx"]),
         "gating_strategy" => ("path", Write, &["png", "svg", "pdf"]),
@@ -332,6 +332,8 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "export_plot" => ("path", Write, &["png", "svg", "pdf"]),
         "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv", "pzfx"]),
         "save_analysis_log" => ("path", Write, &["md", "txt"]),
+        "save_certificate" => ("path", Write, &["json"]),
+        "verify_certificate" => ("path", Read, &["json"]),
         "save_spectral_library" => ("path", Write, &["sfl"]),
         "check_spectral_library" => ("path", Read, &["sfl"]),
         "export_events" => ("folder", Folder, &[]),

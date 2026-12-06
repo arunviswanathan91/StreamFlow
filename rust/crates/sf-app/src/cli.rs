@@ -27,6 +27,9 @@ const USAGE: &str = "StreamFLOW command line
   streamflow run [inputs] --cmd NAME [--params JSON] ... [--out result.sfw] [--plots DIR]
                                        run commands in order and print what each returns
   streamflow commands [--json]         list every command and its parameters
+  streamflow verify CERT.json [--data DIR]
+                                       check a certificate (save_certificate): file hashes, then every count
+                                       recomputed from the files and the recorded gates; exit 0 only if all match
 
 inputs: .fcs files, FlowJo .wsp or StreamFLOW .sfw workspaces
 example:
@@ -237,6 +240,31 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                     let (text, code) = run_commands(&mut app, &cmds, out.as_ref(), plots.as_ref());
                     print!("{text}");
                     Some(code)
+                }
+            }
+        }
+        "verify" => {
+            attach_console();
+            let data = rest.iter().position(|a| a == "--data").and_then(|i| rest.get(i + 1)).map(PathBuf::from).or_else(|| rest.iter().find_map(|a| a.strip_prefix("--data=")).map(PathBuf::from));
+            let cert = rest.iter().enumerate().find(|&(i, a)| !a.starts_with("--") && (i == 0 || rest[i - 1] != "--data")).map(|(_, a)| PathBuf::from(a));
+            let Some(cert) = cert else {
+                eprintln!("verify needs the certificate file
+
+{USAGE}");
+                return Some(2);
+            };
+            let mut app = App::new();
+            app.set_headless();
+            // typed in the user's own terminal: the agent folder limits do not apply
+            app.ai.script = true;
+            match app.verify_certificate(&cert, data.as_deref()) {
+                Ok(v) => {
+                    print!("{}", v.report);
+                    Some(if v.ok { 0 } else { 1 })
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    Some(2)
                 }
             }
         }

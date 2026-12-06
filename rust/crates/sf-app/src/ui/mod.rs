@@ -63,6 +63,7 @@ pub(crate) mod docks;
 mod graph_area;
 mod workspace_file;
 mod workstation;
+mod certificate;
 
 #[cfg(test)]
 mod tests;
@@ -353,14 +354,23 @@ impl App {
     }
 
     pub fn load_files(&mut self, files: &[std::path::PathBuf]) {
-        let (mut ok, mut failed) = (0, Vec::new());
+        let (mut ok, mut failed, mut repaired) = (0, Vec::new(), Vec::new());
         for f in files {
             match self.session.load_fcs(f) {
-                Ok(_) => ok += 1,
+                Ok(i) => {
+                    ok += 1;
+                    let s = self.session.sample(i);
+                    if !s.repairs.is_empty() {
+                        repaired.push(format!("{} ({})", s.name, s.repairs.iter().map(|r| r.split(':').next().unwrap_or("")).collect::<Vec<_>>().join(", ")));
+                    }
+                }
                 Err(e) => failed.push(e),
             }
         }
         self.status = if failed.is_empty() { format!("Loaded {ok} file(s).") } else { format!("Loaded {ok}; {} failed: {}", failed.len(), failed.join(" | ")) };
+        if !repaired.is_empty() {
+            self.status.push_str(&format!(" Repaired on reading: {}; fcs_diagnostics says what.", repaired.join("; ")));
+        }
     }
 
     /// Everything a workspace file holds: samples, gates, compensation, FMO levels and the layout.

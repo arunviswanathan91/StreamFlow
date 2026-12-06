@@ -6620,3 +6620,230 @@ fn flowsom_auto_k_says_when_no_number_of_clusters_stands_out() {
     // a continuous cloud: PAC falls to the top of the range, and the report says that k is a choice
     assert!(d.text.contains("FlowSOM made 20 clusters") && d.text.contains("Treat 20 as a choice, not a finding"), "{}", d.text);
 }
+
+/// Night run 2026-12-07: four bugs met while an agent analysed Treg-exp01 for the demo-v2.1 numbers.
+#[test]
+fn agent_session_bugs_from_the_treg_run_stay_fixed() {
+    let mut app = App::new();
+    for (si, name) in ["c1.fcs", "c2.fcs", "t1.fcs", "t2.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(70 + si as u64);
+        let treated = si >= 2;
+        let events: Vec<f32> = (0..900)
+            .flat_map(|i| {
+                let hi = if treated { i % 3 != 0 } else { i % 3 == 0 };
+                let (cd3, cd4) = if hi { (8000.0, 6000.0) } else { (300.0, 200.0) };
+                [(60_000.0 + 100_000.0 * rng.next_f64()) as f32, (rng.next_f64() * 100_000.0) as f32, (cd3 * (0.8 + 0.4 * rng.next_f64())) as f32, (cd4 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    run(&mut app, "apply_compensation", r#"{"matrix":"custom","detectors":["CD3-A","CD4-A"],"spillover":[[1,0.01],[0,1]]}"#);
+    run(&mut app, "set_marker", r#"{"channel":"CD3-A","marker":"CD3"}"#);
+    run(&mut app, "set_marker", r#"{"channel":"CD4-A","marker":"CD4"}"#);
+
+    // 1. a marker name after compensation names the raw and the Comp- detector: every tool takes the Comp- one
+    assert_eq!(app.find_channel(0, "CD4").unwrap(), "Comp-CD4-A");
+    let cm = run(&mut app, "conditional_markers", r#"{"population":[],"markers":["CD3","CD4"],"groups":{"Control":[0,1],"Treated":[2,3]},"cells_per_sample":200,"bootstrap":60}"#);
+    assert!(cm.text.contains("CD4"), "{}", cm.text);
+
+    // 2. one child population: the refusal says what is wrong and where to go instead
+    run(&mut app, "create_gate", r#"{"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":50000,"x_max":200000,"apply_to":"all_samples"}"#);
+    run(&mut app, "create_gate", r#"{"parent":["Cells"],"name":"CD4+","type":"interval","x_channel":"Comp-CD4-A","x_min":2000,"x_max":200000,"apply_to":"all_samples"}"#);
+    let k = app.run_tool("compare_composition", &j(r#"{"parent":["Cells"],"groups":{"Control":[0,1],"Treated":[2,3]}}"#));
+    assert!(k.is_error && k.text.contains("Cells has one child population") && k.text.contains("compare_groups"), "{}", k.text);
+    let k1 = app.run_tool("compare_composition", &j(r#"{"parent":["Cells"],"populations":[["Cells","CD4+"]],"groups":{"Control":[0,1],"Treated":[2,3]}}"#));
+    assert!(k1.is_error && k1.text.contains("only Cells > CD4+ was listed"), "{}", k1.text);
+
+    // 3. undo without a sample takes back the newest change of the session, not one on the sample in the tree
+    run(&mut app, "create_gate", r#"{"sample":2,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000}"#);
+    let u = run(&mut app, "undo", "{}");
+    assert!(u.text.contains("sample 2"), "{}", u.text);
+    assert!(app.session.tree(2).find(&["Big"]).is_none() && app.session.tree(0).find(&["Cells", "CD4+"]).is_some());
+    let u0 = run(&mut app, "undo", r#"{"sample":0}"#);
+    assert!(u0.text.contains("sample 0") && app.session.tree(0).find(&["Cells", "CD4+"]).is_none(), "{}", u0.text);
+}
+
+/// The wand without a start point on FSC × SSC warns when its peak is the debris pile in the low corner.
+#[test]
+fn the_wand_warns_when_the_highest_scatter_peak_is_debris() {
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    let ev: Vec<f32> = (0..8000)
+        .flat_map(|i| {
+            // 60% debris, tight in the low corner; 40% cells spread wider
+            let (fx, sx, sd) = if i % 5 < 3 { (8_000.0, 6_000.0, 2_000.0) } else { (110_000.0, 55_000.0, 15_000.0) };
+            [(fx + sd * (rng.next_f64() - 0.5)) as f32, (sx + sd * (rng.next_f64() - 0.5)) as f32]
+        })
+        .collect();
+    app.session.add_sample(LoadedSample::synthetic("s.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+    app.set_headless();
+    let w = app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"Cells","x_channel":"FSC-A","y_channel":"SSC-A"}"#));
+    assert!(!w.is_error && w.text.contains("Caution: that peak sits in the low corner"), "{}", w.text);
+    app.run_tool("undo", &j("{}"));
+    let c = app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"Cells","x_channel":"FSC-A","y_channel":"SSC-A","at":[110000,55000]}"#));
+    assert!(!c.is_error && !c.text.contains("Caution"), "{}", c.text);
+}
+
+/// Validation 2026-12-06 #7 and #9: a gate copied to other samples names the copies whose share is far from the
+/// source's; the overview says when the data are not compensated.
+#[test]
+fn applied_gates_name_far_copies_and_the_overview_says_uncompensated() {
+    let mut app = App::new();
+    for (si, name) in ["a.fcs", "b.fcs", "ctrl.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(90 + si as u64);
+        // a and b: 60% of events above 50 000 FSC; the control tube: 10%
+        let high = if si == 2 { 10 } else { 60 };
+        let events: Vec<f32> = (0..2000).flat_map(|i| [if i % 100 < high { 80_000.0 + 20_000.0 * rng.next_f64() } else { 20_000.0 * rng.next_f64() } as f32, 500.0]).collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "FITC-A"], vec![262_144.0; 2], events));
+    }
+    app.set_headless();
+    let out = app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":50000,"x_max":200000,"apply_to":"all_samples"}"#));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("Check these copies") && out.text.contains("sample 2 (ctrl.fcs) Big 10.0% against 60.0%") && !out.text.contains("sample 1 (b.fcs)"), "{}", out.text);
+    let ov = app.run_tool("get_overview", &j("{}"));
+    assert!(ov.text.contains("NOT COMPENSATED: 3 of 3 sample(s)"), "{}", ov.text);
+    app.run_tool("apply_compensation", &j(r#"{"matrix":"custom","detectors":["FITC-A"],"spillover":[[1]]}"#));
+    let ov2 = app.run_tool("get_overview", &j("{}"));
+    assert!(!ov2.text.contains("NOT COMPENSATED"), "{}", ov2.text);
+}
+
+/// Validation #8: the FCS files of a FlowJo workspace are found in a folder directly inside the workspace's folder
+/// (FlowKit's `fcs_files/`), and two candidates are refused rather than guessed.
+#[test]
+fn a_workspace_finds_its_files_one_folder_down() {
+    let root = std::env::temp_dir().join(format!("sf-wsp-{}", crate::assist::bridge::new_token()));
+    let sub = root.join("fcs_files");
+    std::fs::create_dir_all(&sub).unwrap();
+    let params: Vec<sf_fcs::Param> = ["FSC-A", "SSC-A"].iter().map(|n| sf_fcs::Param { name: n.to_string(), stain: String::new(), range: 262_144.0, bits: 32, exponent: "0,0".into() }).collect();
+    let ev: Vec<f32> = (0..200).flat_map(|i| [i as f32 * 100.0, 50.0]).collect();
+    std::fs::write(sub.join("x1.fcs"), sf_fcs::write_fcs(&params, &ev, &[]).unwrap()).unwrap();
+    let ws = r#"<Workspace><SampleList><Sample><DataSet uri="file:x1.fcs"/><SampleNode name="x1.fcs" count="200"/></Sample></SampleList></Workspace>"#;
+    let mut s = crate::session::Session::new();
+    let rep = s.import_wsp(ws, &root).unwrap();
+    assert_eq!(rep.opened, vec!["x1.fcs".to_string()], "{:?}", rep.skipped);
+    // a second copy in another folder: ambiguous, not guessed
+    std::fs::create_dir_all(root.join("run2")).unwrap();
+    std::fs::copy(sub.join("x1.fcs"), root.join("run2").join("x1.fcs")).unwrap();
+    let mut s2 = crate::session::Session::new();
+    let err = s2.import_wsp(ws, &root).unwrap_err();
+    assert!(err.contains("2 folders inside the workspace's folder hold a file of this name"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Plan E5: a certificate verifies on the same files, and fails on an edited certificate or a changed file.
+#[test]
+fn a_certificate_verifies_on_the_same_files_and_fails_on_any_change() {
+    let dir = std::env::temp_dir().join(format!("sf-cert-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let params: Vec<sf_fcs::Param> = ["FSC-A", "SSC-A"].iter().map(|n| sf_fcs::Param { name: n.to_string(), stain: String::new(), range: 262_144.0, bits: 32, exponent: "0,0".into() }).collect();
+    let mut files = Vec::new();
+    for (k, name) in ["a.fcs", "b.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(300 + k as u64);
+        let ev: Vec<f32> = (0..1500).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32]).collect();
+        let p = dir.join("data").join(name);
+        std::fs::write(&p, sf_fcs::write_fcs(&params, &ev, &[]).unwrap()).unwrap();
+        files.push(p);
+    }
+    let mut app = App::new();
+    app.set_headless();
+    app.load_files(&files);
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":40000,"x_max":160000,"y_min":10000,"y_max":80000,"apply_to":"all_samples"}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":["Cells"],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":160000,"apply_to":"all_samples"}"#));
+    let cert = dir.join("cert.json");
+    let saved = app.run_tool("save_certificate", &j(&format!(r#"{{"path":{}}}"#, Json::Str(cert.display().to_string()).write())));
+    assert!(!saved.is_error && saved.text.contains("2 sample(s) and 4 population count(s)"), "{}", saved.text);
+    // the same files: verified, through the agent's command (in a session of its own) and directly
+    let v = app.run_tool("verify_certificate", &j(&format!(r#"{{"path":{}}}"#, Json::Str(cert.display().to_string()).write())));
+    assert!(v.text.contains("all 4 population counts reproduce exactly") && v.text.trim_end().ends_with("VERIFIED") && !v.text.contains("NOT VERIFIED"), "{}", v.text);
+    assert_eq!(app.session.samples().len(), 2, "the open analysis is untouched");
+    // moved data: found with data_folder
+    let moved = dir.join("moved");
+    std::fs::create_dir_all(&moved).unwrap();
+    for f in &files {
+        std::fs::rename(f, moved.join(f.file_name().unwrap())).unwrap();
+    }
+    let mut fresh = App::new();
+    fresh.set_headless();
+    assert!(!fresh.verify_certificate(&cert, None).unwrap().ok, "the files are gone from where the certificate says");
+    let mut fresh = App::new();
+    fresh.set_headless();
+    let ok = fresh.verify_certificate(&cert, Some(&moved)).unwrap();
+    assert!(ok.ok, "{}", ok.report);
+    // an edited count: the digest catches it
+    let text = std::fs::read_to_string(&cert).unwrap();
+    let edited = dir.join("edited.json");
+    let i = text.find("\"count\":").unwrap() + 8;
+    let end = i + text[i..].find(|c: char| !c.is_ascii_digit() && c != '.').unwrap();
+    std::fs::write(&edited, format!("{}{}{}", &text[..i], text[i..end].parse::<f64>().unwrap() as i64 + 1, &text[end..])).unwrap();
+    let mut fresh = App::new();
+    fresh.set_headless();
+    let bad = fresh.verify_certificate(&edited, Some(&moved)).unwrap();
+    assert!(!bad.ok && bad.report.contains("changed after it was written") && bad.report.contains("1 of 4 population counts differ"), "{}", bad.report);
+    // a changed file: its hash fails and no counts are recomputed
+    let b = moved.join("b.fcs");
+    let mut bytes = std::fs::read(&b).unwrap();
+    let last = bytes.len() - 10;
+    bytes[last] ^= 0x55;
+    std::fs::write(&b, bytes).unwrap();
+    let mut fresh = App::new();
+    fresh.set_headless();
+    let bad = fresh.verify_certificate(&cert, Some(&moved)).unwrap();
+    assert!(!bad.ok && bad.report.contains("FAIL  b.fcs") && bad.report.contains("is a different file") && bad.report.contains("PASS  a.fcs"), "{}", bad.report);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan E3: a file cut short in its DATA segment opens with its complete events, and the repair is said on opening,
+/// in fcs_diagnostics and in the session's notes.
+#[test]
+fn a_cut_short_fcs_file_opens_and_says_what_was_repaired() {
+    let dir = std::env::temp_dir().join(format!("sf-cut-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let params: Vec<sf_fcs::Param> = ["FSC-A", "SSC-A"].iter().map(|n| sf_fcs::Param { name: n.to_string(), stain: String::new(), range: 262_144.0, bits: 32, exponent: "0,0".into() }).collect();
+    let ev: Vec<f32> = (0..2000).map(|i| (i * 37 % 1000) as f32 * 100.0).collect();
+    let mut bytes = sf_fcs::write_fcs(&params, &ev, &[]).unwrap();
+    bytes.truncate(bytes.len() - 8 * 250 - 3); // 250 events and 3 bytes of the next one gone
+    let p = dir.join("cut.fcs");
+    std::fs::write(&p, bytes).unwrap();
+    let mut app = App::new();
+    app.set_headless();
+    let out = app.run_tool("open_files", &j(&format!(r#"{{"paths":[{}]}}"#, Json::Str(p.display().to_string()).write())));
+    assert!(!out.is_error && out.text.contains("Repaired on reading: cut.fcs (FCS-R3)"), "{}", out.text);
+    assert_eq!(app.session.sample(0).n_events, 1000 - 250 - 1);
+    let d = app.run_tool("fcs_diagnostics", &j(r#"{"sample":0}"#));
+    assert!(d.text.contains("File repaired on reading, FCS-R3") && d.text.contains("749 of the 1000 events"), "{}", d.text);
+    assert!(app.session.log.iter().any(|l| l.contains("cut.fcs: FCS-R3")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan E10: a GatingML strategy written by FlowKit, applied through apply_gating_template, gives FlowKit's counts
+/// in the app.
+#[test]
+fn a_gatingml_strategy_from_flowkit_applies_with_flowkits_counts() {
+    let fcs = sf_fcs::test_assets().join("fcs/multi stain/AF700 alone.fcs");
+    if !fcs.is_file() {
+        eprintln!("SKIPPED: fixture missing");
+        return;
+    }
+    let xml = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../sf-gating/tests/data/gatingml_import_flowkit.xml"));
+    let counts = std::fs::read_to_string(xml.with_file_name("gatingml_import_flowkit_counts.txt")).unwrap();
+    let mut app = App::new();
+    app.set_headless();
+    app.load_files(&[fcs]);
+    let out = app.run_tool("apply_gating_template", &j(&format!(r#"{{"path":{}}}"#, Json::Str(xml.display().to_string()).write())));
+    assert!(!out.is_error && out.text.contains("12 population(s) added") && !out.text.contains("skipped"), "{}", out.text);
+    let t = app.session.tree(0).clone();
+    for l in counts.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+        let (name, want) = l.rsplit_once(' ').unwrap();
+        let k = t.self_and_descendants(GateTree::ROOT).unwrap().into_iter().find(|&k| t.name(k).ok() == Some(name)).unwrap();
+        assert_eq!(app.session.count(0, k), want.parse::<usize>().unwrap(), "{name}");
+    }
+    // one undo step takes the whole strategy back
+    app.run_tool("undo", &j(r#"{"sample":0}"#));
+    assert!(app.session.tree(0).children(GateTree::ROOT).unwrap().is_empty());
+}

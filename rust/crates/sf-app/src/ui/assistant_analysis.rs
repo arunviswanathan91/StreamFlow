@@ -62,17 +62,10 @@ impl App {
         Ok(out)
     }
 
+    /// A channel by name or marker. One resolver for every tool: after compensation a marker names both the raw and
+    /// the Comp- detector, and `channel_arg` takes the processed one (a second copy here refused the marker).
     pub(super) fn find_channel(&self, si: usize, name: &str) -> R<String> {
-        let s = self.session.sample(si);
-        let low = name.to_ascii_lowercase();
-        if let Some(c) = s.channels.iter().find(|c| c.to_ascii_lowercase() == low) {
-            return Ok(c.clone());
-        }
-        let by_marker: Vec<&String> = s.channels.iter().filter(|c| self.session.marker(c).map_or(false, |m| m.to_ascii_lowercase() == low)).collect();
-        match by_marker.as_slice() {
-            [one] => Ok((*one).clone()),
-            _ => Err(format!("no channel or marker \"{name}\"; channels: {}", s.channels.join(", "))),
-        }
+        self.channel_arg(si, name)
     }
 
     fn where_label(&self) -> String {

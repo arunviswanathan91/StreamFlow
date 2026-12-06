@@ -63,6 +63,14 @@ pub struct Param {
     pub exponent: String,
 }
 
+/// A defect the reader worked around (plan E3), with a stable code so a report or an agent can name it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repair {
+    /// `FCS-R1` .. `FCS-R5`; see [`Fcs::parse`].
+    pub code: &'static str,
+    pub message: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Fcs {
     pub version: String,
@@ -72,6 +80,8 @@ pub struct Fcs {
     pub n_events: usize,
     /// Row-major `n_events x params.len()`.
     pub events: Vec<f32>,
+    /// What was repaired to read the file; empty for a file that follows the standard.
+    pub repairs: Vec<Repair>,
 }
 
 impl Fcs {
@@ -94,7 +104,19 @@ impl Fcs {
         Some((0..self.n_events).map(|r| self.events[r * p + c] as f64).collect())
     }
 
+    /// Read an FCS 2.0/3.0/3.1 file. Defects common in real files are repaired rather than refused, each recorded
+    /// in `repairs` with its code; anything else that does not add up is an error:
+    ///
+    /// - `FCS-R1` `$ENDDATA` (or the HEADER's end offset) lies past the end of the file, but every event is there.
+    /// - `FCS-R2` the HEADER's DATA offsets are unusable and `$BEGINDATA`/`$ENDDATA` in TEXT are used instead.
+    /// - `FCS-R3` the file ends inside the DATA segment (an interrupted write): the complete events are kept.
+    /// - `FCS-R4` two parameters share a `$PnN` name: the later ones get `_2`, `_3`.
+    /// - `FCS-R5` `$TOT` is missing: the event count is the DATA length over the bytes per event.
+    ///
+    /// A `$TOT` that contradicts a DATA segment lying wholly inside the file is never repaired: nothing says which
+    /// of the two is right.
     pub fn parse(b: &[u8]) -> Result<Fcs, FcsError> {
+        let mut repairs: Vec<Repair> = Vec::new();
         if b.len() < 58 || &b[0..3] != b"FCS" {
             return bad("missing FCS header");
         }
@@ -121,7 +143,7 @@ impl Fcs {
             return bad(format!("unsupported $MODE '{mode}' (only list mode)"));
         }
         let n_params = kw_usize(&text, "$PAR").ok_or_else(|| FcsError::Format("missing $PAR".into()))?;
-        let n_events = kw_usize(&text, "$TOT").ok_or_else(|| FcsError::Format("missing $TOT".into()))?;
+        let tot = kw_usize(&text, "$TOT");
         let dtype = text.get("$DATATYPE").map(|s| s.trim().to_uppercase()).unwrap_or_default();
 
         // $PAR and $TOT come from the file: check them against what the file can actually hold before
@@ -129,7 +151,7 @@ impl Fcs {
         if n_params > text.len() {
             return bad(format!("$PAR is {n_params} but TEXT holds only {} keywords", text.len()));
         }
-        let mut params = Vec::with_capacity(n_params);
+        let mut params: Vec<Param> = Vec::with_capacity(n_params);
         for i in 1..=n_params {
             let key = |s: &str| format!("$P{i}{s}");
             let range = text.get(&key("R")).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
@@ -151,6 +173,72 @@ impl Fcs {
             Some("1,2,3,4") | Some("1,2") | None => false,
             Some(o) => return bad(format!("unsupported $BYTEORD '{o}'")),
         };
+        // FCS-R4: a name used twice would make every lookup by name find the first
+        {
+            let mut seen: HashMap<String, usize> = HashMap::new();
+            for p in params.iter_mut() {
+                let n = seen.entry(p.name.clone()).or_insert(0);
+                *n += 1;
+                if *n > 1 {
+                    let new = format!("{}_{}", p.name, n);
+                    repairs.push(Repair { code: "FCS-R4", message: format!("two parameters are named '{}': this one is read as '{new}'", p.name) });
+                    p.name = new;
+                }
+            }
+        }
+        // bytes per event, where the data type fixes it
+        let row: Option<usize> = match dtype.as_str() {
+            "F" => n_params.checked_mul(4),
+            "D" => n_params.checked_mul(8),
+            "I" => {
+                let w: Vec<usize> = params.iter().map(|p| (p.bits as usize).div_ceil(8)).collect();
+                w.iter().all(|x| [1, 2, 4].contains(x)).then(|| w.iter().sum())
+            }
+            _ => None,
+        }
+        .filter(|&r| r > 0);
+        let flen = b.len();
+        let inside = |a: usize, z: usize| a > 0 && z >= a && z < flen;
+        // FCS-R2: the HEADER's offsets point nowhere usable; TEXT's own pair does
+        if !inside(d0, d1) && (d0, d1) != (0, 0) {
+            if let (Some(a), Some(z)) = (kw_usize(&text, "$BEGINDATA"), kw_usize(&text, "$ENDDATA")) {
+                if inside(a, z) {
+                    repairs.push(Repair { code: "FCS-R2", message: format!("the HEADER's DATA offsets {d0}..{d1} do not fit the {flen}-byte file; $BEGINDATA/$ENDDATA {a}..{z} were used") });
+                    (d0, d1) = (a, z);
+                }
+            }
+        }
+        // FCS-R5: no $TOT, counted from the DATA segment
+        let mut n_events = match tot {
+            Some(n) => n,
+            None => match row {
+                Some(r) if inside(d0, d1) && (d1 - d0 + 1) % r == 0 => {
+                    let n = (d1 - d0 + 1) / r;
+                    repairs.push(Repair { code: "FCS-R5", message: format!("$TOT is missing: {n} events, from the DATA segment's {} bytes at {r} bytes per event", d1 - d0 + 1) });
+                    n
+                }
+                _ => return bad("missing $TOT"),
+            },
+        };
+        // FCS-R1 / FCS-R3: the DATA segment runs past the end of the file
+        if n_events > 0 && n_params > 0 && d0 > 0 && d0 < flen && d1 >= flen {
+            if let Some(r) = row {
+                let have = flen - d0;
+                match n_events.checked_mul(r) {
+                    Some(need) if need <= have => {
+                        repairs.push(Repair { code: "FCS-R1", message: format!("the DATA segment is said to end at byte {d1}, past the end of the {flen}-byte file; all {n_events} events are there") });
+                        d1 = d0 + need - 1;
+                    }
+                    _ if have >= r => {
+                        let kept = have / r;
+                        repairs.push(Repair { code: "FCS-R3", message: format!("the file ends inside the DATA segment (an interrupted write?): {kept} of the {n_events} events in $TOT are complete and were read") });
+                        n_events = kept;
+                        d1 = d0 + kept * r - 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // a file with no events has no DATA segment: its offsets (commonly 0, 0) point at nothing
         let empty = n_events == 0 || n_params == 0;
@@ -180,7 +268,6 @@ impl Fcs {
             }
         }
         // log-amplified integer channels back to linear values
-        let mut params = params;
         if dtype == "I" {
             let np = params.len();
             for (j, p) in params.iter_mut().enumerate() {
@@ -201,7 +288,7 @@ impl Fcs {
                 }
             }
         }
-        Ok(Fcs { version, text, params, n_events, events })
+        Ok(Fcs { version, text, params, n_events, events, repairs })
     }
 }
 
@@ -462,11 +549,77 @@ mod tests {
     #[test]
     fn rejects_garbage_and_truncation_with_a_message() {
         assert!(matches!(Fcs::parse(b"nope"), Err(FcsError::Format(m)) if m.contains("header")));
+        // a file cut inside its DATA segment keeps its complete events, and says so (FCS-R3)
         let mut f = make("F", "1,2,3,4", 32, 1024, vec![0u8; 8], 1, 2);
         f.truncate(f.len() - 4);
+        let cut = Fcs::parse(&f).unwrap();
+        assert_eq!((cut.n_events, cut.repairs.len(), cut.repairs[0].code), (1, 1, "FCS-R3"));
+        f.truncate(f.len() - 2); // not one whole event left
         assert!(Fcs::parse(&f).is_err());
         let lying = make("F", "1,2,3,4", 32, 1024, vec![0u8; 4], 1, 5); // $TOT lies
         assert!(Fcs::parse(&lying).unwrap_err().to_string().contains("DATA"));
+    }
+
+    /// A float file with the given names, `$TOT` (None leaves it out), extra keywords and, with `text_offsets`,
+    /// `$BEGINDATA`/`$ENDDATA` in TEXT; `header` replaces the HEADER's DATA offsets.
+    fn make_with(names: &[&str], data: &[f32], tot: Option<usize>, text_offsets: bool, header: Option<(&str, &str)>) -> Vec<u8> {
+        let mut t = String::from("/");
+        let mut kv = |k: &str, v: &str| t.push_str(&format!("{k}/{v}/"));
+        kv("$BYTEORD", "1,2,3,4");
+        kv("$DATATYPE", "F");
+        kv("$MODE", "L");
+        kv("$PAR", &names.len().to_string());
+        if let Some(n) = tot {
+            kv("$TOT", &n.to_string());
+        }
+        for (i, n) in names.iter().enumerate() {
+            kv(&format!("$P{}N", i + 1), n);
+            kv(&format!("$P{}B", i + 1), "32");
+            kv(&format!("$P{}R", i + 1), "1024");
+        }
+        if text_offsets {
+            kv("$BEGINDATA", "@@@@@@@@@@");
+            kv("$ENDDATA", "##########");
+        }
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let t0 = 256usize;
+        let t1 = t0 + t.len() - 1;
+        let (d0, d1) = (t1 + 1, t1 + bytes.len());
+        let t = t.replace("@@@@@@@@@@", &format!("{d0:010}")).replace("##########", &format!("{d1:010}"));
+        let (h0, h1) = header.map(|(a, z)| (a.to_string(), z.to_string())).unwrap_or((d0.to_string(), d1.to_string()));
+        let mut out = format!("FCS3.1    {t0:8}{t1:8}{h0:>8}{h1:>8}{:8}{:8}", 0, 0).into_bytes();
+        out.resize(t0, b' ');
+        out.extend(t.bytes());
+        out.extend(bytes);
+        out
+    }
+
+    #[test]
+    fn common_defects_are_repaired_with_a_code_and_the_data_read_exactly() {
+        let data: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        let good = Fcs::parse(&make_with(&["A", "B", "C"], &data, Some(4), false, None)).unwrap();
+        assert!(good.repairs.is_empty());
+        let codes = |f: &Fcs| f.repairs.iter().map(|r| r.code).collect::<Vec<_>>();
+        // R1: the end offset one past the end of the file, every event present
+        let mut past = make_with(&["A", "B", "C"], &data, Some(4), false, None);
+        let end = format!("{:8}", past.len()); // the HEADER's DATA end, bytes 34..42: one past the last byte
+        past[34..42].copy_from_slice(end.as_bytes());
+        let r1 = Fcs::parse(&past).unwrap();
+        assert_eq!((codes(&r1), r1.events.clone()), (vec!["FCS-R1"], data.clone()));
+        // R2: the HEADER's offsets are nonsense, TEXT's are right
+        let r2 = Fcs::parse(&make_with(&["A", "B", "C"], &data, Some(4), true, Some(("99999990", "99999999")))).unwrap();
+        assert_eq!((codes(&r2), r2.events.clone()), (vec!["FCS-R2"], data.clone()));
+        // R4: a name used twice
+        let r4 = Fcs::parse(&make_with(&["A", "B", "A"], &data, Some(4), false, None)).unwrap();
+        assert_eq!(codes(&r4), vec!["FCS-R4"]);
+        assert_eq!(r4.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["A", "B", "A_2"]);
+        // R5: no $TOT
+        let r5 = Fcs::parse(&make_with(&["A", "B", "C"], &data, None, false, None)).unwrap();
+        assert_eq!((codes(&r5), r5.n_events, r5.events.clone()), (vec!["FCS-R5"], 4, data.clone()));
+        // no $TOT and a DATA length that is not whole events: refused
+        assert!(Fcs::parse(&make_with(&["A", "B", "C"], &data[..11], None, false, None)).is_err());
+        // a $TOT contradicting a DATA segment inside the file: still refused
+        assert!(Fcs::parse(&make_with(&["A", "B", "C"], &data, Some(5), false, None)).is_err());
     }
 
     #[test]

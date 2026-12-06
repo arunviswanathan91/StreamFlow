@@ -94,7 +94,16 @@ impl App {
             }
         };
         if parts.len() < 2 {
-            return Err("a composition needs at least two populations: give 'parent' (its child populations are the parts) or list 'populations'".into());
+            let parent_name = if parent.is_empty() { "All Events".to_string() } else { parent.join(" > ") };
+            let what = match (parts.first(), input.get("populations").is_some()) {
+                (None, true) => "no populations were listed".to_string(),
+                (None, false) => format!("{parent_name} has no child populations in sample {first}"),
+                (Some(p), true) => format!("only {} was listed", p.join(" > ")),
+                (Some(p), false) => format!("{parent_name} has one child population in sample {first} ({})", p.last().cloned().unwrap_or_default()),
+            };
+            return Err(format!(
+                "a composition needs at least two populations, and {what}. One population against the rest of its parent is a single proportion: compare it with compare_groups (statistic \"% of parent\"). For a composition, give a parent with two or more child populations, or list two or more in 'populations'"
+            ));
         }
         // samples in group order, their group index, and the counts
         let mut samples: Vec<usize> = Vec::new();

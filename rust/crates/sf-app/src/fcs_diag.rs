@@ -455,6 +455,10 @@ pub fn keywords(s: &LoadedSample) -> Vec<(String, String)> {
 pub fn report(s: &LoadedSample, median: f64) -> String {
     let v = verdict(s, median);
     let mut out = format!("{}\n", v.line());
+    // what the reader had to repair comes first: it qualifies everything below
+    for r in &s.repairs {
+        out.push_str(&format!("File repaired on reading, {r}\n"));
+    }
     for (k, val) in summary(s) {
         out.push_str(&format!("{k}: {val}\n"));
     }

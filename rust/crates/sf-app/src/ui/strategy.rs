@@ -46,6 +46,19 @@ impl App {
     /// be matched by their marker.
     pub fn apply_gating_template_mapped(&mut self, path: &std::path::Path, samples: &[usize], with_comp: bool, channel_map: &std::collections::HashMap<String, String>) -> Result<String, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        // a GatingML 2.0 strategy (FlowKit, Cytobank, FCS Express): its gates and transformations, matched by channel
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) {
+            let imp = sf_gating::gatingml_import::from_gatingml(&text, crate::sample::COMP_PREFIX)?;
+            let o = self.session.apply_template_matched(&imp.tree, samples, None, &std::collections::HashMap::new(), channel_map);
+            let mut out = format!("GatingML strategy applied to {} sample(s): {} population(s) added", samples.len(), o.added);
+            if !o.notes.is_empty() {
+                out.push_str(&format!("; {} skipped: {}", o.notes.len(), o.notes.join("; ")));
+            }
+            if !imp.notes.is_empty() {
+                out.push_str(&format!(". Not read from the file: {}", imp.notes.join("; ")));
+            }
+            return Ok(out);
+        }
         let doc = sf_core::json::Json::parse(&text).map_err(|e| e.to_string())?;
         let tpl = crate::session::template::template_tree(&doc)?;
         let mut out = String::new();

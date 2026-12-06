@@ -76,12 +76,15 @@ pub struct LoadedSample {
     pub comp_mode: Mode,
     /// True while `Unmix-` channels from spectral unmixing are present.
     pub unmixed: bool,
+    /// Defects the FCS reader repaired to read the file, as "FCS-Rn: what" (plan E3); empty for a sound file.
+    pub repairs: Vec<String>,
 }
 
 impl LoadedSample {
     pub fn from_fcs(path: &Path) -> Result<LoadedSample, String> {
         let f = sf_fcs::Fcs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let n_base = f.params.len();
+        let repairs = f.repairs.iter().map(|r| format!("{}: {}", r.code, r.message)).collect();
         Ok(LoadedSample {
             name: path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
             path: Some(path.to_path_buf()),
@@ -95,6 +98,7 @@ impl LoadedSample {
             comp: None,
             comp_mode: Mode::Standard,
             unmixed: false,
+            repairs,
         })
     }
 
@@ -114,6 +118,7 @@ impl LoadedSample {
             comp: None,
             comp_mode: Mode::Standard,
             unmixed: false,
+            repairs: Vec::new(),
         }
     }
 

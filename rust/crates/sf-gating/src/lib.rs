@@ -4,6 +4,7 @@ pub mod adapt;
 pub mod discover;
 pub mod gate;
 pub mod gatingml;
+pub mod gatingml_import;
 pub mod mask;
 pub mod review;
 pub mod tree;

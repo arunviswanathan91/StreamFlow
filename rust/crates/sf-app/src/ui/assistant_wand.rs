@@ -69,7 +69,13 @@ impl App {
                 let w = sf_core::wand::wand_2d(&vx, &vy, [x0, x1, y0, y1], start)?;
                 let peak = (tx.inverse(w.peak.0), ty.inverse(w.peak.1));
                 let stop = if w.saddle_cells > 0 { "where the density fell to 8% of the peak or began to rise towards a neighbouring population (a saddle)" } else { "where the density fell to 8% of the peak (no neighbouring population met it)" };
-                let how = format!("Magic wand from {} to the density peak at ({}, {}) [{x}, {yc}], grown {stop}; outlined as a {}-vertex polygon.", if at.is_some() { "the starting point" } else { "the highest peak" }, sig(peak.0), sig(peak.1), w.polygon.len());
+                let mut how = format!("Magic wand from {} to the density peak at ({}, {}) [{x}, {yc}], grown {stop}; outlined as a {}-vertex polygon.", if at.is_some() { "the starting point" } else { "the highest peak" }, sig(peak.0), sig(peak.1), w.polygon.len());
+                // on scatter, the highest peak is often the debris pile in the low corner, not the cells
+                let scatter = |c: &str| c.to_ascii_uppercase().starts_with("FSC") || c.to_ascii_uppercase().starts_with("SSC");
+                let low_corner = (w.peak.0 - x0) < 0.12 * (x1 - x0) && (w.peak.1 - y0) < 0.12 * (y1 - y0);
+                if at.is_none() && scatter(&x) && scatter(yc) && low_corner {
+                    how.push_str(" Caution: that peak sits in the low corner of the scatter plot, where debris and dead cells collect. Look at the plot; if the gate holds debris, undo it and give 'at' on the cells.");
+                }
                 (Gate::polygon(&x, yc, &w.polygon).map_err(|e| e.to_string())?.with_scales(xs.clone(), ys), how)
             }
             None => {
