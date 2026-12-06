@@ -371,6 +371,22 @@ impl App {
             (.., true) => self.axis_action(id, false, -1),
             _ => {}
         }
+        // Ctrl+arrows nudge the selected gate by 0.4% of the visible axis, Ctrl+Shift+arrows by 2% (plain arrows step
+        // through the samples). Checked with Shift first: Ctrl alone would also match Ctrl+Shift.
+        let nudge = ctx.input_mut(|i| {
+            let mut out = None;
+            for (mods, frac) in [(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, 0.02), (egui::Modifiers::CTRL, 0.004)] {
+                for (key, dir) in [(egui::Key::ArrowLeft, (-1.0, 0.0)), (egui::Key::ArrowRight, (1.0, 0.0)), (egui::Key::ArrowDown, (0.0, -1.0)), (egui::Key::ArrowUp, (0.0, 1.0))] {
+                    if out.is_none() && i.consume_key(mods, key) {
+                        out = Some((dir, frac));
+                    }
+                }
+            }
+            out
+        });
+        if let Some(((dx, dy), frac)) = nudge {
+            self.nudge_gate(id, dx * frac, dy * frac);
+        }
         let (left, right, del) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Delete)));
         if left {
             if let Some(p) = self.step_sample(w.sample, -1) {
@@ -405,6 +421,34 @@ impl App {
         }
         if paste && self.ws.gate_clip.is_some() {
             self.gate_paste(w.sample, w.node);
+        }
+    }
+
+    /// Move the gate selected on this graph by a fraction of the visible axis span (`fx`, `fy`), as one undoable step.
+    pub fn nudge_gate(&mut self, id: u64, fx: f64, fy: f64) {
+        let Some(w) = self.session.window(id).cloned() else { return };
+        let Some(node) = self.session.selected.filter(|&(s, n)| s == w.sample && self.session.tree(s).parent(n).ok().flatten() == Some(w.node)).map(|(_, n)| n) else {
+            self.status = "Select a gate on this plot first (click its outline or name), then Ctrl+arrows move it.".into();
+            return;
+        };
+        let Ok(NodeKind::Gate(g)) = self.session.tree(w.sample).kind(node).cloned() else { return };
+        if !gate_on_axes(&g, &w) || matches!(g.kind, GateKind::Quadrant(_)) {
+            self.status = "That gate is not drawn on these axes (or is a quadrant), so it cannot be nudged here.".into();
+            return;
+        }
+        let Some(r) = self.ws.graphs.get(&id).and_then(|g| g.range) else { return };
+        let (dx, dy) = (fx * (r.x1 - r.x0), if g.y_chan.is_some() { fy * (r.y1 - r.y0) } else { 0.0 });
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        let Some(new) = gate_edit::apply(&g, gate_edit::Handle::Body, (0.0, 0.0), (dx, dy)) else { return };
+        let name = self.session.tree(w.sample).name(node).unwrap_or("gate").to_string();
+        self.status = match self.session.edit_gate(w.sample, node, new) {
+            Ok(after) => format!("Moved '{name}' ({after} events). Ctrl+arrows nudge 0.4%, Ctrl+Shift+arrows 2%; Ctrl+Z undoes each step."),
+            Err(e) => format!("Could not move the gate: {e}"),
+        };
+        if let Some(gu) = self.ws.graphs.get_mut(&id) {
+            gu.key = 0;
         }
     }
 

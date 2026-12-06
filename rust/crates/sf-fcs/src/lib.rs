@@ -514,4 +514,75 @@ mod tests {
         assert_eq!(m["$A"], "x/y");
         assert_eq!(m["$B"], "z");
     }
+
+    /// Damaged files never crash the reader (plan E3): thousands of seeded mutations of valid files (bytes flipped,
+    /// cut short, inserted or deleted, offsets and counts in the TEXT rewritten to large, negative or garbled numbers)
+    /// each give either an error or a file whose matrix is exactly events x parameters.
+    #[test]
+    fn damaged_files_give_an_error_or_a_consistent_file_never_a_panic() {
+        let mut seeds: Vec<Vec<u8>> = Vec::new();
+        let params: Vec<Param> = ["FSC-A", "SSC-A", "FITC-A"].iter().map(|n| Param { name: n.to_string(), stain: String::new(), range: 262144.0, bits: 32, exponent: "0,0".into() }).collect();
+        let ev: Vec<f32> = (0..300).map(|i| i as f32 * 1.5).collect();
+        seeds.push(crate::write::to_bytes(&params, &ev, &[("$CYT".into(), "test".into())]).unwrap());
+        let ints: Vec<u8> = (0..200u16).flat_map(|v| v.to_le_bytes()).collect();
+        seeds.push(make("I", "1,2", 16, 1024, ints, 2, 100));
+        // xorshift64*, seeded: the same mutants every run
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let keys = ["$BEGINDATA", "$ENDDATA", "$TOT", "$PAR", "$P1B", "$P2B", "$BYTEORD", "$DATATYPE", "$P1R", "$P1E", "$NEXTDATA"];
+        let values = ["0", "-5", "99999999999999999999", "18446744073709551615", "4294967295", "x", "", "1.5e300", "3,2,1", "64", "0,0", "4,4", "D"];
+        let mut ok = 0;
+        for k in 0..20000 {
+            let mut m = seeds[k % seeds.len()].clone();
+            match next() % 6 {
+                0 => {
+                    for _ in 0..(1 + next() % 8) {
+                        let i = (next() as usize) % m.len();
+                        m[i] = next() as u8;
+                    }
+                }
+                1 => m.truncate((next() as usize) % m.len()),
+                2 => {
+                    let i = (next() as usize) % m.len();
+                    m.insert(i, next() as u8);
+                }
+                3 => {
+                    let i = (next() as usize) % m.len();
+                    m.remove(i);
+                }
+                4 => {
+                    // rewrite one keyword's value in the TEXT segment
+                    let key = keys[(next() as usize) % keys.len()];
+                    let val = values[(next() as usize) % values.len()];
+                    if let Some(at) = m.windows(key.len()).position(|w| w == key.as_bytes()) {
+                        let d = m[at - 1];
+                        let vs = at + key.len() + 1;
+                        if let Some(len) = m[vs..].iter().position(|&b| b == d) {
+                            m.splice(vs..vs + len, val.bytes());
+                        }
+                    }
+                }
+                _ => {
+                    // the HEADER's offsets
+                    let i = 10 + (next() as usize) % 48;
+                    if i < m.len() {
+                        m[i] = b"0123456789 -x"[(next() as usize) % 13];
+                    }
+                }
+            }
+            let r = std::panic::catch_unwind(|| Fcs::parse(&m));
+            let r = r.unwrap_or_else(|_| panic!("mutant {k} made the reader panic"));
+            if let Ok(f) = r {
+                assert_eq!(f.events.len(), f.n_events * f.params.len(), "mutant {k}: matrix shape");
+                ok += 1;
+            }
+        }
+        // most mutations hit the DATA segment (values change, the file still reads), so some files must still read
+        assert!(ok > 500, "{ok} mutants read");
+    }
 }

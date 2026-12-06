@@ -1228,6 +1228,37 @@ fn drag(app: &mut App, ctx: &egui::Context, a: Pos2, b: Pos2) {
 }
 
 #[test]
+fn ctrl_arrows_nudge_the_selected_gate_by_a_fraction_of_the_axis_and_each_nudge_undoes() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, plot) = ready_tab(&mut app, &ctx);
+    let at = |fx: f32, fy: f32| Pos2::new(plot.left() + fx * plot.width(), plot.top() + fy * plot.height());
+    app.session.window_mut(w).unwrap().tool = Tool::Rectangle;
+    settle(&mut app, &ctx);
+    drag(&mut app, &ctx, at(0.25, 0.75), at(0.60, 0.30));
+    let g = *app.session.tree(0).children(GateTree::ROOT).unwrap().last().unwrap();
+    let before = gate_of(&app, g);
+    // nothing selected: says so and changes nothing
+    app.session.selected = None;
+    app.nudge_gate(w, 0.02, 0.0);
+    assert!(app.status.contains("Select a gate"), "{}", app.status);
+    assert_eq!(gate_of(&app, g), before);
+    app.session.selected = Some((0, g));
+    let r = app.ws.graphs[&w].range.unwrap();
+    app.nudge_gate(w, 0.02, -0.004);
+    let after = gate_of(&app, g);
+    for (a, b) in after.xs.iter().zip(&before.xs) {
+        assert!((a - b - 0.02 * (r.x1 - r.x0)).abs() < 1e-9);
+    }
+    for (a, b) in after.ys.iter().zip(&before.ys) {
+        assert!((a - b + 0.004 * (r.y1 - r.y0)).abs() < 1e-9);
+    }
+    assert!(app.status.contains("Moved"), "{}", app.status);
+    assert!(app.session.undo(0));
+    assert_eq!(gate_of(&app, g), before);
+}
+
+#[test]
 fn a_gate_is_moved_and_resized_with_the_pointer_and_each_edit_is_one_undo_step() {
     let ctx = egui::Context::default();
     let mut app = app_with_sample();

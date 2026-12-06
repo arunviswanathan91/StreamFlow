@@ -342,6 +342,17 @@ impl App {
                         ui.label(self.session.channel_label(&w.y_chan));
                         ui.end_row();
                     }
+                    // how precisely the counts are known: exact 95% intervals (Garwood for the count, Clopper-Pearson
+                    // for the share of the parent)
+                    let (events, of_parent) = population_precision(&mut self.session, w.sample, w.node);
+                    ui.label(RichText::new("Events").color(theme::muted()));
+                    ui.label(events).on_hover_text("95% interval of the count if the tube were run again (exact Poisson, Garwood 1936), and its counting CV.");
+                    ui.end_row();
+                    if let Some(p) = of_parent {
+                        ui.label(RichText::new("% of parent").color(theme::muted()));
+                        ui.label(p).on_hover_text("Exact 95% binomial interval (Clopper-Pearson 1934): how precisely this share is known from this many events.");
+                        ui.end_row();
+                    }
                 });
                 ui.add_space(6.0);
                 theme::section(ui, "Axes");
@@ -480,5 +491,44 @@ impl App {
         if to_hist {
             self.set_plot_kind(id, PlotKind::Histogram);
         }
+    }
+}
+
+/// The Inspector's precision lines for a population: its count with the exact 95% Poisson interval and counting CV,
+/// and (below All Events) its % of parent with the exact 95% binomial interval.
+pub(super) fn population_precision(session: &mut crate::session::Session, sample: usize, node: sf_gating::NodeId) -> (String, Option<String>) {
+    let n = session.count(sample, node) as u64;
+    let (lo, hi) = sf_core::ptest::garwood(n, 0.95);
+    let cv = if n > 0 { format!(", CV {:.1}%", sf_core::ptest::poisson_cv_pct(n)) } else { String::new() };
+    let events = format!("{n} (95% {:.0}-{:.0}{cv})", lo, hi);
+    let parent = session.tree(sample).parent(node).ok().flatten();
+    let of_parent = parent.map(|p| {
+        let np = session.count(sample, p) as u64;
+        if np == 0 {
+            return "- (empty parent)".to_string();
+        }
+        let (a, b) = sf_core::ptest::clopper_pearson(n, np, 0.95);
+        format!("{:.2}% (95% {:.2}-{:.2}%)", 100.0 * n as f64 / np as f64, 100.0 * a, 100.0 * b)
+    });
+    (events, of_parent)
+}
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+    use crate::sample::LoadedSample;
+
+    #[test]
+    fn the_inspector_gives_exact_intervals_for_the_count_and_the_share() {
+        let ev: Vec<f32> = (0..1000).flat_map(|i| [i as f32, 0.0]).collect();
+        let mut s = crate::session::Session::new();
+        s.add_sample(LoadedSample::synthetic("p.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+        let w = s.open_population(0, GateTree::ROOT).unwrap();
+        let node = s.commit_shape(w, &crate::drawing::Shape::Interval { x0: -0.5, x1: 99.5 }, "Low").unwrap();
+        let (events, pct) = population_precision(&mut s, 0, node);
+        // scipy: chi2.ppf(0.025, 200)/2 = 81.36, chi2.ppf(0.975, 202)/2 = 121.63; beta.ppf(0.025, 100, 901) = 8.21%, beta.ppf(0.975, 101, 900) = 12.03%
+        assert_eq!(events, "100 (95% 81-122, CV 10.0%)");
+        assert_eq!(pct.unwrap(), "10.00% (95% 8.21-12.03%)");
+        assert!(population_precision(&mut s, 0, GateTree::ROOT).1.is_none());
     }
 }
