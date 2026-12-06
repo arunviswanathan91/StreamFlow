@@ -122,7 +122,7 @@ impl App {
         self.run_proliferation();
         let (_, r) = self.ana.prolif.as_ref().ok_or_else(|| self.status.clone())?;
         let gens: Vec<String> = r.generations.iter().map(|g| format!("gen {}: {:.1} %", g.gen, g.pct)).collect();
-        Ok(format!("Proliferation of {} on {} ({} events): proliferation index {:.2}, division index {:.2}, {:.1} % of the starting cells divided. {}.", self.where_label(), ch[0], r.n, r.pi, r.di, r.pct_divided, gens.join(", ")))
+        Ok(format!("Proliferation of {} on {} ({} events): proliferation index {:.2}, division index {:.2}, {:.1} % of the starting cells divided, expansion index {:.2} (cells now per starting cell), replication index {:.2} (per starting cell that divided). {}.", self.where_label(), ch[0], r.n, r.pi, r.di, r.pct_divided, r.ei, r.ri, gens.join(", ")))
     }
 
     fn a_apop(&mut self, input: &Json) -> R<String> {

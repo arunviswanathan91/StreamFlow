@@ -321,6 +321,10 @@ pub struct ProliferationResult {
     pub pi: f64,
     pub di: f64,
     pub pct_divided: f64,
+    /// Expansion index: cells now per precursor, the fold-expansion of the whole culture (Roederer 2011).
+    pub ei: f64,
+    /// Replication index: cells now per precursor that divided, the fold-expansion of the responders.
+    pub ri: f64,
     pub generations: Vec<Generation>,
     pub n: usize,
     pub x: Vec<f64>,
@@ -394,6 +398,9 @@ pub fn proliferation(values: &[f64], max_generations: usize, bins: Option<usize>
     let pi = if sum_p_div > 0.0 { gens.iter().filter(|&&g| g >= 1).map(|&g| g as f64 * p_of(g)).sum::<f64>() / sum_p_div } else { 0.0 };
     let pct_divided = if sum_p > 0.0 { 100.0 * sum_p_div / sum_p } else { 0.0 };
     let total_cells: f64 = gens.iter().map(|&g| areas[g]).sum();
+    let divided_cells: f64 = gens.iter().filter(|&&g| g >= 1).map(|&g| areas[g]).sum();
+    let ei = if sum_p > 0.0 { total_cells / sum_p } else { 1.0 };
+    let ri = if sum_p_div > 0.0 { divided_cells / sum_p_div } else { 0.0 };
     let generations = gens.iter().map(|&g| Generation { gen: g, count: (areas[g] / dx).round(), pct: 100.0 * areas[g] / total_cells }).collect();
     let mut total = vec![0.0; nbins];
     let curves: Vec<Vec<f64>> = gens
@@ -406,7 +413,7 @@ pub fn proliferation(values: &[f64], max_generations: usize, bins: Option<usize>
             c
         })
         .collect();
-    Ok(ProliferationResult { pi, di, pct_divided, generations, n: vals.len(), x, hist: y, curves, total })
+    Ok(ProliferationResult { pi, di, pct_divided, ei, ri, generations, n: vals.len(), x, hist: y, curves, total })
 }
 
 // ---- apoptosis ------------------------------------------------------------------------------------------------
@@ -653,6 +660,8 @@ mod tests {
         }
         let r = proliferation(&v, 8, None).unwrap();
         assert!((r.pct_divided - 33.3).abs() < 3.0 && (r.pi - 2.5).abs() < 0.15 && (r.di - 0.833).abs() < 0.1, "divided {} PI {} DI {}", r.pct_divided, r.pi, r.di);
+        // expansion 20000 / 7500, replication 15000 / 2500
+        assert!((r.ei - 2.667).abs() < 0.15 && (r.ri - 6.0).abs() < 0.4, "EI {} RI {}", r.ei, r.ri);
         assert_eq!(r.generations.iter().map(|g| g.gen).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
         assert!(r.generations[1].pct < 2.0, "the depleted generation is reported as (nearly) empty: {}", r.generations[1].pct);
     }
@@ -734,6 +743,8 @@ mod tests {
         }
         // equal precursor cohorts for g = 0..3: DI = (0+1+2+3)/4 = 1.5, PI = (1+2+3)/3 = 2, divided = 3/4
         assert!((r.di - 1.5).abs() < 0.12 && (r.pi - 2.0).abs() < 0.12 && (r.pct_divided - 75.0).abs() < 4.0, "DI {} PI {} divided {}", r.di, r.pi, r.pct_divided);
+        // 15 cells from 4 precursors, 14 from the 3 that divided
+        assert!((r.ei - 3.75).abs() < 0.2 && (r.ri - 14.0 / 3.0).abs() < 0.25, "EI {} RI {}", r.ei, r.ri);
         assert_eq!(r.curves.len(), 4);
         assert!(proliferation(&[1.0; 20], 8, None).is_err());
     }

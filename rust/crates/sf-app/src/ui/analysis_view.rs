@@ -857,6 +857,8 @@ impl App {
                 big_number(ui, "Division index", format!("{:.2}", r.di));
                 big_number(ui, "Proliferation index", format!("{:.2}", r.pi));
                 big_number(ui, "% divided", format!("{:.1}", r.pct_divided));
+                big_number(ui, "Expansion index", format!("{:.2}", r.ei));
+                big_number(ui, "Replication index", format!("{:.2}", r.ri));
             });
             ui.add_space(8.0);
             egui::Grid::new("gen_tbl").num_columns(3).spacing([24.0, 4.0]).show(ui, |ui| {
@@ -873,7 +875,7 @@ impl App {
             });
             theme::caption(ui, "Indices use the precursor cohort of each generation (cells ÷ 2^generation), so they are not biased by the doubling in cell number.");
             if ui.button("Copy results").clicked() {
-                let mut t = format!("sample\t{label}\nDI\t{:.3}\nPI\t{:.3}\n% divided\t{:.2}\n", r.di, r.pi, r.pct_divided);
+                let mut t = format!("sample\t{label}\nDI\t{:.3}\nPI\t{:.3}\n% divided\t{:.2}\nEI\t{:.3}\nRI\t{:.3}\n", r.di, r.pi, r.pct_divided, r.ei, r.ri);
                 for g in &r.generations {
                     t += &format!("generation {}\t{:.0}\t{:.2}\n", g.gen, g.count, g.pct);
                 }
