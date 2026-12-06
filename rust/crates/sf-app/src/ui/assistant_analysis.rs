@@ -510,6 +510,7 @@ impl App {
             let bytes = match ext.as_str() {
                 "svg" => crate::figure::to_svg(&fig).into_bytes(),
                 "pdf" => crate::figure::to_pdf(&[fig], "StreamFLOW summary graph"),
+                "pzfx" => sp::to_pzfx(&spec).into_bytes(),
                 "csv" => numbers.replace('\t', ",").into_bytes(),
                 _ => crate::raster::to_png(&crate::raster::rasterize(&fig, 300.0, false)?, 300.0)?,
             };

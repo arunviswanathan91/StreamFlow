@@ -308,9 +308,79 @@ pub fn table(spec: &Spec) -> String {
     t
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The numbers as a GraphPad Prism file (.pzfx, its documented XML format): a column table, one Y column per group
+/// with each sample a replicate value (Prism's own column graphs and tests work on it); for a stacked composition a
+/// grouped table, one row per part and one column per group (the group means).
+pub fn to_pzfx(spec: &Spec) -> String {
+    let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<GraphPadPrismFile PrismXMLVersion=\"5.00\">
+");
+    x.push_str(&format!("<Created><OriginalVersion CreatedByProgram=\"StreamFLOW\" CreatedByVersion=\"{}\" Login=\"\" DateTime=\"\"/></Created>
+", env!("CARGO_PKG_VERSION")));
+    x.push_str("<InfoSequence><Ref ID=\"Info0\" Selected=\"1\"/></InfoSequence>
+<Info ID=\"Info0\"><Title>StreamFLOW</Title><Notes>");
+    x.push_str(&xml_escape(&format!("{}{}", spec.y_label, spec.note.as_ref().map_or(String::new(), |n| format!("; {n}")))));
+    x.push_str("</Notes></Info>
+<TableSequence><Ref ID=\"Table0\" Selected=\"1\"/></TableSequence>
+");
+    let num = |v: f64| if v.is_finite() { format!("{v}") } else { String::new() };
+    if spec.kind == Kind::Stacked && !spec.parts.is_empty() {
+        x.push_str("<Table ID=\"Table0\" XFormat=\"none\" TableType=\"TwoWay\" EVFormat=\"AsteriskAfterNumber\">
+");
+        x.push_str(&format!("<Title>{}</Title>
+<RowTitlesColumn Width=\"120\"><Subcolumn>", xml_escape(&spec.title)));
+        for (name, _) in &spec.parts {
+            x.push_str(&format!("<d>{}</d>", xml_escape(name)));
+        }
+        x.push_str("</Subcolumn></RowTitlesColumn>
+");
+        for (gi, g) in spec.groups.iter().enumerate() {
+            x.push_str(&format!("<YColumn Width=\"81\" Decimals=\"4\" Subcolumns=\"1\"><Title>{}</Title><Subcolumn>", xml_escape(&g.name)));
+            for (_, means) in &spec.parts {
+                x.push_str(&format!("<d>{}</d>", num(means.get(gi).copied().unwrap_or(f64::NAN))));
+            }
+            x.push_str("</Subcolumn></YColumn>
+");
+        }
+    } else {
+        x.push_str("<Table ID=\"Table0\" XFormat=\"none\" TableType=\"OneWay\" EVFormat=\"AsteriskAfterNumber\">
+");
+        x.push_str(&format!("<Title>{}</Title>
+", xml_escape(&spec.title)));
+        for g in &spec.groups {
+            x.push_str(&format!("<YColumn Width=\"81\" Decimals=\"4\" Subcolumns=\"1\"><Title>{}</Title><Subcolumn>", xml_escape(&g.name)));
+            for (_, v) in &g.values {
+                x.push_str(&format!("<d>{}</d>", num(*v)));
+            }
+            x.push_str("</Subcolumn></YColumn>
+");
+        }
+    }
+    x.push_str("</Table>
+</GraphPadPrismFile>
+");
+    x
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prism_file_holds_every_value_by_group() {
+        let spec = Spec { title: "CD4 <of> T & B".into(), y_label: "% of parent".into(), kind: Kind::Dot, error: ErrorBar::Sd, groups: vec![g("Ctrl", &[1.5, 2.0]), g("Treated", &[3.0, f64::NAN, 4.25])], parts: vec![], note: Some("t test: p = 0.01".into()) };
+        let x = to_pzfx(&spec);
+        assert!(x.contains("TableType=\"OneWay\"") && x.contains("<Title>CD4 &lt;of&gt; T &amp; B</Title>"), "{x}");
+        assert!(x.contains("<Title>Ctrl</Title><Subcolumn><d>1.5</d><d>2</d></Subcolumn>") && x.contains("<Title>Treated</Title><Subcolumn><d>3</d><d></d><d>4.25</d></Subcolumn>"), "{x}");
+        assert_eq!(x.matches("<YColumn").count(), 2);
+        let st = Spec { kind: Kind::Stacked, parts: vec![("CD4".into(), vec![60.0, 55.0]), ("CD8".into(), vec![30.0, 35.0])], groups: vec![g("A", &[]), g("B", &[])], ..spec };
+        let x = to_pzfx(&st);
+        assert!(x.contains("TableType=\"TwoWay\"") && x.contains("<RowTitlesColumn Width=\"120\"><Subcolumn><d>CD4</d><d>CD8</d></Subcolumn>") && x.contains("<Title>B</Title><Subcolumn><d>55</d><d>35</d></Subcolumn>"), "{x}");
+    }
 
     fn g(name: &str, v: &[f64]) -> Group {
         Group { name: name.into(), values: v.iter().enumerate().map(|(i, x)| (format!("s{i}"), *x)).collect() }

@@ -430,11 +430,88 @@ pub struct ClusterRequest {
     pub seed: u64,
 }
 
-/// What is needed to assign NEW events (the whole file) to the clusters. Only FlowSOM has one.
+/// How new events (the whole file) are placed in the clusters found on the pooled events.
+#[derive(Debug, Clone)]
+pub enum Placer {
+    /// The trained SOM and its metaclusters (FlowSOM).
+    FlowSom(FlowSom),
+    /// The nearest cluster centre, `k x d` in the scaled space (k-means; the Bayesian mixture's component means).
+    Centroids { centres: Vec<f64>, k: usize },
+    /// A vote of the `k` nearest pooled events (graph and density methods, whose clusters need not be round):
+    /// `points` is a thinned, evenly spread set of pooled events in the scaled space with their labels (`None` =
+    /// noise / unclustered, which can win the vote).
+    Knn { points: Vec<f64>, labels: Vec<Option<usize>>, k: usize },
+}
+
+/// What is needed to assign NEW events (the whole file) to the clusters.
 #[derive(Debug, Clone)]
 pub struct ClusterModel {
     pub scaler: Scaler,
-    pub flowsom: FlowSom,
+    pub placer: Placer,
+}
+
+/// Pooled events kept as the reference of a k-nearest-neighbour vote (evenly thinned beyond this).
+pub const KNN_REFERENCE_MAX: usize = 4000;
+
+impl ClusterModel {
+    /// In words, for the approval message and the button's tooltip.
+    pub fn how(&self) -> String {
+        match &self.placer {
+            Placer::FlowSom(_) => "each event goes to the metacluster of its nearest SOM node (the trained FlowSOM map)".into(),
+            Placer::Centroids { .. } => "each event goes to the nearest cluster centre".into(),
+            Placer::Knn { k, labels, .. } => format!("each event takes the majority cluster of its {k} nearest pooled events (of {} kept as reference; ties to the nearest)", labels.len()),
+        }
+    }
+
+    /// Clusters of new events given in the TRANSFORMED (unscaled) space, `n x d`; `None` for an event with a
+    /// non-finite value or one the vote puts in noise.
+    pub fn predict(&self, x: &[f64], n: usize) -> Result<Vec<Option<usize>>, String> {
+        let z = self.scaler.transform(x, n);
+        let d = if n == 0 { 0 } else { z.len() / n };
+        match &self.placer {
+            Placer::FlowSom(fs) => fs.predict(&z, n),
+            Placer::Centroids { centres, k } => Ok((0..n)
+                .map(|i| {
+                    let row = &z[i * d..(i + 1) * d];
+                    if !row.iter().all(|v| v.is_finite()) {
+                        return None;
+                    }
+                    (0..*k).map(|c| (c, row.iter().zip(&centres[c * d..(c + 1) * d]).map(|(a, b)| (a - b) * (a - b)).sum::<f64>())).min_by(|a, b| a.1.total_cmp(&b.1)).map(|t| t.0)
+                })
+                .collect()),
+            Placer::Knn { points, labels, k } => {
+                let m = labels.len();
+                let kk = (*k).min(m).max(1);
+                Ok((0..n)
+                    .map(|i| {
+                        let row = &z[i * d..(i + 1) * d];
+                        if !row.iter().all(|v| v.is_finite()) {
+                            return None;
+                        }
+                        let mut best: Vec<(f64, usize)> = Vec::with_capacity(kk + 1);
+                        for j in 0..m {
+                            let dist: f64 = row.iter().zip(&points[j * d..(j + 1) * d]).map(|(a, b)| (a - b) * (a - b)).sum();
+                            if best.len() < kk || dist < best[best.len() - 1].0 {
+                                let at = best.partition_point(|b| b.0 <= dist);
+                                best.insert(at, (dist, j));
+                                best.truncate(kk);
+                            }
+                        }
+                        // majority; a tie goes to the label of the nearest among the tied
+                        let mut votes: Vec<(Option<usize>, usize, usize)> = Vec::new(); // (label, count, rank of first)
+                        for (rank, &(_, j)) in best.iter().enumerate() {
+                            match votes.iter_mut().find(|v| v.0 == labels[j]) {
+                                Some(v) => v.1 += 1,
+                                None => votes.push((labels[j], 1, rank)),
+                            }
+                        }
+                        votes.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+                        votes.first().and_then(|v| v.0)
+                    })
+                    .collect())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -591,6 +668,21 @@ pub fn separation_verdict(s: f64) -> &'static str {
     }
 }
 
+/// Mean of each cluster's events, `k x d` (a cluster without events keeps an infinite centre and is never nearest).
+fn scaled_means(x: &[f64], d: usize, labels: &[Option<usize>], k: usize) -> Vec<f64> {
+    let mut sum = vec![0.0; k * d];
+    let mut cnt = vec![0usize; k];
+    for (i, l) in labels.iter().enumerate() {
+        if let Some(c) = *l {
+            cnt[c] += 1;
+            for j in 0..d {
+                sum[c * d + j] += x[i * d + j];
+            }
+        }
+    }
+    (0..k * d).map(|t| if cnt[t / d] > 0 { sum[t] / cnt[t / d] as f64 } else { f64::INFINITY }).collect()
+}
+
 pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult, String> {
     let (n, d) = (input.n(), input.d());
     let scaler = Scaler::fit(&input.feats, n, d, req.scale);
@@ -615,18 +707,18 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             } else if low > 0.1 {
                 notes.push(format!("even the best k leaves {:.0}% of the node pairs ambiguous (PAC above 0.1): the clusters overlap", 100.0 * low));
             }
-            (fs.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler, flowsom: fs }))
+            (fs.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::FlowSom(fs) }))
         }
         ClusterMethod::FlowSom => {
             let grid = if n >= 2000 { 10 } else { 6 };
             let k = req.k.clamp(2, grid * grid);
             let fs = flowsom(&x, n, d, grid, grid, k, 10, req.seed)?;
-            (fs.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler, flowsom: fs }))
+            (fs.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::FlowSom(fs) }))
         }
         ClusterMethod::KMeans => {
             let k = req.k.clamp(2, n.max(2));
             let r = kmeans(&x, n, d, k, 5, 100, req.seed)?;
-            (r.labels.iter().map(|&l| Some(l)).collect(), k, None)
+            (r.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::Centroids { centres: r.centers.clone(), k } }))
         }
         ClusterMethod::PhenoGraph => {
             let r = phenograph(&x, n, d, 30.min(n - 1), 10, 5, req.seed)?;
@@ -680,7 +772,9 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
                 notes.push(format!("the fit did not converge in {} iterations", p.max_iter));
             }
             confidence = Some(r.confidence);
-            (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, None)
+            let labels: Vec<Option<usize>> = r.labels.iter().map(|&l| Some(l)).collect();
+            let centres = scaled_means(&x, d, &labels, r.n_clusters);
+            (labels, r.n_clusters, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::Centroids { centres, k: r.n_clusters } }))
         }
         ClusterMethod::FlowGrid => {
             // on the first 5 principal components, as the old engine and the FlowGrid authors do
@@ -695,6 +789,12 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             (r.labels, r.n_clusters, None)
         }
     };
+    // graph and density methods place new events by a vote of their nearest pooled events
+    let model = model.or_else(|| {
+        let m = n.min(KNN_REFERENCE_MAX);
+        let keep: Vec<usize> = (0..m).map(|t| t * n / m).collect();
+        Some(ClusterModel { scaler: scaler.clone(), placer: Placer::Knn { points: keep.iter().flat_map(|&i| x[i * d..(i + 1) * d].iter().copied()).collect(), labels: keep.iter().map(|&i| labels[i]).collect(), k: 15 } })
+    });
     let mut counts = vec![0usize; k];
     for l in labels.iter().flatten() {
         counts[*l] += 1;
@@ -1013,7 +1113,7 @@ pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &Cluster
                 let model = res.model.as_ref().unwrap();
                 let x = feature_matrix(session, si, &input.request.features, input.request.transform)?;
                 let n = x.len() / d;
-                let labels = model.flowsom.predict(&model.scaler.transform(&x, n), n)?;
+                let labels = model.predict(&x, n)?;
                 let mut per: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
                 for (r, l) in labels.into_iter().enumerate() {
                     if member.as_ref().is_some_and(|m| !m.get(r).copied().unwrap_or(false)) {
@@ -1271,7 +1371,7 @@ mod tests {
                 assert!(ari > 0.9, "{method:?}: ARI {ari}");
             }
             assert_eq!(res.counts.iter().sum::<usize>(), l.len());
-            assert_eq!(res.model.is_some(), method == ClusterMethod::FlowSom);
+            assert!(res.model.is_some(), "{method:?} can place the whole file");
             // only the Bayesian mixture gives each event a confidence; FlowGrid says how much it left as noise
             assert_eq!(res.confidence.as_ref().map(|c| c.len()), (method == ClusterMethod::Bayesian).then_some(input.n()));
             assert_eq!(res.notes.iter().any(|n| n.contains("noise")), matches!(method, ClusterMethod::FlowGrid | ClusterMethod::Hdbscan), "{:?}", res.notes);
@@ -1327,9 +1427,29 @@ mod tests {
         // re-approving replaces, never stacks
         approve_clusters(&mut s, &input, &res, &names, &all, Scope::FullFile).unwrap();
         assert_eq!(s.tree(0).children(GateTree::ROOT).unwrap().len(), 4);
-        // methods that cannot place new events say so
-        let km = cluster(&input, &ClusterRequest { method: ClusterMethod::KMeans, k: 4, scale: Scale::ZScore, seed: 5 }).unwrap();
-        assert!(approve_clusters(&mut s, &input, &km, &names, &all, Scope::FullFile).unwrap_err().contains("FlowSOM"));
+        // every method places the whole file: k-means by the nearest centre, the graph methods by a neighbour vote
+        for method in [ClusterMethod::KMeans, ClusterMethod::Leiden] {
+            let other = cluster(&input, &ClusterRequest { method, k: 4, scale: Scale::ZScore, seed: 5 }).unwrap();
+            let kk = other.n_clusters;
+            let nm: Vec<String> = (0..kk).map(|c| format!("C{c}")).collect();
+            approve_clusters(&mut s, &input, &other, &nm, &vec![true; kk], Scope::FullFile).unwrap();
+            let mut labels = vec![usize::MAX; 2000];
+            for c in 0..kk {
+                if let Some(node) = s.tree(0).find(&[&format!("C{c}")]) {
+                    for r in s.evaluation(0).unwrap().masks[node].as_ref().unwrap().indices() {
+                        labels[r] = c;
+                    }
+                }
+            }
+            let placed = labels.iter().filter(|&&l| l != usize::MAX).count();
+            // purity: each placed cluster is one true population (Leiden may split a population, never mix two)
+            let mut best: BTreeMap<usize, BTreeMap<usize, usize>> = BTreeMap::new();
+            for r in (0..2000).filter(|&r| labels[r] != usize::MAX) {
+                *best.entry(labels[r]).or_default().entry(truth[r]).or_default() += 1;
+            }
+            let purity = best.values().map(|m| m.values().max().copied().unwrap_or(0)).sum::<usize>() as f64 / placed.max(1) as f64;
+            assert!(placed >= 1980 && purity > 0.97, "{method:?}: {placed} placed, purity {purity}");
+        }
         // same names for two clusters get a suffix
         let dup = vec!["X".to_string(); 4];
         let (mut s2, _) = session(800);

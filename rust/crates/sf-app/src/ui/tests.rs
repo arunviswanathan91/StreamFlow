@@ -841,10 +841,11 @@ fn clustering_screen_shows_the_heat_map_and_pools_on_its_own() {
     let res = app.disc.clus.as_ref().unwrap();
     assert_eq!((res.requested, res.actual), (embed::ClusterMethod::PhenoGraph, embed::ClusterMethod::PhenoGraph));
     assert!(res.n_clusters >= 4);
-    // PhenoGraph cannot place new events, and the screen says why instead of approving something wrong
+    // PhenoGraph places the events that were not pooled by a vote of their nearest pooled events
+    assert!(res.model.as_ref().unwrap().how().contains("nearest pooled events"));
     app.disc.picked = vec![true; res.n_clusters];
     app.disc_approve_clusters(embed::Scope::FullFile);
-    assert!(app.status.contains("FlowSOM"), "{}", app.status);
+    assert!(app.status.contains("whole files"), "{}", app.status);
 }
 
 /// `marker_app` plus three control tubes for FoxP3: unstained (every marker negative), an FMO (FoxP3 negative,
@@ -5669,6 +5670,36 @@ fn an_agent_tests_clusters_with_a_random_effect_per_donor() {
     assert!(paired.text.contains("(1 | subject)") && paired.text.contains("4 random-effect unit(s)") && paired.text.contains("q < 0.05"), "{}", paired.text);
     // the odds ratio of the CD3+ cluster is about 1.3 (a share 1.25x higher)
     assert!(paired.text.lines().any(|l| l.starts_with("  ") && l.split_whitespace().nth(4).and_then(|v| v.parse::<f64>().ok()).is_some_and(|or| (or - 1.32).abs() < 0.12 || (1.0 / or - 1.32).abs() < 0.12)), "{}", paired.text);
+}
+
+#[test]
+fn an_agent_reads_a_titration_and_picks_the_saturating_concentration() {
+    // 7 concentrations; positives (30%) brighten as 4000 c / (0.1 + c) above a negative body at 200; at the top
+    // concentration the negatives brighten too (non-specific binding)
+    let conc = [0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0];
+    let mut app = App::new();
+    for (s, &c) in conc.iter().enumerate() {
+        let mut rng = Rng::new(60 + s as u64);
+        let neg_level = if s == 6 { 500.0 } else { 200.0 };
+        let pos_level = neg_level + 4000.0 * c / (0.1 + c);
+        let ev: Vec<f32> = (0..3000)
+            .flat_map(|i| {
+                let z = sf_core::distrib::norm_ppf((rng.next_f64() * 0.998) + 0.001);
+                let v = if i % 10 < 3 { pos_level * (1.0 + 0.15 * z) } else { neg_level + 40.0 * z };
+                [50_000.0f32, v as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("t{s}.fcs"), &["FSC-A", "CD4-A"], vec![262_144.0; 2], ev));
+    }
+    let cs: Vec<String> = conc.iter().enumerate().map(|(i, c)| format!(r#""{i}":{c}"#)).collect();
+    let r = app.run_tool("analyze_titration", &j(&format!(r#"{{"channel":"CD4-A","concentrations":{{{}}}}}"#, cs.join(","))));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Saturation fit") && r.text.contains("Recommendation:"), "{}", r.text);
+    assert_eq!(r.text.matches("negatives brighter").count(), 1, "{}", r.text);
+    // SI rises then saturates: the recommendation is one of the upper middle concentrations, not the top one
+    let rec: f64 = r.text.split("Recommendation: ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!((0.5..=2.0).contains(&rec), "{}", r.text);
+    assert!(app.run_tool("analyze_titration", &j(r#"{"channel":"CD4-A"}"#)).is_error);
 }
 
 #[test]

@@ -195,6 +195,39 @@ pub fn z_prime(pos: &[f64], neg: &[f64]) -> Option<f64> {
     (gap > 0.0).then(|| 1.0 - 3.0 * (sp + sn) / gap)
 }
 
+/// Stain index of one titration point: `(median+ - median-) / (2 rSD-)`, with rSD the robust SD of the negatives
+/// `(p84.13 - p15.87) / 2` (Maecker, Frey, Nomura & Trotter 2004, Cytometry A; the robust SD as FlowJo reports it).
+/// Returns `(si, median+, median-, rSD-)`, or None when either side is empty or the negatives have no spread.
+pub fn stain_index(pos: &[f64], neg: &[f64]) -> Option<(f64, f64, f64, f64)> {
+    if pos.is_empty() || neg.len() < 2 {
+        return None;
+    }
+    let (mp, mn) = (crate::stats::median(pos), crate::stats::median(neg));
+    let rsd = (crate::stats::percentile(neg, 84.13) - crate::stats::percentile(neg, 15.87)) / 2.0;
+    (rsd > 0.0).then(|| ((mp - mn) / (2.0 * rsd), mp, mn, rsd))
+}
+
+/// Saturation fit of stain index against antibody concentration, `SI(c) = SImax c / (K + c)` by least squares.
+/// Returns `(SImax, K, c90)`, `c90 = 9 K` the concentration that reaches 90% of SImax.
+pub fn titration_fit(conc: &[f64], si: &[f64]) -> Result<(f64, f64, f64), String> {
+    if conc.len() != si.len() || conc.len() < 3 {
+        return Err("a titration fit needs at least 3 concentrations with a stain index".into());
+    }
+    if conc.iter().any(|&c| !(c > 0.0)) || si.iter().any(|v| !v.is_finite()) {
+        return Err("concentrations must be positive and stain indices finite".into());
+    }
+    let smax = si.iter().cloned().fold(f64::NEG_INFINITY, f64::max).max(1e-9);
+    let cmax = conc.iter().cloned().fold(0.0, f64::max);
+    let cmin = conc.iter().cloned().fold(f64::INFINITY, f64::min);
+    let model = |q: &[f64], xs: &[f64], out: &mut [f64]| {
+        for (o, &c) in out.iter_mut().zip(xs) {
+            *o = q[0] * c / (q[1] + c);
+        }
+    };
+    let f = curve_fit_bounded(&model, conc, si, &[smax * 1.1, cmin.max(cmax * 0.1)], &[0.0, cmin * 1e-3], &[smax * 20.0, cmax * 100.0], 500)?;
+    Ok((f.params[0], f.params[1], 9.0 * f.params[1]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +269,19 @@ mod tests {
         assert!(z_prime(&[1.0], &[2.0, 3.0]).is_none());
         assert!(fit_dose_response(&[0.0, 1.0, 1.0, 2.0, 2.0, 0.0], &[1.0, 2.0, 2.0, 3.0, 3.0, 1.0], DoseModel::Ll4, 0.95).unwrap_err().contains("distinct"));
         assert!(fit_dose_response(&[1.0, 2.0, -3.0, 4.0, 5.0], &[1.0; 5], DoseModel::Ll4, 0.95).is_err());
+    }
+
+    #[test]
+    fn stain_index_and_saturation() {
+        // negatives N(100, 20): rSD 20; positives at 900 -> SI = 800 / 40 = 20
+        let neg: Vec<f64> = (1..2000).map(|i| 100.0 + 20.0 * crate::distrib::norm_ppf(i as f64 / 2000.0)).collect();
+        let pos = vec![900.0; 50];
+        let (si, mp, mn, rsd) = stain_index(&pos, &neg).unwrap();
+        assert!((mp - 900.0).abs() < 1e-9 && (mn - 100.0).abs() < 0.1 && (rsd - 20.0).abs() < 0.1 && (si - 20.0).abs() < 0.1, "{si} {mn} {rsd}");
+        // SI = 50 c / (2 + c) exactly: SImax 50, K 2, c90 18
+        let c = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
+        let s: Vec<f64> = c.iter().map(|&x| 50.0 * x / (2.0 + x)).collect();
+        let (smax, k, c90) = titration_fit(&c, &s).unwrap();
+        assert!((smax - 50.0).abs() < 1e-4 && (k - 2.0).abs() < 1e-5 && (c90 - 18.0).abs() < 1e-4, "{smax} {k} {c90}");
     }
 }

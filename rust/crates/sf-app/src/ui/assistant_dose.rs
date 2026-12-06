@@ -6,7 +6,7 @@
 use super::App;
 use crate::assist::ToolOutput;
 use crate::stats_table::node_stat;
-use sf_core::dose::{fit_dose_response, predict, z_prime, DoseModel};
+use sf_core::dose::{fit_dose_response, predict, stain_index, titration_fit, z_prime, DoseModel};
 use sf_core::json::Json;
 use sf_gating::GateTree;
 
@@ -24,6 +24,7 @@ impl App {
     pub(super) fn run_dose_tool(&mut self, name: &str, input: &Json) -> Option<ToolOutput> {
         let r = match name {
             "fit_dose_response" => self.dr_run(input),
+            "analyze_titration" => self.ti_run(input),
             _ => return None,
         };
         Some(r.map(ToolOutput::ok).unwrap_or_else(ToolOutput::err))
@@ -135,5 +136,79 @@ impl App {
             }
         }
         Ok(out.trim_end().to_string())
+    }
+
+    /// Antibody titration: per concentration the stain index (Maecker et al. 2004) on a positive / negative split,
+    /// the saturation fit SI = SImax c / (K + c), and the lowest concentration that reaches 90% of SImax.
+    fn ti_run(&mut self, input: &Json) -> R<String> {
+        self.need_samples()?;
+        let mut samples = self.dr_samples(input, "samples")?;
+        if samples.is_empty() {
+            samples = (0..self.session.samples().len()).collect();
+        }
+        let chan_in = text(input, "channel").ok_or("'channel' is required (the titrated antibody's detector)")?;
+        let chan = self.find_channel(samples[0], chan_in)?;
+        let path: Vec<String> = input.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).filter(|s| s != "All Events").collect()).unwrap_or_default();
+        let fixed = input.get("threshold").and_then(Json::as_f64);
+        let conc_of = |si: usize| -> Option<f64> {
+            match input.get("concentrations") {
+                Some(Json::Obj(m)) => m.get(&si.to_string()).and_then(Json::as_f64),
+                _ => text(input, "concentration_keyword").and_then(|k| {
+                    let s = self.session.sample(si);
+                    s.keywords.iter().find(|(key, _)| key.trim_start_matches('$').eq_ignore_ascii_case(k.trim_start_matches('$'))).and_then(|(_, v)| v.split_whitespace().next()?.parse().ok())
+                }),
+            }
+        };
+        if input.get("concentrations").is_none() && text(input, "concentration_keyword").is_none() {
+            return Err("give 'concentrations' {\"sample number\": concentration} or 'concentration_keyword'".into());
+        }
+        let concs: Vec<Option<f64>> = samples.iter().map(|&si| conc_of(si)).collect();
+        let mut rows: Vec<(usize, f64, f64, f64, f64, f64, f64, f64)> = Vec::new(); // sample, conc, cut, %pos, med+, med-, rsd-, si
+        let mut skipped = Vec::new();
+        for (&si, conc) in samples.iter().zip(&concs) {
+            let Some(c) = conc.filter(|c| *c > 0.0) else {
+                skipped.push(format!("{si} (no concentration)"));
+                continue;
+            };
+            let node = self.node_at(si, &path)?;
+            let v = self.session.population_values(si, node, &chan)?;
+            let cut = fixed.unwrap_or_else(|| crate::comp_wizard::auto_cut(&v, crate::comp_wizard::SplitMethod::Auto));
+            let (pos, neg): (Vec<f64>, Vec<f64>) = v.iter().filter(|x| x.is_finite()).partition(|&&x| x > cut);
+            match stain_index(&pos, &neg) {
+                Some((si_v, mp, mn, rsd)) => rows.push((si, c, cut, 100.0 * pos.len() as f64 / v.len().max(1) as f64, mp, mn, rsd, si_v)),
+                None => skipped.push(format!("{si} (no positive or negative events at the cut {cut:.0})")),
+            }
+        }
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut out = format!("Titration of {chan} in {}: stain index SI = (median+ - median-) / (2 rSD-), rSD = (p84.13 - p15.87)/2 of the negatives (Maecker et al. 2004); positives above {}.\n", if path.is_empty() { "All Events".to_string() } else { path.join(" > ") }, if fixed.is_some() { "the threshold given" } else { "each sample's automatic cut (mixture valley, Otsu)" });
+        out.push_str("  conc        cut       % pos   median+    median-   rSD-      SI\n");
+        let mn0 = rows.first().map_or(f64::NAN, |r| r.5);
+        for r in &rows {
+            out.push_str(&format!("  {:<10}  {:<8.0}  {:>5.1}  {:>9.1}  {:>9.1}  {:>7.1}  {:>6.2}{}\n", g(r.1), r.2, r.3, r.4, r.5, r.6, r.7, if mn0 > 0.0 && r.5 > 1.5 * mn0 { "  negatives brighter (non-specific binding?)" } else { "" }));
+        }
+        if !skipped.is_empty() {
+            out.push_str(&format!("Left out: {}.\n", skipped.join(", ")));
+        }
+        let conc: Vec<f64> = rows.iter().map(|r| r.1).collect();
+        let sis: Vec<f64> = rows.iter().map(|r| r.7).collect();
+        let best = rows.iter().max_by(|a, b| a.7.total_cmp(&b.7)).ok_or("no titration point could be measured")?;
+        match titration_fit(&conc, &sis) {
+            Ok((smax, k, c90)) => {
+                out.push_str(&format!("Saturation fit SI = SImax c / (K + c): SImax {smax:.2}, K {}, 90% of SImax at c90 = {}.\n", g(k), g(c90)));
+                let rec = rows.iter().find(|r| r.7 >= 0.9 * smax).unwrap_or(best);
+                out.push_str(&format!(
+                    "Recommendation: {} (the lowest concentration tested whose SI reaches 90% of SImax{}); highest SI measured at {} (SI {:.2}).",
+                    g(rec.1),
+                    if rows.iter().any(|r| r.7 >= 0.9 * smax) { "" } else { "; none does, so the best measured" },
+                    g(best.1),
+                    best.7
+                ));
+                if c90 > conc.iter().cloned().fold(0.0, f64::max) {
+                    out.push_str(" The fit has not saturated within the range tested: a higher concentration may still separate better.");
+                }
+            }
+            Err(e) => out.push_str(&format!("No saturation fit ({e}); highest SI at {} (SI {:.2}).", g(best.1), best.7)),
+        }
+        Ok(out)
     }
 }

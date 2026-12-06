@@ -703,7 +703,7 @@ impl App {
         let parent = self.disc.input.as_ref().map(|i| i.request.restrict.clone()).unwrap_or_default();
         let at = if parent.is_empty() { "All Events".to_string() } else { parent.join(" ▸ ") };
         match scope {
-            Scope::FullFile => format!("They sit under {at} in each pooled sample and hold every event of {at} (not only the pooled ones), so % of parent is of {at}."),
+            Scope::FullFile => format!("They sit under {at} in each pooled sample and hold every event of {at} (not only the pooled ones), so % of parent is of {at}. Events that were not pooled were placed: {}.", self.disc.clus.as_ref().and_then(|c| c.model.as_ref()).map(|m| m.how()).unwrap_or_default()),
             Scope::Embedded => format!("They sit under {at} in each pooled sample but hold ONLY the pooled events (the ones on the map), so their % of parent is a share of {at}'s pooled subset, not of all its events; approve with scope all_events for whole-file populations."),
         }
     }

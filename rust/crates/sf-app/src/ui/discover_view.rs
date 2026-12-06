@@ -681,13 +681,14 @@ impl App {
                 }
             });
             let can_full = self.disc.clus.as_ref().unwrap().model.is_some();
+            let how = self.disc.clus.as_ref().unwrap().model.as_ref().map(|m| m.how()).unwrap_or_default();
             if ui.button("Compare clusters between groups…").on_hover_text("How common each cluster is in every sample, by sample group, with a test between the groups").clicked() {
                 self.disc.by_group_open = true;
             }
             if ui.add(egui::Button::new("Approve selected → populations (pooled events)").min_size(egui::vec2(260.0, 26.0))).clicked() {
                 self.disc_approve_clusters(Scope::Embedded);
             }
-            if ui.add_enabled(can_full, egui::Button::new("Approve selected → populations (whole files)").min_size(egui::vec2(260.0, 26.0))).on_hover_text(if can_full { "Every event of each sample is assigned by the trained FlowSOM map" } else { "Only FlowSOM can place events that were not clustered" }).clicked() {
+            if ui.add_enabled(can_full, egui::Button::new("Approve selected → populations (whole files)").min_size(egui::vec2(260.0, 26.0))).on_hover_text(if can_full { format!("Every event of each sample is placed: {how}") } else { "These clusters cannot place events that were not clustered".to_string() }).clicked() {
                 self.disc_approve_clusters(Scope::FullFile);
             }
         }

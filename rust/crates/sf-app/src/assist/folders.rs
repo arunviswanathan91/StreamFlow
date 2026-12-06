@@ -330,7 +330,7 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "export_flowjo_workspace" => ("path", Write, &["wsp"]),
         "export_map" => ("path", Write, &["csv", "png", "svg", "pdf"]),
         "export_plot" => ("path", Write, &["png", "svg", "pdf"]),
-        "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv"]),
+        "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv", "pzfx"]),
         "save_analysis_log" => ("path", Write, &["md", "txt"]),
         "save_spectral_library" => ("path", Write, &["sfl"]),
         "check_spectral_library" => ("path", Read, &["sfl"]),
