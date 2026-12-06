@@ -64,6 +64,7 @@ impl App {
                 None => "Nothing was running.".into(),
             })),
             "describe_clusters" => self.d_describe(input).map(ToolOutput::ok),
+            "check_cluster_stability" => self.d_stability(input).map(ToolOutput::ok),
             "view_map" => self.d_view(input),
             "set_cluster_naming" => self.d_naming(input).map(ToolOutput::ok),
             "approve_clusters" => self.d_approve(input).map(ToolOutput::ok),
@@ -295,6 +296,40 @@ impl App {
             return Err("there are no clusters yet: run_clustering, then wait_for_job".into());
         }
         Ok(())
+    }
+
+    /// Re-run the clustering on seeded subsets and say which clusters come back (Hennig 2007).
+    fn d_stability(&mut self, input: &Json) -> R<String> {
+        self.d_status();
+        self.d_need_clusters()?;
+        let (inp, c) = (self.disc.input.clone().unwrap(), self.disc.clus.clone().unwrap());
+        let runs = input.get("runs").and_then(Json::as_f64).map(|r| r.clamp(2.0, 20.0) as usize).unwrap_or(10);
+        let max = input.get("max_events").and_then(Json::as_f64).map(|m| m.clamp(500.0, 100_000.0) as usize).unwrap_or(20_000);
+        let s = embed::cluster_stability(&inp, &c, runs, 0.9, max)?;
+        let verdict = |j: f64| if j.is_nan() { "not judged" } else if j >= 0.75 { "stable" } else if j > 0.5 { "pattern, not a clear cluster" } else { "dissolves" };
+        let mut t = format!(
+            "Stability of {} clusters from {} (Hennig 2007, subsetting): re-run {runs} times on seeded 90% subsets of {} events{}, each with a new seed; each cluster matched to its most similar new cluster (Jaccard on shared events). Mean >= 0.75 = stable, 0.5-0.75 = a pattern rather than a clear cluster, <= 0.5 = dissolves. Mean adjusted Rand index to the original: {:.2}.
+",
+            c.n_clusters,
+            c.actual.label(),
+            fmt_n(s.n),
+            if s.n < inp.n() { format!(" (a seeded subset of the {} pooled events)", fmt_n(inp.n())) } else { String::new() },
+            s.ari
+        );
+        let mut order: Vec<usize> = (0..c.n_clusters).collect();
+        order.sort_by(|&a, &b| s.jaccard[a].total_cmp(&s.jaccard[b]));
+        for k in order {
+            let name = self.disc.names.get(k).cloned().unwrap_or_else(|| format!("Cluster {}", k + 1));
+            t.push_str(&format!("  Cluster {} \"{name}\" ({} events): Jaccard {:.2}, dissolved in {} of {runs} runs: {}
+", k + 1, fmt_n(c.counts[k]), s.jaccard[k], s.dissolved[k], verdict(s.jaccard[k])));
+        }
+        let unstable = s.jaccard.iter().filter(|j| j.is_finite() && **j <= 0.5).count();
+        if unstable > 0 {
+            t.push_str(&format!("{unstable} cluster(s) dissolve: do not name or report them as populations on their own; merge them with neighbours (fewer clusters) or check them on the markers with view_map."));
+        } else {
+            t.push_str("No cluster dissolves.");
+        }
+        Ok(t)
     }
 
     fn d_describe(&mut self, input: &Json) -> R<String> {

@@ -456,6 +456,95 @@ pub struct ClusterResult {
     pub confidence: Option<Vec<f64>>,
     /// What the method decided or left out, in words (FlowGrid's noise, the Bayesian mixture's empty components).
     pub notes: Vec<String>,
+    /// The request that made these clusters (for re-running them, e.g. to judge their stability).
+    pub request: ClusterRequest,
+}
+
+/// How reproducible each cluster is (Hennig, "Cluster-wise assessment of cluster stability", Computational
+/// Statistics & Data Analysis 52:258-271, 2007; the subsetting scheme): the clustering is re-run on `runs` seeded
+/// subsets of `fraction` of the events, each with a new seed, and every original cluster is matched to the most
+/// similar new cluster by Jaccard similarity on the events both runs saw. Mean Jaccard >= 0.75 = stable,
+/// <= 0.5 = dissolved (Hennig's reading).
+#[derive(Debug, Clone)]
+pub struct Stability {
+    /// Mean best-match Jaccard of each original cluster over the runs (NaN if it never had events in a subset).
+    pub jaccard: Vec<f64>,
+    /// How many runs dissolved each cluster (best Jaccard <= 0.5).
+    pub dissolved: Vec<usize>,
+    /// Mean adjusted Rand index between the original and each re-run, on the shared events.
+    pub ari: f64,
+    pub runs: usize,
+    /// Events the stability was judged on (a seeded subset of at most `max_events`).
+    pub n: usize,
+}
+
+pub fn cluster_stability(input: &EmbedInput, res: &ClusterResult, runs: usize, fraction: f64, max_events: usize) -> Result<Stability, String> {
+    let (n_all, d) = (input.n(), input.d());
+    if res.labels.len() != n_all {
+        return Err("the clusters were made on other pooled events".into());
+    }
+    if !(0.1..1.0).contains(&fraction) || runs == 0 {
+        return Err("fraction must be between 0.1 and 1 and runs at least 1".into());
+    }
+    let seed = res.request.seed;
+    // a fixed seeded base set of at most max_events
+    let mut rng = sf_core::rng::Rng::new(seed ^ 0x5157_4b11);
+    let mut base: Vec<usize> = (0..n_all).collect();
+    if n_all > max_events {
+        for i in 0..max_events {
+            let j = i + (rng.next_f64() * (n_all - i) as f64) as usize % (n_all - i);
+            base.swap(i, j);
+        }
+        base.truncate(max_events);
+        base.sort_unstable();
+    }
+    let k = res.n_clusters;
+    let (mut jac_sum, mut jac_n, mut dissolved) = (vec![0.0; k], vec![0usize; k], vec![0usize; k]);
+    let mut ari_sum = 0.0;
+    for r in 0..runs {
+        let mut pick = base.clone();
+        let m = ((pick.len() as f64) * fraction).round() as usize;
+        for i in 0..m {
+            let j = i + (rng.next_f64() * (pick.len() - i) as f64) as usize % (pick.len() - i);
+            pick.swap(i, j);
+        }
+        pick.truncate(m);
+        pick.sort_unstable();
+        let sub = EmbedInput { rows: pick.iter().map(|&i| input.rows[i]).collect(), feats: pick.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].iter().copied()).collect(), request: input.request.clone(), notes: vec![] };
+        let mut req = res.request.clone();
+        req.seed = seed.wrapping_add(1 + r as u64);
+        let again = cluster(&sub, &req)?;
+        let k2 = again.n_clusters;
+        // contingency on events clustered in both runs
+        let mut table = vec![0usize; k * k2.max(1)];
+        let (mut size_a, mut size_b) = (vec![0usize; k], vec![0usize; k2]);
+        for (t, &i) in pick.iter().enumerate() {
+            if let Some(a) = res.labels[i] {
+                size_a[a] += 1;
+            }
+            if let Some(b) = again.labels[t] {
+                size_b[b] += 1;
+                if let Some(a) = res.labels[i] {
+                    table[a * k2 + b] += 1;
+                }
+            }
+        }
+        for a in 0..k {
+            if size_a[a] == 0 {
+                continue;
+            }
+            let best = (0..k2).map(|b| table[a * k2 + b] as f64 / (size_a[a] + size_b[b] - table[a * k2 + b]) as f64).fold(0.0, f64::max);
+            jac_sum[a] += best;
+            jac_n[a] += 1;
+            if best <= 0.5 {
+                dissolved[a] += 1;
+            }
+        }
+        let both: Vec<(usize, usize)> = pick.iter().enumerate().filter_map(|(t, &i)| Some((res.labels[i]?, again.labels[t]?))).collect();
+        let (la, lb): (Vec<usize>, Vec<usize>) = both.into_iter().unzip();
+        ari_sum += if la.len() >= 2 { sf_core::cluster::adjusted_rand_index(&la, &lb) } else { f64::NAN };
+    }
+    Ok(Stability { jaccard: (0..k).map(|a| if jac_n[a] > 0 { jac_sum[a] / jac_n[a] as f64 } else { f64::NAN }).collect(), dissolved, ari: ari_sum / runs as f64, runs, n: base.len() })
 }
 
 /// Mean silhouette of an even subsample of at most `max` clustered events (`x` is `n x d`).
@@ -594,7 +683,7 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
     let flat: Vec<f64> = okf.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].to_vec()).collect();
     let medians = discovery::cluster_medians(&flat, okf.len(), d, &okl, k);
     let separation = separation(&x, d, &labels, k, 1500);
-    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation, confidence, notes })
+    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation, confidence, notes, request: req.clone() })
 }
 
 // ---- clusters between groups ------------------------------------------------------------------------
@@ -1262,4 +1351,25 @@ mod tests {
         assert!(xy.iter().all(|v| v.is_finite()) && xy.len() == 1200);
         assert_eq!(input.request.method.label(), "t-SNE");
     }
+
+    #[test]
+    fn stability_keeps_separated_clusters_and_dissolves_cuts_of_a_continuous_cloud() {
+        let mut rng = sf_core::rng::Rng::new(11);
+        let mk = |pts: Vec<f64>| EmbedInput { rows: (0..pts.len() / 2).map(|i| (0usize, i as u32)).collect(), feats: pts, request: EmbedRequest { features: vec!["a".into(), "b".into()], ..req(vec![0], 3000) }, notes: vec![] };
+        let gauss = |r: &mut sf_core::rng::Rng| { let (u, v) = (r.next_f64().max(1e-12), r.next_f64()); (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos() };
+        let two: Vec<f64> = (0..3000).flat_map(|i| { let c = if i % 3 == 0 { 8.0 } else { 0.0 }; [c + gauss(&mut rng), c + gauss(&mut rng)] }).collect();
+        let req = ClusterRequest { method: ClusterMethod::KMeans, k: 2, scale: Scale::None, seed: 1 };
+        let inp = mk(two);
+        let r = cluster(&inp, &req).unwrap();
+        let s = cluster_stability(&inp, &r, 5, 0.9, 20_000).unwrap();
+        assert!(s.jaccard.iter().all(|&j| j > 0.95) && s.ari > 0.95, "{s:?}");
+        // one round cloud cut into 9: the cuts move with the seed
+        let one: Vec<f64> = (0..3000).flat_map(|_| [gauss(&mut rng), gauss(&mut rng)]).collect();
+        let inp = mk(one);
+        let r = cluster(&inp, &ClusterRequest { k: 9, ..req.clone() }).unwrap();
+        let s = cluster_stability(&inp, &r, 5, 0.9, 20_000).unwrap();
+        let worst = s.jaccard.iter().copied().fold(1.0, f64::min);
+        assert!(worst < 0.75 && s.ari < 0.8, "{s:?}");
+    }
+
 }

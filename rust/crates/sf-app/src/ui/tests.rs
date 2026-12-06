@@ -4808,6 +4808,8 @@ fn an_agent_maps_clusters_names_and_approves_populations_without_a_window() {
     let mems: Vec<&str> = desc.text.lines().map(str::trim_start).filter(|l| l.starts_with("MEM:")).collect();
     assert_eq!(mems.len(), 2, "{}", desc.text);
     assert!(mems.iter().any(|l| l.contains("+10")) || mems.iter().any(|l| l.contains("-10")), "{mems:?}");
+    let st = run(&mut app, "check_cluster_stability", r#"{"runs":4}"#);
+    assert!(st.text.contains("re-run 4 times") && st.text.matches(": stable").count() == 2 && st.text.contains("No cluster dissolves"), "two well-separated clusters come back every time: {}", st.text);
     let map = run(&mut app, "view_map", r#"{"color_by":"cluster"}"#);
     assert!(map.png.as_ref().is_some_and(|p| p.starts_with(&[0x89, b'P', b'N', b'G'])) && map.text.contains("Legend"), "{}", map.text);
     assert!(run(&mut app, "view_map", r#"{"color_by":"marker","marker":"CD4-A"}"#).png.is_some());
