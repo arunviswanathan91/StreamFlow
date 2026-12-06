@@ -274,6 +274,22 @@ impl LoadedSample {
         self.drop_derived(MAP_PREFIX);
     }
 
+    /// Attach batch-normalised channels (names already carry the `Norm-` prefix), replacing earlier ones. They are
+    /// computed from the channels as they were at that moment: re-run the normalisation after changing compensation.
+    pub fn set_normalized(&mut self, names: Vec<String>, data: Vec<Vec<f32>>, ranges: Vec<f64>) -> Result<(), String> {
+        if names.len() != data.len() || names.len() != ranges.len() || data.iter().any(|c| c.len() != self.n_events) {
+            return Err("normalised columns do not match the sample's event count".into());
+        }
+        self.drop_derived(crate::batch_norm::NORM_PREFIX);
+        let k = names.len();
+        self.append_derived(names, vec![String::new(); k], ranges, &data);
+        Ok(())
+    }
+
+    pub fn clear_normalized(&mut self) {
+        self.drop_derived(crate::batch_norm::NORM_PREFIX);
+    }
+
     pub fn has_map(&self) -> bool {
         self.channels.iter().any(|c| c.starts_with(MAP_PREFIX))
     }

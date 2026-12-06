@@ -146,6 +146,8 @@ pub struct Session {
     /// Asked before any file a workspace (`.sfw` / `.wsp`) refers to is touched; set while an AI agent opens a
     /// workspace so the files it names stay inside the folders the user allows agents to read.
     pub load_guard: Option<LoadGuard>,
+    /// The batch normalisation whose `Norm-` channels the samples carry (saved with the workspace).
+    pub norm: Option<crate::batch_norm::NormSetup>,
 }
 
 /// Allows (`Ok`) or refuses (`Err(reason)`) a file a workspace refers to.
@@ -184,7 +186,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -1031,6 +1033,40 @@ impl Session {
         self.touch(sample);
     }
 
+    /// Put a batch normalisation's `Norm-` channels on every sample of its batches (other samples lose theirs).
+    /// Returns notes (events left unchanged, samples that could not be normalised).
+    pub fn set_normalization(&mut self, setup: crate::batch_norm::NormSetup) -> Vec<String> {
+        let mut notes = Vec::new();
+        for i in 0..self.samples.len() {
+            let res = setup.columns_for(&self.samples[i]);
+            match res {
+                Ok(Some((names, cols, n))) => {
+                    let ranges: Vec<f64> = setup.channels.iter().map(|c| self.samples[i].channel_index(c).map_or(262_144.0, |k| self.samples[i].ranges[k])).collect();
+                    if let Err(e) = self.samples[i].set_normalized(names, cols, ranges) {
+                        notes.push(format!("{}: {e}", self.samples[i].name));
+                    }
+                    notes.extend(n);
+                }
+                Ok(None) => self.samples[i].clear_normalized(),
+                Err(e) => {
+                    self.samples[i].clear_normalized();
+                    notes.push(e);
+                }
+            }
+            self.touch(i);
+        }
+        self.norm = Some(setup);
+        notes
+    }
+
+    pub fn clear_normalization(&mut self) {
+        for i in 0..self.samples.len() {
+            self.samples[i].clear_normalized();
+            self.touch(i);
+        }
+        self.norm = None;
+    }
+
     pub fn clear_compensation(&mut self, sample: usize) {
         self.samples[sample].clear_compensation();
         self.touch(sample);
@@ -1216,7 +1252,7 @@ impl Session {
                 .map(|(p, (dx, dy))| Json::obj().with("population", Json::Arr(p.iter().map(|n| Json::Str(n.clone())).collect())).with("dx", Json::num(*dx as f64)).with("dy", Json::num(*dy as f64)))
                 .collect(),
         );
-        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
+        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json()))
     }
 
     fn gate_stats_json(&self) -> Json {
@@ -1300,6 +1336,14 @@ impl Session {
                     notes.push(format!("{name}: could not restore the saved map: {e}"));
                 }
             }
+        }
+        // batch normalisation after compensation (it may be computed on Comp- channels), before the gates on Norm- channels
+        match doc.get("normalization") {
+            Some(n @ Json::Obj(_)) => match crate::batch_norm::NormSetup::from_json(n) {
+                Ok(setup) => notes.extend(self.set_normalization(setup)),
+                Err(e) => notes.push(format!("the saved batch normalisation could not be restored: {e}")),
+            },
+            _ => self.clear_normalization(),
         }
         let (mut loaded, mut warnings) = workspace_from_json(gates, "All Events").map_err(|e| e.to_string())?;
         warnings.extend(notes);

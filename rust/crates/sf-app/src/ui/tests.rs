@@ -811,7 +811,7 @@ fn bayesian_and_flowgrid_clustering_run_from_the_screen_and_say_what_they_decide
     app.set_module(Module::Clustering);
     settle(&mut app, &ctx);
     app.disc.per_sample = 1000;
-    for (method, word) in [(embed::ClusterMethod::Bayesian, "offered components"), (embed::ClusterMethod::FlowGrid, "noise")] {
+    for (method, word) in [(embed::ClusterMethod::Bayesian, "offered components"), (embed::ClusterMethod::FlowGrid, "noise"), (embed::ClusterMethod::Leiden, "every community is connected"), (embed::ClusterMethod::Hdbscan, "membership strength")] {
         app.disc.cluster_method = method;
         app.disc.k = 4;
         app.disc.clus = None;
@@ -5331,4 +5331,118 @@ fn an_agent_works_on_a_workspace_holding_two_panels() {
     // diagnostics show the voltages and name the same-panel sample recorded at others
     let r = app.run_tool("fcs_diagnostics", &j(r#"{"sample":1}"#));
     assert!(r.text.contains("different detector voltages") && r.text.contains("p2_120min.fcs (FSC 330 V (here 450)") && !r.text.contains("p2_FITC_control"), "{}", r.text);
+}
+
+#[test]
+fn an_agent_finds_a_shifted_batch_normalises_it_and_the_normalisation_survives_a_saved_workspace() {
+    // four run days, two samples each; on day D3 the CD3 signal reads twice as bright
+    let mut app = App::new();
+    let mut rng = Rng::new(11);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    for day in 0..4 {
+        for k in 0..2 {
+            let gain = if day == 2 { 2.0 } else { 1.0 };
+            let events: Vec<f32> = (0..4000).flat_map(|_| [(50_000.0 + 10_000.0 * normal()) as f32, (gain * (8.0 + 0.5 * normal()).exp()) as f32]).collect();
+            app.session.add_sample(LoadedSample::synthetic(&format!("d{}_{k}.fcs", day + 1), &["FSC-A", "CD3-A"], vec![262_144.0; 2], events));
+        }
+    }
+    let batches = r#""batches":{"D1":[0,1],"D2":[2,3],"D3":[4,5],"D4":[6,7]}"#;
+    let c = app.run_tool("check_batches", &j(&format!(r#"{{{batches},"channels":["CD3-A"]}}"#)));
+    assert!(!c.is_error, "{}", c.text);
+    assert!(c.text.contains("batch D3 on CD3-A: median"), "the shifted day is flagged on its median: {}", c.text);
+    assert!(!c.text.contains("batch D1 on") && !c.text.contains("batch D2 on") && !c.text.contains("batch D4 on"), "only D3 stands out: {}", c.text);
+    assert!(c.text.contains("batch D3 on CD3-A: EMD"), "and on its distribution: {}", c.text);
+    assert!(app.run_tool("check_batches", &j(r#"{"batches":{"D1":[0,1]},"channels":["CD3-A"]}"#)).is_error, "one batch cannot be compared");
+    assert!(app.run_tool("check_batches", &j(r#"{"batches":{"D1":[0,1],"D2":[1,2]}}"#)).text.contains("in two batches"));
+
+    let n = app.run_tool("normalize_batches", &j(&format!(r#"{{{batches},"channels":["CD3-A"]}}"#)));
+    assert!(!n.is_error, "{}", n.text);
+    assert!(n.text.contains("8 sample(s) now carry Norm- channels") && n.text.contains("% less") && n.text.contains("CytoNorm"), "{}", n.text);
+    assert!(n.text.contains("Caution: learned from all files"), "the all-files design states its assumption: {}", n.text);
+    let median_of = |app: &App, si: usize, ch: &str| {
+        let s = app.session.sample(si);
+        let c = s.channel_index(ch).unwrap();
+        let d = s.channels.len();
+        sf_core::stats::median(&(0..s.n_events).map(|r| s.events[r * d + c] as f64).collect::<Vec<_>>())
+    };
+    let (d1, d3) = (median_of(&app, 0, "Norm-CD3-A"), median_of(&app, 4, "Norm-CD3-A"));
+    assert!((d3 / d1 - 1.0).abs() < 0.06, "after normalisation the days agree: {d1} vs {d3}");
+    assert!((median_of(&app, 4, "CD3-A") / median_of(&app, 0, "CD3-A") - 2.0).abs() < 0.2, "the file's own values are untouched");
+
+    // saved and reopened: the Norm- channels come back, so gates on them still work
+    let doc = app.session.to_workspace_json();
+    app.run_tool("normalize_batches", &j(r#"{"clear":true}"#));
+    assert!(app.session.sample(4).channel_index("Norm-CD3-A").is_none());
+    app.session.apply_workspace_json(&doc).unwrap();
+    assert!((median_of(&app, 4, "Norm-CD3-A") - d3).abs() < 1e-3 * d3, "restored exactly");
+
+    let t = app.run_tool("normalize_batches", &j(&format!(r#"{{{batches},"channels":["CD3-A"],"train_on":{{"D1":[0],"D2":[2],"D3":[4],"D4":[6]}},"goal":"D1"}}"#)));
+    assert!(!t.is_error && t.text.contains("reference controls") && !t.text.contains("Caution"), "{}", t.text);
+    assert!(app.run_tool("normalize_batches", &j(&format!(r#"{{{batches},"train_on":{{"D1":[0]}}}}"#))).text.contains("no control for batch"));
+}
+
+#[test]
+fn an_agent_compares_a_composition_with_covariates_and_whole_composition_tests() {
+    // three populations under All Events; in group B the first doubles at the others' expense
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    let shares = [[0.20, 0.30, 0.50], [0.40, 0.25, 0.35]];
+    for s in 0..8 {
+        let g = s / 4;
+        let n = 10_000usize;
+        let events: Vec<f32> = (0..n).map(|_| rng.next_f64() as f32).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{s}.fcs"), &["FSC-A"], vec![1.0], events));
+        let jitter = 0.02 * (rng.next_f64() - 0.5);
+        let a = ((shares[g][0] + jitter) * n as f64) as u32;
+        let b = a + (shares[g][1] * n as f64) as u32;
+        let parts = vec![("P1".to_string(), (0..a).collect()), ("P2".to_string(), (a..b).collect()), ("P3".to_string(), (b..n as u32).collect())];
+        app.session.add_index_populations(s, GateTree::ROOT, parts).unwrap();
+    }
+    let groups = r#""groups":{"A":[0,1,2,3],"B":[4,5,6,7]}"#;
+    let r = app.run_tool("compare_composition", &j(&format!(r#"{{{groups},"covariates":{{"age":{{"0":30,"1":41,"2":52,"3":38,"4":33,"5":47,"6":55,"7":40}}}}}}"#)));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("3 parts, 8 samples") && !r.text.contains("rest of parent"), "{}", r.text);
+    let p1 = r.text.lines().find(|l| l.trim_start().starts_with("P1")).unwrap();
+    let cols: Vec<&str> = p1.split_whitespace().collect();
+    assert!((cols[1].parse::<f64>().unwrap() - 20.0).abs() < 1.5 && (cols[2].parse::<f64>().unwrap() - 40.0).abs() < 1.5, "{p1}");
+    let q = |s: &str| s.parse::<f64>().unwrap_or(0.0);
+    assert!(q(cols[4]) < 0.01 && q(cols[7]) < 0.01, "P1 changed, by CLR and by the model: {p1}");
+    assert!(q(cols[5]) > 0.0 && cols[5].parse::<f64>().unwrap() > 0.0, "{p1}");
+    assert!(r.text.contains("adjusted for age") && r.text.contains("PERMANOVA (Aitchison distance)") && r.text.contains("Dirichlet-multinomial") && r.text.contains("CODAK"), "{}", r.text);
+    // only some of the parts: the rest of the parent becomes a part; and the errors say what is wrong
+    let s = app.run_tool("compare_composition", &j(&format!(r#"{{{groups},"populations":[["P1"],["P2"]]}}"#)));
+    assert!(s.text.contains("(rest of parent)"), "{}", s.text);
+    assert!(app.run_tool("compare_composition", &j(&format!(r#"{{{groups},"covariates":{{"age":{{"0":30}}}}}}"#))).text.contains("no value for sample 1"));
+    assert!(app.run_tool("compare_composition", &j(&format!(r#"{{{groups},"populations":[["P1"]]}}"#))).is_error);
+    assert!(app.run_tool("compare_composition", &j(&format!(r#"{{{groups},"model":"magic"}}"#))).is_error);
+}
+
+#[test]
+fn an_agent_finds_the_sample_that_stands_apart_by_optimal_transport() {
+    // six samples alike on CD3 / CD4; sample 4 has a CD4 population shifted up
+    let mut app = App::new();
+    let mut rng = Rng::new(21);
+    for s in 0..6 {
+        let shift = if s == 4 { 8.0 } else { 1.0 };
+        let events: Vec<f32> = (0..3000).flat_map(|_| {
+            let (a, b) = (rng.next_f64(), rng.next_f64());
+            [(500.0 + 3000.0 * a) as f32, (shift * (300.0 + 2000.0 * b)) as f32]
+        }).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("p{s}.fcs"), &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    let r = app.run_tool("compare_samples", &j(r#"{"markers":["CD3-A","CD4-A"],"groups":{"A":[0,1,2],"B":[3,4,5]}}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let first = r.text.lines().skip_while(|l| !l.starts_with("Median distance")).nth(1).unwrap();
+    assert!(first.contains("sample 4") && first.contains("stands apart"), "{}", r.text);
+    assert!(r.text.contains("Sample 4 differs from the others most on: CD4-A"), "{}", r.text);
+    assert!(r.text.contains("PERMANOVA on these distances") && r.text.contains("sliced Wasserstein-2"), "{}", r.text);
+    let again = app.run_tool("compare_samples", &j(r#"{"markers":["CD3-A","CD4-A"],"groups":{"A":[0,1,2],"B":[3,4,5]}}"#));
+    assert_eq!(r.text, again.text, "seeded: the same call gives the same answer");
+    let s = app.run_tool("compare_samples", &j(r#"{"markers":["CD3-A","CD4-A"],"method":"sinkhorn","events_per_sample":200}"#));
+    assert!(!s.is_error && s.text.contains("Sinkhorn divergence") && s.text.lines().skip_while(|l| !l.starts_with("Median distance")).nth(1).unwrap().contains("sample 4"), "{}", s.text);
+    assert!(app.run_tool("compare_samples", &j(r#"{"samples":[0]}"#)).is_error);
+    assert!(app.run_tool("compare_samples", &j(r#"{"method":"magic"}"#)).is_error);
 }

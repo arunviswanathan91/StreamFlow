@@ -4,6 +4,9 @@
 mod comp_view;
 mod analysis_view;
 mod assistant_analysis;
+mod assistant_batch;
+mod assistant_composition;
+mod assistant_ot;
 mod assistant_comp;
 mod assistant_discover;
 mod assistant_export;

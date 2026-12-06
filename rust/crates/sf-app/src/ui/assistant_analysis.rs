@@ -62,7 +62,7 @@ impl App {
         Ok(out)
     }
 
-    fn find_channel(&self, si: usize, name: &str) -> R<String> {
+    pub(super) fn find_channel(&self, si: usize, name: &str) -> R<String> {
         let s = self.session.sample(si);
         let low = name.to_ascii_lowercase();
         if let Some(c) = s.channels.iter().find(|c| c.to_ascii_lowercase() == low) {
@@ -355,7 +355,7 @@ impl App {
     }
 
     /// groups: {"Control": [0, 1], "Treated": [2, 3]} or the names of sample groups; at least `min` of them.
-    fn parse_groups(&self, input: &Json, min: usize) -> R<Vec<(String, Vec<usize>)>> {
+    pub(super) fn parse_groups(&self, input: &Json, min: usize) -> R<Vec<(String, Vec<usize>)>> {
         let n = self.session.samples().len();
         let groups: Vec<(String, Vec<usize>)> = match input.get("groups") {
             Some(Json::Obj(m)) => m.iter().map(|(k, v)| Ok((k.clone(), v.as_arr().ok_or(format!("group {k}: a list of sample numbers"))?.iter().map(|x| x.as_f64().filter(|&i| i >= 0.0 && (i as usize) < n).map(|i| i as usize).ok_or(format!("group {k}: samples are numbered 0 to {}", n - 1))).collect::<R<Vec<_>>>()?))).collect::<R<_>>()?,

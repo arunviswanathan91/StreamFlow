@@ -378,10 +378,19 @@ pub enum ClusterMethod {
     Bayesian,
     /// Density on a grid over the first 5 principal components (`sf_core::flowgrid`, the original FlowGrid's partition).
     FlowGrid,
+    /// PhenoGraph's Jaccard kNN graph optimised by Leiden (Traag et al. 2019, `sf_core::leiden`): communities are
+    /// guaranteed connected, which Louvain does not promise.
+    Leiden,
+    /// HDBSCAN* (Campello et al. 2013, `sf_core::hdbscan`): clusters of any shape and density, with the events in
+    /// no dense region left unclustered; each event gets a membership strength.
+    Hdbscan,
 }
 
+/// HDBSCAN's exact minimum spanning tree costs O(n^2): above this many pooled events it is refused, not approximated.
+pub const HDBSCAN_MAX_EVENTS: usize = 20_000;
+
 impl ClusterMethod {
-    pub const ALL: [ClusterMethod; 5] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::KMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid];
+    pub const ALL: [ClusterMethod; 7] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::Leiden, ClusterMethod::KMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid, ClusterMethod::Hdbscan];
     pub fn label(self) -> &'static str {
         match self {
             ClusterMethod::FlowSom => "FlowSOM",
@@ -389,11 +398,13 @@ impl ClusterMethod {
             ClusterMethod::KMeans => "k-means",
             ClusterMethod::Bayesian => "Bayesian (DP-GMM)",
             ClusterMethod::FlowGrid => "FlowGrid",
+            ClusterMethod::Leiden => "PhenoGraph (Leiden)",
+            ClusterMethod::Hdbscan => "HDBSCAN",
         }
     }
     /// PhenoGraph and FlowGrid choose their own number of clusters (Bayesian uses k as a guide: up to 2k).
     pub fn uses_k(self) -> bool {
-        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid)
+        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid | ClusterMethod::Leiden | ClusterMethod::Hdbscan)
     }
 }
 
@@ -497,6 +508,45 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
         ClusterMethod::PhenoGraph => {
             let r = phenograph(&x, n, d, 30.min(n - 1), 10, 5, req.seed)?;
             (r.labels, r.n_clusters, None)
+        }
+        ClusterMethod::Leiden => {
+            let r = sf_core::leiden::phenograph_leiden(&x, n, d, 30.min(n - 1), 10, sf_core::leiden::Quality::Modularity { resolution: 1.0 }, 5, req.seed)?;
+            let small = r.labels.iter().filter(|l| l.is_none()).count();
+            notes.push(format!("Leiden on the 30-nearest-neighbour Jaccard graph, modularity {:.3} (best of 5 seeded runs); every community is connected", r.quality));
+            if small > 0 {
+                notes.push(format!("{small} events in communities under 10 events are unclustered"));
+            }
+            (r.labels, r.n_clusters, None)
+        }
+        ClusterMethod::Hdbscan => {
+            if n > HDBSCAN_MAX_EVENTS {
+                return Err(format!("HDBSCAN is exact and slow beyond {HDBSCAN_MAX_EVENTS} events ({n} pooled): pool fewer events per sample, or use flowsom, leiden or flowgrid"));
+            }
+            let min_size = (n / 200).max(15);
+            let p = sf_core::hdbscan::HdbscanParams { min_cluster_size: min_size, ..Default::default() };
+            let r = sf_core::hdbscan::hdbscan(&x, n, d, &p)?;
+            if r.n_clusters == 0 {
+                return Err("HDBSCAN found no cluster: every event is noise at this density".into());
+            }
+            // number clusters by size, largest = 0, like the other methods
+            let mut size = vec![0usize; r.n_clusters];
+            for l in r.labels.iter().flatten() {
+                size[*l as usize] += 1;
+            }
+            let mut order: Vec<usize> = (0..r.n_clusters).collect();
+            order.sort_by(|a, b| size[*b].cmp(&size[*a]).then(a.cmp(b)));
+            let mut rank = vec![0usize; r.n_clusters];
+            for (new, &old) in order.iter().enumerate() {
+                rank[old] = new;
+            }
+            let noise = r.labels.iter().filter(|l| l.is_none()).count();
+            notes.push(format!("minimum cluster size {min_size} events (0.5% of the pooled events, at least 15), excess-of-mass selection"));
+            notes.push(format!("{noise} of {n} events ({:.1} %) are in no dense region (noise) and are unclustered", 100.0 * noise as f64 / n.max(1) as f64));
+            // membership strength is not an assignment probability (border events of a sound cluster score low), so it
+            // is summarised here rather than shown as the Bayesian mixture's confidence
+            let inside: Vec<f64> = r.labels.iter().zip(&r.probabilities).filter(|(l, _)| l.is_some()).map(|(_, p)| *p).collect();
+            notes.push(format!("median membership strength of clustered events {:.2} (1 = in the cluster's densest part)", sf_core::stats::median(&inside)));
+            (r.labels.iter().map(|l| l.map(|l| rank[l as usize])).collect(), r.n_clusters, None)
         }
         ClusterMethod::Bayesian => {
             // the old engine's model (2k components, reg_covar 1e-4); five k-means starts, the best lower bound kept
@@ -1079,7 +1129,7 @@ mod tests {
             let res = cluster(&input, &ClusterRequest { method, k: 4, scale: Scale::ZScore, seed: 3 }).unwrap();
             assert_eq!((res.requested, res.actual), (method, method), "no silent substitution");
             let (l, tr): (Vec<usize>, Vec<usize>) = res.labels.iter().zip(&t).filter_map(|(l, t)| l.map(|l| (l, *t))).unzip();
-            if method == ClusterMethod::PhenoGraph {
+            if matches!(method, ClusterMethod::PhenoGraph | ClusterMethod::Leiden) {
                 // it picks its own cluster count and may split a phenotype into sub-clusters, so ARI against 4 classes is
                 // the wrong yardstick: what matters is that no cluster mixes phenotypes (purity)
                 let mut best = std::collections::HashMap::<(usize, usize), usize>::new();
@@ -1092,7 +1142,7 @@ mod tests {
                     *e = (*e).max(*n);
                 }
                 let purity = per_cluster_max.values().sum::<usize>() as f64 / l.len() as f64;
-                assert!(purity > 0.97, "PhenoGraph purity {purity}");
+                assert!(purity > 0.97, "{method:?} purity {purity}");
             } else {
                 let ari = adjusted_rand_index(&l, &tr);
                 assert!(ari > 0.9, "{method:?}: ARI {ari}");
@@ -1101,7 +1151,7 @@ mod tests {
             assert_eq!(res.model.is_some(), method == ClusterMethod::FlowSom);
             // only the Bayesian mixture gives each event a confidence; FlowGrid says how much it left as noise
             assert_eq!(res.confidence.as_ref().map(|c| c.len()), (method == ClusterMethod::Bayesian).then_some(input.n()));
-            assert_eq!(res.notes.iter().any(|n| n.contains("noise")), method == ClusterMethod::FlowGrid, "{:?}", res.notes);
+            assert_eq!(res.notes.iter().any(|n| n.contains("noise")), matches!(method, ClusterMethod::FlowGrid | ClusterMethod::Hdbscan), "{:?}", res.notes);
         }
     }
 

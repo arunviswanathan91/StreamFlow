@@ -15,6 +15,7 @@ pub mod embedmetrics;
 pub mod fitting;
 pub mod flowgrid;
 pub mod flowjo;
+pub mod glm;
 pub mod graphcluster;
 pub mod hdbscan;
 pub mod leiden;

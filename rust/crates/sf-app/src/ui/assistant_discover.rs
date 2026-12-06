@@ -189,12 +189,12 @@ impl App {
             self.disc.cluster_method = match m.to_ascii_lowercase().replace(['-', ' ', '_'], "").as_str() {
                 "flowsom" => ClusterMethod::FlowSom,
                 "phenograph" | "louvain" => ClusterMethod::PhenoGraph,
-                // never run one algorithm under another's name (requested must equal actual)
-                "leiden" => return Err("Leiden is not available yet: method 'phenograph' runs PhenoGraph with Louvain community detection.".into()),
+                "leiden" | "phenographleiden" => ClusterMethod::Leiden,
+                "hdbscan" => ClusterMethod::Hdbscan,
                 "kmeans" => ClusterMethod::KMeans,
                 "bayesian" | "gmm" | "dpgmm" => ClusterMethod::Bayesian,
                 "flowgrid" => ClusterMethod::FlowGrid,
-                _ => return Err(format!("method must be flowsom, phenograph, kmeans, bayesian or flowgrid, not '{m}'")),
+                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, bayesian, flowgrid or hdbscan, not '{m}'")),
             };
         }
         if let Some(k) = num(input, "k") {

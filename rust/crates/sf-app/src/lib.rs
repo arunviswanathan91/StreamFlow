@@ -3,6 +3,7 @@
 
 pub mod assist;
 pub mod axis;
+pub mod batch_norm;
 pub mod cli;
 pub mod carry;
 pub mod comp_auto;

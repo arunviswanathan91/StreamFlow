@@ -28,7 +28,7 @@ pub fn kind(name: &str) -> Kind {
     match name {
         "get_overview" | "get_gating_tree" | "view_plot" | "channel_summary" | "population_stats" | "job_status" | "wait_for_job" | "describe_clusters" | "view_map" | "get_compensation"
         | "find_single_stain_controls" | "check_compensation" | "check_panel" | "fcs_diagnostics" | "gating_strategy" | "cross_sample_matrix" | "agent_folders" | "screenshot"
-        | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" | "review_gate" => Kind::Read,
+        | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" | "review_gate" | "check_batches" | "compare_composition" | "compare_samples" => Kind::Read,
         "run_cell_cycle" | "run_proliferation" | "run_apoptosis" | "show_module" | "run_dim_reduction" | "run_clustering" | "cancel_job" | "compare_on_map" | "set_cluster_naming"
         | "classify_samples" | "run_kinetics" | "run_longitudinal" | "open_in_app" => Kind::Compute,
         "delete_population" | "new_workspace" | "remove_compensation" => Kind::Destructive,
@@ -150,7 +150,7 @@ mod tests {
     fn every_command_has_a_deliberate_kind_and_modes_nest() {
         let names = super::super::tools::names();
         // commands that fall through to Edit must be ones that really edit
-        let edits = ["create_gate", "edit_gate", "rename_population", "apply_to_samples", "open_files", "open_workspace", "set_panel", "set_fmo_threshold", "set_marker", "create_boolean", "create_sample_group", "apply_gating_template", "compute_compensation", "apply_compensation", "set_spillover", "approve_clusters", "approve_rules", "map_to_gating", "spectral_unmix", "undo"];
+        let edits = ["create_gate", "edit_gate", "rename_population", "apply_to_samples", "open_files", "open_workspace", "set_panel", "set_fmo_threshold", "set_marker", "create_boolean", "create_sample_group", "apply_gating_template", "compute_compensation", "apply_compensation", "set_spillover", "approve_clusters", "approve_rules", "map_to_gating", "spectral_unmix", "normalize_batches", "undo"];
         for n in &names {
             if kind(n) == Kind::Edit {
                 assert!(edits.contains(&n.as_str()), "{n} has no kind: add it to modes::kind");
