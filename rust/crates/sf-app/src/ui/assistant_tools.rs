@@ -1192,22 +1192,55 @@ impl App {
         let ch = self.channel_arg(si, text(input, "channel").ok_or("'channel' is required")?)?;
         let pct = input.get("percentile").and_then(Json::as_f64).unwrap_or(99.5);
         let name = self.session.sample(si).name.clone();
-        let fmo_like = name.to_ascii_lowercase().contains("fmo") || crate::positivity::looks_like_control_tube(&name);
+        let fmo_like = crate::positivity::is_fmo_name(&name) || crate::positivity::looks_like_control_tube(&name);
         let level = self.session.set_fmo_from_population(si, node, &ch, pct)?;
         let mut out = format!("FMO threshold for {} = {} (the {pct}th percentile of {} events of \"{}\" in sample {si} {name}).", self.session.channel_label(&ch), fmt_val(level), fmt_count(self.session.count(si, node)), path_text(&path));
         if !fmo_like {
             out.push_str(" Caution: this sample is not named as an FMO or control tube; a threshold from a stained sample is not an FMO threshold.");
         }
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-        let mut rows = Vec::new();
+        // each gate's share of its parent along the path, in percent
+        let shares = |session: &mut crate::session::Session, s: usize| -> Option<Vec<(f64, usize)>> {
+            let nodes: Vec<_> = (0..=refs.len()).map(|k| session.tree(s).find(&refs[..k])).collect::<Option<_>>()?;
+            let counts: Vec<usize> = nodes.iter().map(|&n| session.count(s, n)).collect();
+            Some(counts.windows(2).map(|w| (if w[0] > 0 { 100.0 * w[1] as f64 / w[0] as f64 } else { 0.0 }, w[0])).collect())
+        };
+        let mine = shares(&mut self.session, si);
+        let (mut rows, mut settings, mut misfit) = (Vec::new(), Vec::new(), Vec::new());
         for s in 0..self.session.samples().len() {
             if s == si || crate::positivity::is_control_sample(self.session.sample(s)) || !self.session.sample(s).channels.contains(&ch) {
                 continue;
             }
             let Some(n) = self.session.tree(s).find(&refs) else { continue };
+            let sname = self.session.sample(s).name.trim_end_matches(".fcs").to_string();
             if let Some(f) = self.session.fraction_above_fmo(s, n, &ch) {
-                rows.push(format!("  {s} {}: {:.2} %", self.session.sample(s).name.trim_end_matches(".fcs"), 100.0 * f));
+                rows.push(format!("  {s} {sname}: {:.2} %", 100.0 * f));
             }
+            // validation M-3: a control recorded at other detector settings does not describe this sample
+            if let Some(d) = crate::fcs_diag::settings_differ(self.session.sample(si), self.session.sample(s)).filter(|d| !d.is_empty()) {
+                let more = if d.len() > 4 { format!(", and {} more", d.len() - 4) } else { String::new() };
+                settings.push(format!("{s} {sname} ({}{more})", d[..d.len().min(4)].join(", ")));
+            }
+            // ... and gates that hold a very different share of their parent in the control do not fit it
+            if let (Some(a), Some(b)) = (&mine, shares(&mut self.session, s)) {
+                for (k, ((pa, na), (pb, nb))) in a.iter().zip(&b).enumerate() {
+                    let (hi, lo) = (pa.max(*pb), pa.min(*pb));
+                    if *na >= 50 && *nb >= 50 && hi >= 5.0 && hi >= 2.0 * lo {
+                        misfit.push(format!("\"{}\" holds {pa:.1} % of its parent here, {pb:.1} % in {s} {sname}", refs[k]));
+                        break;
+                    }
+                }
+            }
+        }
+        if !settings.is_empty() {
+            out.push_str(&format!(
+                "\nCAUTION: this control was recorded at different detector settings from {} stained sample(s): {}. A threshold from it does not carry over to them; use a control recorded with the samples (fcs_diagnostics lists the settings).",
+                settings.len(),
+                settings.join("; ")
+            ));
+        }
+        if !misfit.is_empty() {
+            out.push_str(&format!("\nCAUTION: the gates may not fit this control tube: {}. View the gates on this tube before trusting the threshold.", misfit.join("; ")));
         }
         if !rows.is_empty() {
             out.push_str(&format!("\nAbove it, in \"{}\" of each stained sample:\n{}", path_text(&path), rows.join("\n")));

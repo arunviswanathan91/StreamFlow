@@ -400,30 +400,35 @@ fn voltages(s: &LoadedSample) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The detectors recorded at different voltages in `other` than in `mine`, each named once ("FSC 150 V (here 120)",
+/// `other`'s value first). None when the two files are not of the same panel (exactly the same parameters with a
+/// voltage) or `mine` records no voltages, so there is nothing to compare; an empty list when every voltage agrees.
+pub fn settings_differ(mine: &LoadedSample, other: &LoadedSample) -> Option<Vec<String>> {
+    let (a, b) = (voltages(mine), voltages(other));
+    if a.is_empty() || a.iter().map(|(n, _)| n).ne(b.iter().map(|(n, _)| n)) {
+        return None;
+    }
+    // one detector records -A, -H and -W at one voltage: name it once
+    let mut d: Vec<String> = Vec::new();
+    for (x, y) in a.iter().zip(&b).filter(|(x, y)| x.1 != y.1) {
+        let det = detector_base(&x.0);
+        if !d.iter().any(|e| e.starts_with(&format!("{det} "))) {
+            d.push(format!("{det} {} V (here {})", y.1, x.1));
+        }
+    }
+    Some(d)
+}
+
 /// The other samples of the same panel (exactly the same parameters) that were recorded at different detector
 /// voltages, with the voltages that differ. Their scatter and fluorescence are on different scales, so one gate
 /// or threshold does not fit them all, and controls recorded at other voltages do not describe them.
 pub fn voltage_note(all: &[LoadedSample], si: usize) -> Option<String> {
-    let mine = voltages(&all[si]);
-    if mine.is_empty() {
-        return None;
-    }
-    let names: Vec<&String> = mine.iter().map(|(n, _)| n).collect();
     let mut differ = Vec::new();
     for (i, o) in all.iter().enumerate() {
-        let theirs = voltages(o);
-        if i == si || theirs.iter().map(|(n, _)| n).collect::<Vec<_>>() != names {
+        if i == si {
             continue;
         }
-        // one detector records -A, -H and -W at one voltage: name it once
-        let mut d: Vec<String> = Vec::new();
-        for (a, b) in mine.iter().zip(&theirs).filter(|(a, b)| a.1 != b.1) {
-            let det = detector_base(&a.0);
-            if !d.iter().any(|x| x.starts_with(&format!("{det} "))) {
-                d.push(format!("{det} {} V (here {})", b.1, a.1));
-            }
-        }
-        if !d.is_empty() {
+        if let Some(d) = settings_differ(&all[si], o).filter(|d| !d.is_empty()) {
             differ.push(format!("{i} {} ({})", o.name, d.join(", ")));
         }
     }

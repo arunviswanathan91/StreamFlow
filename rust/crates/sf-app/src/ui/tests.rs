@@ -5125,6 +5125,41 @@ fn fresh_run_fixes_gate_copies_panels_stacked_n_spillover_signs_and_control_tube
 }
 
 #[test]
+fn an_fmo_series_is_read_right_and_a_control_from_other_settings_or_with_misfit_gates_is_flagged() {
+    // the shape of the 17-colour PBMC FMO set of the validation: a full stain "for FMOs" and FMO tubes named
+    // "FMO <marker>_Unmixed", one of them recorded at another FSC voltage with its cells elsewhere on FSC
+    let tube = |n: &str, fsc_v: &str, pe: f32, fsc_lo: f32| {
+        let ev: Vec<f32> = (0..400).flat_map(|i| [fsc_lo + 400.0 * (i % 200) as f32, pe * (1.0 + (i % 50) as f32)]).collect();
+        let mut s = LoadedSample::synthetic(n, &["FSC-A", "PE-A"], vec![262_144.0; 2], ev);
+        for (k, v) in [("$PAR", "2"), ("$P1N", "FSC-A"), ("$P2N", "PE-A"), ("$P1V", fsc_v), ("$P2V", "450")] {
+            s.keywords.insert(k.into(), v.into());
+        }
+        s
+    };
+    let mut app = App::new();
+    app.session.add_sample(tube("PBMC multicolor for FMOs_Unmixed.fcs", "150", 60.0, 20_000.0));
+    app.session.add_sample(tube("FMO CD25_Unmixed.fcs", "150", 3.0, 20_000.0));
+    app.session.add_sample(tube("FMO CD69_Unmixed.fcs", "120", 3.0, 45_000.0));
+    app.set_headless();
+    // validation B-1 and B-2
+    let f = app.run_tool("find_single_stain_controls", &j("{}"));
+    assert!(f.text.contains("0: PBMC multicolor for FMOs_Unmixed.fcs - fully stained sample"), "{}", f.text);
+    assert!(f.text.contains("1: FMO CD25_Unmixed.fcs - FMO control, by its name for CD25 "), "{}", f.text);
+    assert!(!f.text.contains("for Unmixed"), "{}", f.text);
+    assert!(!crate::positivity::is_control_sample(app.session.sample(0)), "the full stain stays in maps and comparisons");
+    let g = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"G","type":"rectangle","x_channel":"FSC-A","y_channel":"PE-A","x_min":20000,"x_max":60000,"y_min":-1000,"y_max":1000000,"apply_to":"all_samples"}"#));
+    assert!(!g.is_error, "{}", g.text);
+    // a control recorded with the sample, whose gates fit: no caution, and the full stain is the stained sample
+    let ok = app.run_tool("set_fmo_threshold", &j(r#"{"sample":1,"population":["G"],"channel":"PE-A"}"#));
+    assert!(!ok.is_error && !ok.text.contains("CAUTION") && ok.text.contains("0 PBMC multicolor for FMOs_Unmixed: "), "{}", ok.text);
+    // validation M-3: another FSC voltage, and the copied gate holds a far smaller share of its parent
+    let bad = app.run_tool("set_fmo_threshold", &j(r#"{"sample":2,"population":["G"],"channel":"PE-A"}"#));
+    assert!(!bad.is_error, "{}", bad.text);
+    assert!(bad.text.contains("CAUTION: this control was recorded at different detector settings from 1 stained sample(s): 0 PBMC multicolor for FMOs_Unmixed (FSC 150 V (here 120))"), "{}", bad.text);
+    assert!(bad.text.contains("CAUTION: the gates may not fit this control tube: \"G\" holds 19."), "{}", bad.text);
+}
+
+#[test]
 fn every_agent_call_is_logged_and_the_log_is_saved_and_old_messages_do_not_linger() {
     let ctx = egui::Context::default();
     let mut app = app_with_sample();

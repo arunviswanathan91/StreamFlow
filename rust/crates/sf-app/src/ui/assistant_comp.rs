@@ -217,19 +217,17 @@ impl App {
             let by_signal = detector_from_signal(s, &dets);
             let looks_unstained = { let n = s.name.to_ascii_lowercase(); n.contains("unstain") || n.contains("blank") || n.contains("neg") };
             // an FMO (fluorescence minus one) is a control too, not a sample: it is stained with every dye but one
-            let fmo = s.name.to_ascii_lowercase().contains("fmo");
-            if fmo {
-                // the marker it leaves out, as the name says: "TREG_CD4 FMO_012" -> CD4, "TREG_CD197FMO_011" -> CD197
-                let marker = s
-                    .name
-                    .trim_end_matches(".fcs")
-                    .split(|c: char| c == '_' || c == ' ' || c == '-')
-                    .filter(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()))
-                    .map(|w| if w.to_ascii_lowercase().ends_with("fmo") { w[..w.len() - 3].to_string() } else { w.to_string() })
-                    .filter(|w| !w.is_empty())
-                    .last()
-                    .unwrap_or_default();
+            if crate::positivity::is_fmo_name(&s.name) {
+                // the marker it leaves out, as the name says, matched to the panel's own marker names: "TREG_CD4 FMO_012"
+                // -> CD4, "TREG_CD197FMO_011" -> CD197, "FMO CD25_Unmixed" -> CD25, "FMO live dead_Unmixed" -> live dead
+                let panel: Vec<String> = s.labels.iter().zip(&s.channels).filter(|(l, c)| !l.trim().is_empty() && !l.eq_ignore_ascii_case(c)).map(|(l, _)| l.trim().to_string()).collect();
+                let marker = crate::positivity::fmo_marker(&s.name, &panel).unwrap_or_default();
                 out.push_str(&format!("  {i}: {} - FMO control{} (every dye but one: a threshold control for that marker, not a single stain or a sample)\n", s.name, if marker.is_empty() { String::new() } else { format!(", by its name for {marker}") }));
+                continue;
+            }
+            if crate::positivity::is_fmo_reference_name(&s.name) {
+                // "PBMC multicolor for FMOs": the full stain the FMO tubes are compared with (validation B-1)
+                out.push_str(&format!("  {i}: {} - fully stained sample, named as the reference for the FMO tubes (not a control)\n", s.name));
                 continue;
             }
             let verdict = match (&by_name, &by_signal) {

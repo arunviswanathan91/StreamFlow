@@ -39,20 +39,88 @@ fn tokens(s: &str) -> Vec<String> {
     s.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_string).collect()
 }
 
+/// The fully stained tube made as the FMOs' reference: "PBMC multicolor for FMOs", "Full stain for FMO".
+pub fn is_fmo_reference_name(name: &str) -> bool {
+    let t = tokens(name.trim_end_matches(".fcs"));
+    t.iter().any(|x| x == "fmos") || t.windows(2).any(|w| w[0] == "for" && (w[1] == "fmo" || w[1] == "fmos"))
+}
+
+/// An FMO tube by its name: "FMO CD25", "CD4 FMO", "CD197FMO", "FMOCD25". A full stain named for the FMOs ("PBMC
+/// multicolor for FMOs") is the stained reference the FMOs are compared with, not an FMO (validation B-1).
+pub fn is_fmo_name(name: &str) -> bool {
+    if is_fmo_reference_name(name) {
+        return false;
+    }
+    tokens(name.trim_end_matches(".fcs")).iter().any(|x| x == "fmo" || (x.len() > 3 && (x.ends_with("fmo") || (x.starts_with("fmo") && x != "fmos"))))
+}
+
+/// Words in a file name that say how it was exported, not what it holds.
+fn export_word(w: &str) -> bool {
+    let l = w.to_ascii_lowercase();
+    let well = l.len() <= 3 && l.starts_with(|c: char| ('a'..='p').contains(&c)) && l.len() > 1 && l[1..].chars().all(|c| c.is_ascii_digit());
+    well || l.chars().all(|c| c.is_ascii_digit())
+        || [
+            "unmixed", "raw", "ref", "reference", "comp", "compensated", "uncompensated", "spill", "spillover", "export", "exported", "concat", "concatenated", "clean", "cleaned", "sample", "tube", "control", "ctrl", "stain", "stained", "fcs",
+            "fmo", "fmos", "minus", "one", "for",
+        ]
+        .contains(&l.as_str())
+}
+
+/// The marker an FMO tube leaves out, as its name says (validation B-2: "FMO CD25_Unmixed" is CD25, not
+/// "Unmixed"). The word next to "FMO" (after it, else before it), skipping nothing but never taking an export
+/// word, a number or a well; a phrase of up to three words there that names one of the panel's markers (`panel`,
+/// the files' $PnS labels) wins and is given as the panel spells it: "FMO live dead_Unmixed" -> "live dead".
+pub fn fmo_marker(name: &str, panel: &[String]) -> Option<String> {
+    if !is_fmo_name(name) {
+        return None;
+    }
+    let norm = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    let words: Vec<&str> = name.trim_end_matches(".fcs").split(|c: char| c == '_' || c == ' ').filter(|w| !w.is_empty()).collect();
+    let f = words.iter().position(|w| is_fmo_name(w))?;
+    let w = words[f];
+    let l = w.to_ascii_lowercase();
+    // the marker written onto the word: "CD197FMO", "FMOCD25", "CD4-FMO"
+    if l != "fmo" {
+        let rest = if l.ends_with("fmo") { &w[..w.len() - 3] } else { &w[3..] };
+        let rest = rest.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if !rest.is_empty() {
+            return Some(panel.iter().find(|m| norm(m) == norm(rest)).cloned().unwrap_or_else(|| rest.to_string()));
+        }
+    }
+    let after: Vec<&str> = words[f + 1..].iter().copied().take_while(|w| !export_word(w)).take(3).collect();
+    let before: Vec<&str> = words[..f].iter().rev().copied().take_while(|w| !export_word(w)).take(3).collect();
+    for (side, forward) in [(&after, true), (&before, false)] {
+        for k in (1..=side.len()).rev() {
+            let mut phrase: Vec<&str> = side[..k].to_vec();
+            if !forward {
+                phrase.reverse();
+            }
+            let p = norm(&phrase.join(""));
+            if let Some(m) = panel.iter().find(|m| !p.is_empty() && norm(m) == p) {
+                return Some(m.clone());
+            }
+        }
+    }
+    after.first().or(before.first()).map(|w| w.to_string())
+}
+
 /// Guess each sample's role from its file name, for one marker. Unstained tubes are recognised by name. An FMO
 /// tube is only taken for THIS marker when its name mentions the marker (`FMO CD25`), or when it is the only FMO
 /// tube; other FMO tubes leave out a different colour and stay unassigned. Single stains are not guessed (their
 /// names rarely say which marker they carry); the user marks them.
 pub fn guess_roles(names: &[String], marker: Option<&str>) -> Vec<Role> {
     let toks: Vec<Vec<String>> = names.iter().map(|n| tokens(n.trim_end_matches(".fcs"))).collect();
-    let is_fmo = |t: &[String]| t.iter().any(|x| x == "fmo");
-    let n_fmo = toks.iter().filter(|t| is_fmo(t)).count();
+    let fmo: Vec<bool> = names.iter().map(|n| is_fmo_name(n)).collect();
+    let n_fmo = fmo.iter().filter(|&&f| f).count();
     let marker_toks = marker.map(tokens).unwrap_or_default();
-    let mentions = |t: &[String]| !marker_toks.is_empty() && t.windows(marker_toks.len()).any(|w| w == marker_toks.as_slice());
+    let mentions = |i: usize, t: &[String]| {
+        !marker_toks.is_empty() && (t.windows(marker_toks.len()).any(|w| w == marker_toks.as_slice()) || fmo_marker(&names[i], &[]).is_some_and(|m| tokens(&m) == marker_toks))
+    };
     toks.iter()
-        .map(|t| {
-            if is_fmo(t) {
-                if mentions(t) || n_fmo == 1 {
+        .enumerate()
+        .map(|(i, t)| {
+            if fmo[i] {
+                if mentions(i, t) || n_fmo == 1 {
                     Role::Fmo
                 } else {
                     Role::Ignore
@@ -72,8 +140,9 @@ pub fn guess_roles(names: &[String], marker: Option<&str>) -> Vec<Role> {
 pub fn looks_like_control_tube(name: &str) -> bool {
     let t = tokens(name.trim_end_matches(".fcs"));
     let has = |w: &str| t.iter().any(|x| x == w);
-    // "CD197FMO" and "CD48FMO" (no space before FMO) are FMO tubes too
-    t.iter().any(|x| x.starts_with("unstain") || x == "blank" || x.ends_with("fmo") || x.starts_with("fmo") || x.starts_with("isotype") || x == "iso" || x == "beads" || x == "bead" || x == "alone" || x == "comp" || x == "compensation")
+    // "CD197FMO" and "CD48FMO" (no space before FMO) are FMO tubes too; "for FMOs" names the full stain, not a control
+    is_fmo_name(name)
+        || t.iter().any(|x| x.starts_with("unstain") || x == "blank" || x.starts_with("isotype") || x == "iso" || x == "beads" || x == "bead" || x == "alone" || x == "comp" || x == "compensation")
         || (has("single") && (has("stain") || has("stained") || has("color") || has("colour")))
         || t.windows(2).any(|w| w[0] == "single" && w[1].starts_with("stain"))
         || has("singlestain")
@@ -245,6 +314,32 @@ mod tests {
         assert_eq!(guess_roles(&names(&["fmo.fcs", "x.fcs"]), Some("CD4")), vec![Role::Fmo, Role::Ignore]);
         // "CD25" must be a whole token: an FMO for CD250 is not one for CD25
         assert_eq!(guess_roles(&names(&["FMO CD250.fcs", "FMO CD3.fcs"]), Some("CD25")), vec![Role::Ignore, Role::Ignore]);
+    }
+
+    #[test]
+    fn an_fmo_tube_names_the_marker_it_leaves_out_and_the_full_stain_for_the_fmos_is_not_one() {
+        // validation B-1: the full stain of an FMO series is named for the FMOs, and is a stained sample
+        for n in ["PBMC multicolor for FMOs_Unmixed.fcs", "Full stain for FMO.fcs", "FMOs reference.fcs"] {
+            assert!(!is_fmo_name(n) && is_fmo_reference_name(n) && !looks_like_control_tube(n), "{n}");
+        }
+        for n in ["FMO CD25_Unmixed.fcs", "TREG_CD4 FMO_012.fcs", "TREG_CD197FMO_011.fcs", "FMOCD25.fcs", "fmo.fcs"] {
+            assert!(is_fmo_name(n) && looks_like_control_tube(n), "{n}");
+        }
+        // validation B-2: export suffixes are not the marker; the panel's own spelling wins for multi-word markers
+        let panel: Vec<String> = ["CD45", "live dead", "CD3", "HLA-DR", "CD25", "FoxP3"].iter().map(|s| s.to_string()).collect();
+        let m = |n: &str| fmo_marker(n, &panel);
+        assert_eq!(m("FMO CD25_Unmixed.fcs").as_deref(), Some("CD25"));
+        assert_eq!(m("FMO live dead_Unmixed.fcs").as_deref(), Some("live dead"));
+        assert_eq!(m("FMO HLA-DR_Unmixed.fcs").as_deref(), Some("HLA-DR"));
+        assert_eq!(m("FMO_foxp3_raw_A01.fcs").as_deref(), Some("FoxP3"), "the panel's spelling");
+        assert_eq!(m("TREG_CD4 FMO_012.fcs").as_deref(), Some("CD4"), "before FMO when only a number follows");
+        assert_eq!(m("TREG_CD197FMO_011.fcs").as_deref(), Some("CD197"));
+        assert_eq!(m("FMOCD25.fcs").as_deref(), Some("CD25"));
+        assert_eq!(m("FMO_Unmixed.fcs"), None, "no marker named");
+        assert_eq!(m("PBMC multicolor for FMOs_Unmixed.fcs"), None);
+        // the role guess uses the same reading
+        let n = names(&["FMO CD25_Unmixed.fcs", "FMO FoxP3_Unmixed.fcs", "PBMC multicolor for FMOs_Unmixed.fcs"]);
+        assert_eq!(guess_roles(&n, Some("CD25")), vec![Role::Fmo, Role::Ignore, Role::Ignore]);
     }
 
     #[test]
