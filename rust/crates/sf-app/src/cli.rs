@@ -21,6 +21,9 @@ const USAGE: &str = "StreamFLOW command line
   streamflow mcp                       MCP server for an AI app, driving the open StreamFLOW window
   streamflow mcp --headless [inputs]   MCP server with no window, on its own copy of the data
   streamflow mcp --when-closed=launch|headless|refuse   what to do when no window is open (default: the F2 setting)
+  streamflow mcp --mode=exploratory|targeted|reproducible|audit
+                                       what the agent may do: everything (default); no removing work; only apply a
+                                       saved template and export; or look, recompute and report without changing
   streamflow run [inputs] --cmd NAME [--params JSON] ... [--out result.sfw] [--plots DIR]
                                        run commands in order and print what each returns
   streamflow commands [--json]         list every command and its parameters
@@ -177,6 +180,20 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     match sub {
         // `--mcp` is the older spelling
         "mcp" | "--mcp" => {
+            // --mode=exploratory|targeted|reproducible|audit (or "--mode audit"): what the session may do
+            let mode_arg = rest.iter().enumerate().find_map(|(i, a)| a.strip_prefix("--mode=").map(str::to_string).or_else(|| (a == "--mode").then(|| rest.get(i + 1).cloned().unwrap_or_default())));
+            let mode = match mode_arg.as_deref().map(mcp::Mode::parse) {
+                None => mcp::Mode::default(),
+                Some(Some(m)) => m,
+                Some(None) => {
+                    attach_console();
+                    eprintln!("--mode must be exploratory, targeted, reproducible or audit\n\n{USAGE}");
+                    return Some(2);
+                }
+            };
+            // the mode's own words are not input files
+            let rest: Vec<String> = rest.iter().enumerate().filter(|&(i, a)| a != "--mode" && !a.starts_with("--mode=") && (i == 0 || rest[i - 1] != "--mode")).map(|(_, a)| a.clone()).collect();
+            let rest = &rest[..];
             if rest.iter().any(|a| a == "--headless") {
                 let inputs: Vec<PathBuf> = rest.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect();
                 let mut app = App::new();
@@ -185,12 +202,12 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                     eprintln!("{e}");
                     return Some(2);
                 }
-                mcp::serve(true, &mut |name, input| Ok(reply_of(app.run_tool(name, input))));
+                mcp::serve(true, mode, &mut |name, input| Ok(reply_of(app.run_tool(name, input))));
             } else {
                 // --when-closed=launch|headless|refuse overrides the setting in the F2 panel
                 let when = rest.iter().find_map(|a| a.strip_prefix("--when-closed=")).and_then(crate::assist::WhenClosed::parse).unwrap_or_else(crate::assist::when_closed);
                 let mut app: Option<App> = None;
-                mcp::run_bridged(when, &mut |name, input| {
+                mcp::run_bridged(when, mode, &mut |name, input| {
                     let a = app.get_or_insert_with(|| {
                         let mut a = App::new();
                         a.set_headless();

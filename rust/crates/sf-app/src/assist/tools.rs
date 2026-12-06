@@ -116,16 +116,33 @@ pub fn all() -> Vec<Json> {
 
 /// The list in MCP's shape (`inputSchema`); without the window-only commands when headless.
 pub fn mcp_tools(headless: bool) -> Vec<Json> {
+    mcp_tools_for(headless, super::modes::Mode::Exploratory)
+}
+
+/// The list in MCP's shape for a session in `mode`, with each command's title and annotations (read-only,
+/// destructive, idempotent): only the commands the mode allows.
+pub fn mcp_tools_for(headless: bool, mode: super::modes::Mode) -> Vec<Json> {
     all()
         .into_iter()
-        .filter(|t| !headless || !WINDOW_ONLY.contains(&t.get("name").and_then(Json::as_str).unwrap_or("")))
+        .filter(|t| {
+            let name = t.get("name").and_then(Json::as_str).unwrap_or("");
+            (!headless || !WINDOW_ONLY.contains(&name)) && mode.allows(name)
+        })
         .map(|t| {
+            let name = t.get("name").and_then(Json::as_str).unwrap_or("").to_string();
             Json::obj()
-                .with("name", t.get("name").cloned().unwrap_or(Json::Null))
+                .with("name", Json::Str(name.clone()))
+                .with("title", Json::Str(super::modes::title(&name)))
                 .with("description", t.get("description").cloned().unwrap_or(Json::Null))
                 .with("inputSchema", t.get("input_schema").cloned().unwrap_or(Json::Null))
+                .with("annotations", super::modes::annotations(&name))
         })
         .collect()
+}
+
+/// A command's input schema.
+pub fn schema(name: &str) -> Option<Json> {
+    all().into_iter().find(|t| t.get("name").and_then(Json::as_str) == Some(name)).and_then(|t| t.get("input_schema").cloned())
 }
 
 pub fn names() -> Vec<String> {

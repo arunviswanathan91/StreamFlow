@@ -11,12 +11,14 @@
 
 use super::bridge::{Client, LinkError, Reply};
 use super::WhenClosed;
-use super::tools::{mcp_tools, GUIDE};
+pub use super::modes::Mode;
+use super::tools::{mcp_tools_for, GUIDE};
 use sf_core::json::Json;
 use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
-const DEFAULT_PROTOCOL: &str = "2025-06-18";
+/// Protocol versions this server speaks, newest first; a client asking for another gets the newest.
+const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 fn result(id: &Json, r: Json) -> Json {
     Json::obj().with("jsonrpc", Json::Str("2.0".into())).with("id", id.clone()).with("result", r)
@@ -28,12 +30,18 @@ fn error(id: &Json, code: f64, message: &str) -> Json {
 
 /// Answer one JSON-RPC message; `None` for notifications. `call` runs a command.
 pub fn handle(msg: &Json, headless: bool, call: &mut dyn FnMut(&str, &Json) -> Result<Reply, String>) -> Option<Json> {
+    handle_in(msg, headless, Mode::Exploratory, call)
+}
+
+/// [`handle`] for a session in an autonomy `mode`: commands outside it are neither listed nor run.
+pub fn handle_in(msg: &Json, headless: bool, session_mode: Mode, call: &mut dyn FnMut(&str, &Json) -> Result<Reply, String>) -> Option<Json> {
     let id = msg.get("id")?.clone(); // no id: a notification (initialized, cancelled, ...), nothing to answer
     let method = msg.get("method").and_then(Json::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(Json::obj);
     Some(match method {
         "initialize" => {
-            let version = params.get("protocolVersion").and_then(Json::as_str).unwrap_or(DEFAULT_PROTOCOL);
+            let asked = params.get("protocolVersion").and_then(Json::as_str).unwrap_or(PROTOCOLS[0]);
+            let version = PROTOCOLS.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOLS[0]);
             let mode = if headless {
                 "This is a headless session: there is no window; load data with open_files or open_workspace and save with save_workspace."
             } else {
@@ -45,17 +53,30 @@ pub fn handle(msg: &Json, headless: bool, call: &mut dyn FnMut(&str, &Json) -> R
                     .with("protocolVersion", Json::Str(version.into()))
                     .with("capabilities", Json::obj().with("tools", Json::obj()))
                     .with("serverInfo", Json::obj().with("name", Json::Str("streamflow".into())).with("version", Json::Str(env!("CARGO_PKG_VERSION").into())))
-                    .with("instructions", Json::Str(format!("{GUIDE}\n{mode}"))),
+                    .with("instructions", Json::Str(format!("{GUIDE}\n{mode}{}{}", if session_mode == Mode::Exploratory { "" } else { "\n" }, session_mode.instructions()))),
             )
         }
         "ping" => result(&id, Json::obj()),
-        "tools/list" => result(&id, Json::obj().with("tools", Json::Arr(mcp_tools(headless)))),
+        "tools/list" => result(&id, Json::obj().with("tools", Json::Arr(mcp_tools_for(headless, session_mode)))),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Json::as_str) else { return Some(error(&id, -32602.0, "tools/call needs a name")) };
             let args = params.get("arguments").cloned().unwrap_or_else(Json::obj);
+            let text_result = |t: String| result(&id, Json::obj().with("content", Json::Arr(vec![Json::obj().with("type", Json::Str("text".into())).with("text", Json::Str(t))])).with("isError", Json::Bool(true)));
+            if !session_mode.allows(name) {
+                return Some(text_result(format!("{name} is not available in this {} session. {}", session_mode.label(), session_mode.instructions())));
+            }
+            let schema = super::tools::schema(name);
+            if let Some(problem) = super::modes::check_arguments(name, schema.as_ref(), &args) {
+                return Some(text_result(problem));
+            }
+            let unknown = super::modes::unknown_arguments(schema.as_ref(), &args);
             let (content, is_error) = match call(name, &args) {
                 Ok(r) => {
-                    let mut c = vec![Json::obj().with("type", Json::Str("text".into())).with("text", Json::Str(r.text))];
+                    let mut text = r.text;
+                    if !unknown.is_empty() {
+                        text = format!("(Ignored argument{} {}: {name} does not take {}.)\n{text}", if unknown.len() == 1 { "" } else { "s" }, unknown.iter().map(|u| format!("'{u}'")).collect::<Vec<_>>().join(", "), if unknown.len() == 1 { "it" } else { "them" });
+                    }
+                    let mut c = vec![Json::obj().with("type", Json::Str("text".into())).with("text", Json::Str(text))];
                     if let Some(png) = r.png_b64 {
                         c.push(Json::obj().with("type", Json::Str("image".into())).with("data", Json::Str(png)).with("mimeType", Json::Str("image/png".into())));
                     }
@@ -70,7 +91,7 @@ pub fn handle(msg: &Json, headless: bool, call: &mut dyn FnMut(&str, &Json) -> R
 }
 
 /// Serve MCP on stdin/stdout until stdin closes.
-pub fn serve(headless: bool, call: &mut dyn FnMut(&str, &Json) -> Result<Reply, String>) {
+pub fn serve(headless: bool, mode: Mode, call: &mut dyn FnMut(&str, &Json) -> Result<Reply, String>) {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -79,7 +100,7 @@ pub fn serve(headless: bool, call: &mut dyn FnMut(&str, &Json) -> Result<Reply, 
             continue;
         }
         let reply = match Json::parse(line.trim()) {
-            Ok(msg) => handle(&msg, headless, call),
+            Ok(msg) => handle_in(&msg, headless, mode, call),
             Err(e) => Some(error(&Json::Null, -32700.0, &format!("parse error: {e}"))),
         };
         if let Some(r) = reply {
@@ -125,7 +146,7 @@ fn wait_for_app() -> Result<(), String> {
 
 /// `streamflow mcp`: serve, forwarding every command to the open window. When none is open, `when` decides: start
 /// one, run `headless` (a windowless app in this process, for the rest of the session), or refuse.
-pub fn run_bridged(when: WhenClosed, headless: &mut dyn FnMut(&str, &Json) -> Reply) {
+pub fn run_bridged(when: WhenClosed, mode: Mode, headless: &mut dyn FnMut(&str, &Json) -> Reply) {
     let mut windowless = false;
     let mut call = |name: &str, args: &Json| -> Result<Reply, String> {
         if windowless {
@@ -190,7 +211,7 @@ pub fn run_bridged(when: WhenClosed, headless: &mut dyn FnMut(&str, &Json) -> Re
             std::thread::sleep(Duration::from_millis(1000));
         }
     };
-    serve(false, &mut call);
+    serve(false, mode, &mut call);
 }
 
 #[cfg(test)]
@@ -229,6 +250,32 @@ mod tests {
         assert!(!list.get("result").unwrap().get("tools").and_then(Json::as_arr).unwrap().iter().any(|t| t.get("name").and_then(Json::as_str) == Some("screenshot")));
         drop(call);
         assert_eq!(calls, vec![("get_gating_tree".to_string(), "{\"sample\":0}".to_string())], "only tools/call reaches the app");
+    }
+
+    #[test]
+    fn an_audit_session_lists_and_runs_only_what_changes_nothing() {
+        let mut calls = Vec::new();
+        let mut call = |name: &str, _a: &Json| -> Result<Reply, String> {
+            calls.push(name.to_string());
+            Ok(Reply { text: "ok".into(), png_b64: None, is_error: false })
+        };
+        let init = handle_in(&msg(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#), false, Mode::Audit, &mut call).unwrap();
+        let r = init.get("result").unwrap();
+        assert_eq!(r.get("protocolVersion").and_then(Json::as_str), Some(PROTOCOLS[0]), "an unknown version gets the newest we speak");
+        assert!(r.get("instructions").and_then(Json::as_str).unwrap().contains("AUDIT mode"));
+        let list = handle_in(&msg(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#), false, Mode::Audit, &mut call).unwrap();
+        let tools = list.get("result").and_then(|r| r.get("tools")).and_then(Json::as_arr).unwrap().to_vec();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name").and_then(Json::as_str)).collect();
+        assert!(names.contains(&"view_plot") && !names.contains(&"create_gate") && !names.contains(&"delete_population"));
+        assert!(tools.iter().all(|t| t.get("annotations").and_then(|a| a.get("readOnlyHint")).is_some() && t.get("title").is_some()));
+        let refused = handle_in(&msg(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_gate","arguments":{}}}"#), false, Mode::Audit, &mut call).unwrap();
+        assert_eq!(refused.get("result").and_then(|r| r.get("isError")), Some(&Json::Bool(true)));
+        // a required argument missing is named before the app is asked; a misspelt one is pointed out
+        let missing = handle_in(&msg(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_kinetics","arguments":{}}}"#), false, Mode::Exploratory, &mut call).unwrap();
+        assert!(format!("{missing:?}").contains("needs 'channel'"));
+        let typo = handle_in(&msg(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_overview","arguments":{"sampel":1}}}"#), false, Mode::Audit, &mut call).unwrap();
+        assert!(format!("{typo:?}").contains("Ignored argument 'sampel'"));
+        assert_eq!(calls, vec!["get_overview".to_string()], "refused and malformed calls never reach the app");
     }
 
     #[test]

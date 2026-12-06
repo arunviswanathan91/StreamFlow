@@ -16,6 +16,7 @@ pub mod clients;
 pub mod crypto;
 pub mod folders;
 pub mod mcp;
+pub mod modes;
 pub mod tools;
 
 use sf_core::json::Json;
