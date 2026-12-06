@@ -10,6 +10,7 @@ mod assistant_positivity;
 mod assistant_qc;
 mod assistant_ds;
 mod assistant_speclib;
+mod assistant_dose;
 mod assistant_batch;
 mod assistant_composition;
 mod assistant_ot;

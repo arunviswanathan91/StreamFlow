@@ -5556,6 +5556,43 @@ fn an_agent_finds_a_marker_that_shifts_inside_one_cluster_between_groups() {
 }
 
 #[test]
+fn an_agent_fits_a_dose_response_from_the_wells_and_reads_the_ec50() {
+    // a plate: 10 doses x 2 rows (wells A1-A10, B1-B10) whose CD69 median follows a 4PL with EC50 1 and slope 1.2,
+    // plus two stimulated (C1, C2) and two unstimulated (C3, C4) control wells
+    let curve = |x: f64| 100.0 + 900.0 / (1.0 + (x / 1.0).powf(-1.2));
+    let doses = [0.0, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0];
+    let mut app = App::new();
+    let mut add = |app: &mut App, well: &str, level: f64, seed: u64| {
+        let mut rng = Rng::new(seed);
+        let ev: Vec<f32> = (0..2000).flat_map(|_| [50_000.0f32, (level * (0.9 + 0.2 * rng.next_f64()) * (1.0 + 0.02 * (rng.next_f64() - 0.5))) as f32]).collect();
+        let mut smp = LoadedSample::synthetic(&format!("{well}.fcs"), &["FSC-A", "CD69-A"], vec![262_144.0; 2], ev);
+        smp.keywords.insert("$WELLID".into(), well.into());
+        app.session.add_sample(smp);
+    };
+    let mut seed = 400;
+    for row in ["A", "B"] {
+        for (k, &x) in doses.iter().enumerate() {
+            seed += 1;
+            add(&mut app, &format!("{row}{}", k + 1), curve(x), seed);
+        }
+    }
+    for (k, level) in [1000.0, 1000.0, 100.0, 100.0].iter().enumerate() {
+        add(&mut app, &format!("C{}", k + 1), *level, 900 + k as u64);
+    }
+    let wells: Vec<String> = ["A", "B"].iter().flat_map(|r| doses.iter().enumerate().map(move |(k, x)| format!(r#""{r}{}":{x}"#, k + 1))).collect();
+    let q = format!(r#"{{"metric":"median","channel":"CD69-A","doses_by_well":{{{}}},"positive_controls":[20,21],"negative_controls":[22,23]}}"#, wells.join(","));
+    let r = app.run_tool("fit_dose_response", &j(&q));
+    assert!(!r.is_error, "{}", r.text);
+    let ec50: f64 = r.text.split("EC50 (dose giving the response half-way between the plateaus) ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!((ec50 - 1.0).abs() < 0.08, "{}", r.text);
+    assert!(r.text.contains("20 sample(s)") && r.text.contains("Z' factor") && r.text.contains("excellent"), "{}", r.text);
+    assert!(!r.text.contains("Left out"), "{}", r.text);
+    // no dose source is an error that names the three ways
+    let e = app.run_tool("fit_dose_response", &j(r#"{"metric":"median","channel":"CD69-A"}"#));
+    assert!(e.is_error && e.text.contains("doses_by_well"), "{}", e.text);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();
