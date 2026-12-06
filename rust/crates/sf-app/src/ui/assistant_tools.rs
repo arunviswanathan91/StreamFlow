@@ -1264,9 +1264,80 @@ impl App {
         let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required")?);
         let table = self.stats_rows(input)?;
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        let bytes = if ext == "xlsx" { crate::office::xlsx("Statistics", &table.to_cells())? } else { table.to_csv().into_bytes() };
+        let bytes = if ext == "xlsx" { crate::office::xlsx_sheets(&self.stats_workbook(input, &table)?)? } else { table.to_csv().into_bytes() };
         std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-        Ok(format!("Wrote {} row(s) to {}.", table.rows.len(), path.display()))
+        Ok(format!(
+            "Wrote {} row(s) to {}{}.",
+            table.rows.len(),
+            path.display(),
+            if ext == "xlsx" { " (sheets: Statistics, Definitions, Samples with each file's SHA-256, Hierarchy, About with the methods)" } else { "" }
+        ))
+    }
+
+    /// The sheets of an exported statistics workbook (plan A9): the numbers, what each statistic is, the files they
+    /// came from (with SHA-256, so a reader can check they have the same data), every population's gate, and the
+    /// methods.
+    fn stats_workbook(&mut self, input: &Json, table: &StatRows) -> R<Vec<(String, Vec<Vec<crate::office::Cell>>)>> {
+        use crate::office::Cell;
+        let t = |s: &str| Cell::Text(s.to_string());
+        let n = self.session.samples().len();
+        let samples: Vec<usize> = match input.get("samples").and_then(Json::as_arr) {
+            Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_f64()).filter(|&x| x >= 0.0 && (x as usize) < n).map(|x| x as usize).collect(),
+            _ => (0..n).collect(),
+        };
+        let mut defs = vec![vec![t("statistic"), t("code"), t("definition")]];
+        for m in input.get("metrics").and_then(Json::as_arr).unwrap_or(&[]) {
+            if let Ok(metric) = parse_metric(m.as_str().unwrap_or("")) {
+                defs.push(vec![Cell::Text(metric.label()), Cell::Text(metric.code().unwrap_or_default()), Cell::Text(metric.definition())]);
+            }
+        }
+        let mut files = vec![vec![t("sample"), t("name"), t("file"), t("events"), t("SHA-256")]];
+        for &si in &samples {
+            let s = self.session.sample(si);
+            let (file, hash) = match &s.path {
+                Some(p) => (p.display().to_string(), std::fs::read(p).map(|b| crate::assist::crypto::hex(&crate::assist::crypto::sha256(&b))).unwrap_or_else(|e| format!("could not read: {e}"))),
+                None => ("(not from a file)".to_string(), String::new()),
+            };
+            files.push(vec![Cell::Num(si as f64), Cell::Text(s.name.clone()), Cell::Text(file), Cell::Num(s.n_events as f64), Cell::Text(hash)]);
+        }
+        let mut hier = vec![vec![t("sample"), t("population"), t("gate"), t("x channel"), t("y channel"), t("count"), t("% of parent")]];
+        for &si in &samples {
+            let name = self.session.sample(si).name.clone();
+            let nodes = self.session.tree(si).self_and_descendants(sf_gating::GateTree::ROOT).map_err(|e| e.to_string())?;
+            for node in nodes.into_iter().skip(1) {
+                let tree = self.session.tree(si);
+                let path = tree.path(node).unwrap_or_default().join(" > ");
+                let (kind, x, y) = match tree.kind(node) {
+                    Ok(sf_gating::NodeKind::Gate(g)) => (
+                        match &g.kind {
+                            sf_gating::GateKind::Rectangle => "rectangle".to_string(),
+                            sf_gating::GateKind::Interval => "interval".to_string(),
+                            sf_gating::GateKind::Ellipse => "ellipse".to_string(),
+                            sf_gating::GateKind::Polygon => "polygon".to_string(),
+                            sf_gating::GateKind::Quadrant(_) => "quadrant".to_string(),
+                            sf_gating::GateKind::Indexed(_) => "event list (clusters, rules)".to_string(),
+                        },
+                        g.x_chan.clone(),
+                        g.y_chan.clone().unwrap_or_default(),
+                    ),
+                    Ok(sf_gating::NodeKind::Boolean(_)) => ("boolean".to_string(), String::new(), String::new()),
+                    _ => (String::new(), String::new(), String::new()),
+                };
+                let (c, pct) = self.pct_of_parent(si, node);
+                hier.push(vec![Cell::Text(name.clone()), Cell::Text(path), Cell::Text(kind), Cell::Text(x), Cell::Text(y), Cell::Num(c as f64), Cell::Num(pct)]);
+            }
+        }
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut about = vec![vec![t("item"), t("value")]];
+        about.push(vec![t("program"), Cell::Text(format!("StreamFLOW {}", env!("CARGO_PKG_VERSION")))]);
+        about.push(vec![t("written (seconds since 1970, UTC)"), Cell::Num(secs as f64)]);
+        if let Some(w) = &self.file.path {
+            about.push(vec![t("workspace"), Cell::Text(w.display().to_string())]);
+        }
+        for line in self.methods_text().lines().filter(|l| !l.trim().is_empty()) {
+            about.push(vec![t("methods"), Cell::Text(line.to_string())]);
+        }
+        Ok(vec![("Statistics".into(), table.to_cells()), ("Definitions".into(), defs), ("Samples".into(), files), ("Hierarchy".into(), hier), ("About".into(), about)])
     }
 
     /// The whole Analysis Log as a file: the methods paragraph (files, compensation, markers, gating hierarchy, every

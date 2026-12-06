@@ -5823,6 +5823,38 @@ fn an_agent_reads_a_calcium_flux_response_per_sample() {
 }
 
 #[test]
+fn an_exported_workbook_says_what_each_number_is_and_which_file_it_came_from() {
+    let dir = std::env::temp_dir().join(format!("sf-wb-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // the sample's "file": any bytes, so its SHA-256 is known
+    let src = dir.join("data.fcs");
+    std::fs::write(&src, b"not really an FCS file").unwrap();
+    let ev: Vec<f32> = (0..1000).flat_map(|i| [(i % 100) as f32 * 1000.0, (i % 7) as f32]).collect();
+    let mut s = LoadedSample::synthetic("data.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev);
+    s.path = Some(src.clone());
+    let mut app = App::new();
+    app.session.add_sample(s);
+    assert!(!app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":50000,"x_max":1000000}"#)).is_error);
+    let out = dir.join("stats.xlsx");
+    let r = app.run_tool("export_statistics", &j(&format!(r#"{{"path":{},"populations":[["Big"]],"metrics":["count","geomean","p90"],"channels":["FSC-A"]}}"#, Json::Str(out.display().to_string()).write())));
+    assert!(!r.is_error && r.text.contains("Definitions"), "{}", r.text);
+    let bytes = std::fs::read(&out).unwrap();
+    // stored (uncompressed) zip: the parts can be found as text
+    let text = String::from_utf8_lossy(&bytes);
+    for sheet in ["Statistics", "Definitions", "Samples", "Hierarchy", "About"] {
+        assert!(text.contains(&format!("<sheet name=\"{sheet}\"")), "{sheet}");
+    }
+    for i in 1..=5 {
+        assert!(text.contains(&format!("xl/worksheets/sheet{i}.xml")));
+    }
+    let hash = crate::assist::crypto::hex(&crate::assist::crypto::sha256(b"not really an FCS file"));
+    assert!(text.contains(&hash), "the file's SHA-256 is in the Samples sheet");
+    assert!(text.contains("values &lt;= 0 are left out") && text.contains("type-7"), "definitions of geomean and percentiles");
+    assert!(text.contains(">Big<") && text.contains(">interval<") && text.contains("StreamFLOW "), "hierarchy and about");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();
