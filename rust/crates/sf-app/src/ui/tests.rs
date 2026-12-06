@@ -5128,6 +5128,13 @@ fn every_agent_call_is_logged_and_the_log_is_saved_and_old_messages_do_not_linge
     assert!(!r.is_error, "{}", r.text);
     let doc = std::fs::read_to_string(&path).unwrap();
     assert!(doc.contains("StreamFLOW analysis log") && doc.contains("Agent · view_plot") && doc.contains("Data: 1 FCS file(s)"), "{doc}");
+    // the MIFlowCyt checklist: what the session records is ticked, what the author must add is not
+    assert!(doc.contains("MIFlowCyt checklist") && doc.contains("[x] 2. Samples: 1 FCS file(s)") && doc.contains("[ ] 1. Experiment overview"), "{doc}");
+    assert!(!doc.contains("References:"), "no method with a paper was used: {doc}");
+    // a logicle gate brings its paper into the methods text
+    app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Bright","type":"interval","x_channel":"CD3-A","x_min":1000,"x_max":100000}"#));
+    let m = app.methods_text();
+    assert!(m.to_lowercase().contains("logicle") && m.contains("[1] Parks DR") && m.contains("doi:10.1002/cyto.a.20258"), "{m}");
     let _ = std::fs::remove_dir_all(&dir);
 
     // a message from one screen is not left standing on the next

@@ -684,6 +684,8 @@ impl App {
                 out += &format!("  {t}  {m}\n");
             }
         }
+        // the papers behind the methods that were used (only those)
+        out += &crate::methods_refs::reference_list(&crate::methods_refs::used(&out));
         out
     }
 

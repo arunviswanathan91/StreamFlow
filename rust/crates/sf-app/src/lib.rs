@@ -29,6 +29,7 @@ pub mod layout;
 pub mod layout_doc;
 pub mod layout_render;
 pub mod longitudinal;
+pub mod methods_refs;
 pub mod map_compare;
 pub mod map_split;
 pub mod office;

@@ -1346,7 +1346,9 @@ impl App {
     fn t_save_log(&mut self, input: &Json) -> R<String> {
         let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.md or .txt)")?);
         let mut doc = String::from("StreamFLOW analysis log\n=======================\n\n");
-        doc.push_str(&self.methods_text());
+        let methods = self.methods_text();
+        doc.push_str(&methods);
+        doc.push_str(&crate::methods_refs::miflowcyt_checklist(&self.session, &methods));
         if !self.session.log.is_empty() {
             doc.push_str("\nWarnings and notes from the app:\n");
             for l in &self.session.log {
