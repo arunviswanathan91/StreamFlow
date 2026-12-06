@@ -25,6 +25,7 @@ pub mod nndescent;
 pub mod gatepath;
 pub mod ep17;
 pub mod vfmo;
+pub mod beadqc;
 pub mod graphcluster;
 pub mod hdbscan;
 pub mod leiden;

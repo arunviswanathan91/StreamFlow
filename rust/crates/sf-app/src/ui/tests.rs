@@ -6147,6 +6147,55 @@ fn an_agent_sets_a_virtual_fmo_from_the_spreading_of_the_other_dyes() {
 }
 
 #[test]
+fn an_agent_reads_detector_quality_from_beads_and_follows_a_qc_bead_over_runs() {
+    let mut rng = Rng::new(9);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    // an 8-peak bead on FITC-A: variance 400 + 2 S + (0.02 S)^2, so Q = 0.5 and the CV floor is 2%
+    let means: [f64; 8] = [0.0, 150.0, 600.0, 2_000.0, 7_000.0, 25_000.0, 80_000.0, 200_000.0];
+    let mut ev = Vec::new();
+    for &m in &means {
+        let sd = (400.0 + 2.0 * m + 0.0004 * m * m).sqrt();
+        for _ in 0..2000 {
+            ev.extend_from_slice(&[50_000.0f32, (m + sd * normal()) as f32]);
+        }
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("8peak.fcs", &["FSC-A", "FITC-A"], vec![262_144.0; 2], ev));
+    app.set_headless();
+    let mef: Vec<String> = means.iter().enumerate().map(|(i, m)| if i == 0 { "0".into() } else { format!("{}", 3.0 * m) }).collect();
+    let r = app.run_tool("bead_qc", &j(&format!(r#"{{"population":[],"peaks":8,"mef":{{"FITC-A":[{}]}}}}"#, mef.join(","))));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("FITC-A: 8 peak(s)") && !r.text.contains("FSC-A:"), "scatter is left out: {}", r.text);
+    let q: f64 = r.text.split("  Q ").nth(1).and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).expect("a Q value");
+    assert!((q / 0.5 - 1.0).abs() < 0.25, "Q {q}: {}", r.text);
+    // MEF = 3 x MFI: intercept log10(3) = 0.477, slope 1 (the medians are measured, so not exactly)
+    let after = |key: &str| -> f64 { r.text.split(key).nth(1).and_then(|s| s.split(|c: char| c == ' ' || c == ')').next()).and_then(|s| s.parse().ok()).unwrap_or(f64::NAN) };
+    assert!((after("MEF = 10^") - 3f64.log10()).abs() < 0.02 && (after("x MFI^") - 1.0).abs() < 0.01, "{}", r.text);
+    assert!(r.text.contains("0.134 (SD") || r.text.contains("(SD "), "a blank peak shows its SD, not a CV: {}", r.text);
+    assert!(app.run_tool("bead_qc", &j(r#"{"population":[],"peaks":12}"#)).is_error, "12 peaks are not there");
+
+    // 25 runs of a QC bead, target 10 000 with day-to-day SD 100; run 21 jumps by 4 SD, runs 23 and 24 sit 2.5 SD high
+    let mut lj = App::new();
+    for run in 0..25 {
+        let shift = match run { 21 => 400.0, 23 | 24 => 250.0, _ => 100.0 * normal() };
+        let level = 10_000.0 + shift;
+        let ev: Vec<f32> = (0..400).flat_map(|i| [50_000.0f32, (level + 30.0 * ((i % 21) as f64 - 10.0) / 10.0) as f32]).collect();
+        lj.session.add_sample(LoadedSample::synthetic(&format!("QC day {run:02}.fcs"), &["FSC-A", "PE-A"], vec![262_144.0; 2], ev));
+    }
+    lj.set_headless();
+    let r = lj.run_tool("levey_jennings", &j(r#"{"population":[],"channels":["PE-A"],"baseline":20}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("21 QC day 21.fcs") && r.text.contains("1-3s"), "{}", r.text);
+    assert!(r.text.contains("2-2s"), "two runs in a row beyond 2 SD: {}", r.text);
+    assert!(r.text.contains("Rejected run(s): 21,") && r.text.contains("24"), "{}", r.text);
+    assert!(!r.text.contains("Rejected run(s): 0") , "baseline runs stay in control: {}", r.text);
+    assert!(lj.run_tool("levey_jennings", &j(r#"{"samples":[0,1],"population":[]}"#)).is_error);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();
