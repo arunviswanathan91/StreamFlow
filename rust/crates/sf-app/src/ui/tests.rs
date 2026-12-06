@@ -6904,3 +6904,33 @@ fn run_cell_cycle_takes_the_model_options_and_reports_debris() {
     let plain = app.run_tool("run_cell_cycle", &j(r#"{"channel":"DAPI-A"}"#));
     assert!(!plain.is_error && plain.text.contains("(Dean-Jett-Fox model, ") && !plain.text.contains("debris "), "{}", plain.text);
 }
+
+/// Plan D8 through run_qc: a stretch of the run where one detector's signal moves is removed by method peacoqc,
+/// and the kept events become the QC pass population in one undo step.
+#[test]
+fn run_qc_peacoqc_removes_an_unstable_stretch_and_gates_the_rest() {
+    let mut rng = sf_core::rng::Rng::new(31);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let n = 60_000;
+    let mut ev: Vec<f32> = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let drift = if (20_000..24_000).contains(&i) { 4.0 } else { 1.0 };
+        ev.extend([i as f32 / 100.0, (60_000.0 + 8_000.0 * normal()) as f32, (2_000.0 * drift * (1.0 + 0.15 * normal())) as f32, (500.0 * (1.0 + 0.2 * normal())) as f32]);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("run.fcs", &["Time", "FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 4], ev));
+    app.set_headless();
+    let r = app.run_tool("run_qc", &j(r#"{"method":"peacoqc","create_gate":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("unstable: PE-A"), "{}", r.text);
+    let pass = app.node_at(0, &["QC pass".to_string()]).unwrap();
+    let kept = app.session.count(0, pass);
+    assert!((55_000..=56_500).contains(&kept), "kept {kept}: {}", r.text);
+    let u = app.run_tool("undo", &j(r#"{"sample":0}"#));
+    assert!(!u.is_error && app.node_at(0, &["QC pass".to_string()]).is_err(), "{}", u.text);
+    let bad = app.run_tool("run_qc", &j(r#"{"method":"flowai"}"#));
+    assert!(bad.is_error && bad.text.contains("'score' (default) or 'peacoqc'"), "{}", bad.text);
+}

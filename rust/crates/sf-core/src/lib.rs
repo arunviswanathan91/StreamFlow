@@ -44,6 +44,7 @@ pub mod mem;
 pub mod ot;
 pub mod panel;
 pub mod pacmap;
+pub mod peacoqc;
 pub mod rng;
 pub mod scale;
 pub mod shape;

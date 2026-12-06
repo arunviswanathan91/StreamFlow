@@ -9,6 +9,28 @@ use sf_gating::GateTree;
 
 type R<T> = Result<T, String>;
 
+/// The channels PeacoQC cleans on, as (name, values in acquisition order): scatter as recorded, fluorescence through
+/// arcsinh(x / 150) and, when the sample is compensated, its Comp- copy; Time and derived channels are left out.
+pub(crate) fn peacoqc_channels(s: &crate::sample::LoadedSample) -> Vec<(String, Vec<f64>)> {
+    let nc = s.channels.len();
+    let col = |c: usize| -> Vec<f64> { (0..s.n_events).map(|i| s.events[i * nc + c] as f64).collect() };
+    let mut out = Vec::new();
+    for (c, name) in s.channels.iter().enumerate().take(s.n_base) {
+        let u = name.to_ascii_uppercase();
+        if u.contains("TIME") {
+            continue;
+        }
+        if u.starts_with("FSC") || u.starts_with("SSC") {
+            out.push((name.clone(), col(c)));
+            continue;
+        }
+        let comp = format!("{}{name}", crate::sample::COMP_PREFIX);
+        let (n, c) = s.channel_index(&comp).map_or((name.clone(), c), |k| (comp, k));
+        out.push((n, col(c).into_iter().map(|x| (x / 150.0).asinh()).collect()));
+    }
+    out
+}
+
 impl App {
     pub(super) fn run_qc_tool(&mut self, name: &str, input: &Json) -> Option<ToolOutput> {
         let r = match name {
@@ -27,6 +49,11 @@ impl App {
         };
         let gate = input.get("create_gate").and_then(Json::as_bool).unwrap_or(false);
         let name = input.get("name").and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("QC pass").to_string();
+        match input.get("method").and_then(Json::as_str).unwrap_or("score") {
+            "score" => {}
+            "peacoqc" => return self.q_peacoqc(input, &samples, gate, &name),
+            m => return Err(format!("method '{m}': use 'score' (default) or 'peacoqc'")),
+        }
         let mut out = String::from("Acquisition QC, score 0-100 = 100 - % margin/saturated events - % events in flow-rate slices flagged by the generalized ESD test (Rosner 1983) - 5 per channel whose signal drifts 1.2-fold or more over the run (at most 20):\n");
         let mut made = 0;
         for &si in &samples {
@@ -65,5 +92,70 @@ impl App {
         }
         out.push_str("The score is a summary, not a verdict: look at a low one with fcs_diagnostics and a Time plot before excluding a sample.");
         Ok(out)
+    }
+
+    /// PeacoQC-style signal-stability cleaning (`sf_core::peacoqc`), per sample.
+    fn q_peacoqc(&mut self, input: &Json, samples: &[usize], gate: bool, name: &str) -> R<String> {
+        let num = |k: &str| input.get(k).and_then(Json::as_f64);
+        let opt = sf_core::peacoqc::Options {
+            mad: num("mad").filter(|m| (2.0..=20.0).contains(m)).unwrap_or(6.0),
+            consecutive_bins: num("consecutive_bins").filter(|c| (1.0..=50.0).contains(c)).map_or(5, |c| c as usize),
+            events_per_bin: num("events_per_bin").filter(|e| *e >= 50.0).map(|e| e as usize),
+            ..Default::default()
+        };
+        let mut out = format!(
+            "Signal-stability cleaning, PeacoQC method (Emmaneel et al. 2022; MAD step, no isolation tree): events in acquisition order cut into half-overlapping bins; per channel each bin's density peaks traced over the run; bins more than {} MADs from a peak's median removed, and good stretches of fewer than {} bins between them. Scatter as recorded, fluorescence arcsinh(x/150).\n",
+            opt.mad,
+            opt.consecutive_bins
+        );
+        let mut made = 0;
+        for &si in samples {
+            let s = self.session.sample(si);
+            let chans = peacoqc_channels(s);
+            let label = format!("sample {si} ({})", s.name);
+            let vals: Vec<Vec<f64>> = chans.iter().map(|c| c.1.clone()).collect();
+            let r = match sf_core::peacoqc::clean(&vals, &opt) {
+                Ok(r) => r,
+                Err(e) => {
+                    out.push_str(&format!("  {label}: not cleaned: {e}\n"));
+                    continue;
+                }
+            };
+            let kept = r.keep.iter().filter(|&&k| k).count();
+            let mut worst: Vec<(usize, &str)> = r.flagged_per_channel.iter().zip(&chans).filter(|(f, _)| **f > 0).map(|(f, c)| (*f, c.0.as_str())).collect();
+            worst.sort_by(|a, b| b.0.cmp(&a.0));
+            let mut line = format!(
+                "  {label}: {:.2} % removed ({} of {} events; bins of {}, {} of {} removed{}){}",
+                r.removed_pct(),
+                r.keep.len() - kept,
+                r.keep.len(),
+                r.events_per_bin,
+                r.bad_bins.iter().filter(|&&b| b).count(),
+                r.bad_bins.len(),
+                if r.consecutive_removed > 0 { format!(", {} between flagged ones", r.consecutive_removed) } else { String::new() },
+                if worst.is_empty() { String::new() } else { format!("; unstable: {}", worst.iter().take(5).map(|(f, c)| format!("{c} ({f} bins)")).collect::<Vec<_>>().join(", ")) }
+            );
+            if r.removed_pct() > 20.0 {
+                line.push_str(" - more than 20 % removed: look at the Time plots before trusting this acquisition");
+            }
+            if gate {
+                let rows: Vec<u32> = r.keep.iter().enumerate().filter(|(_, &k)| k).map(|(i, _)| i as u32).collect();
+                match self.session.set_index_population(si, GateTree::ROOT, name, rows) {
+                    Ok(_) => {
+                        made += 1;
+                        line.push_str(&format!(" -> '{name}' holds {kept} events"));
+                    }
+                    Err(e) => line.push_str(&format!(" -> '{name}' not made: {e}")),
+                }
+            }
+            out.push_str(&line);
+            out.push_str(&format!("\n"));
+        }
+        if gate {
+            out.push_str(&format!("'{name}' was made (or updated in place, keeping the gates below it) in {made} sample(s), one undo step each; gate the cells under it.\n"));
+        } else {
+            out.push_str(&format!("Nothing was changed: call again with create_gate true to put the kept events in a population under All Events.\n"));
+        }
+        Ok(out.trim_end().to_string())
     }
 }
