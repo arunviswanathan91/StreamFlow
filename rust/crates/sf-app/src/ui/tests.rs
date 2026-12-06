@@ -5523,10 +5523,14 @@ fn an_agent_compares_unmixing_models_on_the_controls_without_changing_a_sample()
     app.load_files(&files);
     let r = app.run_tool("compare_unmixing", &j(r#"{"max_events":1500}"#));
     assert!(r.text.contains("as many dyes as detectors (6)") && r.text.contains("cannot report a value below 0"), "{}", r.text);
+    assert!(r.text.contains("signature(s), chosen from the unstained tube"), "{}", r.text);
     assert!(!r.is_error, "{}", r.text);
     assert!(r.text.contains("7 tube(s)") && r.text.contains("OLS: 1.00x the OLS spread"), "{}", r.text);
     assert!(r.text.contains("Verdict:") && r.text.contains("Nothing was changed"), "{}", r.text);
     assert!(app.session.samples().iter().all(|s| s.channel_index("Unmix-FITC").is_none()), "no sample was unmixed");
+    let u = app.run_tool("spectral_unmix", &j(r#"{"af_signatures":"auto","samples":[7]}"#));
+    assert!(u.text.contains("Autofluorescence: 3 signature(s), chosen from the unstained tube") && app.spec.af_k == 3, "{}", u.text);
+    assert!(app.run_tool("spectral_unmix", &j(r#"{"af_signatures":0}"#)).is_error);
     let mut one = App::new();
     one.load_files(&files[..1]);
     assert!(one.run_tool("compare_unmixing", &j("{}")).is_error);

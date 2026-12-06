@@ -492,6 +492,72 @@ pub fn extract_af_library(unstained: &[f64], n: usize, d: usize, k: usize, seed:
     Ok((order.iter().flat_map(|&i| lib[i].clone()).collect(), order.iter().map(|&i| counts[i]).collect()))
 }
 
+/// How many autofluorescence signatures an unstained tube needs, from the data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AfCount {
+    /// The chosen number.
+    pub k: usize,
+    /// Misfit for 1, 2, ... signatures (as far as they were tried): the share of the events' energy (sum of squared
+    /// detector values) that the best-fitting single signature per event leaves unexplained, 1 - cos^2; the
+    /// brightest 1% of events are left out.
+    pub misfit: Vec<f64>,
+}
+
+/// Choose the number of autofluorescence signatures (1..=`max_k`): add one more while it cuts the misfit by at
+/// least 10% of what is left and by at least 0.5% of the total energy, so a signature is only added when a real
+/// group of cells needs it. Libraries come from [`extract_af_library`] (spherical k-means, seeded).
+pub fn choose_af_count(unstained: &[f64], n: usize, d: usize, max_k: usize, seed: u64, min_events: usize) -> Result<AfCount, SpectralError> {
+    let rows: Vec<&[f64]> = (0..n).map(|i| &unstained[i * d..(i + 1) * d]).collect();
+    let mut energy: Vec<f64> = rows.iter().map(|r| r.iter().map(|x| x.max(0.0).powi(2)).sum()).collect();
+    // the brightest 1% (aggregates, debris, saturated events) would carry most of the energy and decide alone:
+    // they are left out of the misfit
+    let cap = stats::percentile(&energy, 99.0);
+    energy.iter_mut().filter(|e| **e > cap).for_each(|e| *e = 0.0);
+    let total: f64 = energy.iter().sum();
+    if !(total > 0.0) {
+        return msg("the unstained tube has no positive signal to learn autofluorescence from");
+    }
+    let misfit_of = |lib: &[f64], k: usize| -> f64 {
+        let units: Vec<Vec<f64>> = (0..k)
+            .map(|c| {
+                let s = &lib[c * d..(c + 1) * d];
+                let norm = s.iter().map(|x| x * x).sum::<f64>().sqrt().max(EPS);
+                s.iter().map(|x| x / norm).collect()
+            })
+            .collect();
+        let left: f64 = rows
+            .iter()
+            .zip(&energy)
+            .filter(|(_, &e)| e > 0.0)
+            .map(|(r, &e)| {
+                let best = units.iter().map(|u| r.iter().zip(u).map(|(x, w)| x.max(0.0) * w).sum::<f64>().max(0.0).powi(2)).fold(0.0, f64::max);
+                (e - best).max(0.0)
+            })
+            .sum();
+        left / total
+    };
+    let mut misfit = Vec::new();
+    let mut k = 1;
+    for kk in 1..=max_k.max(1) {
+        let (lib, counts) = extract_af_library(unstained, n, d, kk, seed, min_events)?;
+        let got = counts.len();
+        let m = misfit_of(&lib, got);
+        if got < kk {
+            break; // too few events for more clusters
+        }
+        if let Some(&prev) = misfit.last() {
+            let prev: f64 = prev;
+            if !(prev - m >= 0.10 * prev && prev - m >= 0.005) {
+                misfit.push(m);
+                break;
+            }
+            k = kk;
+        }
+        misfit.push(m);
+    }
+    Ok(AfCount { k, misfit })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +571,28 @@ mod tests {
             m.extend((0..D).map(|x| (-0.5 * ((x as f64 - pk) / 1.4).powi(2)).exp()));
         }
         m
+    }
+
+    #[test]
+    fn the_number_of_autofluorescence_signatures_follows_the_cells() {
+        // two kinds of cells with different autofluorescence shapes, then one kind only
+        let shapes = [sigs()[0..D].to_vec(), sigs()[2 * D..3 * D].to_vec()];
+        let mut rng = Rng::new(5);
+        let make = |rng: &mut Rng, kinds: usize| -> Vec<f64> {
+            (0..4000)
+                .flat_map(|i| {
+                    let s = &shapes[i % kinds];
+                    let amount = 500.0 * (0.3 * (rng.next_f64() - 0.5)).exp();
+                    s.iter().map(|v| amount * v + 5.0 * (rng.next_f64() - 0.5)).collect::<Vec<f64>>()
+                })
+                .collect()
+        };
+        let two = choose_af_count(&make(&mut rng, 2), 4000, D, 6, 42, 100).unwrap();
+        assert_eq!(two.k, 2, "{two:?}");
+        assert!(two.misfit[1] < 0.2 * two.misfit[0], "{two:?}");
+        let one = choose_af_count(&make(&mut rng, 1), 4000, D, 6, 42, 100).unwrap();
+        assert_eq!(one.k, 1, "{one:?}");
+        assert!(choose_af_count(&vec![0.0; 10 * D], 10, D, 6, 42, 5).is_err());
     }
 
     #[test]

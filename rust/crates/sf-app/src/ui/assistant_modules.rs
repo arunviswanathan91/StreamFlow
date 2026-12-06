@@ -293,9 +293,27 @@ impl App {
         if let Some(b) = input.get("autofluorescence").and_then(Json::as_bool) {
             self.spec.use_af = b;
         }
+        let mut af_note = String::new();
+        match input.get("af_signatures") {
+            Some(v) if v.as_str() == Some("auto") => {
+                let u = self.spec.roles.iter().position(|r| *r == Assign::Unstained).ok_or("af_signatures auto needs an unstained tube (give 'unstained')")?;
+                let first = self.spec.roles.iter().position(|r| matches!(r, Assign::Single(_))).ok_or("no single-stain control")?;
+                let detectors = crate::spectral_app::spectral_detectors(self.session.sample(first));
+                let c = crate::spectral_app::auto_af_count(&self.session, u, &detectors, 42)?;
+                self.spec.af_k = c.k;
+                af_note = format!("Autofluorescence: {} signature(s), chosen from the unstained tube (unexplained energy with 1, 2, ... signatures: {}).
+", c.k, crate::spectral_app::misfit_text(&c));
+            }
+            Some(v) => match v.as_f64() {
+                Some(k) if (1.0..=12.0).contains(&k) && k.fract() == 0.0 => self.spec.af_k = k as usize,
+                _ => return Err("af_signatures is a whole number 1 to 12, or \"auto\"".into()),
+            },
+            None => {}
+        }
         self.spectral_build()?;
         let m = self.spec.model.clone().unwrap();
         let mut t = format!("Signatures of {} dyes over {} detectors; condition number {:.1} (lower is better; above ~10 the panel amplifies noise).\n", m.f(), m.d(), m.qc.condition);
+        t.push_str(&af_note);
         for (k, i) in m.infos.iter().enumerate() {
             t.push_str(&format!("  {}: from {}, peak {}, {} positive / {} negative events{}, collinearity {:.2}{}; {}\n", i.fluor, i.sample, i.peak_detector, i.n_pos, i.n_neg, if i.n_saturated > 0 { format!(", {} saturated", i.n_saturated) } else { String::new() }, m.qc.collinearity.get(k).copied().unwrap_or(f64::NAN), i.crosstalk.map(|c| format!(", crosstalk {c:.1}%")).unwrap_or_default(), i.method));
         }
@@ -384,7 +402,23 @@ impl App {
         }
         let unstained = (0..n).find(|&i| self.spec.roles[i] == Assign::Unstained);
         let detectors = crate::spectral_app::spectral_detectors(self.session.sample(refs[0].sample));
-        let af_k = input.get("af_signatures").and_then(Json::as_f64).map(|k| k.clamp(1.0, 12.0) as usize).unwrap_or(self.spec.af_k.max(1));
+        let mut af_note = String::new();
+        let af_k = match (input.get("af_signatures").and_then(Json::as_f64), unstained) {
+            (Some(k), _) => k.clamp(1.0, 12.0) as usize,
+            (None, Some(u)) => match crate::spectral_app::auto_af_count(&self.session, u, &detectors, 42) {
+                Ok(c) => {
+                    af_note = format!("Autofluorescence: {} signature(s), chosen from the unstained tube (unexplained energy with 1, 2, ... signatures: {}; one more is added only while it removes at least 10% of what is left).
+", c.k, crate::spectral_app::misfit_text(&c));
+                    c.k
+                }
+                Err(e) => {
+                    af_note = format!("Autofluorescence: could not choose the number of signatures ({e}); using {}.
+", self.spec.af_k.max(1));
+                    self.spec.af_k.max(1)
+                }
+            },
+            (None, None) => 0,
+        };
         let model = crate::spectral_app::build_model_with(&self.session, &refs, unstained, &detectors, if unstained.is_some() { af_k } else { 0 }, 42, self.spec.sig)?;
         let (d, f) = (model.d(), model.f());
         let max_events = input.get("max_events").and_then(Json::as_f64).map(|v| v.clamp(200.0, 50_000.0) as usize).unwrap_or(3000);
@@ -424,6 +458,7 @@ impl App {
             tubes_data.len(),
             tubes_data.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ")
         );
+        t.push_str(&af_note);
         let fmt = super::assistant_tools::fmt_val;
         for &i in &order {
             let s = &scores[i];

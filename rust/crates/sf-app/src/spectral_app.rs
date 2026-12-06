@@ -255,6 +255,21 @@ pub fn build_model_with(session: &Session, refs: &[Reference], unstained: Option
     Ok(SpectralModel { detectors: detectors.to_vec(), fluors, m: rows, qc, infos, rejected, af_library })
 }
 
+/// How many autofluorescence signatures the unstained tube needs (`sf_core::spectral::choose_af_count`, at most
+/// six, on up to 20000 evenly spaced events).
+pub fn auto_af_count(session: &Session, unstained: usize, detectors: &[String], seed: u64) -> Result<spectral::AfCount, String> {
+    let us = session.sample(unstained);
+    let m = detector_matrix(us, detectors)?;
+    let d = detectors.len();
+    let (ev, n) = sf_core::spectral_compare::thin(&m, us.n_events, d, 20_000);
+    spectral::choose_af_count(&ev, n, d, 6, seed, 200).map_err(|e| e.to_string())
+}
+
+/// "1: 12.3%, 2: 4.1%, ..." for a report.
+pub fn misfit_text(c: &spectral::AfCount) -> String {
+    c.misfit.iter().enumerate().map(|(i, m)| format!("{}: {:.1}%", i + 1, 100.0 * m)).collect::<Vec<_>>().join(", ")
+}
+
 #[derive(Debug, Clone)]
 pub struct UnmixReport {
     pub sample: String,
