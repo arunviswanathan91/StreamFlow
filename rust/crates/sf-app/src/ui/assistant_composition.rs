@@ -34,9 +34,37 @@ fn fmt_p(p: f64) -> String {
 }
 
 /// A covariate: numbers, or labels (a factor).
-enum Covariate {
+pub(super) enum Covariate {
     Numeric(Vec<f64>),
     Factor(Vec<String>),
+}
+
+/// covariates: {"age": {"0": 34, "1": 51, ...}, "sex": {"0": "F", ...}}, a value for every sample in `samples`, all
+/// numbers or all labels.
+pub(super) fn parse_covariates(input: &Json, samples: &[usize]) -> R<BTreeMap<String, Covariate>> {
+    let mut covs: BTreeMap<String, Covariate> = BTreeMap::new();
+    if let Some(Json::Obj(m)) = input.get("covariates") {
+        for (cname, vals) in m {
+            let Json::Obj(by) = vals else { return Err(format!("covariate {cname}: {{\"sample number\": value, ...}} for every sample")) };
+            let mut nums = Vec::new();
+            let mut labels = Vec::new();
+            for &s in samples {
+                let v = by.get(&s.to_string()).ok_or(format!("covariate {cname} has no value for sample {s}"))?;
+                match v {
+                    Json::Num(x) => nums.push(*x),
+                    Json::Str(t) => labels.push(t.clone()),
+                    _ => return Err(format!("covariate {cname}, sample {s}: a number or a label")),
+                }
+            }
+            let c = match (nums.len(), labels.len()) {
+                (n, 0) if n == samples.len() => Covariate::Numeric(nums),
+                (0, n) if n == samples.len() => Covariate::Factor(labels),
+                _ => return Err(format!("covariate {cname}: all numbers or all labels")),
+            };
+            covs.insert(cname.clone(), c);
+        }
+    }
+    Ok(covs)
 }
 
 impl App {
@@ -136,28 +164,7 @@ impl App {
             "binomial" => AbundanceMethod::Binomial,
             m => return Err(format!("model must be quasibinomial, negbin, logit or binomial, not '{m}'")),
         };
-        let mut covs: BTreeMap<String, Covariate> = BTreeMap::new();
-        if let Some(Json::Obj(m)) = input.get("covariates") {
-            for (cname, vals) in m {
-                let Json::Obj(by) = vals else { return Err(format!("covariate {cname}: {{\"sample number\": value, ...}} for every sample")) };
-                let mut nums = Vec::new();
-                let mut labels = Vec::new();
-                for &s in &samples {
-                    let v = by.get(&s.to_string()).ok_or(format!("covariate {cname} has no value for sample {s}"))?;
-                    match v {
-                        Json::Num(x) => nums.push(*x),
-                        Json::Str(t) => labels.push(t.clone()),
-                        _ => return Err(format!("covariate {cname}, sample {s}: a number or a label")),
-                    }
-                }
-                let c = match (nums.len(), labels.len()) {
-                    (n, 0) if n == samples.len() => Covariate::Numeric(nums),
-                    (0, n) if n == samples.len() => Covariate::Factor(labels),
-                    _ => return Err(format!("covariate {cname}: all numbers or all labels")),
-                };
-                covs.insert(cname.clone(), c);
-            }
-        }
+        let covs = parse_covariates(input, &samples)?;
         let glm_rows = if groups.len() == 2 {
             let glabels: Vec<String> = group.iter().map(|&g| groups[g].0.clone()).collect();
             let mut b = Design::builder(samples.len()).factor_with_reference("group", &glabels, &groups[0].0);

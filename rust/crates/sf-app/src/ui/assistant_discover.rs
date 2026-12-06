@@ -250,7 +250,7 @@ impl App {
     }
 
     /// Collect a finished job and say where things stand.
-    fn d_status(&mut self) -> String {
+    pub(super) fn d_status(&mut self) -> String {
         let running = |app: &Self| app.disc.is_busy() || app.disc.cmp.job_label().is_some();
         let busy = running(self);
         self.status.clear();

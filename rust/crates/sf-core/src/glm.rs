@@ -1697,6 +1697,85 @@ pub fn abundance_test(counts: &[Vec<f64>], totals: &[f64], design: &Design, cont
     }
 }
 
+/// One row of [`moderated_linear`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearRow {
+    /// `c' beta`.
+    pub estimate: f64,
+    /// Moderated standard error `s~ u`.
+    pub se: f64,
+    pub t: f64,
+    /// `d0 + d` (infinite when `d0` is).
+    pub df: f64,
+    pub p: f64,
+    /// Samples with a value in this row.
+    pub n: usize,
+}
+
+/// A linear model per row with empirical-Bayes moderated t (Smyth 2004), the differential-state test of diffcyt
+/// (Weber et al. 2019): `y[row][sample]` (NaN = no value for that sample, e.g. too few events in the cluster) is
+/// fitted by least squares on the design rows of the samples that have a value, so each row has its own unscaled
+/// SD `u = sqrt(c' (X'X)^-1 c)` and residual df `n - p`; the residual variances of all fitted rows share one prior.
+/// A row is not fitted (an `Err` saying why) when its samples leave a design column inestimable or no residual df.
+/// Returns the rows and the prior `(d0, s0^2)`.
+pub fn moderated_linear(y: &[Vec<f64>], design: &Design, contrast: &[f64]) -> Result<(Vec<Result<LinearRow, String>>, (f64, f64)), String> {
+    let (n, p) = (design.n(), design.p());
+    if contrast.len() != p {
+        return Err(format!("the contrast has {} entries for {p} design columns", contrast.len()));
+    }
+    let mut fits: Vec<Result<(f64, f64, f64, f64, usize), String>> = Vec::with_capacity(y.len());
+    for row in y {
+        if row.len() != n {
+            return Err(format!("a row has {} values for {n} samples", row.len()));
+        }
+        fits.push((|| {
+            let obs: Vec<usize> = (0..n).filter(|&i| row[i].is_finite()).collect();
+            let m = obs.len();
+            if m <= p {
+                return Err(format!("{m} sample(s) with a value for {p} model coefficient(s): no residual degrees of freedom"));
+            }
+            let x: Vec<f64> = obs.iter().flat_map(|&i| design.x[i * p..(i + 1) * p].iter().copied()).collect();
+            let qr = Qr::new(&x, m, p, 1e-7);
+            if !qr.aliased.is_empty() {
+                let names: Vec<&str> = qr.aliased.iter().map(|&j| design.names[j].as_str()).collect();
+                return Err(format!("the samples with a value leave {} inestimable", names.join(", ")));
+            }
+            let z: Vec<f64> = obs.iter().map(|&i| row[i]).collect();
+            let beta = qr.solve(&z);
+            let rss: f64 = (0..m).map(|i| {
+                let f: f64 = (0..p).map(|j| x[i * p + j] * beta[j]).sum();
+                (z[i] - f) * (z[i] - f)
+            }).sum();
+            let df = (m - p) as f64;
+            let s2 = rss / df;
+            if !(s2 > 0.0) {
+                return Err("the values are fitted exactly (zero residual variance)".into());
+            }
+            let v = qr.ata_inverse();
+            let u = (0..p).map(|i| (0..p).map(|j| contrast[i] * v[i * p + j] * contrast[j]).sum::<f64>()).sum::<f64>().sqrt();
+            if !(u > 0.0) {
+                return Err("the contrast has zero variance".into());
+            }
+            Ok((contrast.iter().zip(&beta).map(|(a, b)| a * b).sum(), u, s2, df, m))
+        })());
+    }
+    let ok: Vec<usize> = (0..fits.len()).filter(|&k| fits[k].is_ok()).collect();
+    if ok.len() < 2 {
+        return Err(format!("{} row(s) could be fitted; the variance prior needs at least two", ok.len()));
+    }
+    let get = |k: usize| fits[k].as_ref().map_or((f64::NAN, f64::NAN, f64::NAN, f64::NAN, 0), |v| *v);
+    let est: Vec<f64> = ok.iter().map(|&k| get(k).0).collect();
+    let us: Vec<f64> = ok.iter().map(|&k| get(k).1).collect();
+    let s2: Vec<f64> = ok.iter().map(|&k| get(k).2).collect();
+    let dfs: Vec<f64> = ok.iter().map(|&k| get(k).3).collect();
+    let mt = moderated_t(&est, &us, &s2, &dfs)?;
+    let mut rows: Vec<Result<LinearRow, String>> = fits.iter().map(|f| f.as_ref().map(|_| LinearRow { estimate: 0.0, se: 0.0, t: 0.0, df: 0.0, p: 0.0, n: 0 }).map_err(Clone::clone)).collect();
+    for (slot, &k) in ok.iter().enumerate() {
+        rows[k] = Ok(LinearRow { estimate: est[slot], se: mt.s2_post[slot].sqrt() * us[slot], t: mt.t[slot], df: mt.df_total[slot], p: mt.p[slot], n: get(k).4 });
+    }
+    Ok((rows, (mt.d0, mt.s0_sq)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1862,5 +1941,33 @@ mod tests {
         assert!(close(f.statistic, ff.statistic[1].powi(2), 1e-10) && close(f.p, ff.p[1], 1e-9));
         assert!(f_test(&ff, &fu).unwrap_err().contains("not nested"));
         assert!(lr_test(&ff, &ff).unwrap_err().contains("fewer coefficients"));
+    }
+
+    #[test]
+    fn moderated_linear_matches_the_reference_with_a_missing_value_and_a_covariate() {
+        // tools/gen_moderated_linear_reference.py (numpy/scipy, from Smyth 2004)
+        let group = ["A", "A", "A", "B", "B", "B", "A", "B"];
+        let age = [30.0, 45.0, 52.0, 33.0, 47.0, 60.0, 41.0, 38.0];
+        let design = Design::builder(8).factor_with_reference("group", &group, "A").numeric("age", &age).build().unwrap();
+        let c = design.contrast(&[("group[T.B]", 1.0)]).unwrap();
+        let nan = f64::NAN;
+        let y = vec![
+            vec![1.0, 1.2, 0.9, 2.1, 2.4, 2.0, 1.1, 2.2],
+            vec![0.5, 0.7, 0.4, 0.6, 0.5, 0.8, 0.6, 0.4],
+            vec![3.0, 3.5, 2.8, 3.1, nan, 3.6, 3.2, 3.0],
+            vec![1.5, 1.4, 1.9, 1.2, 1.6, 1.3, 1.7, 1.1],
+            vec![0.2, 0.9, 0.4, 0.3, 0.8, 1.6, 0.5, 0.1],
+            vec![nan, nan, nan, 1.0, 2.0, 3.0, nan, 4.0],
+        ];
+        let (rows, (d0, s0)) = moderated_linear(&y, &design, &c).unwrap();
+        assert!((d0 - 234.308272189797).abs() < 1e-6 && (s0 - 0.061394270476).abs() < 1e-10, "{d0} {s0}");
+        let want = [(1.132222222222, 6.441720026500, 239.308272189797, 6.425763087946e-10), (0.011481481481, 0.065355052423, 239.308272189797, 9.479458732582e-01), (0.088250000000, 0.462593621652, 238.308272189797, 6.440777809802e-01), (-0.349814814815, -1.984171634470, 239.308272189797, 4.837918206763e-02), (0.101851851852, 0.571127465154, 239.308272189797, 5.684491967609e-01)];
+        for (k, w) in want.iter().enumerate() {
+            let r = rows[k].as_ref().unwrap();
+            assert!((r.estimate - w.0).abs() < 1e-9 && (r.t - w.1).abs() < 1e-7 && (r.df - w.2).abs() < 1e-6 && (r.p / w.3 - 1.0).abs() < 1e-6, "row {k}: {r:?}");
+        }
+        assert_eq!(rows[2].as_ref().unwrap().n, 7);
+        // only group B has values: the group effect cannot be estimated, and the row says so (the others still fit)
+        assert!(rows[5].as_ref().unwrap_err().contains("inestimable") || rows[5].as_ref().unwrap_err().contains("degrees of freedom"), "{:?}", rows[5]);
     }
 }

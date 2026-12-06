@@ -8,6 +8,7 @@ mod assistant_analysis;
 mod assistant_panel;
 mod assistant_positivity;
 mod assistant_qc;
+mod assistant_ds;
 mod assistant_batch;
 mod assistant_composition;
 mod assistant_ot;

@@ -5511,6 +5511,51 @@ fn densmap_pacmap_and_localmap_maps_run_report_their_quality_and_say_what_they_c
 }
 
 #[test]
+fn an_agent_finds_a_marker_that_shifts_inside_one_cluster_between_groups() {
+    // six samples, two clusters on CD3/CD4; pSTAT5 (not clustered on) is higher in the treated group, in the CD3+
+    // cluster only; CD4 does not differ
+    let mut app = App::new();
+    let age = [30.0, 44.0, 52.0, 35.0, 47.0, 58.0];
+    for s in 0..6 {
+        let treated = s >= 3;
+        let mut rng = Rng::new(70 + s as u64);
+        // sample-to-sample biological variation of pSTAT5, per cluster (+-10%)
+        let bio = [0.9 + 0.2 * rng.next_f64(), 0.9 + 0.2 * rng.next_f64()];
+        let events: Vec<f32> = (0..1500)
+            .flat_map(|i| {
+                let hi = i % 3 == 0;
+                let (cd3, cd4) = if hi { (8000.0, 6000.0) } else { (300.0, 200.0) };
+                // every channel of a sample a little brighter with age (the covariate explains it)
+                let base = (if hi && treated { 3000.0 } else { 800.0 }) * (1.0 + 0.01 * (age[s] - 45.0)) * bio[hi as usize];
+                let j = |r: &mut Rng| 0.8 + 0.4 * r.next_f64();
+                [(cd3 * j(&mut rng)) as f32, (cd4 * j(&mut rng)) as f32, (base * j(&mut rng)) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{s}.fcs"), &["CD3-A", "CD4-A", "pSTAT5-A"], vec![262_144.0; 3], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    let no = app.run_tool("differential_state", &j(r#"{"groups":{"C":[0,1,2],"T":[3,4,5]}}"#));
+    assert!(no.is_error && no.text.contains("no clusters yet"), "{}", no.text);
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":1,"markers":["CD3-A","CD4-A"],"events_per_sample":1500}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let r = run(&mut app, "differential_state", r#"{"groups":{"C":[0,1,2],"T":[3,4,5]},"markers":["pSTAT5-A","CD4-A"],"covariates":{"age":{"0":30,"1":44,"2":52,"3":35,"4":47,"5":58}}}"#);
+    let rows: Vec<&str> = r.text.lines().filter(|l| l.starts_with("  ") && (l.contains(" pSTAT5-A ") || l.contains(" CD4-A "))).collect();
+    assert_eq!(rows.len(), 4, "{}", r.text);
+    // the one hit: pSTAT5 in one cluster, up in T, listed first
+    assert!(r.text.contains("1 row(s) with q < 0.05") && rows[0].contains("pSTAT5-A") && rows[0].trim_end().ends_with('*') && rows[0].contains(" +"), "{}", r.text);
+    assert!(r.text.contains("adjusted for age") && r.text.contains("moderated t"), "{}", r.text);
+    // CD4 was clustered on: the caveat is there
+    assert!(r.text.contains("partly defines them"), "{}", r.text);
+    let bad = app.run_tool("differential_state", &j(r#"{"groups":{"C":[0,1],"T":[2,3],"U":[4,5]}}"#));
+    assert!(bad.is_error && bad.text.contains("exactly two"), "{}", bad.text);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();
