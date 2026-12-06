@@ -315,7 +315,7 @@ impl App {
         let mut t = format!("Signatures of {} dyes over {} detectors; condition number {:.1} (lower is better; above ~10 the panel amplifies noise).\n", m.f(), m.d(), m.qc.condition);
         t.push_str(&af_note);
         for (k, i) in m.infos.iter().enumerate() {
-            t.push_str(&format!("  {}: from {}, peak {}, {} positive / {} negative events{}, collinearity {:.2}{}; {}\n", i.fluor, i.sample, i.peak_detector, i.n_pos, i.n_neg, if i.n_saturated > 0 { format!(", {} saturated", i.n_saturated) } else { String::new() }, m.qc.collinearity.get(k).copied().unwrap_or(f64::NAN), i.crosstalk.map(|c| format!(", crosstalk {c:.1}%")).unwrap_or_default(), i.method));
+            t.push_str(&format!("  {}: from {}, peak {}, {} positive / {} negative events{}, collinearity {:.2}{}; {}\n", i.fluor, i.sample, i.peak_detector, i.n_pos, i.n_neg, if i.n_saturated > 0 { format!(", {} saturated", i.n_saturated) } else { String::new() }, m.qc.collinearity.get(k).copied().unwrap_or(f64::NAN), i.crosstalk.map(|c| format!(", crosstalk {c:.1}%")).unwrap_or_default() + &i.brightness_cosine.map(|c| format!(", dim/bright cosine {c:.3}")).unwrap_or_default(), i.method));
         }
         let f = m.f();
         let mut similar = Vec::new();
@@ -332,6 +332,10 @@ impl App {
         }
         if !m.rejected.is_empty() {
             t.push_str(&format!("Controls not used: {}.\n", m.rejected.join("; ")));
+        }
+        let uneven: Vec<String> = m.infos.iter().filter_map(|i| i.brightness_cosine.filter(|&c| c < 0.98).map(|c| format!("{} {c:.3}", i.fluor))).collect();
+        if !uneven.is_empty() {
+            t.push_str(&format!("Spectrum changes with brightness (cosine between the dimmest and brightest third of positives below 0.98): {}. Such a control is not one spectrum: a tandem dye breaking down, dim positives whose own autofluorescence is a large part of their signal (the dim third then shows the cells' autofluorescence in the other detectors), or more than one dye or cell type in the tube; its signature is an average, and unmixing will leave the difference as spread. Check the control (fresh tandem from the samples' lot, brighter staining, beads, or the brightest-events signature).\n", uneven.join(", ")));
         }
         t.push_str(&panel_diagnostics_text(&m));
         let samples: Vec<usize> = match input.get("samples").and_then(Json::as_arr) {

@@ -191,33 +191,15 @@ pub fn build_signature(events: &[f64], n: usize, d: usize, negative: Option<&[f6
         out.reason = format!("too few events ({n})");
         return out;
     }
-    let (mut ev, mut n) = (events.to_vec(), n);
-    if let Some(ceil) = saturation {
-        let keep = saturation_mask(&ev, n, d, Some(ceil), 0.999);
-        out.n_saturated = keep.iter().filter(|k| !**k).count();
-        let kept = n - out.n_saturated;
-        if kept >= min_pos * 2 {
-            let mut e2 = Vec::with_capacity(kept * d);
-            for i in 0..n {
-                if keep[i] {
-                    e2.extend_from_slice(&ev[i * d..(i + 1) * d]);
-                }
-            }
-            ev = e2;
-            n = kept;
-        }
-    }
+    let (ev, n, n_saturated) = without_saturated(events, n, d, saturation, min_pos);
+    out.n_saturated = n_saturated;
     let pk = peak_detector(&ev, n, d);
     out.peak = Some(pk);
-    let pkcol = column(&ev, n, d, pk);
-    let scaled: Vec<f64> = pkcol.iter().map(|x| (x / 150.0).asinh()).collect();
-    let Some(thr) = otsu_np(&scaled) else {
+    let Some((thr_raw, pos)) = split_positive(&ev, n, d, pk) else {
         out.reason = "no bimodal split on the peak detector".into();
         return out;
     };
-    let thr_raw = thr.sinh() * 150.0;
     out.threshold = Some(thr_raw);
-    let pos: Vec<bool> = pkcol.iter().map(|&x| x > thr_raw).collect();
     out.n_pos = pos.iter().filter(|p| **p).count();
     out.n_neg = n - out.n_pos;
     if out.n_pos < min_pos {
@@ -241,6 +223,74 @@ pub fn build_signature(events: &[f64], n: usize, d: usize, negative: Option<&[f6
     out.signature = Some(sig.iter().map(|v| v / sig[pk]).collect());
     out.ok = true;
     out
+}
+
+/// The events without those pinned at a detector's ceiling (kept as they are if too few would remain).
+/// Returns (events, n, how many were saturated).
+fn without_saturated(events: &[f64], n: usize, d: usize, saturation: Option<&[f64]>, min_pos: usize) -> (Vec<f64>, usize, usize) {
+    let Some(ceil) = saturation else { return (events[..n * d].to_vec(), n, 0) };
+    let keep = saturation_mask(events, n, d, Some(ceil), 0.999);
+    let n_sat = keep.iter().filter(|k| !**k).count();
+    let kept = n - n_sat;
+    if kept < min_pos * 2 {
+        return (events[..n * d].to_vec(), n, n_sat);
+    }
+    let mut e2 = Vec::with_capacity(kept * d);
+    for i in 0..n {
+        if keep[i] {
+            e2.extend_from_slice(&events[i * d..(i + 1) * d]);
+        }
+    }
+    (e2, kept, n_sat)
+}
+
+/// Positive events of a control: Otsu's threshold on the peak detector (asinh, cofactor 150).
+fn split_positive(ev: &[f64], n: usize, d: usize, pk: usize) -> Option<(f64, Vec<bool>)> {
+    let pkcol = column(ev, n, d, pk);
+    let scaled: Vec<f64> = pkcol.iter().map(|x| (x / 150.0).asinh()).collect();
+    let thr = otsu_np(&scaled)?;
+    let thr_raw = thr.sinh() * 150.0;
+    Some((thr_raw, pkcol.iter().map(|&x| x > thr_raw).collect()))
+}
+
+/// Does a control's spectrum stay the same from its dim to its bright events? The positives (as for
+/// [`build_signature`]) are ranked on the peak detector; the signature of the dimmest third and of the brightest
+/// third (median minus the baseline, as in [`build_signature`]) are compared by cosine. Below about 0.98 the
+/// control is not one spectrum: a tandem dye breaking down, dim positives whose own autofluorescence is a large part
+/// of their signal, or a mix of dyes or of cell types. Returns (cosine, events per third), or None when a third would hold fewer than `min_pos`.
+pub fn brightness_consistency(events: &[f64], n: usize, d: usize, negative: Option<&[f64]>, min_pos: usize, saturation: Option<&[f64]>) -> Option<(f64, usize)> {
+    let (ev, n, _) = without_saturated(events, n, d, saturation, min_pos);
+    if n < 2 * min_pos {
+        return None;
+    }
+    let pk = peak_detector(&ev, n, d);
+    let (_, pos) = split_positive(&ev, n, d, pk)?;
+    let mut idx: Vec<usize> = (0..n).filter(|&i| pos[i]).collect();
+    let third = idx.len() / 3;
+    if third < min_pos {
+        return None;
+    }
+    idx.sort_by(|&a, &b| ev[a * d + pk].total_cmp(&ev[b * d + pk]));
+    let base: Vec<f64> = match negative {
+        Some(b) => b.to_vec(),
+        None => {
+            let neg: Vec<usize> = (0..n).filter(|&i| !pos[i]).collect();
+            if neg.len() < min_pos {
+                vec![0.0; d]
+            } else {
+                (0..d).map(|j| stats::median(&neg.iter().map(|&i| ev[i * d + j]).collect::<Vec<_>>())).collect()
+            }
+        }
+    };
+    let sig = |rows: &[usize]| -> Vec<f64> { (0..d).map(|j| (stats::median(&rows.iter().map(|&i| ev[i * d + j]).collect::<Vec<_>>()) - base[j]).max(0.0)).collect() };
+    let (dim, bright) = (sig(&idx[..third]), sig(&idx[idx.len() - third..]));
+    let dot: f64 = dim.iter().zip(&bright).map(|(a, b)| a * b).sum();
+    let na = dim.iter().map(|a| a * a).sum::<f64>().sqrt();
+    let nb = bright.iter().map(|b| b * b).sum::<f64>().sqrt();
+    if na <= 0.0 || nb <= 0.0 {
+        return None;
+    }
+    Some((dot / (na * nb), third))
 }
 
 #[derive(Debug, Clone)]
@@ -571,6 +621,28 @@ mod tests {
             m.extend((0..D).map(|x| (-0.5 * ((x as f64 - pk) / 1.4).powi(2)).exp()));
         }
         m
+    }
+
+    #[test]
+    fn a_control_whose_spectrum_changes_with_brightness_is_caught() {
+        // one dye (peak at detector 4); in the second control the bright events carry a second spectrum too,
+        // as a breaking tandem would (acceptor peak at detector 10 growing with brightness)
+        let m = sigs();
+        let mut rng = Rng::new(8);
+        let make = |rng: &mut Rng, tandem: bool| -> Vec<f64> {
+            (0..6000)
+                .flat_map(|i| {
+                    let amount = if i % 2 == 0 { 0.0 } else { 20.0 * (rng.next_f64() * 6.0).exp() };
+                    let leak = if tandem { amount * amount / 4_000.0 } else { 0.0 };
+                    (0..D).map(|j| amount * m[D + j] + leak * m[3 * D + j] + 20.0 * (rng.next_f64() - 0.5)).collect::<Vec<f64>>()
+                })
+                .collect()
+        };
+        let (c, k) = brightness_consistency(&make(&mut rng, false), 6000, D, None, 50, None).unwrap();
+        assert!(c > 0.99 && k >= 300, "{c} {k}");
+        let (c, _) = brightness_consistency(&make(&mut rng, true), 6000, D, None, 50, None).unwrap();
+        assert!(c < 0.97, "{c}");
+        assert!(brightness_consistency(&make(&mut rng, false)[..100 * D], 100, D, None, 50, None).is_none());
     }
 
     #[test]

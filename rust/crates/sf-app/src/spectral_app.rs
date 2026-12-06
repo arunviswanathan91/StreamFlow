@@ -71,6 +71,9 @@ pub struct SigInfo {
     pub method: &'static str,
     /// See [`control_crosstalk`]: percent of the control's own signal that unmixing puts on another dye.
     pub crosstalk: Option<f64>,
+    /// Cosine between the signatures of the control's dimmest and brightest third of positives
+    /// (`sf_core::spectral::brightness_consistency`); below about 0.98 the control is not one spectrum.
+    pub brightness_cosine: Option<f64>,
 }
 
 /// With an unstained tube: the control's brightest, least autofluorescence-like events, each minus the
@@ -224,7 +227,8 @@ pub fn build_model_with(session: &Session, refs: &[Reference], unstained: Option
             continue;
         }
         let v = sig.signature.clone().unwrap();
-        infos.push(SigInfo { fluor: r.label.clone(), sample: s.name.clone(), peak_detector: detectors[sig.peak.unwrap_or(0)].clone(), n_pos: sig.n_pos, n_neg: sig.n_neg, n_saturated: sig.n_saturated, method, crosstalk: None });
+        let brightness_cosine = spectral::brightness_consistency(&ev, s.n_events, d, baseline.as_deref(), 50, Some(&ceiling)).map(|c| c.0);
+        infos.push(SigInfo { fluor: r.label.clone(), sample: s.name.clone(), peak_detector: detectors[sig.peak.unwrap_or(0)].clone(), n_pos: sig.n_pos, n_neg: sig.n_neg, n_saturated: sig.n_saturated, method, crosstalk: None, brightness_cosine });
         kept.push(ev);
         rows.extend(v);
         fluors.push(r.label.clone());

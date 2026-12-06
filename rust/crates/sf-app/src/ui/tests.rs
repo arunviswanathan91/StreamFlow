@@ -5549,6 +5549,8 @@ fn an_agent_unmixes_by_truols_and_the_unstained_tube_comes_out_empty() {
     let r = app.run_tool("spectral_unmix", &j(r#"{"method":"truols","samples":[6,7]}"#));
     assert!(!r.is_error, "{}", r.text);
     assert!(r.text.contains("TRU-OLS (Kmet & Novo 2025)") && r.text.contains("judged absent"), "{}", r.text);
+    // BV421's dimmest third carries 8-23% of its peak in APC, AF700 and BV711, the brightest under 7% (numpy: cosine 0.960)
+    assert!(r.text.contains("dim/bright cosine") && r.text.contains("Spectrum changes with brightness") && r.text.contains("BV421 0.9"), "{}", r.text);
     assert!(r.text.contains("Panel: effective rank") && r.text.contains("variance inflation") && r.text.contains("Predicted spreading from the signatures"), "{}", r.text);
     // the reference itself: by construction about 99.5 % of its events are below every cutoff
     let line = r.text.lines().find(|l| l.trim_start().starts_with("unstained")).expect("the unstained tube's line");
