@@ -127,7 +127,7 @@ fn fmt_count(n: usize) -> String {
 }
 
 /// A raw value as a person would write it on an axis.
-fn fmt_val(v: f64) -> String {
+pub(crate) fn fmt_val(v: f64) -> String {
     if v.abs() >= 1000.0 {
         format!("{v:.0}")
     } else if v.abs() >= 10.0 {

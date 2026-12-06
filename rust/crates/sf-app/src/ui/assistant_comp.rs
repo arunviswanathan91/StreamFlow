@@ -42,6 +42,26 @@ pub fn matrix_table(m: &CompInfo) -> String {
     out
 }
 
+/// The matrix's condition number and its most similar signature pairs (cosine of the spillover rows).
+fn quality_lines(spill: &[f64], d: usize, dets: &[String]) -> String {
+    let condition = match sf_core::linalg::singular_values(spill, d, d) {
+        Ok(sv) if !sv.is_empty() => {
+            let (mx, mn) = (sv.iter().cloned().fold(f64::MIN, f64::max), sv.iter().cloned().fold(f64::MAX, f64::min));
+            if mn > 0.0 { mx / mn } else { f64::INFINITY }
+        }
+        _ => f64::NAN,
+    };
+    let cos = crate::comp_wizard::cosine_matrix(spill, d);
+    let mut pairs: Vec<(f64, usize, usize)> = (0..d).flat_map(|i| ((i + 1)..d).map(move |j| (i, j))).map(|(i, j)| (cos[i * d + j], i, j)).collect();
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let similar: Vec<String> = pairs.iter().take_while(|p| p.0 >= 0.8).map(|(c, i, j)| format!("{} and {} {c:.2}", short(&dets[*i]), short(&dets[*j]))).collect();
+    format!(
+        "Condition number {condition:.1} ({}). {}",
+        if condition < 10.0 { "stable" } else if condition < 30.0 { "acceptable" } else { "poorly conditioned: compensation will amplify noise" },
+        if similar.is_empty() { "No two signatures are similar (all cosines below 0.8).".to_string() } else { format!("Similar signatures (cosine >= 0.8; hard to tell apart): {}.", similar.join(", ")) }
+    )
+}
+
 fn short(d: &str) -> String {
     d.trim_end_matches("-A").to_string()
 }
@@ -351,7 +371,10 @@ impl App {
         let est = match input.get("method").and_then(Json::as_str).unwrap_or("medians") {
             "slope" => Estimator::Slope,
             "medians" => Estimator::Medians,
-            m => return Err(format!("unknown method '{m}' (medians or slope)")),
+            "refined" => return self.c_compute_wizard(input, &controls, crate::comp_wizard::Method::Refined),
+            "huber" => return self.c_compute_wizard(input, &controls, crate::comp_wizard::Method::Huber),
+            "ols" | "least_squares" => return self.c_compute_wizard(input, &controls, crate::comp_wizard::Method::LeastSquares),
+            m => return Err(format!("unknown method '{m}' (medians, slope, refined, huber or ols)")),
         };
         // only the detectors that have a control are compensated
         let used: Vec<String> = dets.iter().filter(|d| controls.iter().any(|(_, c)| c == *d)).cloned().collect();
@@ -379,7 +402,100 @@ impl App {
                 out.push_str(&self.apply_matrix(&r.matrix, &samples, Mode::Standard));
             }
         }
+        out.push_str(&format!("\n{}", quality_lines(&r.matrix.spill, r.matrix.detectors.len(), &r.matrix.detectors)));
+        out.push_str(" Spillover spreading is measured by methods refined, huber and ols (or see check_compensation).");
         self.status = format!("AI agent computed a {0}×{0} compensation matrix from {1} control(s).", used.len(), controls.len());
+        Ok(out)
+    }
+
+    /// compute_compensation with the wizard's regression methods: robust regression with refinement (AutoSpill-style),
+    /// Huber, or least squares; per-control negative/positive limits; and the quality the wizard measures (per-control
+    /// report, spillover spreading, signature similarity, condition number).
+    fn c_compute_wizard(&mut self, input: &Json, controls: &[(usize, String)], method: crate::comp_wizard::Method) -> R<String> {
+        use crate::comp_wizard::{compute, CleanMode, ControlSetup, NegSource, Options, SplitMethod};
+        let n = self.session.samples().len();
+        let dets = detectors(self.session.sample(controls[0].0).base_channels());
+        let used: Vec<String> = dets.iter().filter(|d| controls.iter().any(|(_, c)| c == *d)).cloned().collect();
+        let gated_input = input.get("population").and_then(Json::as_arr).is_some_and(|a| !a.is_empty());
+        // per-control limits set by hand: [{"sample", "detector", "negative_max", "positive_min"}]
+        let manual = |s: usize| -> Option<(f64, f64)> {
+            let c = input.get("controls")?.as_arr()?.iter().find(|c| c.get("sample").and_then(Json::as_f64) == Some(s as f64))?;
+            let (nm, pm) = (c.get("negative_max").and_then(Json::as_f64), c.get("positive_min").and_then(Json::as_f64));
+            match (nm, pm) {
+                (Some(a), Some(b)) => Some((a, b)),
+                (Some(a), None) => Some((a, a)),
+                (None, Some(b)) => Some((b, b)),
+                _ => None,
+            }
+        };
+        let setups: Vec<ControlSetup> = controls.iter().map(|(s, d)| ControlSetup { sample: *s, detector: d.clone(), manual: manual(*s), neg: None, scatter: None }).collect();
+        let mut owned: Vec<Option<LoadedSample>> = (0..n).map(|i| if controls.iter().any(|(c, _)| *c == i) { self.gated_copy(i, input) } else { Ok(None) }).collect::<R<_>>()?;
+        let unst = self.unstained_for(input, controls[0].0)?;
+        if let Some((u, g)) = &unst {
+            owned[*u] = Some(g.clone());
+        }
+        let refs: Vec<&LoadedSample> = (0..n).map(|i| owned[i].as_ref().unwrap_or_else(|| self.session.sample(i))).collect();
+        let opt = Options {
+            method,
+            split: SplitMethod::Auto,
+            // a population given by the agent is already the clean cells; otherwise the wizard keeps the dominant scatter population
+            clean: if gated_input { CleanMode::Off } else { CleanMode::Dominant(0.12) },
+            negative: unst.as_ref().map_or(NegSource::Own, |(u, _)| NegSource::Unstained(*u)),
+            scatter_axes: None,
+        };
+        let r = compute(&refs, &setups, &used, &opt)?;
+        let mut out = format!("Computed from {} control(s) with {}, {}:\n{}", controls.len(), method.label(), population_note(input), matrix_table(&r.matrix));
+        out.push_str("Controls:\n");
+        for c in &r.reports {
+            let badges: Vec<&str> = c.badges.iter().filter(|b| !(gated_input && **b == crate::comp_wizard::Badge::NoScatterCleanup)).map(|b| b.label()).collect();
+            out.push_str(&format!(
+                "  sample {} ({}) on {}: {} of {} events used, {} positive above {}, {} negative up to {}, stain index {:.1}{}\n",
+                c.sample,
+                self.session.sample(c.sample).name,
+                short(&c.detector),
+                c.n_clean,
+                c.n_events,
+                c.n_pos,
+                super::assistant_tools::fmt_val(c.pos_min),
+                c.n_neg,
+                super::assistant_tools::fmt_val(c.neg_max),
+                c.stain_index,
+                if badges.is_empty() { String::new() } else { format!(" — {}", badges.join("; ")) }
+            ));
+        }
+        if r.rounds > 0 {
+            out.push_str(&format!("Refinement: {} round(s); largest slope left on a compensated control {:.4}.\n", r.rounds, r.residual_slope));
+        }
+        out.push_str(&quality_lines(&r.matrix.spill, used.len(), &used));
+        // spillover spreading: the noise each stained detector adds to the others once compensated
+        let d = used.len();
+        let mut top: Vec<(f64, usize, usize)> = (0..d * d).filter(|k| k / d != k % d).map(|k| (r.spread[k], k / d, k % d)).filter(|t| t.0 > 0.0).collect();
+        top.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !top.is_empty() {
+            out.push_str(&format!(
+                " Spillover spreading (noise SD added per sqrt of intensity; above about 1 hides dim populations in that detector), largest: {}.",
+                top.iter().take(6).map(|(v, i, j)| format!("{} into {} {v:.2}", short(&used[*i]), short(&used[*j]))).collect::<Vec<_>>().join(", ")
+            ));
+        } else {
+            out.push_str(" Spillover spreading: none measurable (no control adds intensity-dependent noise to another detector).");
+        }
+        if !r.notes.is_empty() {
+            out.push_str(&format!("\nNotes: {}", r.notes.join("; ")));
+        }
+        self.comp.use_matrix(r.matrix.clone(), r.notes.clone());
+        self.comp.for_sample = Some(controls[0].0);
+        match input.get("apply_to").and_then(Json::as_str).unwrap_or("none") {
+            "none" => out.push_str("\nIt is in the Compensation editor, not applied. Check it with check_compensation (matrix \"editor\") on the controls, then apply_compensation."),
+            target => {
+                let samples: Vec<usize> = if target == "all_samples" || target == "all" { (0..n).collect() } else { self.session.member_indices(target) };
+                if samples.is_empty() {
+                    return Err(format!("no sample group \"{target}\""));
+                }
+                out.push('\n');
+                out.push_str(&self.apply_matrix(&r.matrix, &samples, Mode::Standard));
+            }
+        }
+        self.status = format!("AI agent computed a {0}×{0} compensation matrix from {1} control(s) ({2}).", used.len(), controls.len(), method.label());
         Ok(out)
     }
 

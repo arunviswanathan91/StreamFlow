@@ -4214,6 +4214,25 @@ fn comp_app() -> App {
 }
 
 #[test]
+fn an_agent_computes_compensation_with_the_wizards_regression_methods_and_sees_their_quality() {
+    let mut app = comp_app();
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":40000,"x_max":60000,"apply_to":"all_samples"}"#));
+    for method in ["refined", "huber", "ols"] {
+        let r = app.run_tool("compute_compensation", &j(&format!(r#"{{"method":"{method}","population":["Cells"],"unstained":-1}}"#)));
+        assert!(!r.is_error, "{method}: {}", r.text);
+        assert!(r.text.contains("Controls:") && r.text.contains("stain index") && r.text.contains("Condition number") && r.text.contains("Spillover spreading"), "{method}: {}", r.text);
+        assert!(!r.text.contains("No scatter clean-up"), "a gated population is already clean: {}", r.text);
+        let m = app.comp.matrix.clone().unwrap();
+        let (fi, pi) = (m.detectors.iter().position(|d| d == "FITC-A").unwrap(), m.detectors.iter().position(|d| d == "PE-A").unwrap());
+        let n = m.detectors.len();
+        assert!((m.spill[fi * n + pi] - 0.15).abs() < 0.01 && (m.spill[pi * n + fi] - 0.04).abs() < 0.01, "{method}: {:?}", m.spill);
+    }
+    let r = app.run_tool("compute_compensation", &j(r#"{"method":"medians","population":["Cells"]}"#));
+    assert!(r.text.contains("Condition number") && r.text.contains("measured by methods refined"), "{}", r.text);
+    assert!(app.run_tool("compute_compensation", &j(r#"{"method":"magic"}"#)).text.contains("refined, huber or ols"));
+}
+
+#[test]
 fn an_agent_computes_applies_checks_and_tunes_compensation_and_sees_it() {
     let mut app = comp_app();
     let found = app.run_tool("find_single_stain_controls", &j("{}")).text;
