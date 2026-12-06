@@ -5593,6 +5593,47 @@ fn an_agent_fits_a_dose_response_from_the_wells_and_reads_the_ec50() {
 }
 
 #[test]
+fn an_agent_finds_where_cells_became_more_or_less_abundant_without_clusters() {
+    // three populations; in the treated samples CD3+ CD4+ grows (30% -> 50%) at the cost of CD3+ CD4- (30% -> 10%);
+    // CD3- stays at 40%
+    let mut app = App::new();
+    for s in 0..6 {
+        let treated = s >= 3;
+        let mut rng = Rng::new(500 + s as u64);
+        let wobble = 0.03 * (rng.next_f64() - 0.5);
+        let (a, b) = if treated { (0.5 + wobble, 0.1 - wobble) } else { (0.3 + wobble, 0.3 - wobble) };
+        let events: Vec<f32> = (0..1500)
+            .flat_map(|_| {
+                let u = rng.next_f64();
+                let (cd3, cd4) = if u < a { (6000.0, 5000.0) } else if u < a + b { (6000.0, 150.0) } else { (150.0, 150.0) };
+                let j = |r: &mut Rng| 0.75 + 0.5 * r.next_f64();
+                [(cd3 * j(&mut rng)) as f32, (cd4 * j(&mut rng)) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("h{s}.fcs"), &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":3,"seed":2,"markers":["CD3-A","CD4-A"],"events_per_sample":1500}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let r = run(&mut app, "compare_hyperspheres", r#"{"groups":{"C":[0,1,2],"T":[3,4,5]},"hyperspheres":300}"#);
+    let head = r.text.lines().find(|l| l.contains("with spatial FDR < 0.1")).unwrap();
+    let up: usize = head.split(": ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    let down: usize = head.split(", ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(up > 10 && down > 10, "{head}");
+    // the CD3- cluster did not change: none (or almost none) of its hyperspheres
+    let by: Vec<&str> = r.text.lines().filter(|l| l.starts_with("  ") && l.contains(" / ")).collect();
+    assert_eq!(by.len(), 3, "{}", r.text);
+    assert!(by.iter().any(|l| { let v: Vec<usize> = l.split(": ").nth(1).unwrap().split(" / ").map(|t| t.trim().split(' ').next().unwrap().parse().unwrap()).collect(); v[1] + v[2] <= v[0] / 10 }), "{by:?}");
+    let e = app.run_tool("compare_hyperspheres", &j(r#"{"groups":{"C":[0,1,2],"T":[3,4,5]},"model":"magic"}"#));
+    assert!(e.is_error, "{}", e.text);
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();

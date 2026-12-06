@@ -22,6 +22,7 @@ pub mod graphcluster;
 pub mod hdbscan;
 pub mod leiden;
 pub mod htest;
+pub mod hypersphere;
 pub mod json;
 pub mod kmeans;
 pub mod linalg;
