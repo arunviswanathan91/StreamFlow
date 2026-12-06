@@ -27,7 +27,7 @@ impl App {
     }
 
     fn o_compare(&mut self, input: &Json) -> R<String> {
-        use sf_core::ot::{random_directions, sinkhorn_divergence, sliced_wasserstein_directions, wasserstein_1d};
+        use sf_core::ot::{lot_embedding, random_directions, sinkhorn_divergence, sliced_wasserstein_directions, wasserstein_1d};
         let n_all = self.session.samples().len();
         if n_all < 2 {
             return Err("Load at least two samples to compare.".into());
@@ -58,12 +58,16 @@ impl App {
         let path: Vec<String> = input.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).filter(|s| s != "All Events").collect()).unwrap_or_default();
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
         let cofactor = input.get("cofactor").and_then(Json::as_f64).filter(|c| *c > 0.0).unwrap_or(150.0);
-        let sinkhorn = match text(input, "method").unwrap_or("sliced") {
-            "sliced" | "sliced_wasserstein" => false,
-            "sinkhorn" | "sinkhorn_divergence" => true,
-            m => return Err(format!("method must be sliced or sinkhorn, not '{m}'")),
+        let (sinkhorn, lot) = match text(input, "method").unwrap_or("sliced") {
+            "sliced" | "sliced_wasserstein" => (false, false),
+            "sinkhorn" | "sinkhorn_divergence" => (true, false),
+            "lot" | "linear_ot" => (false, true),
+            m => return Err(format!("method must be sliced, sinkhorn or lot, not '{m}'")),
         };
-        let per = input.get("events_per_sample").and_then(Json::as_f64).map(|v| v as usize).filter(|&v| v >= 50).unwrap_or(if sinkhorn { 1000 } else { 2000 });
+        let per = input.get("events_per_sample").and_then(Json::as_f64).map(|v| v as usize).filter(|&v| v >= 50).unwrap_or(if sinkhorn || lot { 1000 } else { 2000 });
+        if lot && per > 5000 {
+            return Err("LOT stores a reference x events matrix per sample: use at most 5000 events per sample".into());
+        }
         if sinkhorn && per > 3000 {
             return Err("the Sinkhorn divergence stores an events x events matrix per pair: use at most 3000 events per sample".into());
         }
@@ -99,7 +103,59 @@ impl App {
         let n = samples.len();
         let mut dist = vec![0.0; n * n];
         let mut note;
-        if sinkhorn {
+        // LOT: every sample's transport map from one shared reference cloud, as a vector (kept for the group reading)
+        let mut lot_parts: Option<(Vec<f64>, usize, Vec<Vec<f64>>)> = None;
+        if lot {
+            // reference: an equal, seeded share of every sample's events, pooled
+            let ref_n = input.get("reference_size").and_then(Json::as_f64).map(|v| v as usize).filter(|&v| (50..=1000).contains(&v)).unwrap_or(300);
+            let each = (ref_n / n).max(1);
+            let mut reference = Vec::new();
+            for (k, c) in clouds.iter().enumerate() {
+                let m = c.len() / d;
+                let mut rng = sf_core::rng::Rng::new(seed + 1000 + k as u64);
+                for i in rng.choose_sorted(m, each.min(m)) {
+                    reference.extend_from_slice(&c[i * d..(i + 1) * d]);
+                }
+            }
+            let nr = reference.len() / d;
+            let mean: Vec<f64> = (0..d).map(|j| (0..nr).map(|i| reference[i * d + j]).sum::<f64>() / nr as f64).collect();
+            let var: f64 = (0..d).map(|j| (0..nr).map(|i| (reference[i * d + j] - mean[j]).powi(2)).sum::<f64>() / nr as f64).sum();
+            let mut eps = 0.05 * var.max(1e-9);
+            let mut embeds = Vec::new();
+            let mut raised = false;
+            for c in &clouds {
+                let e = match lot_embedding(&reference, None, d, c, None, eps) {
+                    Ok(e) => e,
+                    Err(_) if !raised => {
+                        // one retry with a wider blur for every sample, so all embeddings share one eps
+                        raised = true;
+                        eps *= 5.0;
+                        embeds.clear();
+                        let mut again = Vec::new();
+                        for c2 in &clouds {
+                            again.push(lot_embedding(&reference, None, d, c2, None, eps)?);
+                        }
+                        embeds = again;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                embeds.push(e);
+            }
+            for a in 0..n {
+                for b in a + 1..n {
+                    let v = embeds[a].iter().zip(&embeds[b]).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt();
+                    dist[a * n + b] = v;
+                    dist[b * n + a] = v;
+                }
+            }
+            note = format!(
+                "linear optimal transport (LOT; Wang et al. 2013, Moosmüller & Cloninger 2023): each sample's entropic transport map from one shared reference of {nr} pooled events (eps = {eps:.3}, {}% of the reference's total variance), distances between the maps approximate Wasserstein-2 in arcsinh units, {n} transport problems instead of {} pairs",
+                if raised { 25 } else { 5 },
+                n * (n - 1) / 2
+            );
+            lot_parts = Some((reference, nr, embeds));
+        } else if sinkhorn {
             // eps from the pooled variance, so the blur is the same for every pair
             let pooled: Vec<f64> = clouds.concat();
             let m = pooled.len() / d;
@@ -212,6 +268,35 @@ impl App {
                 pm.r2,
                 fmt_p(pm.p)
             ));
+            // LOT can say where the groups differ: the difference of the first two groups' mean transport maps,
+            // per marker (share of its squared length) and where in the reference it is largest
+            if let (Some((reference, nr, embeds)), true) = (&lot_parts, groups.len() >= 2) {
+                let avg = |gi: usize| -> Vec<f64> {
+                    let ks: Vec<usize> = members.iter().filter(|x| x.1 == gi).map(|x| x.0).collect();
+                    (0..nr * d).map(|t| ks.iter().map(|&k| embeds[k][t]).sum::<f64>() / ks.len().max(1) as f64).collect()
+                };
+                let (g0, g1) = (avg(0), avg(1));
+                let delta: Vec<f64> = g1.iter().zip(&g0).map(|(a, b)| a - b).collect();
+                let total: f64 = delta.iter().map(|x| x * x).sum::<f64>().max(1e-300);
+                let mut share: Vec<(f64, usize)> = (0..d).map(|j| ((0..*nr).map(|i| delta[i * d + j].powi(2)).sum::<f64>() / total, j)).collect();
+                share.sort_by(|a, b| b.0.total_cmp(&a.0));
+                // the reference events that move most between the groups, and which way on the top marker
+                let mut moved: Vec<(f64, usize)> = (0..*nr).map(|i| ((0..d).map(|j| delta[i * d + j].powi(2)).sum::<f64>(), i)).collect();
+                moved.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let top_k = (*nr / 10).max(1);
+                let jtop = share[0].1;
+                let shift: f64 = moved[..top_k].iter().map(|&(_, i)| delta[i * d + jtop] / (1.0 / *nr as f64).sqrt()).sum::<f64>() / top_k as f64;
+                let centre: Vec<String> = (0..d).map(|j| format!("{} {:.2}", labels[j], sf_core::stats::median(&moved[..top_k].iter().map(|&(_, i)| reference[i * d + j]).collect::<Vec<_>>()))).collect();
+                out.push_str(&format!(
+                    "Where {} differs from {} (difference of the groups' mean transport maps): carried by {}; the tenth of the reference that moves most sits at {} (arcsinh medians) and moves by {:+.2} on {} on average.\n",
+                    groups[1].0,
+                    groups[0].0,
+                    share.iter().take(3).map(|(s, j)| format!("{} {:.0}%", labels[*j], 100.0 * s)).collect::<Vec<_>>().join(", "),
+                    centre.join(", "),
+                    shift,
+                    labels[jtop]
+                ));
+            }
         }
         out.push_str("A sample that stands apart may be a real biological outlier, a staining or instrument problem, or a different batch: look at it with view_plot before excluding or normalising it.");
         Ok(out)

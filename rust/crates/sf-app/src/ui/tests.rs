@@ -5456,6 +5456,24 @@ fn an_agent_finds_the_sample_that_stands_apart_by_optimal_transport() {
     assert!(!s.is_error && s.text.contains("Sinkhorn divergence") && s.text.lines().skip_while(|l| !l.starts_with("Median distance")).nth(1).unwrap().contains("sample 4"), "{}", s.text);
     assert!(app.run_tool("compare_samples", &j(r#"{"samples":[0]}"#)).is_error);
     assert!(app.run_tool("compare_samples", &j(r#"{"method":"magic"}"#)).is_error);
+    // linear optimal transport: one map per sample from a shared reference finds the same outlier
+    let l = app.run_tool("compare_samples", &j(r#"{"markers":["CD3-A","CD4-A"],"method":"lot","events_per_sample":400}"#));
+    assert!(!l.is_error && l.text.contains("linear optimal transport (LOT") && l.text.lines().skip_while(|l| !l.starts_with("Median distance")).nth(1).unwrap().contains("sample 4"), "{}", l.text);
+    // and with groups it says where they differ: group B reads brighter on CD4 only
+    let mut app = App::new();
+    let mut rng = Rng::new(22);
+    for s in 0..6 {
+        let gain = if s >= 3 { 3.0 } else { 1.0 };
+        let events: Vec<f32> = (0..2000).flat_map(|_| {
+            let (a, b) = (rng.next_f64(), rng.next_f64());
+            [(500.0 + 3000.0 * a) as f32, (gain * (300.0 + 2000.0 * b)) as f32]
+        }).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("g{s}.fcs"), &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    let g = app.run_tool("compare_samples", &j(r#"{"markers":["CD3-A","CD4-A"],"method":"lot","events_per_sample":400,"groups":{"A":[0,1,2],"B":[3,4,5]}}"#));
+    let line = g.text.lines().find(|l| l.starts_with("Where B differs from A")).unwrap_or_else(|| panic!("{}", g.text));
+    let share: f64 = line.split("carried by CD4-A ").nth(1).unwrap().split('%').next().unwrap().parse().unwrap();
+    assert!(share > 90.0 && line.contains("moves by +"), "{line}");
 }
 
 #[test]
