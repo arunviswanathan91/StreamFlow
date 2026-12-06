@@ -6238,6 +6238,48 @@ fn an_agent_finds_the_marker_that_separates_conditions_given_the_others() {
 }
 
 #[test]
+fn an_agent_finds_the_marker_path_that_sets_patients_apart_and_gates_it() {
+    // 8 samples of 3000 events: CD25+ FoxP3+ CD127- is 10% in patients, 2% in controls; the rest random positivity
+    let mut rng = Rng::new(31);
+    let mut app = App::new();
+    for s in 0..8 {
+        let share = if s >= 4 { 0.10 } else { 0.02 };
+        let mut ev = Vec::new();
+        for _ in 0..3000 {
+            let planted = rng.next_f64() < share;
+            let mut state = [rng.next_f64() < 0.5, rng.next_f64() < 0.5, rng.next_f64() < 0.5];
+            if planted {
+                state = [true, true, false];
+            } else if state == [true, true, false] {
+                state[2] = true;
+            }
+            let v = |on: bool, r: f64| if on { 5000.0 + 1000.0 * r } else { 100.0 + 50.0 * r };
+            ev.extend_from_slice(&[50_000.0f32, v(state[0], rng.next_f64()) as f32, v(state[1], rng.next_f64()) as f32, v(state[2], rng.next_f64()) as f32]);
+        }
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{s}.fcs"), &["FSC-A", "PE-A", "APC-A", "BV421-A"], vec![262_144.0; 4], ev));
+    }
+    app.set_headless();
+    app.run_tool("set_panel", &j(r#"{"markers":{"PE-A":"CD25","APC-A":"FoxP3","BV421-A":"CD127"}}"#));
+    let r = app.run_tool("gating_tree", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Patients":[4,5,6,7]},"thresholds":{"CD25":1000,"FoxP3":1000,"CD127":1000}}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let first = r.text.lines().find(|l| l.starts_with("  1. ")).expect("a top path");
+    assert!(first.contains("CD25+") && first.contains("FoxP3+") && first.contains("CD127-") && first.contains("H 0.000"), "{}", r.text);
+    assert!(r.text.contains("CD25 > 1000 (given)"), "{}", r.text);
+    // the valley is used when no threshold is given, and said
+    let v = app.run_tool("gating_tree", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Patients":[4,5,6,7]}}"#));
+    assert!(!v.is_error && v.text.contains("valley of the pooled events"), "{}", v.text);
+    // path 1 as gates in every sample
+    let a = app.run_tool("gating_tree", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Patients":[4,5,6,7]},"thresholds":{"CD25":1000,"FoxP3":1000,"CD127":1000},"apply":1,"name":"Treg-like"}"#));
+    assert!(!a.is_error && a.text.contains("3 nested 1-D gate(s) ending in \"Treg-like\""), "{}", a.text);
+    let tree = app.run_tool("get_gating_tree", &j(r#"{"sample":5}"#));
+    assert!(tree.text.contains("Treg-like"), "{}", tree.text);
+    let stats = app.run_tool("population_stats", &j(r#"{"sample":5,"populations":[["CD25+","CD25+ FoxP3+","Treg-like"]],"metrics":["count"]}"#));
+    let count: f64 = stats.text.split(|c: char| !c.is_ascii_digit() && c != '.').filter_map(|w| w.parse().ok()).filter(|x: &f64| *x > 100.0).next().unwrap_or(0.0);
+    assert!(count > 200.0 && count < 400.0, "about 10% of 3000: {}", stats.text);
+    assert!(app.run_tool("gating_tree", &j(r#"{"population":[],"groups":{"Control":[0],"Patients":[4,5,6,7]}}"#)).is_error, "two or more samples per group");
+}
+
+#[test]
 fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
     // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
     let mut app = App::new();
