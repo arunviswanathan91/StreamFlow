@@ -233,6 +233,30 @@ impl App {
             return;
         };
         let Some(w) = self.session.window(id).cloned() else { return };
+        // What fits: the row never runs under the dock buttons on the right. Parts fold into a More menu from the
+        // right end (Axes and Export, then the view tools, the plot type, where new gates go) and the sample
+        // picker narrows last. Part widths are measured whenever a part is drawn in the row.
+        let key = egui::Id::new("ws_tool_widths");
+        // head (sample picker at full width, gate tools, undo), target, kind, view icons, menus
+        let mut wd: [f32; 5] = ui.ctx().data(|d| d.get_temp(key)).unwrap_or([700.0, 172.0, 126.0, 144.0, 150.0]);
+        const MORE_W: f32 = 70.0;
+        const SAMPLE_W: f32 = 200.0;
+        let avail = ui.available_width();
+        let [head, target, kind_w, view_w, menus_w] = wd;
+        let (show_target, show_kind, show_view, show_menus) = if avail >= head + target + kind_w + view_w + menus_w {
+            (true, true, true, true)
+        } else if avail >= head + target + kind_w + view_w + MORE_W {
+            (true, true, true, false)
+        } else if avail >= head + target + kind_w + MORE_W {
+            (true, true, false, false)
+        } else if avail >= head + target + MORE_W {
+            (true, false, false, false)
+        } else {
+            (false, false, false, false)
+        };
+        let sample_w = if show_target { SAMPLE_W } else { (SAMPLE_W - (head + MORE_W - avail)).clamp(110.0, SAMPLE_W) };
+        let x = |ui: &egui::Ui| ui.cursor().min.x;
+        let x0 = x(ui);
         // sample
         let (prev, next) = (self.step_sample(w.sample, -1), self.step_sample(w.sample, 1));
         if ui.add_enabled_ui(prev.is_some(), |ui| icons::button(ui, Icon::ChevronLeft, 26.0, false, "Previous sample (←)")).inner.clicked() {
@@ -240,7 +264,7 @@ impl App {
         }
         let n = self.session.samples().len();
         let mut pick = w.sample;
-        super::theme::combo("tb_sample").width(200.0).truncate().selected_text(self.session.samples()[w.sample].name.clone()).show_ui(ui, |ui| {
+        super::theme::combo("tb_sample").width(sample_w).truncate().selected_text(self.session.samples()[w.sample].name.clone()).show_ui(ui, |ui| {
             for i in 0..n {
                 let nm = self.session.samples()[i].name.clone();
                 ui.selectable_value(&mut pick, i, nm);
@@ -271,46 +295,118 @@ impl App {
         if ui.add_enabled_ui(self.session.can_redo(w.sample), |ui| icons::button(ui, Icon::Redo, 28.0, false, "Redo (Ctrl+Y)")).inner.clicked() {
             self.do_redo(w.sample);
         }
-        ui.separator();
-        self.draw_target_combo(ui);
-        ui.separator();
-        let mut kind = w.kind;
-        super::theme::combo("tb_kind").width(104.0).selected_text(w.kind.label()).show_ui(ui, |ui| {
-            for k in PlotKind::ALL {
-                ui.selectable_value(&mut kind, k, k.label());
-            }
-        });
-        if kind != w.kind {
-            self.set_plot_kind(id, kind);
-        }
-        if icons::button(ui, Icon::Fit, 28.0, false, "Fit the view to the population").clicked() {
-            self.refit_window(id);
-        }
+        wd[0] = x(ui) - x0 + (SAMPLE_W - sample_w);
         let fmo = self.session.fmo(&w.x_chan).is_some() || (w.kind != PlotKind::Histogram && self.session.fmo(&w.y_chan).is_some());
-        if icons::button(ui, Icon::Fmo, 28.0, fmo, if fmo { "Clear the FMO reference" } else { "Set this population as the FMO reference" }).clicked() {
-            self.toggle_fmo_public(id);
-        }
         let strip = self.ws.graphs.get(&id).is_some_and(|g| g.strip_open);
-        if icons::button(ui, Icon::Compare, 28.0, strip, "Compare: this population across every sample").clicked() {
-            self.set_strip_open(id, !strip);
+        if show_target {
+            let x1 = x(ui);
+            ui.separator();
+            self.draw_target_combo(ui);
+            wd[1] = x(ui) - x1;
         }
-        if icons::button(ui, Icon::Detach, 28.0, false, "Detach into its own window").clicked() {
-            self.ws.detached.insert(id);
-        }
-        ui.menu_button("Axes", |ui| {
-            let hist = w.kind == PlotKind::Histogram;
-            if ui.add_enabled(!hist, egui::Button::new("Transpose axes").shortcut_text("Alt+T")).clicked() {
-                ui.close_menu();
-                self.axis_action(id, true, 0);
-            }
-            for (label, key, x, d) in [("Next X parameter", "Alt+→", true, 1), ("Previous X parameter", "Alt+←", true, -1), ("Next Y parameter", "Alt+↓", false, 1), ("Previous Y parameter", "Alt+↑", false, -1)] {
-                if ui.add_enabled(x || !hist, egui::Button::new(label).shortcut_text(key)).clicked() {
-                    ui.close_menu();
-                    self.axis_action(id, x, d);
+        if show_kind {
+            let x1 = x(ui);
+            ui.separator();
+            let mut kind = w.kind;
+            super::theme::combo("tb_kind").width(104.0).selected_text(w.kind.label()).show_ui(ui, |ui| {
+                for k in PlotKind::ALL {
+                    ui.selectable_value(&mut kind, k, k.label());
                 }
+            });
+            if kind != w.kind {
+                self.set_plot_kind(id, kind);
             }
-        });
-        ui.menu_button("Export", |ui| self.export_menu(ui, id, &w));
+            wd[2] = x(ui) - x1;
+        }
+        if show_view {
+            let x1 = x(ui);
+            if icons::button(ui, Icon::Fit, 28.0, false, "Fit the view to the population").clicked() {
+                self.refit_window(id);
+            }
+            if icons::button(ui, Icon::Fmo, 28.0, fmo, if fmo { "Clear the FMO reference" } else { "Set this population as the FMO reference" }).clicked() {
+                self.toggle_fmo_public(id);
+            }
+            if icons::button(ui, Icon::Compare, 28.0, strip, "Compare: this population across every sample").clicked() {
+                self.set_strip_open(id, !strip);
+            }
+            if icons::button(ui, Icon::Detach, 28.0, false, "Detach into its own window").clicked() {
+                self.ws.detached.insert(id);
+            }
+            wd[3] = x(ui) - x1;
+        }
+        if show_menus {
+            let x1 = x(ui);
+            ui.menu_button("Axes", |ui| self.axes_menu(ui, id, &w));
+            ui.menu_button("Export", |ui| self.export_menu(ui, id, &w));
+            wd[4] = x(ui) - x1;
+        } else {
+            if !show_kind {
+                ui.separator();
+            }
+            ui.menu_button("More", |ui| {
+                if !show_target {
+                    ui.menu_button("New gates", |ui| {
+                        if self.draw_target_items(ui) {
+                            ui.close_menu();
+                        }
+                    });
+                }
+                if !show_kind {
+                    ui.menu_button("Plot type", |ui| {
+                        for k in PlotKind::ALL {
+                            if ui.selectable_label(w.kind == k, k.label()).clicked() {
+                                ui.close_menu();
+                                if k != w.kind {
+                                    self.set_plot_kind(id, k);
+                                }
+                            }
+                        }
+                    });
+                }
+                if !show_view {
+                    if !(show_target && show_kind) {
+                        ui.separator();
+                    }
+                    if ui.button("Fit the view to the population").clicked() {
+                        ui.close_menu();
+                        self.refit_window(id);
+                    }
+                    if ui.selectable_label(fmo, "FMO reference").on_hover_text(if fmo { "Clear the FMO reference" } else { "Set this population as the FMO reference" }).clicked() {
+                        ui.close_menu();
+                        self.toggle_fmo_public(id);
+                    }
+                    if ui.selectable_label(strip, "Compare across every sample").clicked() {
+                        ui.close_menu();
+                        self.set_strip_open(id, !strip);
+                    }
+                    if ui.button("Detach into its own window").clicked() {
+                        ui.close_menu();
+                        self.ws.detached.insert(id);
+                    }
+                    ui.separator();
+                }
+                ui.menu_button("Axes", |ui| self.axes_menu(ui, id, &w));
+                ui.menu_button("Export", |ui| self.export_menu(ui, id, &w));
+            })
+            .response
+            .on_hover_text("The tools that do not fit in this row");
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(key, wd));
+    }
+
+    /// The toolbar's Axes menu: transpose and step through the parameters (also Alt+T and Alt+arrows).
+    fn axes_menu(&mut self, ui: &mut egui::Ui, id: u64, w: &crate::session::GraphWindow) {
+        let hist = w.kind == PlotKind::Histogram;
+        if ui.add_enabled(!hist, egui::Button::new("Transpose axes").shortcut_text("Alt+T")).clicked() {
+            ui.close_menu();
+            self.axis_action(id, true, 0);
+        }
+        for (label, key, x, d) in [("Next X parameter", "Alt+→", true, 1), ("Previous X parameter", "Alt+←", true, -1), ("Next Y parameter", "Alt+↓", false, 1), ("Previous Y parameter", "Alt+↑", false, -1)] {
+            if ui.add_enabled(x || !hist, egui::Button::new(label).shortcut_text(key)).clicked() {
+                ui.close_menu();
+                self.axis_action(id, x, d);
+            }
+        }
     }
 
     /// The Inspector (right dock): the active graph and its plot options.

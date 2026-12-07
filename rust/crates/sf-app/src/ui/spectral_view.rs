@@ -227,7 +227,8 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("Signatures from");
-                    super::theme::combo("sig_method").width(250.0).selected_text(app.spec.sig.label()).show_ui(ui, |ui| {
+                    // no wider than the panel: a wider row would widen every caption below past the panel's edge
+                    super::theme::combo("sig_method").width((ui.available_width() - 4.0).clamp(140.0, 250.0)).selected_text(app.spec.sig.label()).show_ui(ui, |ui| {
                         for m in SigMethod::ALL {
                             ui.selectable_value(&mut app.spec.sig, m, m.label());
                         }

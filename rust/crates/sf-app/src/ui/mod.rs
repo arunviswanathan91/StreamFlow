@@ -229,6 +229,8 @@ pub struct App {
     pub docks: std::collections::HashMap<Module, docks::DockState>,
     /// Focus mode: every dock and the module bar folded (F11).
     pub focus: bool,
+    /// Pixels the toolbar's module tools ran past their room last frame (0 when everything fits).
+    pub(crate) toolbar_overflow: f32,
     /// The workspace file, unsaved changes and recovery copies.
     pub file: workspace_file::FileState,
     shot: Option<Shot>,
@@ -295,6 +297,7 @@ impl App {
             shortcuts_open: false,
             docks: Default::default(),
             focus: false,
+            toolbar_overflow: 0.0,
             file: Default::default(),
             shot: None,
             capture: None,

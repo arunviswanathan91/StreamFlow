@@ -221,8 +221,12 @@ impl App {
                 let right_w = 6.0 * 30.0 + 20.0;
                 let left_w = (ui.available_width() - right_w).max(0.0);
                 ui.allocate_ui_with_layout(Vec2::new(left_w, 30.0), Layout::left_to_right(Align::Center), |ui| {
-                    ui.set_clip_rect(ui.max_rect());
+                    let room = ui.max_rect();
+                    ui.set_clip_rect(room);
                     self.module_tools(ui);
+                    // how far the tools ran past their room (hidden under the panel buttons); 0 when they fit.
+                    // The ui's own max_rect grows with what is drawn, so compare with the room it was given.
+                    self.toolbar_overflow = (ui.min_rect().right() - room.right()).max(0.0);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let dark = theme::is_dark();

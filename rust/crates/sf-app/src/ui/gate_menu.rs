@@ -1177,22 +1177,33 @@ impl App {
             DrawTarget::Group(g) => g.clone(),
         };
         super::theme::combo("draw_target").width(150.0).selected_text(format!("New gates: {label}")).show_ui(ui, |ui| {
-            if ui.selectable_label(cur == DrawTarget::ThisSample, "This sample only").clicked() {
-                self.session.draw_target = DrawTarget::ThisSample;
-            }
-            let all = DrawTarget::Group(ALL_SAMPLES.to_string());
-            if ui.selectable_label(cur == all, ALL_SAMPLES).on_hover_text("A gate drawn in one sample appears in every sample").clicked() {
-                self.session.draw_target = all;
-            }
-            for g in self.session.groups.clone() {
-                let t = DrawTarget::Group(g.name.clone());
-                if ui.selectable_label(cur == t, &g.name).clicked() {
-                    self.session.draw_target = t;
-                }
-            }
+            self.draw_target_items(ui);
         })
         .response
         .on_hover_text("Gates owned by a group are the same gate in every member sample. Editing one in a single sample marks it as edited; synchronized groups move together.");
+    }
+
+    /// The choices of the draw-target combo (also the toolbar's More ▸ New gates); true when one was picked.
+    pub(super) fn draw_target_items(&mut self, ui: &mut egui::Ui) -> bool {
+        let cur = self.session.draw_target.clone();
+        let mut picked = false;
+        if ui.selectable_label(cur == DrawTarget::ThisSample, "This sample only").clicked() {
+            self.session.draw_target = DrawTarget::ThisSample;
+            picked = true;
+        }
+        let all = DrawTarget::Group(ALL_SAMPLES.to_string());
+        if ui.selectable_label(cur == all, ALL_SAMPLES).on_hover_text("A gate drawn in one sample appears in every sample").clicked() {
+            self.session.draw_target = all;
+            picked = true;
+        }
+        for g in self.session.groups.clone() {
+            let t = DrawTarget::Group(g.name.clone());
+            if ui.selectable_label(cur == t, &g.name).clicked() {
+                self.session.draw_target = t;
+                picked = true;
+            }
+        }
+        picked
     }
 
     pub(crate) fn group_dialogs(&mut self, ctx: &egui::Context) {

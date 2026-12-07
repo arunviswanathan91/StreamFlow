@@ -106,6 +106,99 @@ fn every_module_renders_with_and_without_data() {
 }
 
 #[test]
+fn no_toolbar_tool_hides_under_the_panel_buttons_at_any_window_width() {
+    // the module's tools sit left of the panel / focus / theme buttons; whatever does not fit folds into More
+    // instead of running under them. Every screen, with and without data, from the smallest window up.
+    let ctx = egui::Context::default();
+    let mut empty = App::new();
+    let mut loaded = app_with_sample();
+    loaded.open_tab(0, GateTree::ROOT).unwrap();
+    let mut folded = 0;
+    for wpx in [960.0, 1100.0, 1280.0, 1440.0, 1920.0] {
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() };
+        for (_, items) in Module::GROUPS {
+            for &m in items.iter() {
+                for app in [&mut empty, &mut loaded] {
+                    app.set_module(m);
+                    let mut out = None;
+                    for _ in 0..3 {
+                        out = Some(ctx.run(input(), |c| app.show(c)));
+                    }
+                    assert!(app.toolbar_overflow < 0.5, "{m:?} at {wpx} px: the toolbar runs {:.0} px under the panel buttons", app.toolbar_overflow);
+                    if m == Module::Workstation && !app.session.samples().is_empty() {
+                        let text = drawn_text(out.as_ref().unwrap());
+                        if text.iter().any(|t| t == "More") {
+                            folded += 1;
+                        } else {
+                            assert!(text.iter().any(|t| t == "Export"), "at {wpx} px Export is neither in the row nor under More");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(folded >= 1, "a narrow window folds the Workstation's tail into More");
+}
+
+#[test]
+fn nothing_on_any_screen_runs_under_a_panel_edge() {
+    // every screen with all its panels open, from the smallest window up: no text cut by the edge of the area it
+    // sits in, and no widget wider than the part of it that can be seen (horizontally; vertical scrolling is fine)
+    fn cut_text(s: &egui::Shape, clip: Rect, acc: &mut Vec<String>) {
+        match s {
+            egui::Shape::Text(t) if t.angle == 0.0 => {
+                let r = t.visual_bounding_rect();
+                if r.right() > clip.right() + 2.0 && r.left() < clip.right() - 2.0 || r.left() < clip.left() - 2.0 && r.right() > clip.left() + 2.0 {
+                    acc.push(format!("text {:?} at x {:.0}..{:.0}, its area ends at {:.0}", t.galley.text().chars().take(50).collect::<String>(), r.left(), r.right(), clip.right()));
+                }
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| cut_text(s, clip, acc)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.open_tab(0, GateTree::ROOT).unwrap();
+    let mut found = Vec::new();
+    for wpx in [960.0, 1280.0, 1490.0] {
+        for (_, items) in Module::GROUPS {
+            for &m in items.iter() {
+                app.set_module(m);
+                for side in [docks::Side::Left, docks::Side::Right, docks::Side::Bottom] {
+                    if app.has_dock(side).is_some() {
+                        app.set_dock(side, true);
+                    }
+                }
+                let mut out = None;
+                for _ in 0..3 {
+                    out = Some(ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() }, |c| app.show(c)));
+                }
+                let mut acc = Vec::new();
+                for c in &out.unwrap().shapes {
+                    cut_text(&c.shape, c.clip_rect, &mut acc);
+                }
+                ctx.viewport(|v| {
+                    for (_, ws) in v.this_pass.widgets.layers() {
+                        for w in ws {
+                            let (r, seen) = (w.rect, w.interact_rect);
+                            // (the window-wide panel senses reach a few points past the window: not content)
+                            if r.width() > 4.0 && r.width() < wpx && seen.height() > 0.0 && (seen.right() < r.right() - 2.0 || seen.left() > r.left() + 2.0) {
+                                acc.push(format!("widget at x {:.0}..{:.0}, y {:.0}: only {:.0}..{:.0} visible", r.left(), r.right(), r.top(), seen.left(), seen.right()));
+                            }
+                        }
+                    }
+                });
+                found.extend(acc.into_iter().map(|a| format!("{m:?} at {wpx} px: {a}")));
+            }
+        }
+    }
+    found.dedup();
+    assert!(found.is_empty(), "cut off:
+{}", found.join("
+"));
+}
+
+#[test]
 fn the_navigation_rail_collapses_and_expands_without_losing_the_module() {
     let ctx = egui::Context::default();
     let mut app = app_with_sample();
@@ -3888,7 +3981,7 @@ fn snapshots() {
     let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
     std::fs::create_dir_all(&out).unwrap();
     let want: Vec<String> = std::env::var("SF_SNAPSHOT").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(|s| s.to_lowercase()).collect();
-    let (w, h) = (1440usize, 900usize);
+    let (w, h) = (std::env::var("SF_SNAPSHOT_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1440usize), 900usize);
     let ctx = egui::Context::default();
     let mut snap = super::snapshot::Snapshotter::default();
     let mut app = App::new();

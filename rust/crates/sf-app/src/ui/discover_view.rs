@@ -1650,6 +1650,10 @@ impl App {
                 }
             }
             theme::caption(ui, "Draw a region to turn the events inside it into a population.");
+            // a combo box does not wrap by itself in a wrapping row: start a new row when it would not fit
+            if ui.available_size_before_wrap().x < 140.0 {
+                ui.end_row();
+            }
             super::theme::combo("map_split").width(130.0).selected_text(self.disc.split.label()).show_ui(ui, |ui| {
                 for s in crate::map_split::SplitBy::ALL {
                     ui.selectable_value(&mut self.disc.split, s, s.label());
@@ -1674,7 +1678,7 @@ impl App {
         let Some(emb) = self.disc.emb.clone() else {
             ui.centered_and_justified(|ui| {
                 let msg = if self.disc.embed_job.is_some() { "Embedding…" } else { "Choose samples and markers, then press “Run embedding”." };
-                ui.label(RichText::new(msg).color(theme::muted()).size(15.0))
+                ui.add(egui::Label::new(RichText::new(msg).color(theme::muted()).size(15.0)).wrap())
             });
             return;
         };

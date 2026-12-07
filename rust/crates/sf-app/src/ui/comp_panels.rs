@@ -81,8 +81,10 @@ impl App {
         let q = quality(&m.spill, k, &m.detectors);
         let report = self.comp.report.clone();
         Self::qc_panel(ui, "Spillover estimate and quality", "compute_compensation", |ui| {
-            let half = (ui.available_width() / 2.0 - 12.0).max(260.0);
-            ui.horizontal_top(|ui| {
+            // side by side when there is room, else one above the other (never wider than the screen)
+            let two = ui.available_width() >= 2.0 * 260.0 + 24.0;
+            let half = if two { ui.available_width() / 2.0 - 12.0 } else { ui.available_width() };
+            ui.with_layout(if two { Layout::left_to_right(Align::Min) } else { Layout::top_down(Align::Min) }, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(half);
                     ui.spacing_mut().item_spacing.y = 2.0;

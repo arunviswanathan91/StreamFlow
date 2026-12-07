@@ -296,7 +296,7 @@ impl App {
                 ui.label(RichText::new("This sample has no fluorescence detectors to compensate.").color(theme::muted()));
                 return;
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Spillover matrix  ({k} × {k})")).strong());
                 theme::caption(ui, "values in percent · diagonal fixed at 100%");
             });
@@ -370,8 +370,9 @@ impl App {
         }
         let sname = self.session.samples()[si].name.clone();
         self.dock(ui, super::docks::Side::Bottom, 290.0, |app, ui| {
-            egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // scrolls when the panel is shorter than the pictures and their caption
+            egui::ScrollArea::vertical().id_salt("comp_check").auto_shrink([false, false]).show(ui, |ui| egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Check this matrix").strong());
                 theme::caption(ui, format!("as it is in the editor (applied or not), on {sname}"));
             });
@@ -404,11 +405,16 @@ impl App {
                 }
                 // ---- before / after
                 let ui = &mut cols[1];
-                ui.horizontal(|ui| {
+                // pictures and pickers share the column's width (two side by side, at most 180 px each)
+                let px = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).clamp(60.0, 180.0);
+                // the two pickers side by side ("X vs Y"), or one above the other in a narrow column
+                let side = ui.available_width() >= 180.0;
+                let pick_w = if side { ((ui.available_width() - 60.0) / 2.0).clamp(36.0, 110.0) } else { (ui.available_width() - 24.0).clamp(36.0, 110.0) };
+                let mut pickers = |ui: &mut egui::Ui| {
                     for (id, which) in [("prev_x", true), ("prev_y", false)] {
                         let cur = if which { app.comp.prev_x.clone() } else { app.comp.prev_y.clone() };
                         let mut pick = cur.clone();
-                        super::theme::combo(id).width(110.0).selected_text(&pick).show_ui(ui, |ui| {
+                        super::theme::combo(id).width(pick_w).selected_text(&pick).show_ui(ui, |ui| {
                             for d in &m.detectors {
                                 ui.selectable_value(&mut pick, d.clone(), d);
                             }
@@ -420,7 +426,12 @@ impl App {
                             ui.label("vs");
                         }
                     }
-                });
+                };
+                if side {
+                    ui.horizontal(|ui| pickers(ui));
+                } else {
+                    ui.vertical(|ui| pickers(ui));
+                }
                 let pkey = {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -446,8 +457,9 @@ impl App {
                     ui.horizontal(|ui| {
                         for (t, title) in [(ta, "before"), (tb, "after (this matrix)")] {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(title).size(11.0).color(theme::muted()));
-                                let (rect, _) = ui.allocate_exact_size(egui::vec2(180.0, 180.0), egui::Sense::hover());
+                                ui.set_max_width(px);
+                                ui.add(egui::Label::new(RichText::new(title).size(11.0).color(theme::muted())).truncate());
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(px, px), egui::Sense::hover());
                                 ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
                                 ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
                                 ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, Color32::from_gray(150)));
@@ -457,7 +469,7 @@ impl App {
                     theme::caption(ui, format!("{} → , {} ↑, logicle scale, same axes in both", app.comp.prev_x, app.comp.prev_y));
                 }
             });
-        });
+        }));
         });
     }
 }
