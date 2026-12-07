@@ -29,6 +29,7 @@ pub fn sides(m: Module) -> [(Side, Option<&'static str>); 3] {
         Module::Workstation => (Some("Populations"), Some("Inspector"), Some("Statistics table")),
         Module::Compensation => (Some("Compensation"), Some("Applied matrix"), Some("Check this matrix")),
         Module::Qc => (Some("Files"), Some("Instrument"), None),
+        Module::Assays => (Some("Inputs"), None, None),
         Module::DimReduction => (Some("Setup"), Some("Clusters"), None),
         Module::Clustering => (Some("Setup"), Some("Clusters"), Some("Cluster table")),
         Module::Spectral => (Some("Setup"), Some("Unmixing check"), None),
@@ -320,6 +321,7 @@ impl App {
                     self.run_kinetics();
                 }
             }
+            Module::Assays => self.assays_tools(ui, busy),
             Module::Classifier => {
                 if primary(ui, "Run classifier") {
                     self.run_classifier();

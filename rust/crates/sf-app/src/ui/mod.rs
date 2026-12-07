@@ -43,6 +43,7 @@ mod comp_wizard_view;
 mod compare_view;
 mod diff_view;
 mod cross_view;
+mod assays_view;
 mod batches_view;
 mod discover_view;
 mod discover_panels;
@@ -106,6 +107,7 @@ pub enum Module {
     Apoptosis,
     StatsComparison,
     Kinetic,
+    Assays,
     Classifier,
     CrossSample,
     Longitudinal,
@@ -122,7 +124,7 @@ impl Module {
         ("Discovery", &[Module::DimReduction, Module::Clustering, Module::Spectral]),
         (
             "Analyses",
-            &[Module::CellCycle, Module::Proliferation, Module::Apoptosis, Module::StatsComparison, Module::Kinetic, Module::Classifier, Module::CrossSample, Module::Longitudinal, Module::Scatter3d],
+            &[Module::CellCycle, Module::Proliferation, Module::Apoptosis, Module::StatsComparison, Module::Kinetic, Module::Assays, Module::Classifier, Module::CrossSample, Module::Longitudinal, Module::Scatter3d],
         ),
         ("Output", &[Module::Export, Module::Layout, Module::Plugins, Module::AnalysisLog]),
     ];
@@ -141,6 +143,7 @@ impl Module {
             Module::Apoptosis => "Apoptosis",
             Module::StatsComparison => "Stats Comparison",
             Module::Kinetic => "Kinetic",
+            Module::Assays => "Assays",
             Module::Classifier => "Classifier",
             Module::CrossSample => "Cross-Sample",
             Module::Longitudinal => "Longitudinal",
@@ -166,6 +169,7 @@ impl Module {
             Module::Apoptosis => "✕",
             Module::StatsComparison => "≠",
             Module::Kinetic => "∿",
+            Module::Assays => "⌒",
             Module::Classifier => "◈",
             Module::CrossSample => "⊞",
             Module::Longitudinal => "⌇",
@@ -200,6 +204,7 @@ pub struct App {
     pub spec: spectral_view::State,
     pub(crate) act: activity::State,
     pub qc: qc_view::State,
+    pub assays: assays_view::State,
     pub(crate) status: String,
     /// Everything the app reported doing, in order: `(UTC time, message)`. Fed from the status line, so no action
     /// can forget to log itself.
@@ -273,6 +278,7 @@ impl App {
             spec: spectral_view::State::default(),
             act: activity::State::default(),
             qc: qc_view::State::default(),
+            assays: assays_view::State::default(),
             status: "Open FCS files from the File menu (Ctrl+O).".into(),
             journal: Vec::new(),
             journal_last: "Open FCS files from the File menu (Ctrl+O).".into(),
@@ -549,6 +555,7 @@ impl App {
                 Module::Apoptosis => self.apoptosis_screen(ui),
                 Module::StatsComparison => self.comparison_screen(ui),
                 Module::Kinetic => self.kinetic_screen(ui),
+                Module::Assays => self.assays_screen(ui),
                 Module::CrossSample => self.cross_sample_screen(ui),
                 Module::Classifier => self.classifier_screen(ui),
                 Module::Export => self.export_module(ui),

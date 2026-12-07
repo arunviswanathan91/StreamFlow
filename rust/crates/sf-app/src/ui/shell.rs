@@ -26,6 +26,7 @@ impl Module {
             Module::Apoptosis => Icon::Apoptosis,
             Module::StatsComparison => Icon::StatsComparison,
             Module::Kinetic => Icon::Kinetic,
+            Module::Assays => Icon::Assays,
             Module::Classifier => Icon::Classifier,
             Module::CrossSample => Icon::CrossSample,
             Module::Longitudinal => Icon::Longitudinal,

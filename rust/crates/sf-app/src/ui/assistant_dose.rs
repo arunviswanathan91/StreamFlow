@@ -16,7 +16,7 @@ fn text<'a>(input: &'a Json, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn g(v: f64) -> String {
+pub(super) fn g(v: f64) -> String {
     if v != 0.0 && (v.abs() < 1e-3 || v.abs() >= 1e5) { format!("{v:.4e}") } else { format!("{v:.4}") }
 }
 
@@ -128,14 +128,18 @@ impl App {
         if !left_out.is_empty() {
             out.push_str(&format!("Left out: {}.\n", left_out.join(", ")));
         }
+        let mut zr = None;
         if !pos_ctl.is_empty() || !neg_ctl.is_empty() {
             let pv: Vec<f64> = pos_ctl.iter().map(|&s| value(self, s)).filter(|v| v.is_finite()).collect();
             let nv: Vec<f64> = neg_ctl.iter().map(|&s| value(self, s)).filter(|v| v.is_finite()).collect();
-            match z_prime(&pv, &nv) {
+            let zv = z_prime(&pv, &nv);
+            zr = Some(zv.map(|z| (z, pv.len(), nv.len())).ok_or_else(|| "Z' needs at least two positive and two negative control samples with a value.".to_string()));
+            match zv {
                 Some(z) => out.push_str(&format!("Z' factor (Zhang 1999) from {} positive and {} negative control(s): {z:.3} ({}).\n", pv.len(), nv.len(), if z >= 0.5 { "excellent assay window" } else if z > 0.0 { "marginal: the controls are close for their spread" } else { "the controls overlap: no usable window" })),
                 None => out.push_str("Z' needs at least two positive and two negative control samples with a value.\n"),
             }
         }
+        self.assays.dose = Some(super::assays_view::DoseReport { what, model, fit: fit.clone(), points: table, left_out, range: (lo, hi), z: zr });
         Ok(out.trim_end().to_string())
     }
 
@@ -254,8 +258,9 @@ impl App {
         let mut out = format!("Titration of {chan} in {}: stain index SI = (median+ - median-) / (2 rSD-), rSD = (p84.13 - p15.87)/2 of the negatives (Maecker et al. 2004); positives above {}.\n", if path.is_empty() { "All Events".to_string() } else { path.join(" > ") }, if fixed.is_some() { "the threshold given" } else { "each sample's automatic cut (mixture valley, Otsu)" });
         out.push_str("  conc        cut       % pos   median+    median-   rSD-      SI\n");
         let mn0 = rows.first().map_or(f64::NAN, |r| r.5);
+        let nonspecific = |r: &(usize, f64, f64, f64, f64, f64, f64, f64)| mn0 > 0.0 && r.5 > 1.5 * mn0;
         for r in &rows {
-            out.push_str(&format!("  {:<10}  {:<8.0}  {:>5.1}  {:>9.1}  {:>9.1}  {:>7.1}  {:>6.2}{}\n", g(r.1), r.2, r.3, r.4, r.5, r.6, r.7, if mn0 > 0.0 && r.5 > 1.5 * mn0 { "  negatives brighter (non-specific binding?)" } else { "" }));
+            out.push_str(&format!("  {:<10}  {:<8.0}  {:>5.1}  {:>9.1}  {:>9.1}  {:>7.1}  {:>6.2}{}\n", g(r.1), r.2, r.3, r.4, r.5, r.6, r.7, if nonspecific(r) { "  negatives brighter (non-specific binding?)" } else { "" }));
         }
         if !skipped.is_empty() {
             out.push_str(&format!("Left out: {}.\n", skipped.join(", ")));
@@ -263,7 +268,27 @@ impl App {
         let conc: Vec<f64> = rows.iter().map(|r| r.1).collect();
         let sis: Vec<f64> = rows.iter().map(|r| r.7).collect();
         let best = rows.iter().max_by(|a, b| a.7.total_cmp(&b.7)).ok_or("no titration point could be measured")?;
-        match titration_fit(&conc, &sis) {
+        let tfit = titration_fit(&conc, &sis);
+        let at = |r: &(usize, f64, f64, f64, f64, f64, f64, f64)| rows.iter().position(|x| std::ptr::eq(x, r)).unwrap_or(0);
+        let (rec_i, none_reach, unsat) = match &tfit {
+            Ok((smax, _, c90)) => {
+                let hit = rows.iter().find(|r| r.7 >= 0.9 * smax);
+                (at(hit.unwrap_or(best)), hit.is_none(), *c90 > conc.iter().cloned().fold(0.0, f64::max))
+            }
+            Err(_) => (at(best), true, false),
+        };
+        let report = super::assays_view::TitrReport {
+            channel: chan.clone(),
+            population: if path.is_empty() { "All Events".to_string() } else { path.join(" > ") },
+            rows: rows.iter().map(|r| super::assays_view::TitrRow { sample: r.0, conc: r.1, cut: r.2, pct_pos: r.3, med_pos: r.4, med_neg: r.5, rsd_neg: r.6, si: r.7, nonspecific: nonspecific(r) }).collect(),
+            skipped: skipped.clone(),
+            fit: tfit.clone(),
+            rec: rec_i,
+            best: at(best),
+            none_reach,
+            unsaturated: unsat,
+        };
+        match tfit {
             Ok((smax, k, c90)) => {
                 out.push_str(&format!("Saturation fit SI = SImax c / (K + c): SImax {smax:.2}, K {}, 90% of SImax at c90 = {}.\n", g(k), g(c90)));
                 let rec = rows.iter().find(|r| r.7 >= 0.9 * smax).unwrap_or(best);
@@ -280,6 +305,7 @@ impl App {
             }
             Err(e) => out.push_str(&format!("No saturation fit ({e}); highest SI at {} (SI {:.2}).", g(best.1), best.7)),
         }
+        self.assays.titr = Some(report);
         Ok(out)
     }
 }

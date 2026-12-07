@@ -102,7 +102,7 @@ fn every_module_renders_with_and_without_data() {
     // each module has a unique label and icon-bearing nav entry
     let all: Vec<Module> = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied()).collect();
     let labels: std::collections::HashSet<&str> = all.iter().map(|m| m.label()).collect();
-    assert_eq!((all.len(), labels.len()), (20, 20));
+    assert_eq!((all.len(), labels.len()), (21, 21));
 }
 
 #[test]
@@ -3954,6 +3954,15 @@ fn snapshots() {
         let rgba = snap.render(&ctx, &o, w, h);
         let suffix = if theme::is_dark() { "dark" } else { "light" };
         super::snapshot::write_png(&out.join(format!("differential-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "assays") {
+        // Assays opened on the three Treg tubes: Dose-response with its inputs, before any dose is given
+        app.set_module(Module::Assays);
+        let o = run(&mut app, &mut snap, &mut t, 4);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("assays-{suffix}.png")), w, h, &rgba).unwrap();
         return;
     }
     if want.iter().any(|w| w == "batches") {
@@ -7942,4 +7951,182 @@ fn the_batches_tab_shows_check_batches_and_compare_samples_numbers() {
     app.xs.sel = vec![true, true, true, false];
     let text = drawn_text(&tall(&mut app, &ctx));
     assert!(text.iter().any(|t| t == "The samples or the population changed since the check: check again."), "{text:?}");
+}
+
+/// Drives the Assays screen headless on a tall window until no work is pending.
+fn assays_settle(app: &mut App, ctx: &egui::Context) -> egui::FullOutput {
+    let tall = |app: &mut App| ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), ..Default::default() }, |c| app.show(c));
+    for _ in 0..12 {
+        tall(app);
+        if !app.is_busy() {
+            break;
+        }
+    }
+    assert!(!app.is_busy());
+    tall(app)
+}
+
+/// Assays ▸ Dose-response: doses from an FCS keyword, controls ticked for Z′; the plot and fit table show
+/// fit_dose_response's own numbers.
+#[test]
+fn the_dose_response_tab_shows_fit_dose_response_numbers() {
+    use super::assays_view::Tab as ATab;
+    use super::assistant_dose::g;
+    let curve = |x: f64| 100.0 + 900.0 / (1.0 + (x / 1.0).powf(-1.2));
+    let doses = [0.0, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0];
+    let mut app = App::new();
+    let add = |app: &mut App, name: &str, dose: f64, level: f64, seed: u64| {
+        let mut rng = Rng::new(seed);
+        let ev: Vec<f32> = (0..1500).flat_map(|_| [50_000.0f32, (level * (0.9 + 0.2 * rng.next_f64())) as f32]).collect();
+        let mut s = LoadedSample::synthetic(name, &["FSC-A", "CD69-A"], vec![262_144.0; 2], ev);
+        s.keywords.insert("DOSE".into(), format!("{dose}"));
+        app.session.add_sample(s);
+    };
+    for (k, &x) in doses.iter().enumerate() {
+        add(&mut app, &format!("d{k}.fcs"), x, curve(x), 700 + k as u64);
+    }
+    for (k, level) in [1000.0, 1000.0, 100.0, 100.0].iter().enumerate() {
+        add(&mut app, &format!("ctl{k}.fcs"), 0.0, *level, 800 + k as u64);
+    }
+    app.set_headless();
+    let ctx = egui::Context::default();
+    app.set_module(Module::Assays);
+    assays_settle(&mut app, &ctx);
+    // nothing to fit yet: the button says why
+    assert_eq!(app.assays_reason(), Some("Give the doses first"));
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Give a dose per sample (or an FCS keyword) and press Fit."), "{text:?}");
+    assert_eq!(app.numeric_keywords(), vec!["DOSE".to_string()]);
+    app.assays.tab = ATab::Dose;
+    app.assays.dose_kw = Some("DOSE".into());
+    app.assays.median = true;
+    app.assays.channel = "CD69-A".into();
+    for i in [10, 11] {
+        app.assays.pos[i] = true;
+    }
+    for i in [12, 13] {
+        app.assays.neg[i] = true;
+    }
+    assert_eq!(app.assays_reason(), None);
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.assays.dose.clone().expect("fit_dose_response stores its report");
+    assert_eq!(r.points.len(), 10, "the four controls are off the curve");
+    let f = &r.fit;
+    assert!((f.ec50 - 1.0).abs() < 0.1, "EC50 {}", f.ec50);
+    // the tool's text for the same input carries the same numbers
+    let (tool, input) = app.assays_input();
+    let out = app.run_tool(tool, &input);
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains(&format!("{} (SE {}); 95% CI {} to {}", g(f.ec50), g(f.ec50_se), g(f.ec50_ci.0), g(f.ec50_ci.1))), "{}", out.text);
+    assert!(out.text.contains(&format!("R² {:.4}", f.r_squared)), "{}", out.text);
+    let Some(Ok((z, 2, 2))) = r.z else { panic!("Z' from 2 + 2 controls: {:?}", r.z) };
+    assert!(out.text.contains(&format!("{z:.3}")), "{}", out.text);
+    let (c, d) = (f.params[1], f.params[2]);
+    for w in ["fit_dose_response".to_string(), g(c.min(d)), g(c.max(d)), format!("{} ({} to {})", g(f.ec50), g(f.ec50_ci.0), g(f.ec50_ci.1)), g(f.params[0]), format!("{:.4}", f.r_squared), format!("{z:.3}"), "Excellent window".into(), format!("EC50 {}", g(f.ec50))] {
+        assert!(text.iter().any(|t| *t == w), "missing {w:?} in {text:?}");
+    }
+}
+
+/// Assays ▸ Titration: one concentration per sample; the recommendation, the saturation fit and each row's stain
+/// index are analyze_titration's.
+#[test]
+fn the_titration_tab_shows_analyze_titration_numbers() {
+    use super::assays_view::Tab as ATab;
+    use super::assistant_dose::g;
+    let conc = [0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0];
+    let mut app = App::new();
+    for (s, &c) in conc.iter().enumerate() {
+        let mut rng = Rng::new(60 + s as u64);
+        let neg_level = if s == 6 { 500.0 } else { 200.0 };
+        let pos_level = neg_level + 4000.0 * c / (0.1 + c);
+        let ev: Vec<f32> = (0..3000)
+            .flat_map(|i| {
+                let z = sf_core::distrib::norm_ppf((rng.next_f64() * 0.998) + 0.001);
+                let v = if i % 10 < 3 { pos_level * (1.0 + 0.15 * z) } else { neg_level + 40.0 * z };
+                [50_000.0f32, v as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("t{s}.fcs"), &["FSC-A", "CD4-A"], vec![262_144.0; 2], ev));
+    }
+    app.set_headless();
+    let ctx = egui::Context::default();
+    app.set_module(Module::Assays);
+    app.assays.tab = ATab::Titration;
+    assays_settle(&mut app, &ctx);
+    assert!(app.assays_reason().is_some());
+    app.assays.t_channel = "CD4-A".into();
+    for (i, c) in conc.iter().enumerate() {
+        app.assays.concs[i] = format!("{c}");
+    }
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.assays.titr.clone().expect("analyze_titration stores its report");
+    assert_eq!(r.rows.len(), 7);
+    assert_eq!(r.rows.iter().filter(|x| x.nonspecific).count(), 1);
+    let (tool, input) = app.assays_input();
+    let out = app.run_tool(tool, &input);
+    assert!(!out.is_error, "{}", out.text);
+    let rec = r.rows[r.rec].conc;
+    assert!(out.text.contains(&format!("Recommendation: {} (", g(rec))), "{}", out.text);
+    let Ok((smax, k, c90)) = r.fit.clone() else { panic!("{:?}", r.fit) };
+    assert!(out.text.contains(&format!("SImax {smax:.2}, K {}, 90% of SImax at c90 = {}", g(k), g(c90))), "{}", out.text);
+    let mut want = vec!["analyze_titration".to_string(), format!("Use {}", g(rec)), "Negatives brighter".into()];
+    for row in &r.rows {
+        assert!(out.text.contains(&format!("{:>6.2}", row.si)), "{}", out.text);
+        want.push(format!("{:.2}", row.si));
+        want.push(format!("{:.1}", row.pct_pos));
+    }
+    for w in &want {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+}
+
+/// Assays ▸ Absolute counts: by counting beads, then by $VOL; cells per µL and the Poisson CV are absolute_counts'.
+#[test]
+fn the_absolute_counts_tab_shows_absolute_counts_numbers() {
+    use super::assays_view::Tab as ATab;
+    let mut app = App::new();
+    let ev = |cells: usize, beads: usize| -> Vec<f32> { (0..cells).flat_map(|i| [50_000.0f32 + (i % 7) as f32, 300.0]).chain((0..beads).flat_map(|i| [5_000.0f32 + (i % 5) as f32, 200_000.0])).collect() };
+    app.session.add_sample(LoadedSample::synthetic("bead.fcs", &["FSC-A", "Bead-A"], vec![262_144.0; 2], ev(3000, 1000)));
+    let mut vol = LoadedSample::synthetic("vol.fcs", &["FSC-A", "Bead-A"], vec![262_144.0; 2], ev(3000, 0));
+    vol.keywords.insert("$VOL".into(), "2000".into());
+    app.session.add_sample(vol);
+    for si in 0..2 {
+        let gate = |name: &str, lo: f64, hi: f64| format!(r#"{{"sample":{si},"parent":[],"name":"{name}","type":"interval","x_channel":"FSC-A","x_min":{lo},"x_max":{hi}}}"#);
+        assert!(!app.run_tool("create_gate", &j(&gate("Cells", 30_000.0, 80_000.0))).is_error);
+        assert!(!app.run_tool("create_gate", &j(&gate("Beads", 1_000.0, 10_000.0))).is_error);
+    }
+    app.set_headless();
+    let ctx = egui::Context::default();
+    app.set_module(Module::Assays);
+    app.assays.tab = ATab::Counts;
+    assays_settle(&mut app, &ctx);
+    assert_eq!(app.assays_reason(), Some("Tick the populations to count first"));
+    app.assays.count_pops = vec![vec!["Cells".into()]];
+    app.assays.beads = Some(vec!["Beads".into()]);
+    assert_eq!(app.assays_reason(), Some("Give the beads per test and the sample volume"));
+    app.assays.beads_per_test = "50000".into();
+    app.assays.volume = "50".into();
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.assays.counts.clone().expect("absolute_counts stores its report");
+    let row = &r.samples[0].rows[0];
+    assert_eq!((row.events, format!("{:.1}", row.per_ul), format!("{:.1}%", row.cv)), (3000, "3000.0".to_string(), "3.7%".to_string()));
+    let (tool, input) = app.assays_input();
+    let out = app.run_tool(tool, &input);
+    assert!(out.text.contains(&format!("{:>12.1} cells/uL  CV {:.1}%", row.per_ul, row.cv)), "{}", out.text);
+    assert_eq!(r.samples[1].none.as_deref(), Some("no events in the bead gate; no count"));
+    for w in ["absolute_counts", "Cells per µL by counting beads (Beads)", "3000.0", "3.7%", "no events in the bead gate; no count"] {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+    // without beads: the acquired volume, where a file has $VOL
+    app.assays.beads = None;
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.assays.counts.clone().unwrap();
+    assert_eq!(format!("{:.1}", r.samples[1].rows[0].per_ul), "1500.0");
+    for w in ["Cells per µL by acquired volume", "1500.0", "no $VOL keyword and no volume; no count"] {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
 }
