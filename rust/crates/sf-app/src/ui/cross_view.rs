@@ -14,6 +14,7 @@ pub enum Tab {
     Consistency,
     Radar,
     Drift,
+    Batches,
 }
 
 pub struct State {
@@ -25,11 +26,16 @@ pub struct State {
     pub use_pop: Vec<bool>,
     pub class: Option<ClassifierResult>,
     pub seed: u64,
+    /// the Batches tab: its population (empty = All Events), check_batches', normalize_batches' and compare_samples' last answers
+    pub bpop: Vec<String>,
+    pub batch: Option<super::batches_view::BatchReport>,
+    pub norm_text: Option<String>,
+    pub dist: Option<super::batches_view::DistReport>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { sel: vec![], tab: Tab::Matrix, matrix: None, drift_pop: 0, drift: None, use_pop: vec![], class: None, seed: 42 }
+        State { sel: vec![], tab: Tab::Matrix, matrix: None, drift_pop: 0, drift: None, use_pop: vec![], class: None, seed: 42, bpop: vec![], batch: None, norm_text: None, dist: None }
     }
 }
 
@@ -71,7 +77,7 @@ fn heat(z: f64) -> Color32 {
 }
 
 /// A coloured table drawn directly: `values[row][col]`, colour from `z[row][col]`.
-fn heat_table(ui: &mut egui::Ui, id: &str, rows: &[String], cols: &[String], values: &[Vec<f64>], z: &[Vec<f64>], decimals: usize, cols_are_samples: bool) {
+pub(super) fn heat_table(ui: &mut egui::Ui, id: &str, rows: &[String], cols: &[String], values: &[Vec<f64>], z: &[Vec<f64>], decimals: usize, cols_are_samples: bool) {
     // Column titles wrap inside their own column (up to 3 lines, then "…") so neighbours never run together; the
     // whole name is in the tooltip. Sample columns lose only the prefix every sample shares.
     let col_labels: Vec<String> = if cols_are_samples { theme::distinct_names(cols) } else { cols.iter().map(|c| c.trim_end_matches(".fcs").to_string()).collect() };
@@ -134,7 +140,7 @@ impl App {
         self.cmp.groups.resize(n, String::new());
     }
 
-    fn xs_selected(&self) -> Vec<usize> {
+    pub(super) fn xs_selected(&self) -> Vec<usize> {
         (0..self.session.samples().len()).filter(|&i| self.xs.sel.get(i).copied().unwrap_or(false)).collect()
     }
 
@@ -250,18 +256,23 @@ impl App {
         });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
-            let Some(m) = self.xs.matrix.clone() else {
-                ui.label(RichText::new("Tick the samples and press Compute.").color(theme::muted()));
-                return;
-            };
             ui.horizontal(|ui| {
-                for (t, l) in [(Tab::Matrix, "Matrix"), (Tab::Consistency, "Consistency"), (Tab::Radar, "Radar"), (Tab::Drift, "MFI drift")] {
+                for (t, l) in [(Tab::Matrix, "Matrix"), (Tab::Consistency, "Consistency"), (Tab::Radar, "Radar"), (Tab::Drift, "MFI drift"), (Tab::Batches, "Batches")] {
                     if theme::toggle(ui, self.xs.tab == t, l).clicked() {
                         self.xs.tab = t;
                     }
                 }
             });
             ui.add_space(6.0);
+            // Batches reads the files and the tools, not the matrix
+            if self.xs.tab == Tab::Batches {
+                self.batches_tab(ui);
+                return;
+            }
+            let Some(m) = self.xs.matrix.clone() else {
+                ui.label(RichText::new("Tick the samples and press Compute.").color(theme::muted()));
+                return;
+            };
             let pops: Vec<String> = m.populations.iter().map(|p| pop_label(p)).collect();
             match self.xs.tab {
                 Tab::Matrix => {
@@ -355,6 +366,7 @@ impl App {
                         heat_table(ui, "xs_drift", &m.sample_names, &chans, &d, &z, 0, false);
                     }
                 }
+                Tab::Batches => {}
             }
         });
     }

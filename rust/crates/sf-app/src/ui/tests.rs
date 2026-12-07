@@ -3956,6 +3956,20 @@ fn snapshots() {
         super::snapshot::write_png(&out.join(format!("differential-{suffix}.png")), w, h, &rgba).unwrap();
         return;
     }
+    if want.iter().any(|w| w == "batches") {
+        // Cross-Sample's Batches tab: the three Treg tubes (one run batch) and compare_samples with the groups G1, G1, G2
+        app.set_headless();
+        app.cmp.groups = vec!["G1".into(), "G1".into(), "G2".into()];
+        let d = app.run_tool("compare_samples", &j(r#"{"samples":[0,1,2],"groups":{"G1":[0,1],"G2":[2]}}"#));
+        assert!(!d.is_error, "{}", d.text);
+        app.set_module(Module::CrossSample);
+        app.xs.tab = super::cross_view::Tab::Batches;
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("batches-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
     if want.iter().any(|w| w == "mapquality" || w == "clusterstab") {
         // Dim. Reduction's Quality tab on a UMAP of the three samples; Clustering's Stability tab and Cluster table after FlowSOM with k auto
         app.set_headless();
@@ -7814,4 +7828,118 @@ fn the_map_quality_stability_and_cluster_table_show_the_tools_numbers() {
     run(&mut app, "wait_for_job", "{}");
     let text = drawn_text(&tall(&mut app, &ctx));
     assert!(text.iter().any(|t| t.starts_with("Only a UMAP or densMAP map takes new samples")), "{text:?}");
+}
+
+/// Cross-Sample's Batches tab: the run batches from $CYT and $DATE, check_batches' medians, flags and Cramér's V,
+/// and compare_samples' distances, PERMANOVA and the sample that stands apart, all as the tools printed them.
+#[test]
+fn the_batches_tab_shows_check_batches_and_compare_samples_numbers() {
+    use super::cross_view;
+    // a and b ran on day 1, c and d on day 2; d's CD4 is three times brighter
+    let mut app = App::new();
+    for (si, (name, date)) in [("a.fcs", "01-JAN-2026"), ("b.fcs", "01-JAN-2026"), ("c.fcs", "02-JAN-2026"), ("d.fcs", "02-JAN-2026")].iter().enumerate() {
+        let mut rng = Rng::new(80 + si as u64);
+        let bright = if si == 3 { 3.0 } else { 1.0 };
+        let events: Vec<f32> = (0..900)
+            .flat_map(|i| {
+                let (cd3, cd4) = if i % 2 == 0 { (8000.0, 6000.0 * bright) } else { (300.0, 200.0) };
+                [(cd3 * (0.8 + 0.4 * rng.next_f64())) as f32, (cd4 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        let mut s = LoadedSample::synthetic(name, &["CD3-A", "CD4-A"], vec![262_144.0; 2], events);
+        s.keywords.insert("$CYT".into(), "FACSAria".into());
+        s.keywords.insert("$DATE".into(), date.to_string());
+        app.session.add_sample(s);
+    }
+    app.set_headless();
+    let ctx = egui::Context::default();
+    let tall = |app: &mut App, ctx: &egui::Context| ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), ..Default::default() }, |c| app.show(c));
+    let settle = |app: &mut App, ctx: &egui::Context| {
+        for _ in 0..12 {
+            tall(app, ctx);
+            if !app.is_busy() {
+                break;
+            }
+        }
+        assert!(!app.is_busy());
+    };
+    let batches = crate::fcs_diag::run_batches(app.session.samples(), &[0, 1, 2, 3]);
+    assert_eq!(batches, vec![("FACSAria, 01-JAN-2026".to_string(), vec![0, 1]), ("FACSAria, 02-JAN-2026".to_string(), vec![2, 3])]);
+    app.set_module(Module::CrossSample);
+    app.xs.tab = cross_view::Tab::Batches;
+    tall(&mut app, &ctx);
+    app.cmp.groups = vec!["G1".into(), "G1".into(), "G2".into(), "G2".into()];
+
+    // Check batches from the tab: the report the tool fills, and the tool's own text
+    app.run_check_batches();
+    settle(&mut app, &ctx);
+    let r = app.xs.batch.clone().expect("check_batches stores its report");
+    assert_eq!(r.batches, batches);
+    let (v, m) = r.cramer.expect("groups give Cramér's V");
+    assert!((v - 1.0).abs() < 1e-9 && m == 4, "each group in its own batch: {v} over {m}");
+    let out = app.run_tool("check_batches", &j(r#"{"batches":{"FACSAria, 01-JAN-2026":[0,1],"FACSAria, 02-JAN-2026":[2,3]},"groups":{"G1":[0,1],"G2":[2,3]}}"#));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("Cramér's V 1.00 over 4 samples"), "{}", out.text);
+    for f in &r.flags {
+        assert!(out.text.contains(f.as_str()), "the tab's flag is the tool's line: {f}\n{}", out.text);
+    }
+    let text = drawn_text(&tall(&mut app, &ctx));
+    let mut want = vec!["Batch check".to_string(), "check_batches".into(), "2 batches".into(), "FACSAria, 01-JAN-2026: 2 file(s)".into(), "Check again".into(), "Normalise batches…".into()];
+    want.push("Batch and group: Cramér's V 1.00 over 4 samples: tangled, a batch effect would look like a group difference".into());
+    for row in &r.medians {
+        for v in row.iter().flatten() {
+            let shown = super::assistant_tools::fmt_val(*v);
+            assert!(out.text.contains(&shown), "the tool prints the median {shown}");
+            want.push(shown);
+        }
+    }
+    if r.flags.is_empty() {
+        want.push("No batch stands out".into());
+    } else {
+        want.extend(r.flags.iter().cloned());
+    }
+    for w in &want {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+
+    // Compare samples from the tab: distances, PERMANOVA, the sample that stands apart
+    app.run_sample_distances();
+    settle(&mut app, &ctx);
+    let d = app.xs.dist.clone().expect("compare_samples stores its report");
+    assert_eq!(d.samples, vec![0, 1, 2, 3]);
+    let g = d.groups.clone().expect("the groups give a PERMANOVA");
+    let out = app.run_tool("compare_samples", &j(r#"{"samples":[0,1,2,3],"groups":{"G1":[0,1],"G2":[2,3]}}"#));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains(&format!("within groups {:.3}, between groups {:.3}; PERMANOVA on these distances pseudo-F {:.3}, R² {:.3}", g.within, g.between, g.pseudo_f, g.r2)), "{}", out.text);
+    assert_eq!(d.top, 3, "d stands apart");
+    assert!(out.text.contains(&format!("Sample 3 differs from the others most on: {} {:.3}", d.top_markers[0].0, d.top_markers[0].1)), "{}", out.text);
+    let text = drawn_text(&tall(&mut app, &ctx));
+    let names = theme::distinct_names(&app.session.samples().iter().map(|s| s.name.trim_end_matches(".fcs").to_string()).collect::<Vec<_>>());
+    let mut want = vec![
+        "Sample distances (sliced Wasserstein-2, arcsinh units)".to_string(),
+        "compare_samples".into(),
+        format!("{:.3}", d.dist[1]),
+        format!("{:.3}", g.within),
+        format!("{:.3}", g.between),
+        format!("pseudo-F {:.3}, R² {:.3}, {} permutations", g.pseudo_f, g.r2, g.perms),
+        format!("{} in Workstation ▸ Gate review", names[3]),
+    ];
+    if d.z[3] > 3.0 {
+        want.push(format!("⚠ {} differs most (robust z {:.1}), most on {} {:.3}", names[3], d.z[3], d.top_markers[0].0, d.top_markers[0].1));
+    } else {
+        want.push("No sample stands apart".into());
+    }
+    for w in &want {
+        assert!(text.iter().any(|t| t == w || (w.starts_with('⚠') && t.starts_with(w.as_str()))), "missing {w:?} in {text:?}");
+    }
+
+    // other samples ticked: both answers are stale, and one batch greys Normalise
+    app.xs.sel = vec![true, true, false, false];
+    let text = drawn_text(&tall(&mut app, &ctx));
+    for w in ["One batch", "every tube: FACSAria, 01-JAN-2026", "Normalise batches…", "The samples or the population changed since the comparison: compare again."] {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+    app.xs.sel = vec![true, true, true, false];
+    let text = drawn_text(&tall(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "The samples or the population changed since the check: check again."), "{text:?}");
 }

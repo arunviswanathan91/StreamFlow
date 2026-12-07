@@ -170,6 +170,46 @@ impl App {
         if batches.len() < 4 {
             out.push_str("With fewer than 4 batches no median can be called an outlier (Tukey fences need 4); the distribution distances still apply from 3 batches.\n");
         }
+        // with the groups: is batch tangled with group? (then a batch effect reads as a group difference)
+        let mut cramer = None;
+        if input.get("groups").is_some() {
+            let groups = self.parse_groups(input, 2)?;
+            let (mut bi, mut gi) = (Vec::new(), Vec::new());
+            for (b, (_, members)) in batches.iter().enumerate() {
+                for s in members {
+                    if let Some(g) = groups.iter().position(|(_, m)| m.contains(s)) {
+                        bi.push(b);
+                        gi.push(g);
+                    }
+                }
+            }
+            match super::batches_view::cramers_v(&bi, &gi) {
+                Some(v) => {
+                    out.push_str(&format!(
+                        "Batch and group: Cramér's V {v:.2} over {} samples (0 = every batch holds the groups in the same mix, 1 = each group in its own batch){}\n",
+                        bi.len(),
+                        if v >= 0.5 { ": tangled, a batch effect would look like a group difference" } else { "" }
+                    ));
+                    cramer = Some((v, bi.len()));
+                }
+                None => out.push_str(&format!("Batch and group: only one batch or one group among the {} grouped samples, no Cramér's V.\n", bi.len())),
+            }
+        }
+        // the Batches tab reads these numbers, not its own
+        let medians: Vec<Vec<Option<f64>>> = (0..labels.len()).map(|c| batches.iter().map(|(b, _)| mf.metrics.iter().find(|m| m.batch_id == *b && m.channel == c && m.metric == "median").and_then(|m| m.value).map(|v| back(v, cofactor))).collect()).collect();
+        let flag_lines: Vec<String> = flags
+            .iter()
+            .map(|f| {
+                let ch = f.channel.map_or(String::new(), |c| labels[c].clone());
+                let shown = match f.metric.as_str() {
+                    "median" | "-MFI" | "+MFI" => format!("{} {} (limit {})", f.metric, super::assistant_tools::fmt_val(back(f.value, cofactor)), super::assistant_tools::fmt_val(back(f.limit, cofactor))),
+                    "%pos" => format!("% positive {:.1} (limit {:.1})", f.value, f.limit),
+                    _ => format!("{} {:.2} bins (flag at {:.0})", f.metric, f.value, f.limit),
+                };
+                format!("batch {} on {ch}: {shown}", f.batch_id)
+            })
+            .collect();
+        self.xs.batch = Some(super::batches_view::BatchReport { batches: batches.clone(), population: crate::stats_table::pop_label(&path), labels: labels.clone(), medians, flags: flag_lines, cramer });
         out.push_str("A flagged batch is worth a look (view_plot of the same population in a sample of each batch) before normalize_batches: a real biological difference must not be normalised away.");
         Ok(out)
     }

@@ -43,6 +43,7 @@ mod comp_wizard_view;
 mod compare_view;
 mod diff_view;
 mod cross_view;
+mod batches_view;
 mod discover_view;
 mod discover_panels;
 mod map_compare_view;

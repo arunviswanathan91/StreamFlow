@@ -350,6 +350,18 @@ fn kw<'a>(s: &'a LoadedSample, key: &str) -> Option<&'a str> {
     s.keywords.iter().find(|(k, _)| norm(k) == key).map(|(_, v)| v.as_str()).filter(|v| !v.trim().is_empty())
 }
 
+/// The run batches of `samples`, read from each file's instrument ($CYT) and acquisition date ($DATE): one batch per
+/// instrument and day, named "{instrument}, {date}", sorted by name (the order check_batches lists them in).
+pub fn run_batches(all: &[LoadedSample], samples: &[usize]) -> Vec<(String, Vec<usize>)> {
+    let mut by: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+    for &i in samples {
+        let Some(s) = all.get(i) else { continue };
+        let key = format!("{}, {}", kw(s, "cyt").map(str::trim).unwrap_or("instrument not recorded"), kw(s, "date").map(str::trim).unwrap_or("date not recorded"));
+        by.entry(key).or_default().push(i);
+    }
+    by.into_iter().collect()
+}
+
 /// The acquisition keywords worth showing first.
 pub fn summary(s: &LoadedSample) -> Vec<(String, String)> {
     let mut out = vec![("Sample".to_string(), s.name.clone()), ("Events read".to_string(), s.n_events.to_string())];

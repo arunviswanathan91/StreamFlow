@@ -238,6 +238,18 @@ impl App {
             samples[top],
             per_marker.iter().take(3).map(|(v, j)| format!("{} {v:.3}", labels[*j])).collect::<Vec<_>>().join(", ")
         ));
+        // the Batches tab reads these numbers, not its own
+        let mut report = super::batches_view::DistReport {
+            samples: samples.clone(),
+            population: crate::stats_table::pop_label(&path),
+            method: (if lot { "linear optimal transport" } else if sinkhorn { "Sinkhorn divergence" } else { "sliced Wasserstein-2" }).to_string(),
+            dist: dist.clone(),
+            z: med.iter().map(|m| if mad > 0.0 { (m - centre) / mad } else { 0.0 }).collect(),
+            med: med.clone(),
+            top,
+            top_markers: per_marker.iter().take(3).map(|(v, j)| (labels[*j].clone(), *v)).collect(),
+            groups: None,
+        };
         // groups: PERMANOVA on these distances
         if let Some(groups) = groups {
             let mut members: Vec<(usize, usize)> = Vec::new(); // (index in `samples`, group)
@@ -268,6 +280,7 @@ impl App {
                 pm.r2,
                 fmt_p(pm.p)
             ));
+            report.groups = Some(super::batches_view::GroupDist { within: mean(&within), between: mean(&between), pseudo_f: pm.pseudo_f, r2: pm.r2, p: pm.p, perms });
             // LOT can say where the groups differ: the difference of the first two groups' mean transport maps,
             // per marker (share of its squared length) and where in the reference it is largest
             if let (Some((reference, nr, embeds)), true) = (&lot_parts, groups.len() >= 2) {
@@ -299,6 +312,7 @@ impl App {
             }
         }
         out.push_str("A sample that stands apart may be a real biological outlier, a staining or instrument problem, or a different batch: look at it with view_plot before excluding or normalising it.");
+        self.xs.dist = Some(report);
         Ok(out)
     }
 }

@@ -292,7 +292,7 @@ impl App {
     }
 
     /// One number tile: a title, the value large, a line below.
-    fn qc_tile(ui: &mut egui::Ui, w: f32, title: &str, value: &str, sub: &str) {
+    pub(super) fn qc_tile(ui: &mut egui::Ui, w: f32, title: &str, value: &str, sub: &str) {
         egui::Frame::none().stroke(egui::Stroke::new(1.0f32, theme::line())).rounding(4.0).inner_margin(egui::Margin::same(8.0)).show(ui, |ui| {
             ui.set_width(w);
             ui.vertical(|ui| {
