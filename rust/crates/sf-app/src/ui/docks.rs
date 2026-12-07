@@ -76,7 +76,12 @@ impl App {
     }
 
     pub fn has_dock(&self, side: Side) -> Option<&'static str> {
-        sides(self.module).iter().find(|(s, _)| *s == side).and_then(|(_, t)| *t)
+        let own = sides(self.module).iter().find(|(s, _)| *s == side).and_then(|(_, t)| *t);
+        // every screen has a bottom dock: Activity and Jobs live there beside the screen's own bottom panel
+        if side == Side::Bottom {
+            return own.or(Some("Activity"));
+        }
+        own
     }
 
     /// Open or fold one dock of the current module (and leave focus mode).
@@ -116,6 +121,15 @@ impl App {
     /// Draw one dock of the current module inside `ui` (call before the centre). Folded, it is a narrow strip with
     /// its title that opens it again; in focus mode it is not drawn at all.
     pub(super) fn dock(&mut self, ui: &mut egui::Ui, side: Side, default_size: f32, f: impl FnOnce(&mut App, &mut egui::Ui)) {
+        self.dock_inner(ui, side, default_size, f);
+        // a screen without a bottom panel of its own gets the Activity one after its last side dock
+        let last = if sides(self.module)[1].1.is_some() { Side::Right } else { Side::Left };
+        if side == last {
+            self.agent_bottom_dock(ui);
+        }
+    }
+
+    fn dock_inner(&mut self, ui: &mut egui::Ui, side: Side, default_size: f32, f: impl FnOnce(&mut App, &mut egui::Ui)) {
         let Some(title) = self.has_dock(side) else { return };
         let id = egui::Id::new(("dock", self.module, side));
         let frame = egui::Frame::none().fill(theme::panel_2()).inner_margin(egui::Margin::ZERO);
@@ -134,14 +148,29 @@ impl App {
             }
             return;
         }
-        let body = |app: &mut App, ui: &mut egui::Ui| {
+        let mut f = Some(f);
+        let mut body = |app: &mut App, ui: &mut egui::Ui| {
+            if side == Side::Bottom {
+                // the bottom dock's header is a row of tabs: the screen's own panel, Activity, Jobs
+                let mut own = |app: &mut App, ui: &mut egui::Ui| {
+                    if let Some(f) = f.take() {
+                        f(app, ui);
+                    }
+                };
+                if app.bottom_tabs(ui, Some(&mut own)) {
+                    app.set_dock(side, false);
+                }
+                return;
+            }
             if dock_header(ui, title, side) {
                 app.set_dock(side, false);
             }
             // A dock scrolls when its content is larger than the dock, in BOTH directions. An egui panel otherwise
             // widens to its widest row (a long sample name) and snaps back there after every drag of its edge, so
             // the width the user drags to would never hold.
-            egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| f(app, ui));
+            if let Some(f) = f.take() {
+                egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| f(app, ui));
+            }
         };
         match side {
             Side::Left => {

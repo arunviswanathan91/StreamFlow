@@ -823,6 +823,10 @@ fn bayesian_and_flowgrid_clustering_run_from_the_screen_and_say_what_they_decide
         assert!(c.n_clusters >= 3, "{method:?}: {} clusters", c.n_clusters);
         assert!(app.status.contains(word), "{method:?}: {}", app.status);
         assert_eq!(c.confidence.is_some(), method == embed::ClusterMethod::Bayesian);
+        // the Jobs tab keeps the run with the backend asked for and the one that ran, the same as run_clustering says
+        let row = app.agent.jobs.last().unwrap();
+        assert_eq!((row.requested.as_deref(), row.actual.as_deref(), row.by), (Some(c.requested.label()), Some(c.actual.label()), None));
+        assert!(!row.fell_back());
     }
 }
 
@@ -6968,4 +6972,200 @@ fn run_pseudotime_orders_a_trajectory_and_makes_stage_populations() {
     assert!(!u.is_error && app.node_at(0, &["Pseudotime 1".to_string()]).is_err(), "{}", u.text);
     let no_root = app.run_tool("run_pseudotime", &j(r#"{"markers":["PE-A","APC-A"]}"#));
     assert!(no_root.is_error && no_root.text.contains("give the root"), "{}", no_root.text);
+}
+// ---- Activity and Jobs (the bottom dock's tabs) ----------------------------------------------------
+
+/// One agent call the way the window's inbox runs it: numbered, run under its step, logged with what it changed.
+fn agent_call(app: &mut App, tool: &str, input: &str) -> crate::assist::ToolOutput {
+    let seq = app.session.undo_seq();
+    let step = Some(app.agent.next_step());
+    let out = crate::jobs::with_origin(step, || app.run_tool(tool, &j(input)));
+    app.log_agent(tool, input, &out, seq);
+    out
+}
+
+fn two_samples() -> App {
+    let mut app = app_with_sample();
+    let mut rng = Rng::new(5);
+    let events = (0..1000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, 1.0, 2.0]).collect();
+    app.session.add_sample(LoadedSample::synthetic("u.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    app
+}
+
+/// Every piece of text drawn in a frame.
+fn drawn_text(out: &egui::FullOutput) -> Vec<String> {
+    fn walk(s: &egui::Shape, acc: &mut Vec<String>) {
+        match s {
+            egui::Shape::Text(t) => acc.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, acc)),
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for c in &out.shapes {
+        walk(&c.shape, &mut acc);
+    }
+    acc
+}
+
+const CELLS: &str = r#"{"sample":0,"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":0,"x_max":100000,"y_min":0,"y_max":50000}"#;
+const SMALL: &str = r#"{"sample":0,"parent":["Cells"],"name":"Small","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":30000}"#;
+const OTHER: &str = r#"{"sample":1,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000}"#;
+
+#[test]
+fn agent_steps_are_numbered_with_their_kind_and_the_samples_they_changed() {
+    let mut app = two_samples();
+    assert!(!agent_call(&mut app, "create_gate", CELLS).is_error);
+    assert!(!agent_call(&mut app, "get_gating_tree", "{}").is_error);
+    assert!(!agent_call(&mut app, "create_gate", OTHER).is_error);
+    let rows: Vec<(usize, &str, crate::assist::modes::Kind, Vec<(usize, usize)>)> = app.ai.activity.iter().map(|a| (a.n, a.command.as_str(), a.kind, a.touched.clone())).collect();
+    use crate::assist::modes::Kind;
+    assert_eq!(rows, vec![(1, "create_gate", Kind::Edit, vec![(0, 1)]), (2, "get_gating_tree", Kind::Read, vec![]), (3, "create_gate", Kind::Edit, vec![(1, 1)])]);
+    assert_eq!(app.agent_line().as_deref(), Some("Agent · step 3 create_gate"));
+    // wait_for_job polls job_status every second: one row, not one per poll
+    agent_call(&mut app, "job_status", r#"{"job":"x"}"#);
+    agent_call(&mut app, "job_status", r#"{"job":"x"}"#);
+    assert_eq!(app.ai.activity.len(), 4);
+    assert_eq!(app.agent.next_step(), 5);
+}
+
+#[test]
+fn undoing_a_step_takes_later_steps_on_the_same_samples_with_it_and_restore_puts_the_tree_back() {
+    let mut app = two_samples();
+    agent_call(&mut app, "create_gate", CELLS); // 1, sample 0
+    agent_call(&mut app, "get_gating_tree", "{}"); // 2, reads only
+    agent_call(&mut app, "create_gate", OTHER); // 3, sample 1
+    agent_call(&mut app, "create_gate", SMALL); // 4, sample 0, under step 1's gate
+    assert!(app.undo_plan(2).is_none(), "a read changed nothing");
+    let plan = app.undo_plan(1).unwrap();
+    assert_eq!((plan.steps.clone(), plan.pops.clone(), plan.by_hand), (vec![1, 4], vec![(0, 2)], 0), "step 4 depends on it, step 3 does not");
+    let before = format!("{:?}", app.session.tree(0));
+    assert!(app.undo_step(1));
+    assert!(app.session.tree(0).find(&["Cells"]).is_none());
+    assert!(app.session.tree(1).find(&["Big"]).is_some(), "the other sample keeps step 3");
+    assert!(app.ai.activity.iter().filter(|a| a.undone).map(|a| a.n).eq([1, 4]));
+    assert!(app.status.contains("Undid step 1 and 1 later step"), "{}", app.status);
+    assert!(app.undo_plan(1).is_none(), "already undone");
+    assert_eq!(app.restore_blocked(1), None);
+    assert!(app.restore_step(1));
+    assert_eq!(format!("{:?}", app.session.tree(0)), before, "the gating tree is back exactly");
+    assert!(app.ai.activity.iter().all(|a| !a.undone));
+    // undone again after the restore, it still takes both
+    assert_eq!(app.undo_plan(1).unwrap().pops, vec![(0, 2)]);
+}
+
+#[test]
+fn a_change_by_hand_is_counted_and_a_new_edit_blocks_restore() {
+    let mut app = two_samples();
+    agent_call(&mut app, "create_gate", CELLS);
+    app.run_tool("create_gate", &j(SMALL)); // the user's own change, not an agent step
+    let plan = app.undo_plan(1).unwrap();
+    assert_eq!((plan.pops.clone(), plan.by_hand), (vec![(0, 2)], 1));
+    assert!(app.undo_step(1));
+    assert!(app.status.contains("1 change made by hand"), "{}", app.status);
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"New","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":5000}"#));
+    assert!(app.restore_blocked(1).unwrap().contains("redo history is gone"));
+    assert!(!app.restore_step(1));
+    assert!(app.session.tree(0).find(&["Cells"]).is_none(), "nothing was redone");
+    // undone with Ctrl+Z instead of the tab: Restore points at Ctrl+Y
+    agent_call(&mut app, "create_gate", OTHER);
+    assert!(app.session.undo(1));
+    assert!(app.restore_blocked(2).unwrap().contains("Ctrl+Y"));
+}
+
+#[test]
+fn every_screen_has_activity_and_jobs_in_its_bottom_dock() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.open_tab(0, GateTree::ROOT).unwrap();
+    agent_call(&mut app, "create_gate", CELLS);
+    let all: Vec<Module> = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied()).collect();
+    for m in all {
+        app.set_module(m);
+        settle(&mut app, &ctx);
+        let own = app.own_bottom();
+        assert_eq!(app.bottom_tab(), if own.is_some() { agent_dock::Tab::Own } else { agent_dock::Tab::Activity }, "{m:?}");
+        app.open_activity(None);
+        frame(&mut app, &ctx);
+        let text = drawn_text(&frame(&mut app, &ctx));
+        assert!(text.iter().any(|t| t == "Activity (1)"), "{m:?} has no Activity tab: {text:?}");
+        assert!(text.iter().any(|t| t == "Jobs" || t.starts_with("Jobs (")), "{m:?} has no Jobs tab");
+        assert!(text.iter().any(|t| t.contains("create_gate")), "{m:?} does not list the step");
+        if let Some(title) = own {
+            assert!(text.iter().any(|t| t == title), "{m:?} lost its own bottom tab {title}");
+        }
+    }
+    // the workstation's own bottom panel is still what it opens on
+    let mut fresh = app_with_sample();
+    fresh.set_module(Module::Workstation);
+    assert_eq!(fresh.own_bottom(), Some("Statistics table"));
+    assert_eq!(fresh.bottom_tab(), agent_dock::Tab::Own);
+}
+
+#[test]
+fn the_agent_badge_opens_activity_and_says_the_session_mode() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let text = drawn_text(&frame(&mut app, &ctx));
+    let idle = if app.ai.enabled { "Agent" } else { "Agent off" };
+    assert!(text.iter().any(|t| t == idle), "{text:?}");
+    agent_call(&mut app, "create_gate", CELLS);
+    app.agent.mode = Some(crate::assist::modes::Mode::Audit);
+    app.open_activity(Some(1));
+    frame(&mut app, &ctx);
+    let text = drawn_text(&frame(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.contains("1 step")), "the badge counts steps: {text:?}");
+    assert!(text.iter().any(|t| t == "Session mode: audit"), "{text:?}");
+    assert!(text.iter().any(|t| t.contains("Undo this step")), "the selected step offers undo");
+}
+
+#[test]
+fn the_session_mode_and_steps_arrive_over_the_local_link() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let dir = std::env::temp_dir().join(format!("sf-mode-{}", crate::assist::bridge::new_token()));
+    let server = crate::assist::bridge::Server::start_in(app.ai.hub(), Some(dir.clone())).unwrap();
+    let d2 = dir.clone();
+    let client = std::thread::spawn(move || {
+        let mut c = crate::assist::bridge::Client::connect(Some(d2)).unwrap();
+        c.mode = Some(crate::assist::modes::Mode::Targeted);
+        c.call("create_gate", &j(CELLS)).unwrap()
+    });
+    while !client.is_finished() {
+        frame(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!client.join().unwrap().is_error);
+    assert_eq!(app.agent.mode, Some(crate::assist::modes::Mode::Targeted));
+    let a = app.ai.activity.last().unwrap();
+    assert_eq!((a.n, a.touched.clone()), (1, vec![(0, 1)]));
+    assert!(app.undo_step(1) && app.session.tree(0).find(&["Cells"]).is_none(), "an agent step over the link undoes from the tab");
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn block_states_and_provenance_tags_draw_and_link_to_their_step() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    agent_call(&mut app, "create_gate", CELLS);
+    let mut retry = false;
+    let out = ctx.run(egui::RawInput { screen_rect: Some(screen()), ..Default::default() }, |c| {
+        egui::CentralPanel::default().show(c, |ui| {
+            for b in [agent_dock::Block::Loading("Running run_qc"), agent_dock::Block::Empty("Load a file first"), agent_dock::Block::Zero("No events"), agent_dock::Block::Error("bad channel")] {
+                retry |= agent_dock::block_state(ui, b);
+            }
+            app.prov_tag(ui, "create_gate", None, None, None);
+            app.prov_tag(ui, "run_clustering", Some("10:02"), Some("FlowSOM"), Some("k-means"));
+            agent_dock::no_engine_tag(ui);
+            agent_dock::predicted_word(ui, true);
+        });
+    });
+    assert!(!retry);
+    let text = drawn_text(&out);
+    for want in ["Running run_qc", "Load a file first", "No events", "bad channel", "Retry", "create_gate · step 1", "run_clustering · 10:02 · FlowSOM → k-means", "no engine", "PREDICTED"] {
+        assert!(text.iter().any(|t| t == want), "missing {want}: {text:?}");
+    }
+    let row = agent_dock::JobRow { time: String::new(), label: "x".into(), by: None, secs: 1.0, result: String::new(), ok: true, requested: Some("FlowSOM".into()), actual: Some("k-means".into()) };
+    assert!(row.fell_back());
 }

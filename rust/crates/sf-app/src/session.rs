@@ -628,6 +628,21 @@ impl Session {
         self.states.get(sample).map_or(false, |s| !s.redo.is_empty())
     }
 
+    /// The number of the newest undo step made on any sample (it only grows; undo never lowers it).
+    pub fn undo_seq(&self) -> u64 {
+        self.undo_seq
+    }
+
+    /// How many of a sample's undo steps were made after undo step number `seq`.
+    pub fn undo_steps_after(&self, sample: usize, seq: u64) -> usize {
+        self.states.get(sample).map_or(0, |s| s.undo.iter().filter(|u| u.seq > seq).count())
+    }
+
+    /// How many steps a sample has to redo.
+    pub fn redo_len(&self, sample: usize) -> usize {
+        self.states.get(sample).map_or(0, |s| s.redo.len())
+    }
+
     fn restore(&mut self, sample: usize, snap: Snap) {
         match snap.comp {
             Some(Some((info, mode))) => {

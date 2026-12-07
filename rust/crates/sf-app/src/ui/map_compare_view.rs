@@ -191,7 +191,9 @@ impl App {
     pub fn disc_poll_compare_jobs(&mut self) -> bool {
         if let Some(job) = self.disc.cmp.job.as_mut() {
             if let Some(r) = job.poll() {
+                let (label, secs, by) = (job.label.clone(), job.elapsed().as_secs_f32(), job.origin);
                 self.disc.cmp.job = None;
+                let ok = r.is_ok();
                 match r {
                     Ok(v) if self.disc.input.as_ref().is_some_and(|i| i.n() == v.ce.len()) => {
                         self.disc.cmp.values = Some(v);
@@ -203,15 +205,20 @@ impl App {
                         self.disc.cmp.result = Some(Err(e));
                     }
                 }
+                let st = self.status.clone();
+                self.record_job(&label, secs, by, &st, ok, None, None);
             }
         }
         if let Some(job) = self.disc.cmp.inside_job.as_mut() {
             if let Some(r) = job.poll() {
+                let (label, secs, by) = (job.label.clone(), job.elapsed().as_secs_f32(), job.origin);
                 self.disc.cmp.inside_job = None;
                 self.status = match &r {
                     Ok(t) => format!("Groups tested inside {} clusters.", t.iter().filter(|c| c.result.is_ok()).count()),
                     Err(e) => format!("Inside each cluster: {e}"),
                 };
+                let st = self.status.clone();
+                self.record_job(&label, secs, by, &st, r.is_ok(), None, None);
                 self.disc.cmp.inside = Some(r);
             }
         }

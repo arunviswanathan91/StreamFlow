@@ -7,6 +7,25 @@ pub struct Job<T> {
     pub label: String,
     rx: Receiver<Result<T, String>>,
     started: Instant,
+    /// The agent step that started it (see [`with_origin`]); `None` when the user did.
+    pub origin: Option<usize>,
+}
+
+thread_local! {
+    static ORIGIN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The agent step running now on this thread (see [`with_origin`]).
+pub fn current_origin() -> Option<usize> {
+    ORIGIN.with(|o| o.get())
+}
+
+/// Run `f` with every job it spawns marked as started by agent step `step`.
+pub fn with_origin<R>(step: Option<usize>, f: impl FnOnce() -> R) -> R {
+    let before = ORIGIN.with(|o| o.replace(step));
+    let r = f();
+    ORIGIN.with(|o| o.set(before));
+    r
 }
 
 /// Start `f` on a new thread. A panic in `f` is reported as an error, never as a hang.
@@ -19,7 +38,7 @@ pub fn spawn<T: Send + 'static>(label: impl Into<String>, f: impl FnOnce() -> Re
         });
         let _ = tx.send(out);
     });
-    Job { label: label.into(), rx, started: Instant::now() }
+    Job { label: label.into(), rx, started: Instant::now(), origin: ORIGIN.with(|o| o.get()) }
 }
 
 impl<T> Job<T> {

@@ -211,6 +211,10 @@ impl App {
                         ui.close_menu();
                         self.toggle_focus();
                     }
+                    if item(ui, true, "Agent activity", "") {
+                        ui.close_menu();
+                        self.open_activity(None);
+                    }
                     if check(ui, self.ai.open, "Connect an AI agent", "F2") {
                         ui.close_menu();
                         self.ai.open = !self.ai.open;
@@ -393,6 +397,7 @@ impl App {
 
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.agent_badge(ui);
                     if let Some(job) = self.disc.job_label() {
                         ui.label(RichText::new(format!("⏳ {job}")).color(theme::warn()).size(12.0));
                         ui.add(egui::Spinner::new().size(14.0));

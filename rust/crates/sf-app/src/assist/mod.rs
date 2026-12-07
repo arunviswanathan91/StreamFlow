@@ -44,6 +44,8 @@ pub struct Request {
     pub tool: String,
     pub input: Json,
     pub reply: mpsc::Sender<ToolOutput>,
+    /// The session mode the agent's MCP server enforces, when it said (shown, never acted on, by the window).
+    pub mode: Option<modes::Mode>,
 }
 
 /// The sending side, held by the bridge's connection threads. A call blocks its thread until the UI thread has run
@@ -56,8 +58,13 @@ pub struct Hub {
 
 impl Hub {
     pub fn call(&self, tool: &str, input: Json) -> ToolOutput {
+        self.call_in(tool, input, None)
+    }
+
+    /// [`Hub::call`] from an agent whose MCP server runs in session mode `mode`.
+    pub fn call_in(&self, tool: &str, input: Json, mode: Option<modes::Mode>) -> ToolOutput {
         let (tx, rx) = mpsc::channel();
-        if self.tx.send(Request { tool: tool.to_string(), input, reply: tx }).is_err() {
+        if self.tx.send(Request { tool: tool.to_string(), input, reply: tx, mode }).is_err() {
             return ToolOutput::err("StreamFLOW is closing");
         }
         if let Some(ctx) = self.wake.lock().ok().and_then(|g| g.clone()) {

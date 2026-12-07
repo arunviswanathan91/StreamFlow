@@ -340,6 +340,14 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--agents") {
         app.open_agents_panel();
     }
+    // `--agent-demo` / `--agent-demo=jobs`: real agent steps in Activity, or the Jobs tab (screenshots)
+    if let Some(v) = args.iter().find_map(|a| a.strip_prefix("--agent-demo")) {
+        app.demo_agent(v == "=jobs");
+    }
+    // `--theme=light|dark`: this run only, the saved preference is left alone (screenshots)
+    if let Some(t) = flag("theme") {
+        app.theme_for_this_run(&t);
+    }
     if let Some(p) = flag("screenshot") {
         app.request_screenshot(PathBuf::from(p), 60);
     }

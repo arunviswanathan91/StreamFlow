@@ -177,6 +177,7 @@ pub fn run_bridged(when: WhenClosed, mode: Mode, headless: &mut dyn FnMut(&str, 
                     }
                 }
             };
+            client.mode = Some(mode);
             return match client.call(name, args) {
                 // a window this call started is a NEW, empty session: say so, or the agent is surprised that nothing
                 // it did before is loaded (the user had closed StreamFLOW between messages)

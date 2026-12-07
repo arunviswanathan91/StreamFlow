@@ -16,6 +16,17 @@ pub struct Activity {
     pub input: String,
     pub result: String,
     pub is_error: bool,
+    /// Step number, counted from 1 over the session (stays when old steps are dropped from the list).
+    pub n: usize,
+    /// Local time it ran, "HH:MM:SS".
+    pub time: String,
+    pub kind: crate::assist::modes::Kind,
+    /// The session's undo step number just before it ran: undo steps newer than this are its own.
+    pub seq_before: u64,
+    /// `(sample, undo steps)` it made on each sample it changed.
+    pub touched: Vec<(usize, usize)>,
+    /// Taken back from the Activity tab (Restore puts it back).
+    pub undone: bool,
 }
 
 pub struct State {
@@ -186,12 +197,18 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
                     ctx.request_repaint();
                     self.ai.shot = Some((req.reply, 0));
-                    self.log_agent("screenshot", "{}", &ToolOutput::ok("taken"));
+                    let seq = self.session.undo_seq();
+                    self.log_agent("screenshot", "{}", &ToolOutput::ok("taken"), seq);
                 }
                 continue;
             }
-            let out = self.run_tool(&req.tool, &req.input);
-            self.log_agent(&req.tool, &req.input.write(), &out);
+            if req.mode.is_some() {
+                self.agent.mode = req.mode;
+            }
+            let seq = self.session.undo_seq();
+            let step = Some(self.agent.next_step());
+            let out = crate::jobs::with_origin(step, || self.run_tool(&req.tool, &req.input));
+            self.log_agent(&req.tool, &req.input.write(), &out, seq);
             let _ = req.reply.send(out);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2)) && !ctx.wants_keyboard_input() {
@@ -209,8 +226,22 @@ impl App {
         self.ai.headless = true;
     }
 
-    fn log_agent(&mut self, command: &str, input: &str, out: &ToolOutput) {
-        self.ai.activity.push(Activity { command: command.to_string(), input: short(input, 200), result: short(&out.text, 400), is_error: out.is_error });
+    /// Add a step to the activity list; `seq_before` is the session's undo step number before it ran.
+    pub(crate) fn log_agent(&mut self, command: &str, input: &str, out: &ToolOutput, seq_before: u64) {
+        // wait_for_job asks job_status every second: one row for a run of them, not one per second
+        if command == "job_status" {
+            if let Some(last) = self.ai.activity.last_mut().filter(|a| a.command == "job_status" && a.input == short(input, 200)) {
+                last.result = short(&out.text, 400);
+                last.is_error = out.is_error;
+                last.time = super::agent_dock::clock();
+                return;
+            }
+        }
+        let n = self.agent.take_step();
+        let touched: Vec<(usize, usize)> = (0..self.session.samples().len()).map(|s| (s, self.session.undo_steps_after(s, seq_before))).filter(|&(_, k)| k > 0).collect();
+        let time = super::agent_dock::clock();
+        let kind = crate::assist::modes::kind(command);
+        self.ai.activity.push(Activity { command: command.to_string(), input: short(input, 200), result: short(&out.text, 400), is_error: out.is_error, n, time, kind, seq_before, touched, undone: false });
         if self.ai.activity.len() > 500 {
             self.ai.activity.remove(0);
         }

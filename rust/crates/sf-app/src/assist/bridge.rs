@@ -222,7 +222,8 @@ fn serve(conn: TcpStream, hub: &Hub, token: &str) {
             let input = req.get("input").cloned().unwrap_or_else(Json::obj);
             let given = req.get("proof").and_then(Json::as_str).unwrap_or("");
             match req.get("tool").and_then(Json::as_str) {
-                Some(tool) if same(given, &request_proof(token, &sn, &cn, tool, &input.write())) => hub.call(tool, input),
+                // the mode is shown in the window's Activity tab only; it is enforced in the agent's MCP process
+                Some(tool) if same(given, &request_proof(token, &sn, &cn, tool, &input.write())) => hub.call_in(tool, input, req.get("mode").and_then(Json::as_str).and_then(super::modes::Mode::parse)),
                 Some(_) => ToolOutput::err("refused: the request was not signed with this StreamFLOW's key (or was changed on the way)"),
                 None => ToolOutput::err("bad request: no tool"),
             }
@@ -265,6 +266,8 @@ pub struct Client {
     dir: std::path::PathBuf,
     /// Tests: sign with this instead of the published token.
     pub token_override: Option<String>,
+    /// The session mode this MCP server enforces, told to the window so its Activity tab can show it.
+    pub mode: Option<super::modes::Mode>,
 }
 
 const NOT_OPEN: &str = "StreamFLOW is not open (or its assistant link is switched off)";
@@ -274,7 +277,7 @@ impl Client {
     /// app is reachable right now.
     pub fn connect(dir: Option<std::path::PathBuf>) -> Result<Client, String> {
         let dir = dir.or_else(user_dir).ok_or("no user folder")?;
-        let c = Client { dir, token_override: None };
+        let c = Client { dir, token_override: None, mode: None };
         c.published().map_err(|e| e.to_string())?;
         Ok(c)
     }
@@ -305,6 +308,10 @@ impl Client {
             return Err(LinkError::NotReached(format!("the program on port {port} could not prove it is the StreamFLOW that wrote {FILE}; nothing was sent")));
         }
         let req = Json::obj().with("proof", Json::Str(request_proof(&token, &sn, &cn, tool, &input.write()))).with("tool", Json::Str(tool.to_string())).with("input", input.clone());
+        let req = match self.mode {
+            Some(m) => req.with("mode", Json::Str(m.label().to_string())),
+            None => req,
+        };
         writeln!(w, "{}", req.write()).map_err(|e| LinkError::NotReached(format!("lost the link before sending: {e}")))?;
         let _ = r.get_ref().set_read_timeout(None); // a command may take minutes (a large map)
         let line = read_line(&mut r, MAX_REPLY).ok_or(LinkError::Lost("StreamFLOW closed the link before answering (or the answer was too long)".into()))?;

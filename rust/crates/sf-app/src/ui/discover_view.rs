@@ -222,6 +222,11 @@ impl State {
         self.control_thr.get(ch).filter(|c| c.value == *t && c.transform == transform)
     }
 
+    /// The agent step that started the running map or clustering, if an agent did.
+    pub fn job_origin(&self) -> Option<usize> {
+        self.embed_job.as_ref().map(|j| j.origin).or_else(|| self.cluster_job.as_ref().map(|j| j.origin)).flatten()
+    }
+
     pub fn job_label(&self) -> Option<String> {
         self.embed_job.as_ref().map(|j| format!("{} {}s", j.label, j.elapsed().as_secs())).or_else(|| self.cluster_job.as_ref().map(|j| format!("{} {}s", j.label, j.elapsed().as_secs())))
     }
@@ -279,7 +284,10 @@ impl App {
         // collect finished jobs
         if let Some(job) = self.disc.embed_job.as_mut() {
             if let Some(r) = job.poll() {
+                let (label, secs, by) = (job.label.clone(), job.elapsed().as_secs_f32(), job.origin);
                 self.disc.embed_job = None;
+                // the map's method is what ran: an embedding never substitutes another
+                let m = r.as_ref().ok().map(|e| e.input.request.method.label().to_string());
                 match r {
                     Ok(e) => {
                         self.status = format!("Embedded {} events with {}.{}", e.input.n(), e.input.request.method.label(), e.quality.as_ref().map(|q| format!(" {}", embed::quality_text(q))).unwrap_or_default());
@@ -296,11 +304,15 @@ impl App {
                     }
                     Err(e) => self.status = format!("Embedding failed: {e}"),
                 }
+                let (st, ok) = (self.status.clone(), m.is_some());
+                self.record_job(&label, secs, by, &st, ok, m.clone(), m);
             }
         }
         if let Some(job) = self.disc.cluster_job.as_mut() {
             if let Some(r) = job.poll() {
+                let (label, secs, by) = (job.label.clone(), job.elapsed().as_secs_f32(), job.origin);
                 self.disc.cluster_job = None;
+                let backend = r.as_ref().ok().map(|c| (c.requested.label().to_string(), c.actual.label().to_string()));
                 match r {
                     Ok(c) => {
                         self.status = format!("{} made {} clusters. Separation {:.2} ({}).{}", c.actual.label(), c.n_clusters, c.separation, embed::separation_verdict(c.separation), c.notes.iter().map(|n| format!(" {n}.")).collect::<String>());
@@ -312,6 +324,9 @@ impl App {
                     }
                     Err(e) => self.status = format!("Clustering failed: {e}"),
                 }
+                let (st, ok) = (self.status.clone(), backend.is_some());
+                let (rq, ac) = backend.unzip();
+                self.record_job(&label, secs, by, &st, ok, rq, ac);
             }
         }
     }

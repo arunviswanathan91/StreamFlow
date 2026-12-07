@@ -16,6 +16,8 @@ struct Pending {
     work: Work,
     frames: u8,
     since: Instant,
+    /// The agent step that asked for it.
+    by: Option<usize>,
 }
 
 #[derive(Default)]
@@ -32,7 +34,8 @@ impl App {
         if self.act.pending.is_some() {
             return;
         }
-        self.act.pending = Some(Pending { label: label.into(), work: Box::new(work), frames: 0, since: Instant::now() });
+        let by = crate::jobs::current_origin();
+        self.act.pending = Some(Pending { label: label.into(), work: Box::new(work), frames: 0, since: Instant::now(), by });
     }
 
     pub fn is_busy(&self) -> bool {
@@ -79,6 +82,9 @@ impl App {
         if go {
             if let Some(p) = self.act.pending.take() {
                 (p.work)(self);
+                // slow work on the interface thread is a job too: the Jobs tab lists it with its time
+                let st = self.status.clone();
+                self.record_job(&p.label, p.since.elapsed().as_secs_f32(), p.by, &st, true, None, None);
             }
         }
     }

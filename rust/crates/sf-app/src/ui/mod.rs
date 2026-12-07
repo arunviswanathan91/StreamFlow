@@ -34,6 +34,7 @@ mod assistant_export;
 mod assistant_modules;
 pub use assistant_discover::MAX_WAIT_S;
 mod boolean_view;
+mod agent_dock;
 mod assistant_tools;
 mod assistant_view;
 mod activity;
@@ -214,6 +215,8 @@ pub struct App {
     capture: Option<Capture>,
     /// The AI assistant: its panel, chat, settings and the Claude Desktop link.
     pub ai: assistant_view::State,
+    /// The agent's Activity and Jobs tabs.
+    pub agent: agent_dock::State,
     /// Gate > Boolean population dialog.
     pub(crate) bool_dlg: boolean_view::State,
 }
@@ -273,6 +276,7 @@ impl App {
             shot: None,
             capture: None,
             ai: assistant_view::State::default(),
+            agent: agent_dock::State::default(),
             bool_dlg: boolean_view::State::default(),
         }
     }
@@ -516,26 +520,32 @@ impl App {
         self.shortcuts_window(ctx);
         self.assistant_panel(ctx);
         self.boolean_window(ctx);
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| match self.module {
-            Module::Workstation => self.workstation(ui, ctx),
-            Module::Compensation => self.compensation(ui),
-            Module::Statistics => self.statistics(ui),
-            Module::DimReduction => self.dimred(ui, ctx),
-            Module::Clustering => self.clustering(ui, ctx),
-            Module::Spectral => self.spectral(ui),
-            Module::CellCycle => self.cell_cycle_screen(ui),
-            Module::Proliferation => self.proliferation_screen(ui),
-            Module::Apoptosis => self.apoptosis_screen(ui),
-            Module::StatsComparison => self.comparison_screen(ui),
-            Module::Kinetic => self.kinetic_screen(ui),
-            Module::CrossSample => self.cross_sample_screen(ui),
-            Module::Classifier => self.classifier_screen(ui),
-            Module::Export => self.export_module(ui),
-            Module::Layout => self.layout_screen(ui, ctx),
-            Module::AnalysisLog => self.analysis_log(ui),
-            Module::Longitudinal => self.longitudinal_screen(ui),
-            Module::Scatter3d => self.scatter3d_screen(ui),
-            other => modules::placeholder(ui, other),
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| {
+            // screens with no side dock draw no dock at all: their Activity dock comes first
+            if docks::sides(self.module).iter().all(|(_, t)| t.is_none()) {
+                self.agent_bottom_dock(ui);
+            }
+            match self.module {
+                Module::Workstation => self.workstation(ui, ctx),
+                Module::Compensation => self.compensation(ui),
+                Module::Statistics => self.statistics(ui),
+                Module::DimReduction => self.dimred(ui, ctx),
+                Module::Clustering => self.clustering(ui, ctx),
+                Module::Spectral => self.spectral(ui),
+                Module::CellCycle => self.cell_cycle_screen(ui),
+                Module::Proliferation => self.proliferation_screen(ui),
+                Module::Apoptosis => self.apoptosis_screen(ui),
+                Module::StatsComparison => self.comparison_screen(ui),
+                Module::Kinetic => self.kinetic_screen(ui),
+                Module::CrossSample => self.cross_sample_screen(ui),
+                Module::Classifier => self.classifier_screen(ui),
+                Module::Export => self.export_module(ui),
+                Module::Layout => self.layout_screen(ui, ctx),
+                Module::AnalysisLog => self.analysis_log(ui),
+                Module::Longitudinal => self.longitudinal_screen(ui),
+                Module::Scatter3d => self.scatter3d_screen(ui),
+                other => modules::placeholder(ui, other),
+            }
         });
         self.plot_export_window(ctx);
         self.context_dialogs(ctx);
@@ -577,6 +587,13 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(&self.status).size(12.0)).truncate()).on_hover_text(&self.status);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(a) = self.agent_line() {
+                        if ui.add(egui::Label::new(RichText::new(&a).size(11.0).color(theme::muted())).sense(egui::Sense::click())).on_hover_text("Show it in Activity").clicked() {
+                            let n = self.ai.activity.last().map(|a| a.n);
+                            self.open_activity(n);
+                        }
+                        ui.add_space(10.0);
+                    }
                     if let Some(l) = self.session.log.last().filter(|_| self.session.log.len() > self.log_seen) {
                         ui.add(egui::Label::new(RichText::new(l).size(11.0).color(theme::warn())).truncate()).on_hover_text(l);
                     }
