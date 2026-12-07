@@ -100,6 +100,32 @@ pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
             f.push((Status::Warn, format!("{:.1} % of events saturated on {name}", 100.0 * sat)));
         }
     }
+    // values far outside the channel's declared range ($PnR): a -5.5 M event on a 4 M-range channel is a decoding
+    // or acquisition fault, not a cell, and stretched every default axis (FR-16). Unmixed data run negative, but not
+    // below minus the whole range
+    for c in 0..s.n_base {
+        let name = &s.channels[c];
+        let top = s.ranges.get(c).copied().unwrap_or(0.0);
+        if !(top > 0.0) || name.to_ascii_uppercase().contains("TIME") {
+            continue;
+        }
+        let d = s.channels.len();
+        let (mut n, mut worst) = (0usize, 0.0f64);
+        for r in 0..s.n_events {
+            let v = s.events[r * d + c] as f64;
+            if v > 2.0 * top || v < -top || !v.is_finite() {
+                n += 1;
+                if !v.is_finite() || v.abs() > worst.abs() {
+                    worst = v;
+                }
+            }
+        }
+        if n > 0 {
+            let share = n as f64 / s.n_events.max(1) as f64;
+            let text = format!("{n} event(s) on {name} lie far outside its range 0..{top:.0} (most extreme {worst:.0}): a decoding or acquisition fault; they are left out of default axis ranges");
+            f.push((if share >= 0.01 { Status::Fail } else { Status::Warn }, text));
+        }
+    }
     f.sort_by(|a, b| b.0.cmp(&a.0));
     Verdict { status: f.first().map_or(Status::Pass, |x| x.0), findings: f }
 }
@@ -677,5 +703,15 @@ mod rate_tests {
         assert!(v.status >= Status::Warn && v.line().contains("event rate was unstable"), "{}", v.line());
         let no_time = LoadedSample::synthetic("n.fcs", &["FSC-A"], vec![262_144.0], vec![1.0; 2000]);
         assert!(flow_rate(&no_time, RATE_SLICES).is_none());
+    }
+
+    #[test]
+    fn events_far_outside_the_declared_range_are_flagged() {
+        let mut ev: Vec<f32> = (0..2000).flat_map(|i| [1000.0 + i as f32, 500.0]).collect();
+        ev[2 * 7] = -5_500_000.0; // one event of FSC-A at -5.5 M on a 262144 range
+        let s = LoadedSample::synthetic("x.fcs", &["FSC-A", "FITC-A"], vec![262_144.0; 2], ev);
+        let v = verdict(&s, 0.0);
+        assert_eq!(v.status, Status::Warn, "{}", v.line());
+        assert!(v.line().contains("1 event(s) on FSC-A lie far outside") && v.line().contains("-5500000"), "{}", v.line());
     }
 }

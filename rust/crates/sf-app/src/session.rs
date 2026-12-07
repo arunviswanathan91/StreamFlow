@@ -453,8 +453,17 @@ impl Session {
         if finite.is_empty() {
             return None;
         }
-        let (x0, x1) = finite.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0.min(p.0), a.1.max(p.0)));
-        let (y0, y1) = finite.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0.min(p.1), a.1.max(p.1)));
+        // the whole population, except a few events far beyond the rest (FR-16: one event at -5.5 M squeezed every
+        // cell into a line): the 0.1..99.9 % range widened by half its span, capped at the real min and max
+        let robust = |mut v: Vec<f64>| -> (f64, f64) {
+            v.sort_by(f64::total_cmp);
+            let n = v.len();
+            let (q0, q1) = (v[(n - 1) / 1000], v[(n - 1) - (n - 1) / 1000]);
+            let span = (q1 - q0).max(f64::MIN_POSITIVE);
+            ((q0 - 0.5 * span).max(v[0]), (q1 + 0.5 * span).min(v[n - 1]))
+        };
+        let (x0, x1) = robust(finite.iter().map(|p| p.0).collect());
+        let (y0, y1) = robust(finite.iter().map(|p| p.1).collect());
         let pad = |lo: f64, hi: f64| {
             let span = if hi > lo { hi - lo } else { 1.0 };
             (lo - 0.01 * span, hi + 0.01 * span)
@@ -1958,6 +1967,17 @@ mod tests {
         let w4 = s3.apply_workspace_json(&Json::parse(&text).unwrap()).unwrap();
         assert!(w4.iter().any(|m| m.contains("a.fcs") && m.contains("not loaded")), "{w4:?}");
         assert!(s3.apply_workspace_json(&Json::parse("{}").unwrap()).is_err());
+    }
+
+    #[test]
+    fn auto_range_leaves_out_an_event_far_beyond_the_rest() {
+        let mut ev: Vec<f32> = (0..5000).flat_map(|i| [1000.0 + (i % 100) as f32 * 10.0, 2000.0 + (i % 37) as f32 * 10.0]).collect();
+        ev[0] = -5_500_000.0;
+        let mut s = Session::new();
+        let i = s.add_sample(crate::sample::LoadedSample::synthetic("x.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+        let w = s.open_population(i, GateTree::ROOT).unwrap();
+        let r = s.auto_range(w).unwrap();
+        assert!(r.x0 > -10_000.0 && r.x1 >= 1990.0, "{:?}", (r.x0, r.x1));
     }
 
     #[test]
