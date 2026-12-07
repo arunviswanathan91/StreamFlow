@@ -43,7 +43,8 @@ fn detectors_of(channels: &[String]) -> Vec<String> {
         .iter()
         .filter(|c| {
             let u = c.to_ascii_uppercase();
-            u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
+            // already compensated / unmixed channels are not detectors to compensate (ALTRA-2)
+            u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME") && !crate::sample::is_precompensated_name(c)
         })
         .cloned()
         .collect()

@@ -9,6 +9,16 @@ use std::path::{Path, PathBuf};
 
 pub const COMP_PREFIX: &str = "Comp-";
 pub const UNMIX_PREFIX: &str = "Unmix-";
+
+/// Name prefixes of channels whose values were ALREADY compensated or unmixed by the software that wrote the file
+/// (FlowJo exports `FJComp-`; StreamFLOW's own derived channels use `Comp-` / `Unmix-`). Compensating them again would
+/// compensate twice (ALTRA-2).
+pub const PRECOMPENSATED_PREFIXES: [&str; 3] = ["FJComp-", COMP_PREFIX, UNMIX_PREFIX];
+
+/// The channel name says its values are already compensated or unmixed.
+pub fn is_precompensated_name(c: &str) -> bool {
+    PRECOMPENSATED_PREFIXES.iter().any(|p| c.len() > p.len() && c[..p.len()].eq_ignore_ascii_case(p))
+}
 /// Prefix of the two channels holding an event's position on a pooled map (t-SNE / UMAP).
 pub const MAP_PREFIX: &str = "Map-";
 
@@ -180,6 +190,16 @@ impl LoadedSample {
         // keys differ between writers (`$SPILLOVER`, `$SPILL`, `SPILL`, ...); match on the bare name
         let v = self.keywords.iter().find(|(k, _)| matches!(k.trim().trim_start_matches('$'), "SPILLOVER" | "SPILL")).map(|(_, v)| v)?;
         Some(parse_spillover(v).map(|(detectors, spill)| CompInfo { detectors, spill, source: "embedded $SPILLOVER".into() }))
+    }
+
+    /// The file's OWN channels holding already compensated or unmixed values (e.g. FlowJo's `FJComp-` export of an
+    /// unmixed Aurora file); empty for raw data.
+    pub fn precompensated(&self) -> Vec<String> {
+        let fl = |c: &str| {
+            let u = c.to_ascii_uppercase();
+            !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
+        };
+        self.base_channels().iter().filter(|c| is_precompensated_name(c) && fl(c)).cloned().collect()
     }
 
     /// Fluorescence detectors that are not already derived `Comp-` channels.

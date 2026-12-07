@@ -399,7 +399,19 @@ impl App {
             ));
         }
         // FlowJo applies a file's own $SPILLOVER on opening; StreamFLOW does not, so say so where it is seen first
-        let raw: Vec<usize> = (0..self.session.samples().len()).filter(|&i| self.session.sample(i).comp.is_none() && !self.session.sample(i).unmixed).collect();
+        // files whose channels are already compensated or unmixed (FlowJo's FJComp- export) are not raw (ALTRA-2)
+        let pre: Vec<usize> = (0..self.session.samples().len()).filter(|&i| self.session.sample(i).comp.is_none() && !self.session.sample(i).precompensated().is_empty()).collect();
+        if let Some(&p0) = pre.first() {
+            let ch = self.session.sample(p0).precompensated();
+            out.push_str(&format!(
+                "ALREADY COMPENSATED: {} of {} sample(s) carry channels compensated or unmixed by the software that wrote them ({} channel(s) such as {}). Gate on those; do not compensate them again. check_compensation judges them as they are (no matrix needed): where each negative population sits and whether it drifts as another marker rises.\n",
+                pre.len(),
+                self.session.samples().len(),
+                ch.len(),
+                ch.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let raw: Vec<usize> = (0..self.session.samples().len()).filter(|&i| self.session.sample(i).comp.is_none() && !self.session.sample(i).unmixed && !pre.contains(&i)).collect();
         let with_matrix = raw.iter().filter(|&&i| matches!(self.session.sample(i).embedded_spillover(), Some(Ok(_)))).count();
         if !raw.is_empty() {
             out.push_str(&format!(

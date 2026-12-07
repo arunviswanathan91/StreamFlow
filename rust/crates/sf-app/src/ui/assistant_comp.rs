@@ -222,7 +222,12 @@ impl App {
                 Some(Err(e)) => format!("file matrix unreadable ({e})"),
                 None => "no matrix in the file".into(),
             };
-            let applied = s.comp.as_ref().map_or("not compensated".to_string(), |c| format!("compensated ({}, {} detectors)", c.source, c.detectors.len()));
+            let pre = s.precompensated();
+            let applied = match &s.comp {
+                Some(c) => format!("compensated ({}, {} detectors)", c.source, c.detectors.len()),
+                None if !pre.is_empty() => format!("already compensated in the file ({} channel(s) such as {}; do not compensate again)", pre.len(), pre[0]),
+                None => "not compensated".to_string(),
+            };
             out.push_str(&format!("  {i}: {} - {applied}; {embedded}\n", s.name));
         }
         let s = self.session.sample(si);
@@ -233,7 +238,16 @@ impl App {
         };
         match m {
             Some(m) => out.push_str(&format!("Sample {si} matrix, {what}:\n{}", matrix_table(&m))),
-            None => out.push_str(&format!("Sample {si} has no matrix; detectors that can be compensated: {}\n", detectors(s.base_channels()).join(", "))),
+            None => {
+                let pre = s.precompensated();
+                let raw = detectors(s.base_channels());
+                if !pre.is_empty() {
+                    out.push_str(&format!("Sample {si} has no matrix, and its file already holds {} compensated or unmixed channel(s) ({}): gate on them, do not compensate them again; check_compensation judges them as they are.\n", pre.len(), pre.join(", ")));
+                }
+                if !raw.is_empty() {
+                    out.push_str(&format!("Sample {si}{} raw detectors that can be compensated: {}\n", if pre.is_empty() { " has no matrix;" } else { "'s" }, raw.join(", ")));
+                }
+            }
         }
         if let Some(e) = &self.comp.matrix {
             if s.comp.as_ref() != Some(e) {
@@ -685,6 +699,46 @@ Physically impossible coefficient(s), likely a control on the wrong detector, a 
         )
     }
 
+    /// check_compensation without a matrix, on already compensated / unmixed data (ALTRA-5, ALTRA-14).
+    fn c_check_unmixed(&mut self, si: usize, input: &Json) -> R<ToolOutput> {
+        let gated = self.gated_copy(si, input)?;
+        let s: &LoadedSample = gated.as_ref().unwrap_or_else(|| self.session.sample(si));
+        let mut chans = s.precompensated();
+        if chans.is_empty() {
+            chans = s.channels.iter().filter(|c| c.starts_with(crate::sample::UNMIX_PREFIX)).cloned().collect();
+        }
+        let r = crate::comp_check::unmixed_check(s, &chans)?;
+        let label = |c: &str| self.session.marker(c).map(|m| format!("{c} ({m})")).unwrap_or_else(|| c.to_string());
+        let mut t = format!(
+            "Sample {si} ({}), {}, {} events: no matrix; the {} channel(s) are already compensated or unmixed, so they are judged as they are. Cuts between negative and positive: Otsu on asinh(x/150).\n",
+            s.name,
+            population_note(input),
+            r.n,
+            chans.len()
+        );
+        let off: Vec<&crate::comp_check::NegativeLevel> = r.levels.iter().filter(|l| l.offset).collect();
+        if off.is_empty() {
+            t.push_str("Every negative population sits near 0 (within twice its own spread, or under 500).\n");
+        } else {
+            t.push_str(&format!("Negative populations far from 0 ({}): on unmixed data a negative population should centre near 0; an offset usually means autofluorescence not extracted or an unmixing residual, and it moves every positive / negative cut on that channel:\n", off.len()));
+            for l in &off {
+                t.push_str(&format!("  {}: negatives centre at {:.0} (spread {:.0}, {} events)\n", label(&l.channel), l.centre, l.spread, l.n_negative));
+            }
+        }
+        if r.drifts.is_empty() {
+            t.push_str("No marker's negatives drift as another marker rises (drift under half their spread, or under 50): no sign of an unmixing error between any pair.\n");
+        } else {
+            t.push_str(&format!("{} pair(s) where B's NEGATIVE events move as A rises (A-bright against A-negative events; co-expression changes how many B cells are positive, not where B's negatives sit). Up = A's signal left in B, down = too much taken out. Judge each on the picture (view_plot A against B):\n", r.drifts.len()));
+            for x in r.drifts.iter().take(15) {
+                t.push_str(&format!("  {} -> {}: B's negatives {} by {:.0} (their spread {:.0}; {} A-bright events)\n", label(&x.a), label(&x.b), if x.drift > 0.0 { "rise" } else { "fall" }, x.drift.abs(), x.spread, x.n_bright));
+            }
+        }
+        t.push_str("All levels per channel: ");
+        t.push_str(&r.levels.iter().map(|l| format!("{} {:.0}±{:.0}", l.channel, l.centre, l.spread)).collect::<Vec<_>>().join(", "));
+        self.status = format!("AI agent checked the unmixing of sample {si} (no matrix).");
+        Ok(ToolOutput::ok(t))
+    }
+
     fn c_check(&mut self, input: &Json) -> R<ToolOutput> {
         let si = self.comp_sample(input)?;
         let s = self.session.sample(si);
@@ -694,7 +748,12 @@ Physically impossible coefficient(s), likely a control on the wrong detector, a 
             Some("editor") => self.comp.matrix.clone().ok_or("the Compensation editor holds no matrix")?,
             Some("embedded") => s.embedded_spillover().ok_or(format!("sample {si}'s file has no matrix"))??,
             Some(o) => return Err(format!("matrix must be applied, editor or embedded, not '{o}'")),
-            None => s.comp.clone().or_else(|| self.comp.matrix.clone()).or_else(|| s.embedded_spillover().and_then(Result::ok)).ok_or(format!("sample {si} has no matrix to check"))?,
+            None => match s.comp.clone().or_else(|| self.comp.matrix.clone()).or_else(|| s.embedded_spillover().and_then(Result::ok)) {
+                Some(m) => m,
+                // already compensated or unmixed data: judged as they are (ALTRA-5)
+                None if !s.precompensated().is_empty() || s.unmixed => return self.c_check_unmixed(si, input),
+                None => return Err(format!("sample {si} has no matrix to check, and its channels are not marked as already compensated (FJComp-, Comp-, Unmix-)")),
+            },
         };
         let threshold = input.get("threshold").and_then(Json::as_f64).unwrap_or(RESIDUAL_THRESHOLD);
         // the unstained tube's cut on each detector: the bright events are judged above it

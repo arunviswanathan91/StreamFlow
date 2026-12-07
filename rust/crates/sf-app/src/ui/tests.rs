@@ -8429,3 +8429,38 @@ fn a_quadrant_copies_and_edits_as_one_gate_within_its_group_only() {
     assert_eq!(cross(&app, 1), cross(&app, 0));
     assert_eq!(cross(&app, 2), c2, "Batch3 untouched by Batch1's edit");
 }
+
+/// ALTRA-2, -5, -14: FlowJo's FJComp- export of unmixed data is recognised as already compensated (never offered for
+/// compensation again), and check_compensation judges it as it is, without a matrix: where each negative population
+/// sits and whether one marker's negatives drift as another rises.
+#[test]
+fn already_compensated_channels_are_recognised_and_checked_without_a_matrix() {
+    let mut app = App::new();
+    let mut rng = Rng::new(21);
+    let mut gauss = move |m: f64, sd: f64| {
+        let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+        m + sd * (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    };
+    let mut ev = Vec::new();
+    for i in 0..20_000 {
+        let fsc = gauss(80_000.0, 10_000.0);
+        let a = if i % 10 < 3 { gauss(20_000.0, 4_000.0) } else { gauss(0.0, 150.0) };
+        let c = if i % 11 < 2 { gauss(25_000.0, 4_000.0) } else { gauss(0.0, 150.0) } + 0.08 * a;
+        let d = if i % 13 < 2 { gauss(30_000.0, 4_000.0) } else { gauss(3_000.0, 200.0) };
+        ev.extend([fsc as f32, a as f32, c as f32, d as f32]);
+    }
+    app.session.add_sample(LoadedSample::synthetic("b1.fcs", &["FSC-A", "FJComp-BV421-A", "FJComp-PE-A", "FJComp-APC-A"], vec![262_144.0; 4], ev));
+    let ov = app.run_tool("get_overview", &j("{}"));
+    assert!(ov.text.contains("ALREADY COMPENSATED: 1 of 1") && !ov.text.contains("NOT COMPENSATED"), "{}", ov.text);
+    let g = app.run_tool("get_compensation", &j("{}"));
+    assert!(g.text.contains("already compensated in the file") && !g.text.contains("detectors that can be compensated"), "{}", g.text);
+    let c = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(!c.is_error, "{}", c.text);
+    assert!(c.text.contains("no matrix") && c.text.contains("FJComp-APC-A: negatives centre at 29") || c.text.contains("FJComp-APC-A: negatives centre at 30"), "{}", c.text);
+    assert!(c.text.contains("FJComp-BV421-A -> FJComp-PE-A: B's negatives rise"), "{}", c.text);
+    // raw data still need a matrix
+    let mut raw = App::new();
+    raw.session.add_sample(LoadedSample::synthetic("r.fcs", &["FSC-A", "FITC-A", "PE-A"], vec![262_144.0; 3], vec![1.0; 300]));
+    let e = raw.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(e.is_error && e.text.contains("no matrix to check"), "{}", e.text);
+}
