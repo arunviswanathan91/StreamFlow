@@ -919,7 +919,26 @@ impl App {
 
     /// The marker-level table as tab-separated text (every cluster and marker; what "Copy" puts on the clipboard).
     pub fn markers_by_group_text(&mut self) -> Option<String> {
-        let (groups, rows) = self.markers_by_group()?;
+        self.markers_by_group_text_for(true)
+    }
+
+    /// The marker levels by group; with `all` false only the rows whose group difference passes p x tests < 0.05
+    /// (else the 10 smallest p), and a line saying how many were left out (ALTRA-29: 180 rows for 12 x 15 x 4).
+    pub fn markers_by_group_text_for(&mut self, all: bool) -> Option<String> {
+        let (groups, mut rows) = self.markers_by_group()?;
+        let total = rows.len();
+        if !all {
+            let signif: Vec<_> = rows.iter().filter(|r| r.p_adjusted.is_some_and(|p| p < 0.05)).cloned().collect();
+            rows = if signif.is_empty() {
+                let mut tested: Vec<_> = rows.iter().filter(|r| r.p.is_some()).cloned().collect();
+                tested.sort_by(|a, b| a.p.unwrap_or(1.0).total_cmp(&b.p.unwrap_or(1.0)));
+                tested.truncate(10);
+                tested
+            } else {
+                signif
+            };
+        }
+        let shown = rows.len();
         let feats = self.disc.input.as_ref()?.request.features.clone();
         let mut t = format!("cluster\tmarker\t{}\tp\tp x tests\n", groups.iter().map(|g| format!("{g} mean of sample medians\t{g} SD\t{g} n\t{g} left out")).collect::<Vec<_>>().join("\t"));
         for r in &rows {
@@ -942,6 +961,9 @@ impl App {
             let n = odd.len();
             odd.truncate(6);
             t += &format!("Caution: {n} cluster/marker level(s) differ 2-fold or more between the groups — such a cluster may hold different cells in each group (look with view_map split by group, or cluster with more clusters): {}{}\n", odd.join("; "), if n > 6 { "; ..." } else { "" });
+        }
+        if shown < total {
+            t += &format!("{shown} of {total} cluster/marker rows shown ({}); all_markers true lists every row.\n", if rows.iter().all(|r| r.p_adjusted.is_some_and(|p| p < 0.05)) && shown > 0 { "those with p x tests < 0.05" } else { "none passes p x tests < 0.05: the smallest p" });
         }
         Some(t)
     }

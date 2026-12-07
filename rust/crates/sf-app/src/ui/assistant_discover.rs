@@ -480,7 +480,7 @@ impl App {
                     t.push_str("\n\nCluster sizes by group (tab-separated; % of each sample's pooled events, tests across groups):\n");
                     t.push_str(&g);
                 }
-                if let Some(m) = self.markers_by_group_text() {
+                if let Some(m) = self.markers_by_group_text_for(input.get("all_markers").and_then(Json::as_bool).unwrap_or(false)) {
                     t.push_str("\nMarker levels inside each cluster by group:\n");
                     t.push_str(&m);
                 }

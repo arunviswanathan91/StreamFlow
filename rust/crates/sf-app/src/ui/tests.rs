@@ -3808,6 +3808,11 @@ fn marker_levels_inside_a_cluster_are_compared_between_groups_when_cluster_sizes
     let text = app.markers_by_group_text().unwrap();
     assert_eq!(text.lines().count(), 1 + 8, "{text}");
     assert!(text.contains("Control left out") && text.contains("0.10000"), "{text}");
+    // ALTRA-29: the agent's text keeps only the rows that pass, or the smallest p, and says how many it left out
+    let short = app.markers_by_group_text_for(false).unwrap();
+    // here none passes and there are only 8: the 10 smallest p are all of them, so nothing is left out
+    assert_eq!(short.lines().count(), text.lines().count(), "{short}");
+    assert!(!short.contains("rows shown"), "{short}");
 }
 
 #[test]
