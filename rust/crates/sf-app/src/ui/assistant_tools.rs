@@ -140,7 +140,8 @@ pub(crate) fn fmt_val(v: f64) -> String {
 fn describe_gate(g: &Gate) -> String {
     // a set of events (an approved cluster or rule, a subsample, an imported list) has no axes: say what it is
     if let GateKind::Indexed(rows) = &g.kind {
-        return format!("event set of {} event(s): a cluster, rule, map region, subsample or import, not a drawn gate", rows.len());
+        // short: it is repeated on every cluster line of a tree (ALTRA-36); the population name says which cluster
+        return format!("event set, {} events (not a drawn gate)", rows.len());
     }
     let kind = match g.kind {
         GateKind::Rectangle => "rectangle",

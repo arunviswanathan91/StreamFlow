@@ -274,6 +274,7 @@ impl App {
             [one] => format!("Detectors: {}\n", one.join(", ")),
             many => format!("The samples have {} different detector sets (panels):\n{}\n", many.len(), many.iter().map(|d| format!("  {}", d.join(", "))).collect::<Vec<_>>().join("\n")),
         };
+        let mut stained_samples: Vec<(usize, String, String)> = Vec::new();
         for i in 0..self.session.samples().len() {
             let s = self.session.sample(i);
             let dets = detectors(s.base_channels());
@@ -299,10 +300,30 @@ impl App {
                 (Some(a), Some(b)) => format!("named for {a}, but its brightest detector is {b}: check"),
                 (Some(a), None) => format!("named for {a}"),
                 (None, _) if looks_unstained => "unstained control".to_string(),
-                (None, Some(b)) => format!("not named as a control (brightest detector {b}); probably a stained sample"),
+                (None, Some(b)) => {
+                    stained_samples.push((i, s.name.clone(), b.clone()));
+                    continue;
+                }
                 (None, None) => "no fluorescence detectors".into(),
             };
             out.push_str(&format!("  {i}: {} - {verdict}\n", s.name));
+        }
+        // the stained samples: listed when few, summed up when many (ALTRA-10: 90 lines for an experiment of samples)
+        match stained_samples.len() {
+            0 => {}
+            k if k <= 6 => {
+                for (i, name, b) in &stained_samples {
+                    out.push_str(&format!("  {i}: {name} - not named as a control (brightest detector {b}); probably a stained sample\n"));
+                }
+            }
+            k => out.push_str(&format!(
+                "  {k} samples are not named as controls and look like stained samples ({}{}).\n",
+                stained_samples.iter().take(5).map(|(i, n, _)| format!("{i} {n}")).collect::<Vec<_>>().join(", "),
+                if k > 5 { ", ..." } else { "" }
+            )),
+        }
+        if !stained_samples.is_empty() && stained_samples.len() == self.session.samples().len() {
+            out.push_str("No single-stain, FMO or unstained tube is among the samples: compensation cannot be computed from controls here (use the files' own matrices, or estimate_spillover from tube pairs).\n");
         }
         Ok(out.trim_end().to_string())
     }
@@ -808,13 +829,25 @@ Physically impossible coefficient(s), likely a control on the wrong detector, a 
                 }
                 match &bright {
                     Ok((nb, _)) if off.is_empty() => text.push_str(&format!("The {nb} positive {d} events lie flat in every other detector after compensation (tilt under 1 %, or a drift within half their own spread). A bright end that only looks WIDER after compensation, reaching further below zero on the logicle axis, is spreading error, not a tilt: judge the middle of the population, not its edge.\n")),
-                    Ok((nb, _)) => {
+                    Ok((nb, rows)) => {
+                        let n = m.detectors.len();
                         let i = m.detectors.iter().position(|x| x == d).unwrap_or(0);
+                        // the stain's true row is its current row plus the residual vector worked back through the
+                        // matrix (compensated = raw x S^-1, so a row error delta shows as delta x S^-1): the value to try
+                        // for d into det is s[d][det] + sum over k of residual[k] x S[k][det]. Adding the pair's own
+                        // residual alone suggested "0.00 %, try 0.00 %" when the tilt came through another row (ALTRA-7)
+                        let r: Vec<f64> = m.detectors.iter().map(|x| rows.iter().find(|row| &row.0 == x).map_or(0.0, |row| row.1)).collect();
                         text.push_str(&format!("The {nb} positive {d} events are NOT flat after compensation (their tilt from dim-positive to bright, as on the picture):\n"));
                         for (det, res, shift) in &off {
                             let jj = m.detectors.iter().position(|x| x == det).unwrap_or(0);
-                            let now = 100.0 * m.spill[i * m.detectors.len() + jj];
-                            text.push_str(&format!("  {det}: tilted {} by {:+.1} % (drifts {shift:+.0} across the population): {}; {d} into {det} is {now:.2} %, try about {:.2} %\n", if *res > 0.0 { "up" } else { "down" }, 100.0 * res, if *res > 0.0 { "under-compensated" } else { "over-compensated" }, (now + 100.0 * res).max(0.0)));
+                            let now = 100.0 * m.spill[i * n + jj];
+                            let worked = now + 100.0 * (0..n).filter(|&k| k != i).map(|k| r[k] * m.spill[k * n + jj]).sum::<f64>();
+                            let advice = if (worked - now).abs() < 0.01 {
+                                format!("{d} into {det} is {now:.2} %, and changing it would not remove the tilt: it is carried through other rows of the matrix (the spillover of the detectors {d} spills into); correct those first")
+                            } else {
+                                format!("{d} into {det} is {now:.2} %, try about {:.2} %", worked.max(0.0))
+                            };
+                            text.push_str(&format!("  {det}: tilted {} by {:+.1} % (drifts {shift:+.0} across the population): {}; {advice}\n", if *res > 0.0 { "up" } else { "down" }, 100.0 * res, if *res > 0.0 { "under-compensated" } else { "over-compensated" }));
                         }
                     }
                     Err(e) => text.push_str(&format!("(The bright population could not be judged: {e}.)\n")),

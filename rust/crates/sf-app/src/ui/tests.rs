@@ -4521,6 +4521,11 @@ fn an_agent_computes_applies_checks_and_tunes_compensation_and_sees_it() {
     assert!(t.text.contains("15.") && t.text.contains("→ 5.00 %") && t.text.contains("Applied to 3 sample(s)"), "{}", t.text);
     let bad = app.run_tool("check_compensation", &j(r#"{"sample":0}"#)).text;
     assert!(bad.contains("FITC-A vs PE-A: r = +") && bad.contains("under-compensated"), "{bad}");
+    // the value to try is worked back through the matrix (ALTRA-7): about the true 15 %, not 5 % plus a residual
+    if let Some(k) = bad.find("try about ") {
+        let v: f64 = bad[k + 10..].split(' ').next().unwrap().parse().unwrap();
+        assert!((v - 15.0).abs() < 3.0, "suggested {v} %, true 15 %: {bad}");
+    }
     app.run_tool("set_spillover", &j(r#"{"from":"FITC-A","into":"PE-A","percent":15}"#));
     assert!(app.run_tool("check_compensation", &j(r#"{"sample":0}"#)).text.contains("No pair with FITC-A correlates"));
 
@@ -8501,4 +8506,20 @@ fn an_agent_groups_samples_from_a_table_edits_the_groups_and_hears_what_was_skip
     let f = app.run_tool("agent_folders", &j("{}"));
     assert!(f.text.contains("create_sample_group reads .csv/.tsv/.txt") && f.text.contains("summary_plot writes"), "{}", f.text);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ALTRA-10: an experiment of stained samples is summed up, not listed one line per sample.
+#[test]
+fn finding_controls_among_many_stained_samples_sums_them_up() {
+    let mut app = comp_app();
+    let found = app.run_tool("find_single_stain_controls", &j("{}")).text;
+    assert!(found.contains("2: sample.fcs - not named as a control") && !found.contains("No single-stain"), "{found}");
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    for i in 0..9 {
+        let ev: Vec<f32> = (0..400).flat_map(|_| [50_000.0, 20_000.0, (rng.next_f64() * 5000.0) as f32, (rng.next_f64() * 9000.0) as f32]).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("donor{i}.fcs"), &["FSC-A", "SSC-A", "FITC-A", "PE-A"], vec![262_144.0; 4], ev));
+    }
+    let found = app.run_tool("find_single_stain_controls", &j("{}")).text;
+    assert!(found.contains("9 samples are not named as controls") && found.contains("No single-stain, FMO or unstained tube") && !found.contains("4: donor4.fcs"), "{found}");
 }

@@ -684,7 +684,7 @@ impl App {
                 }
                 let raw = v.as_f64().ok_or(format!("the threshold of {k} must be a number (in the channel's data values)"))?;
                 self.disc.thresholds.insert(ch.clone(), tf.apply(raw));
-                self.disc.thr_basis.insert(ch, format!("set by an AI agent ({raw})"));
+                self.disc.thr_basis.insert(ch, "set by an AI agent".into()); // the value is shown beside it already (ALTRA-34)
             }
         }
         if let Some(rules) = input.get("rules").and_then(Json::as_arr) {
