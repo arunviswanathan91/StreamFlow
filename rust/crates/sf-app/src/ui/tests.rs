@@ -7389,3 +7389,102 @@ fn the_qc_screen_shows_the_qc_tools_numbers() {
     assert!(t.text.contains(&format!("target {} +/- {} (CV {:.1}%)", assistant_tools::fmt_val(c.mean), assistant_tools::fmt_val(c.sd), 100.0 * c.sd / c.mean.abs())), "{}", t.text);
     assert_eq!(lj.rejected.is_empty(), t.text.contains("No run is rejected."));
 }
+
+/// Plan fuse step 4: the Compensation panels show compute_compensation's controls, condition number and spreading
+/// (the screen's Compute runs the tool itself); the Spectral Models tab is compare_unmixing's table and its Panel
+/// diagnostics tab is check_panel's dyes and measured spillover.
+#[test]
+fn the_compensation_and_spectral_panels_show_the_tools_numbers() {
+    let gated = || {
+        let mut app = comp_app();
+        app.set_headless();
+        app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":40000,"x_max":60000,"apply_to":"all_samples"}"#));
+        app
+    };
+    let mut app = gated();
+    app.comp.quick_pop = vec!["Cells".into()];
+    app.comp.method = 0;
+    let input = app.comp_compute_input();
+    app.comp_compute();
+    let mut tool = gated();
+    let t = tool.run_tool("compute_compensation", &input);
+    assert!(!t.is_error, "{}", t.text);
+    let r = app.comp.report.clone().expect("the screen keeps the tool's report");
+    assert_eq!(r.method, "refined");
+    assert_eq!(app.comp.matrix.as_ref().unwrap().spill, tool.comp.matrix.as_ref().unwrap().spill, "the screen's matrix is the tool's");
+    assert_eq!(r.controls.len(), 2);
+    for c in &r.controls {
+        let want = format!("sample {} ({}) on {}: {} of {} events used, {} positive above {}", c.sample, c.name, c.detector, c.n_clean, c.n_events, c.n_pos, assistant_tools::fmt_val(c.pos_min));
+        assert!(t.text.contains(&want) && t.text.contains(&format!("stain index {:.1}", c.stain_index)), "{want}\n{}", t.text);
+    }
+    let m = app.comp.matrix.clone().unwrap();
+    let q = assistant_comp::quality(&m.spill, m.detectors.len(), &m.detectors);
+    assert!(t.text.contains(&format!("Condition number {:.1} ({})", q.condition, assistant_comp::condition_word(q.condition))), "{}", t.text);
+    for (a, b, v) in r.spreading.as_ref().unwrap().iter().take(6) {
+        assert!(t.text.contains(&format!("{a} into {b} {v:.2}")), "{a} into {b} {v:.2}: {}", t.text);
+    }
+    let ctx = egui::Context::default();
+    app.set_module(Module::Compensation);
+    // a tall window, so the panels under the matrix are all on screen
+    let tall = |app: &mut App, ctx: &egui::Context| ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 2600.0))), ..Default::default() }, |c| app.show(c));
+    tall(&mut app, &ctx);
+    let text = drawn_text(&tall(&mut app, &ctx));
+    for want in ["Spillover estimate and quality", "made the matrix shown", "Controls", "FMO thresholds", "Applied matrix"] {
+        assert!(text.iter().any(|s| s == want), "missing {want}: {text:?}");
+    }
+    for c in &r.controls {
+        assert!(text.contains(&format!("{:.1}", c.stain_index)), "stain index {:.1} not drawn", c.stain_index);
+    }
+    assert!(text.contains(&format!("{:.1}", q.condition)));
+
+    // Spectral: needs the multi-stain fixtures
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED (spectral part): fixtures missing");
+        return;
+    }
+    let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "bv711 alone", "unstained", "multistain-bv421-pe-fitc-apc-bv711-AF700"].iter().map(|n| dir.join(format!("{n}.fcs"))).collect();
+    let mut app = App::new();
+    app.set_headless();
+    app.load_files(&files);
+    app.set_module(Module::Spectral);
+    frame(&mut app, &ctx);
+    let input = app.spectral_compare_input().with("max_events", sf_core::json::Json::Num(1500.0));
+    let u = app.run_tool("compare_unmixing", &input);
+    assert!(!u.is_error, "{}", u.text);
+    let c = app.spec.compare.clone().unwrap();
+    assert!(u.text.contains(&format!("{} tube(s)", c.tubes)) && u.text.contains(&c.verdict));
+    assert_eq!(c.rows.iter().filter(|r| r.recommended).count(), 1);
+    for row in &c.rows {
+        assert!(u.text.contains(&format!("  {}: {:.2}x the OLS spread; median offset from 0 up to {}", row.label, row.ratio, assistant_tools::fmt_val(row.offset))), "{}: {}", row.label, u.text);
+    }
+    app.set_dock(super::docks::Side::Right, true);
+    frame(&mut app, &ctx);
+    let text = drawn_text(&frame(&mut app, &ctx));
+    for want in ["Spread of absent dyes, relative to OLS", "Recommended"] {
+        assert!(text.iter().any(|s| s == want), "missing {want}: {text:?}");
+    }
+    for row in &c.rows {
+        assert!(text.contains(&format!("{:.2}", row.ratio)), "ratio {:.2} of {} not drawn", row.ratio, row.label);
+    }
+    // Panel diagnostics: check_panel on the same sample
+    app.spec.panel_tab = true;
+    let si = app.spectral_panel_sample();
+    assert_eq!(si, 7, "the stained sample, not a control");
+    let p = app.run_tool("check_panel", &j(&format!(r#"{{"sample":{si}}}"#)));
+    frame(&mut app, &ctx);
+    let text = drawn_text(&frame(&mut app, &ctx));
+    assert!(text.iter().any(|s| s == "Dyes on this panel"), "{text:?}");
+    let s = app.session.sample(si);
+    let chans: Vec<(String, Option<String>)> = s.base_channels().iter().map(|c| (c.clone(), app.session.marker(c))).collect();
+    let (matched, _) = crate::panel_check::conflicts(&chans, 30);
+    assert!(p.text.contains(&format!("{} channel(s) matched", matched.len())), "{}", p.text);
+    for (ch, f, e) in &matched {
+        assert!(p.text.contains(&format!("{ch} = {f} ({e} nm)")), "{ch}: {}", p.text);
+        assert!(text.iter().any(|s| s == f) && text.contains(&format!("{e} nm")), "{f} not drawn");
+    }
+    for line in p.text.lines().filter(|l| l.contains(" into ") && l.trim_end().ends_with('%')) {
+        let pct = line.rsplit(": ").next().unwrap().trim_end_matches(" %").trim();
+        assert!(text.iter().any(|s| s == pct), "{pct} from '{line}' not drawn");
+    }
+}

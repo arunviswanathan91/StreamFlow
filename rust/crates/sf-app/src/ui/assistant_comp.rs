@@ -42,8 +42,15 @@ pub fn matrix_table(m: &CompInfo) -> String {
     out
 }
 
-/// The matrix's condition number and its most similar signature pairs (cosine of the spillover rows).
-fn quality_lines(spill: &[f64], d: usize, dets: &[String]) -> String {
+/// The matrix's condition number and its most similar signature pairs (cosine of the spillover rows, 0.8 or more,
+/// most similar first). The Compensation screen and compute_compensation both read this.
+#[derive(Debug, Clone)]
+pub struct Quality {
+    pub condition: f64,
+    pub similar: Vec<(String, String, f64)>,
+}
+
+pub fn quality(spill: &[f64], d: usize, dets: &[String]) -> Quality {
     let condition = match sf_core::linalg::singular_values(spill, d, d) {
         Ok(sv) if !sv.is_empty() => {
             let (mx, mn) = (sv.iter().cloned().fold(f64::MIN, f64::max), sv.iter().cloned().fold(f64::MAX, f64::min));
@@ -54,12 +61,55 @@ fn quality_lines(spill: &[f64], d: usize, dets: &[String]) -> String {
     let cos = crate::comp_wizard::cosine_matrix(spill, d);
     let mut pairs: Vec<(f64, usize, usize)> = (0..d).flat_map(|i| ((i + 1)..d).map(move |j| (i, j))).map(|(i, j)| (cos[i * d + j], i, j)).collect();
     pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let similar: Vec<String> = pairs.iter().take_while(|p| p.0 >= 0.8).map(|(c, i, j)| format!("{} and {} {c:.2}", short(&dets[*i]), short(&dets[*j]))).collect();
+    let similar = pairs.iter().take_while(|p| p.0 >= 0.8).map(|(c, i, j)| (short(&dets[*i]), short(&dets[*j]), *c)).collect();
+    Quality { condition, similar }
+}
+
+/// How a condition number reads: under 10 stable, under 30 acceptable, else poorly conditioned.
+pub fn condition_word(c: f64) -> &'static str {
+    if c < 10.0 { "stable" } else if c < 30.0 { "acceptable" } else { "poorly conditioned: compensation will amplify noise" }
+}
+
+fn quality_lines(spill: &[f64], d: usize, dets: &[String]) -> String {
+    let q = quality(spill, d, dets);
+    let similar: Vec<String> = q.similar.iter().map(|(a, b, c)| format!("{a} and {b} {c:.2}")).collect();
     format!(
-        "Condition number {condition:.1} ({}). {}",
-        if condition < 10.0 { "stable" } else if condition < 30.0 { "acceptable" } else { "poorly conditioned: compensation will amplify noise" },
+        "Condition number {:.1} ({}). {}",
+        q.condition,
+        condition_word(q.condition),
         if similar.is_empty() { "No two signatures are similar (all cosines below 0.8).".to_string() } else { format!("Similar signatures (cosine >= 0.8; hard to tell apart): {}.", similar.join(", ")) }
     )
+}
+
+/// What the last compute_compensation measured, kept for the Compensation screen (its panels read these numbers and
+/// never compute their own).
+#[derive(Debug, Clone, Default)]
+pub struct CompReport {
+    /// The method key compute_compensation was given (refined, huber, ols, medians, slope) and its label.
+    pub method: String,
+    pub method_label: String,
+    pub population: String,
+    /// One row per control; empty for medians and slope, which do not report per control.
+    pub controls: Vec<ControlRow>,
+    pub rounds: usize,
+    pub residual_slope: f64,
+    /// Spillover spreading, from → into and the value, largest first; None when the method does not measure it.
+    pub spreading: Option<Vec<(String, String, f64)>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlRow {
+    pub sample: usize,
+    pub name: String,
+    pub detector: String,
+    pub n_events: usize,
+    pub n_clean: usize,
+    pub n_pos: usize,
+    pub pos_min: f64,
+    pub stain_index: f64,
+    /// Badge labels, and whether one makes the control unusable.
+    pub warnings: Vec<String>,
+    pub blocks: bool,
 }
 
 fn short(d: &str) -> String {
@@ -390,6 +440,7 @@ impl App {
         }
         self.comp.use_matrix(r.matrix.clone(), r.notes.clone());
         self.comp.for_sample = Some(controls[0].0);
+        self.comp.report = Some(CompReport { method: if est == Estimator::Slope { "slope" } else { "medians" }.into(), method_label: est.label().into(), population: population_note(input), ..CompReport::default() });
         match input.get("apply_to").and_then(Json::as_str).unwrap_or("none") {
             "none" => out.push_str("It is in the Compensation editor, not applied. Check it with check_compensation (matrix \"editor\") on the controls, then apply_compensation."),
             target => {
@@ -469,6 +520,16 @@ impl App {
         let d = used.len();
         let mut top: Vec<(f64, usize, usize)> = (0..d * d).filter(|k| k / d != k % d).map(|k| (r.spread[k], k / d, k % d)).filter(|t| t.0 > 0.0).collect();
         top.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let rows: Vec<ControlRow> = r
+            .reports
+            .iter()
+            .map(|c| {
+                let badges: Vec<crate::comp_wizard::Badge> = c.badges.iter().copied().filter(|b| !(gated_input && *b == crate::comp_wizard::Badge::NoScatterCleanup)).collect();
+                ControlRow { sample: c.sample, name: self.session.sample(c.sample).name.clone(), detector: short(&c.detector), n_events: c.n_events, n_clean: c.n_clean, n_pos: c.n_pos, pos_min: c.pos_min, stain_index: c.stain_index, warnings: badges.iter().map(|b| b.label().to_string()).collect(), blocks: badges.iter().any(|b| b.blocks()) }
+            })
+            .collect();
+        let key = match method { crate::comp_wizard::Method::Huber => "huber", crate::comp_wizard::Method::LeastSquares => "ols", _ => "refined" };
+        self.comp.report = Some(CompReport { method: key.into(), method_label: method.label().into(), population: population_note(input), controls: rows, rounds: r.rounds, residual_slope: r.residual_slope, spreading: Some(top.iter().map(|(v, i, j)| (short(&used[*i]), short(&used[*j]), *v)).collect()) });
         if !top.is_empty() {
             out.push_str(&format!(
                 " Spillover spreading (noise SD added per sqrt of intensity; above about 1 hides dim populations in that detector), largest: {}.",

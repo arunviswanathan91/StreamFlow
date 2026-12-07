@@ -27,9 +27,10 @@ impl Side {
 pub fn sides(m: Module) -> [(Side, Option<&'static str>); 3] {
     let (l, r, b): (Option<&str>, Option<&str>, Option<&str>) = match m {
         Module::Workstation => (Some("Populations"), Some("Inspector"), Some("Statistics table")),
-        Module::Compensation => (Some("Compensation"), None, Some("Check this matrix")),
+        Module::Compensation => (Some("Compensation"), Some("Applied matrix"), Some("Check this matrix")),
         Module::Qc => (Some("Files"), Some("Instrument"), None),
         Module::DimReduction | Module::Clustering => (Some("Setup"), Some("Clusters"), None),
+        Module::Spectral => (Some("Setup"), Some("Unmixing check"), None),
         Module::Export | Module::Plugins | Module::AnalysisLog => (None, None, None),
         _ => (Some("Setup"), None, None),
     };
@@ -53,7 +54,8 @@ impl Default for DockState {
 /// How a module's docks start: settings and side panels open, tables folded — except the compensation check,
 /// which is part of the screen's job.
 fn default_state(m: Module) -> DockState {
-    DockState { bottom: m == Module::Compensation, ..DockState::default() }
+    // Compensation opens with its matrix check below and the applied matrix beside it, as in the demo
+    DockState { bottom: m == Module::Compensation, right: m == Module::Compensation, ..DockState::default() }
 }
 
 impl App {

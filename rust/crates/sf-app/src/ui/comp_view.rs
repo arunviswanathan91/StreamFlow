@@ -12,7 +12,7 @@ pub struct State {
     pub(super) wiz: super::comp_wizard_view::WizState,
     pub(super) sample: usize,
     /// Per sample: the detector it is a single-stain control for.
-    controls: Vec<Option<String>>,
+    pub(super) controls: Vec<Option<String>>,
     slope: bool,
     /// Quick compute on this population of each control (empty = all events).
     pub(super) quick_pop: Vec<String>,
@@ -27,6 +27,10 @@ pub struct State {
     pub prev_x: String,
     pub prev_y: String,
     prev_tex: Option<(u64, egui::TextureHandle, egui::TextureHandle)>,
+    /// What the last compute_compensation measured (the panels under the editor read it).
+    pub(crate) report: Option<super::assistant_comp::CompReport>,
+    /// The method the "Compute from the controls" button passes (index into comp_panels::METHODS).
+    pub(super) method: usize,
 }
 
 /// Fluorescence detectors of a sample: area channels that are not scatter, time or already compensated.
@@ -272,8 +276,20 @@ impl App {
             });
         });
         });
+        self.dock(ui, super::docks::Side::Right, 300.0, |app, ui| app.comp_applied_dock(ui, si));
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(16.0))).show_inside(ui, |ui| {
             self.comp_check_panel(ui, si);
+            // the editor takes the height it needs (up to about half the screen, then it scrolls); the panels below
+            // fill the rest
+            let editor_h = (ui.available_height() * 0.5).max(160.0);
+            self.comp_matrix_editor(ui, editor_h);
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical().id_salt("comp_panels").auto_shrink([false, false]).show(ui, |ui| self.comp_panels(ui));
+        });
+    }
+
+    fn comp_matrix_editor(&mut self, ui: &mut egui::Ui, max_h: f32) {
+        {
             let Some(m) = self.comp.matrix.as_mut() else { return };
             let k = m.detectors.len();
             if k == 0 {
@@ -285,7 +301,7 @@ impl App {
                 theme::caption(ui, "values in percent · diagonal fixed at 100%");
             });
             ui.add_space(6.0);
-            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::both().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new("comp_grid").spacing([4.0, 4.0]).min_col_width(64.0).show(ui, |ui| {
                     ui.label("");
                     for d in &m.detectors {
@@ -314,7 +330,7 @@ impl App {
                     }
                 });
             });
-        });
+        }
     }
 }
 

@@ -489,6 +489,9 @@ impl App {
         );
         t.push_str(&af_note);
         let fmt = super::assistant_tools::fmt_val;
+        // the verdict among models that report negatives as measured; a clipping model is named separately
+        let open_best = order.iter().copied().find(|&i| !scores[i].model.clips()).unwrap_or(best);
+        let mut report = super::spectral_view::UnmixCompare { tubes: tubes_data.len(), af: af_note.trim().to_string(), ..Default::default() };
         for &i in &order {
             let s = &scores[i];
             let mut flags = Vec::new();
@@ -509,12 +512,14 @@ impl App {
                 fmt(off.iter().cloned().fold(0.0, f64::max)),
                 if flags.is_empty() { String::new() } else { format!(" ({})", flags.join("; ")) }
             ));
+            report.rows.push(super::spectral_view::UnmixModelRow { label: s.model.label().to_string(), ratio: s.ratio, offset: off.iter().cloned().fold(0.0, f64::max), caveats: flags, recommended: i == open_best });
         }
         let ols = scores.iter().find(|s| s.model == Model::Ols).unwrap();
         let b = &scores[best];
         if b.model != Model::Ols {
             let per: Vec<String> = (0..f).filter(|&k| b.spread[k].is_finite()).map(|k| format!("{} {} -> {}", model.fluors[k], fmt(ols.spread[k]), fmt(b.spread[k]))).collect();
             t.push_str(&format!("Spread per dye, OLS -> {}: {}.\n", b.model.label(), per.join(", ")));
+            report.per_dye = Some((b.model.label().to_string(), (0..f).filter(|&k| b.spread[k].is_finite()).map(|k| (model.fluors[k].clone(), ols.spread[k], b.spread[k])).collect()));
         }
         let how = |m: Model| -> &'static str {
             match m {
@@ -530,14 +535,14 @@ impl App {
         if f == d {
             t.push_str(&format!("With as many dyes as detectors ({d}) every least-squares model has exactly one answer, so OLS and both WLS give the same result; only a constraint (NNLS) or fewer dyes changes it.\n"));
         }
-        // the verdict among models that report negatives as measured; a clipping model is named separately
-        let open_best = order.iter().copied().find(|&i| !scores[i].model.clips()).unwrap_or(best);
         let ob = &scores[open_best];
-        if ob.ratio > 0.97 {
-            t.push_str("Verdict: no model that reports negative values as measured beats OLS by more than 3% here; OLS is the simplest choice.\n");
+        report.verdict = if ob.ratio > 0.97 {
+            "Verdict: no model that reports negative values as measured beats OLS by more than 3% here; OLS is the simplest choice.".to_string()
         } else {
-            t.push_str(&format!("Verdict: {} keeps absent dyes tightest ({:.0}% less spread than OLS): {}.\n", ob.model.label(), 100.0 * (1.0 - ob.ratio), how(ob.model)));
-        }
+            format!("Verdict: {} keeps absent dyes tightest ({:.0}% less spread than OLS): {}.", ob.model.label(), 100.0 * (1.0 - ob.ratio), how(ob.model))
+        };
+        t.push_str(&report.verdict);
+        t.push('\n');
         if b.model.clips() && b.ratio < ob.ratio * 0.97 {
             t.push_str(&format!(
                 "{} shows {:.0}% less spread than OLS, but partly because it cannot report a value below 0: negatives pile up at 0 instead of spreading around it, which hides spread rather than removing it, and a dim population close to 0 can be squeezed onto the negatives. Use it ({}) when negative values themselves are the problem.\n",
@@ -549,6 +554,8 @@ impl App {
         if !skipped.is_empty() {
             t.push_str(&format!("Not compared: {}.\n", skipped.join("; ")));
         }
+        report.skipped = skipped;
+        self.spec.compare = Some(report);
         t.push_str("The controls are what these models are judged on; a fully stained sample has no events known to lack a dye. Nothing was changed.");
         Ok(t)
     }

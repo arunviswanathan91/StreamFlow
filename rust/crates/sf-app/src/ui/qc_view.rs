@@ -278,7 +278,7 @@ impl App {
     }
 
     /// A bordered panel with a title and the tool it comes from on the right.
-    fn qc_panel(ui: &mut egui::Ui, title: &str, source: &str, body: impl FnOnce(&mut egui::Ui)) {
+    pub(super) fn qc_panel(ui: &mut egui::Ui, title: &str, source: &str, body: impl FnOnce(&mut egui::Ui)) {
         egui::Frame::none().fill(theme::panel()).stroke(egui::Stroke::new(1.0f32, theme::line())).rounding(6.0).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {

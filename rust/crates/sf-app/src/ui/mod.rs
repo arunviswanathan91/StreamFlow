@@ -1,6 +1,7 @@
 //! The egui front end: a left navigation rail (collapsible, like the original app's sidebar), a module
 //! host, and a status strip. All state lives in [`Session`]; each module draws it and forwards input.
 
+mod comp_panels;
 mod comp_view;
 mod analysis_view;
 mod assistant_adapt;
