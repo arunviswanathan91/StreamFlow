@@ -227,6 +227,8 @@ impl Session {
     /// The FlowJo workspace text for every loaded sample, with notes on anything left out.
     pub fn to_wsp(&mut self) -> (String, Vec<String>) {
         let mut notes = Vec::new();
+        // what was not written, grouped per population and reason: one line for a cluster left out of 90 samples
+        let mut skips: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
         // FlowJo's saved count of every population (it recomputes them; they let a reader check the file)
         let all_counts: Vec<Vec<usize>> = (0..self.samples.len()).map(|si| self.evaluation(si).map(|e| e.counts.clone()).unwrap_or_default()).collect();
         let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Workspace xmlns:gating=\"http://www.isac-net.org/std/Gating-ML/v2.0/gating\" xmlns:data-type=\"http://www.isac-net.org/std/Gating-ML/v2.0/datatypes\" xmlns:transforms=\"http://www.isac-net.org/std/Gating-ML/v2.0/transformations\" version=\"20.0\" flowJoVersion=\"10.6.2\" curGroup=\"All Samples\" creator=\"StreamFLOW\">\n");
@@ -235,7 +237,18 @@ impl Session {
         for id in &ids {
             let _ = write!(x, "<SampleRef sampleID=\"{id}\"/>");
         }
-        x.push_str("</SampleRefs></Group></GroupNode></Groups>\n<SampleList>\n");
+        x.push_str("</SampleRefs></Group></GroupNode>");
+        // the app's sample groups become FlowJo groups (FR-20: they were dropped); members by sample name
+        for g in self.groups.iter().filter(|g| g.name != crate::session::ALL_SAMPLES) {
+            let _ = write!(x, "<GroupNode name=\"{}\" annotation=\"\" owningGroup=\"{}\"><Group name=\"{}\"><SampleRefs>", esc(&g.name), esc(&g.name), esc(&g.name));
+            for (si, s) in self.samples.iter().enumerate() {
+                if g.members.iter().any(|m| m == &s.name) {
+                    let _ = write!(x, "<SampleRef sampleID=\"{}\"/>", ids[si]);
+                }
+            }
+            x.push_str("</SampleRefs></Group></GroupNode>");
+        }
+        x.push_str("</Groups>\n<SampleList>\n");
         for (si, s) in self.samples.iter().enumerate() {
             let tree = &self.states[si].tree;
             let label = &s.name;
@@ -259,7 +272,10 @@ impl Session {
             let _ = write!(x, "<Sample>\n<DataSet uri=\"{}\" sampleID=\"{}\"/>\n", esc(&uri), ids[si]);
             if let Some(c) = &s.comp {
                 let n = c.detectors.len();
-                let _ = write!(x, "<transforms:spilloverMatrix spectral=\"0\" prefix=\"{COMP_PREFIX}\" name=\"Acquisition-defined\" version=\"FlowJo-10.6.2\" suffix=\"\"><data-type:parameters>");
+                // FlowJo's "Acquisition-defined" is the file's own matrix; a computed or edited one keeps its own name (FR-20)
+                let from_file = c.source.contains("$SPILL") || c.source.contains("SPILLOVER") || c.source.to_ascii_lowercase().contains("embedded");
+                let mname = if from_file { "Acquisition-defined".to_string() } else { format!("StreamFLOW: {}", c.source.chars().take(60).collect::<String>()) };
+                let _ = write!(x, "<transforms:spilloverMatrix spectral=\"0\" prefix=\"{COMP_PREFIX}\" name=\"{}\" version=\"FlowJo-10.6.2\" suffix=\"\"><data-type:parameters>", esc(&mname));
                 for d in &c.detectors {
                     let _ = write!(x, "<data-type:parameter data-type:name=\"{}\" userProvidedCompInfix=\"{COMP_PREFIX}{}\"/>", esc(d), esc(d));
                 }
@@ -299,7 +315,7 @@ impl Session {
             // the tree, written depth first with an explicit stack (any depth: no recursion); a population that
             // cannot be written takes what is below it along
             #[allow(clippy::too_many_arguments)]
-            fn write_children(tree: &GateTree, n: NodeId, axes: &BTreeMap<String, ScaleSpec>, usable: &dyn Fn(&str) -> bool, written: &HashSet<NodeId>, out: &mut String, notes: &mut Vec<String>, label: &str, counts: &[usize], si: usize) {
+            fn write_children(tree: &GateTree, n: NodeId, axes: &BTreeMap<String, ScaleSpec>, usable: &dyn Fn(&str) -> bool, written: &HashSet<NodeId>, out: &mut String, skips: &mut BTreeMap<(String, String), Vec<String>>, label: &str, counts: &[usize], si: usize) {
                 enum Step {
                     /// Write the `<Subpopulations>` of a node.
                     Kids(NodeId),
@@ -335,6 +351,9 @@ impl Session {
                     let path = || names.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join("/");
                     let count = counts.get(k).copied().unwrap_or(0);
                     let open = match tree.kind(k) {
+                        // an event set (an approved cluster, a rule, a map region, a subsample) is a list of events, which no
+                        // FlowJo gate holds; said as such, not as "a gate on a channel FlowJo cannot see ()" (FR-13)
+                        Ok(NodeKind::Gate(g)) if matches!(g.kind, GateKind::Indexed(_)) => Err("an event set (a cluster, rule, map region or subsample), which a FlowJo gate cannot hold; export_events writes its events".to_string()),
                         Ok(NodeKind::Gate(g)) => {
                             let chans_ok = usable(&g.x_chan) && g.y_chan.as_deref().map_or(true, |y| usable(y));
                             match (chans_ok, gate_xml(g, axes)) {
@@ -375,14 +394,25 @@ impl Session {
                             work.push(Step::End(end, true));
                             work.push(Step::Kids(k));
                         }
-                        Err(e) => notes.push(format!("{label}: '{}' not written, with what is below it: {e}", path())),
+                        Err(e) => skips.entry((path(), e)).or_default().push(label.to_string()),
                     }
                 }
             }
-            write_children(tree, GateTree::ROOT, &axes, &usable, &written, &mut x, &mut notes, label, &all_counts[si], si);
+            write_children(tree, GateTree::ROOT, &axes, &usable, &written, &mut x, &mut skips, label, &all_counts[si], si);
             x.push_str("</SampleNode>\n</Sample>\n");
         }
         x.push_str("</SampleList>\n</Workspace>\n");
+        let total = self.samples.len();
+        for ((path, why), labels) in skips {
+            let whom = if labels.len() == 1 {
+                labels[0].clone()
+            } else if labels.len() == total {
+                format!("all {total} samples")
+            } else {
+                format!("{} samples ({}{})", labels.len(), labels.iter().take(3).cloned().collect::<Vec<_>>().join(", "), if labels.len() > 3 { ", ..." } else { "" })
+            };
+            notes.push(format!("{whom}: '{path}' not written, with what is below it: {why}"));
+        }
         (x, notes)
     }
 }
@@ -436,6 +466,26 @@ mod dangling_tests {
         assert!(!xml.contains("Dependent name=\"Picked\"") && !xml.contains("name=\"A and Picked\"") && !xml.contains("name=\"Below\""), "{xml}");
         assert!(notes.iter().any(|n| n.contains("'A and Picked' not written") && n.contains("'Picked'")), "{notes:?}");
         assert!(xml.contains("<OrNode name=\"A or B\"") && xml.contains("Dependent name=\"B\""), "{xml}");
+        // FR-13: the event set says what it is, never an empty "()"
+        assert!(notes.iter().any(|n| n.contains("'Picked' not written") && n.contains("an event set")) && !notes.iter().any(|n| n.contains("()")), "{notes:?}");
+    }
+
+    #[test]
+    fn groups_and_matrix_names_reach_flowjo_and_skips_are_grouped() {
+        let mut s = Session::new();
+        for name in ["a.fcs", "b.fcs", "c.fcs"] {
+            let ev: Vec<f32> = (0..100).flat_map(|i| [i as f32, (i * 3 % 100) as f32]).collect();
+            let i = s.add_sample(crate::sample::LoadedSample::synthetic(name, &["FSC-A", "SSC-A"], vec![1024.0; 2], ev));
+            s.states[i].tree.add_gate(GateTree::ROOT, "Cluster 1", Gate::indexed(vec![1, 2, 3])).unwrap();
+        }
+        s.create_group("Stim", &[0, 2]).unwrap();
+        let m = crate::sample::CompInfo { detectors: vec!["FSC-A".into(), "SSC-A".into()], spill: vec![1.0, 0.1, 0.0, 1.0], source: "computed from 2 controls".into() };
+        s.set_compensation(0, &m, sf_core::compensation::Mode::Standard).unwrap();
+        let (xml, notes) = s.to_wsp();
+        assert!(xml.contains("<GroupNode name=\"Stim\"") && xml.contains("<Group name=\"Stim\"><SampleRefs><SampleRef sampleID=\"1\"/><SampleRef sampleID=\"3\"/></SampleRefs>"), "{xml}");
+        assert!(xml.contains("name=\"StreamFLOW: computed from 2 controls\"") && !xml.contains("Acquisition-defined"), "{xml}");
+        assert_eq!(notes.len(), 1, "one line for the same population in every sample: {notes:?}");
+        assert!(notes[0].starts_with("all 3 samples: 'Cluster 1' not written"), "{notes:?}");
     }
 }
 
