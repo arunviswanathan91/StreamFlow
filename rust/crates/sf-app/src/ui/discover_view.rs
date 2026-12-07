@@ -60,6 +60,9 @@ pub struct State {
     pub features: Vec<(String, bool)>,
     features_for: Option<usize>,
     pub cofactor: f64,
+    /// How `cofactor` was chosen when StreamFLOW chose it from the data (spectral data, ALTRA-28); None when typed or
+    /// the default.
+    pub cofactor_basis: Option<String>,
     /// Map on the standard logicle instead of arcsinh (`cofactor` is then not used).
     pub logicle: bool,
     pub umap: bool,
@@ -152,6 +155,7 @@ impl Default for State {
             features: vec![],
             features_for: None,
             cofactor: 150.0,
+            cofactor_basis: None,
             logicle: false,
             umap: true,
             variant: MapVariant::Standard,
@@ -581,7 +585,9 @@ impl App {
         if !self.disc.logicle {
             ui.horizontal(|ui| {
                 ui.label("arcsinh cofactor");
-                ui.add(egui::DragValue::new(&mut self.disc.cofactor).range(0.0..=100_000.0).speed(1.0));
+                if ui.add(egui::DragValue::new(&mut self.disc.cofactor).range(0.0..=100_000.0).speed(1.0)).changed() {
+                    self.disc.cofactor_basis = None; // typed by the user: no longer the one chosen from the data
+                }
             });
             theme::caption(ui, "0 = no transform");
         }

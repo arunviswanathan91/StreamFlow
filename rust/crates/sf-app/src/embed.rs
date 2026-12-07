@@ -6,6 +6,7 @@
 //! are computed on the MARKER values, never on the 2-D coordinates (their distances are not metric).
 //! Everything here is plain data in / plain data out so it can run on a worker thread.
 
+use crate::sample::LoadedSample;
 use crate::session::Session;
 use sf_core::cluster::{flowsom, FlowSom, Scale, Scaler};
 use sf_core::discovery::{self, Rule};
@@ -113,6 +114,47 @@ impl FeatureTransform {
             FeatureTransform::Logicle => format!("logicle (T {}, W {}, M {}, A {})", LOGICLE_STD.0, LOGICLE_STD.1, LOGICLE_STD.2, LOGICLE_STD.3),
         }
     }
+}
+
+/// An arcsinh cofactor for spectral (unmixed) data, from the data, with how it was chosen; None for conventional data
+/// (where the usual 150 stays). Spectral: a channel already unmixed or compensated in the file, a spectral cytometer in
+/// $CYT, or fluorescence channels with a range of millions. The cofactor is three times the spread of the negative
+/// values (1.4826 x their median distance below 0, a half-normal's SD), the median over the markers, to two
+/// significant digits, 150..20000; 6000 when too few negative values are there to measure.
+pub fn suggest_cofactor(samples: &[&LoadedSample], features: &[String]) -> Option<(f64, String)> {
+    let fluor = |c: &str| {
+        let u = c.to_ascii_uppercase();
+        !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
+    };
+    let spectral = samples.iter().any(|s| {
+        let cyt = s.keywords.iter().find(|(k, _)| k.trim_start_matches('$').eq_ignore_ascii_case("CYT")).map(|(_, v)| v.to_ascii_lowercase()).unwrap_or_default();
+        !s.precompensated().is_empty()
+            || ["aurora", "northern lights", "id7000", "sp6800", "cytek", "symphony a5 se", "discover s8"].iter().any(|k| cyt.contains(k))
+            || s.channels.iter().zip(&s.ranges).any(|(c, &r)| fluor(c) && r >= 1_000_000.0)
+    });
+    if !spectral {
+        return None;
+    }
+    let mut spreads = Vec::new();
+    for f in features.iter().filter(|f| fluor(f)) {
+        let mut neg: Vec<f64> = Vec::new();
+        for s in samples {
+            let Some(c) = s.channels.iter().position(|x| x == f) else { continue };
+            let d = s.channels.len();
+            let step = (s.n_events / 20_000).max(1);
+            neg.extend((0..s.n_events).step_by(step).map(|r| s.events[r * d + c] as f64).filter(|v| *v < 0.0 && v.is_finite()).map(f64::abs));
+        }
+        if neg.len() >= 200 {
+            spreads.push(1.4826 * sf_core::stats::median(&neg));
+        }
+    }
+    if spreads.is_empty() {
+        return Some((6000.0, "the usual value for spectral data: too few negative values to measure their spread".to_string()));
+    }
+    let raw = (3.0 * sf_core::stats::median(&spreads)).clamp(150.0, 20_000.0);
+    let mag = 10f64.powf(raw.log10().floor() - 1.0);
+    let c = (raw / mag).round() * mag;
+    Some((c, format!("chosen for spectral data: 3 x the spread of the negative values ({:.0}, median over {} marker(s))", sf_core::stats::median(&spreads), spreads.len())))
 }
 
 #[derive(Debug, Clone)]
@@ -1687,4 +1729,20 @@ mod tests {
         assert!(worst < 0.75 && s.ari < 0.8, "{s:?}");
     }
 
+
+    #[test]
+    fn spectral_data_get_a_cofactor_from_their_negatives() {
+        let mut rng = sf_core::rng::Rng::new(3);
+        let mut gauss = |sd: f64| {
+            let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
+            sd * (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        };
+        let ev: Vec<f32> = (0..20_000).flat_map(|i| [50_000.0, if i % 3 == 0 { 40_000.0 } else { gauss(1000.0) as f32 }]).collect();
+        let s = LoadedSample::synthetic("x.fcs", &["FSC-A", "BV421-A"], vec![4_194_304.0; 2], ev);
+        let (c, why) = suggest_cofactor(&[&s], &["BV421-A".to_string()]).unwrap();
+        assert!((2500.0..=3500.0).contains(&c), "{c} {why}");
+        assert!(why.contains("spectral"), "{why}");
+        let conv = LoadedSample::synthetic("y.fcs", &["FSC-A", "FITC-A"], vec![262_144.0; 2], vec![1.0; 4]);
+        assert!(suggest_cofactor(&[&conv], &["FITC-A".to_string()]).is_none());
+    }
 }

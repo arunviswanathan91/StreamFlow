@@ -173,10 +173,29 @@ impl App {
         }
         if let Some(c) = num(input, "cofactor").filter(|&c| c > 0.0) {
             self.disc.cofactor = c;
+            self.disc.cofactor_basis = None;
             self.disc.logicle = false;
         }
         if let Some(s) = num(input, "seed") {
             self.disc.seed = s.max(0.0) as u64;
+        }
+        // the default cofactor 150 suits conventional data; on spectral (unmixed) data the negatives spread over
+        // thousands and 150 splits every negative population in two (ALTRA-28): chosen from the data, and said
+        let untouched = num(input, "cofactor").is_none() && !self.disc.logicle && self.disc.cofactor > 0.0 && (self.disc.cofactor == 150.0 || self.disc.cofactor_basis.is_some());
+        if untouched {
+            let chosen: Vec<&crate::sample::LoadedSample> = (0..n).filter(|&i| self.disc.sel.get(i).copied().unwrap_or(false)).map(|i| self.session.sample(i)).collect();
+            let feats: Vec<String> = self.disc.features.iter().filter(|f| f.1).map(|f| f.0.clone()).collect();
+            match crate::embed::suggest_cofactor(&chosen, &feats) {
+                Some((c, why)) => {
+                    self.disc.cofactor = c;
+                    self.disc.cofactor_basis = Some(why);
+                }
+                None if self.disc.cofactor_basis.is_some() => {
+                    self.disc.cofactor = 150.0;
+                    self.disc.cofactor_basis = None;
+                }
+                None => {}
+            }
         }
         Ok(())
     }
@@ -184,7 +203,7 @@ impl App {
     fn d_pool_text(&self) -> String {
         let n = self.disc.sel.iter().filter(|&&s| s).count();
         let feats: Vec<String> = self.disc.features.iter().filter(|f| f.1).map(|f| self.session.channel_label(&f.0)).collect();
-        let tf = if self.disc.logicle { "logicle".to_string() } else if self.disc.cofactor > 0.0 { format!("arcsinh (cofactor {})", self.disc.cofactor) } else { "untransformed".into() };
+        let tf = if self.disc.logicle { "logicle".to_string() } else if self.disc.cofactor > 0.0 { format!("arcsinh (cofactor {}{})", self.disc.cofactor, self.disc.cofactor_basis.as_ref().map(|b| format!(", {b}")).unwrap_or_default()) } else { "untransformed".into() };
         format!(
             "{n} sample(s), up to {} events each{}, {} markers ({}), {tf}, seed {}",
             fmt_n(self.disc.per_sample),
