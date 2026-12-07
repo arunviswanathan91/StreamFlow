@@ -543,6 +543,19 @@ pub struct ClusterResult {
     pub notes: Vec<String>,
     /// The request that made these clusters (for re-running them, e.g. to judge their stability).
     pub request: ClusterRequest,
+    /// FlowSOM with k chosen by consensus: the PAC of every k tried (lower = fewer ambiguous pairs); empty otherwise.
+    pub pac: Vec<(usize, f64)>,
+}
+
+/// Each cluster's MEM label (Diggins et al. 2017: each cluster against all other events, on the clustering scale;
+/// markers at |MEM| >= 2), the text describe_clusters prints. `None` when the labels do not cover the pooled events.
+pub fn mem_labels(input: &EmbedInput, c: &ClusterResult, feats: &[String]) -> Option<Vec<String>> {
+    let d = input.d();
+    if c.labels.len() != input.n() {
+        return None;
+    }
+    let m = sf_core::mem::mem_scores(&input.feats, input.n(), d, &c.labels, c.n_clusters).ok()?;
+    Some((0..c.n_clusters).map(|k| sf_core::mem::mem_label(&m.scores[k * d..(k + 1) * d], feats, 2.0)).collect())
 }
 
 /// How reproducible each cluster is (Hennig, "Cluster-wise assessment of cluster stability", Computational
@@ -696,6 +709,7 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
     let scaler = Scaler::fit(&input.feats, n, d, req.scale);
     let x = scaler.transform(&input.feats, n);
     let (mut confidence, mut notes) = (None, Vec::new());
+    let mut pac: Vec<(usize, f64)> = Vec::new();
     let (labels, k, model): (Vec<Option<usize>>, usize, Option<ClusterModel>) = match req.method {
         ClusterMethod::FlowSom if req.k == 0 => {
             // the number of metaclusters chosen by consensus clustering of the SOM nodes (lowest PAC)
@@ -703,6 +717,7 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             let (fs, ck) = sf_core::cluster::flowsom_auto(&x, n, d, grid, grid, 20, 10, req.seed)?;
             let k = fs.n_clusters;
             let pacs: Vec<String> = ck.ks.iter().zip(&ck.pac).map(|(k, p)| format!("{k}: {p:.3}")).collect();
+            pac = ck.ks.iter().copied().zip(ck.pac.iter().copied()).collect();
             notes.push(format!(
                 "{k} metaclusters chosen by consensus clustering of the {} SOM nodes (Monti 2003; 100 resamplings of 90% of the nodes, pairs weighted by their events): the lowest proportion of ambiguous pairs, PAC (Şenbabaoğlu 2014); among tied k, more clusters only while each one separates at least 1% more of the pairs. PAC by k: {}. Monti's area rule would stop at {}.",
                 grid * grid,
@@ -814,7 +829,7 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
     let flat: Vec<f64> = okf.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].to_vec()).collect();
     let medians = discovery::cluster_medians(&flat, okf.len(), d, &okl, k);
     let separation = separation(&x, d, &labels, k, 1500);
-    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation, confidence, notes, request: req.clone() })
+    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation, confidence, notes, request: req.clone(), pac })
 }
 
 // ---- clusters between groups ------------------------------------------------------------------------

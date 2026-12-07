@@ -29,7 +29,8 @@ pub fn sides(m: Module) -> [(Side, Option<&'static str>); 3] {
         Module::Workstation => (Some("Populations"), Some("Inspector"), Some("Statistics table")),
         Module::Compensation => (Some("Compensation"), Some("Applied matrix"), Some("Check this matrix")),
         Module::Qc => (Some("Files"), Some("Instrument"), None),
-        Module::DimReduction | Module::Clustering => (Some("Setup"), Some("Clusters"), None),
+        Module::DimReduction => (Some("Setup"), Some("Clusters"), None),
+        Module::Clustering => (Some("Setup"), Some("Clusters"), Some("Cluster table")),
         Module::Spectral => (Some("Setup"), Some("Unmixing check"), None),
         Module::Export | Module::Plugins | Module::AnalysisLog => (None, None, None),
         _ => (Some("Setup"), None, None),
@@ -55,7 +56,8 @@ impl Default for DockState {
 /// which is part of the screen's job.
 fn default_state(m: Module) -> DockState {
     // Compensation opens with its matrix check below and the applied matrix beside it, as in the demo
-    DockState { bottom: m == Module::Compensation, right: m == Module::Compensation, ..DockState::default() }
+    // Clustering opens with its cluster table (sizes, stability, MEM labels) under the heat map
+    DockState { bottom: matches!(m, Module::Compensation | Module::Clustering), right: m == Module::Compensation, ..DockState::default() }
 }
 
 impl App {
@@ -172,6 +174,15 @@ impl App {
                 }
                 if app.ws.review_tab {
                     egui::ScrollArea::vertical().id_salt(id.with("review")).auto_shrink([false, false]).show(ui, |ui| app.gate_review(ui));
+                    return;
+                }
+            } else if side == Side::Right && matches!(app.module, Module::DimReduction | Module::Clustering) {
+                // Dim. Reduction: Clusters and Quality; Clustering: Clusters and Stability
+                if app.disc_right_tabs(ui) {
+                    app.set_dock(side, false);
+                }
+                if app.disc_second_tab() {
+                    egui::ScrollArea::vertical().id_salt(id.with("second")).auto_shrink([false, false]).show(ui, |ui| app.disc_second_panel(ui));
                     return;
                 }
             } else if dock_header(ui, title, side) {

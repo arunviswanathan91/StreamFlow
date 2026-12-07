@@ -3956,6 +3956,33 @@ fn snapshots() {
         super::snapshot::write_png(&out.join(format!("differential-{suffix}.png")), w, h, &rgba).unwrap();
         return;
     }
+    if want.iter().any(|w| w == "mapquality" || w == "clusterstab") {
+        // Dim. Reduction's Quality tab on a UMAP of the three samples; Clustering's Stability tab and Cluster table after FlowSOM with k auto
+        app.set_headless();
+        let d = app.run_tool("run_dim_reduction", &j(r#"{"samples":[0,1],"events_per_sample":1500,"method":"umap","seed":1}"#));
+        assert!(!d.is_error, "{}", d.text);
+        app.run_tool("wait_for_job", &j("{}"));
+        let stab = want.iter().any(|w| w == "clusterstab");
+        if stab {
+            let c = app.run_tool("run_clustering", &j(r#"{"method":"flowsom","k":"auto","seed":3}"#));
+            assert!(!c.is_error, "{}", c.text);
+            app.run_tool("wait_for_job", &j("{}"));
+            let s = app.run_tool("check_cluster_stability", &j("{}"));
+            assert!(!s.is_error, "{}", s.text);
+            app.set_module(Module::Clustering);
+            app.disc.stability_tab = true;
+        } else {
+            app.set_module(Module::DimReduction);
+            app.disc.quality_tab = true;
+        }
+        app.set_dock(super::docks::Side::Right, true);
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        let name = if stab { "clusterstab" } else { "mapquality" };
+        super::snapshot::write_png(&out.join(format!("{name}-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
     if want.iter().any(|w| w == "grid") {
         // four graphs: three samples and a histogram, with the Inspector and the statistics table open
         for si in 1..3 {
@@ -7645,4 +7672,146 @@ fn the_differential_panels_show_the_tools_numbers() {
     app.cmp.groups[2] = "U".into();
     app.run_comparison();
     assert!(app.cmp.diff_error.as_deref().is_some_and(|e| e.contains("exactly two groups")), "{:?}", app.cmp.diff_error);
+}
+
+#[test]
+fn the_map_quality_stability_and_cluster_table_show_the_tools_numbers() {
+    use super::assistant_discover::fmt_n;
+    use super::discover_panels::clus_key;
+    use super::docks::Side;
+    // a and b: CD3- CD4-, CD3+ CD4+ and CD3+ CD4- cells; c is like them (it is added to the map later)
+    let mut app = App::new();
+    for (si, name) in ["a.fcs", "b.fcs", "c.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(60 + si as u64);
+        let events: Vec<f32> = (0..1200)
+            .flat_map(|i| {
+                let (cd3, cd4) = match i % 3 {
+                    0 => (8000.0, 6000.0),
+                    1 => (8000.0, 200.0),
+                    _ => (300.0, 200.0),
+                };
+                [(cd3 * (0.8 + 0.4 * rng.next_f64())) as f32, (cd4 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    let ctx = egui::Context::default();
+    let tall = |app: &mut App, ctx: &egui::Context| ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), ..Default::default() }, |c| app.show(c));
+
+    // the Quality tab: run_dim_reduction's quality figures
+    run(&mut app, "run_dim_reduction", r#"{"samples":[0,1],"markers":["CD3-A","CD4-A"],"events_per_sample":300,"method":"umap","n_neighbors":10,"seed":1}"#);
+    let w = run(&mut app, "wait_for_job", "{}");
+    let q = app.disc.emb.as_ref().unwrap().quality.clone().expect("a map has quality figures");
+    assert!(w.text.contains(&embed::quality_text(&q)), "the tool prints the figures the tab shows: {}", w.text);
+    app.set_module(Module::DimReduction);
+    app.set_dock(Side::Right, true);
+    app.disc.quality_tab = true;
+    tall(&mut app, &ctx);
+    let text = drawn_text(&tall(&mut app, &ctx));
+    let mut want = vec![
+        "Map quality".to_string(),
+        "run_dim_reduction".into(),
+        format!("{:.3}", q.trustworthiness),
+        format!("{:.3}", q.continuity),
+        format!("{:.0}% (chance {:.1}%)", 100.0 * q.preservation, 100.0 * q.chance),
+        format!("{:.0}% of events", 100.0 * q.unreliable_share),
+        "Shade unreliable regions".into(),
+        "Add samples to this map…".into(),
+        "Quality".into(),
+    ];
+    if let Some((m, d)) = q.mixing {
+        want.push(format!("{m:.2} on the map · {d:.2} in the data"));
+    }
+    for s in &want {
+        assert!(text.iter().any(|t| t == s), "Quality tab: {s} not drawn: {text:?}");
+    }
+    // the Clusters tab is the dock's old content, untouched
+    app.disc.quality_tab = false;
+    let text = drawn_text(&tall(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "COLOUR BY"), "{text:?}");
+
+    // the Stability tab: the PAC curve run_clustering chose k from, then check_cluster_stability
+    run(&mut app, "run_clustering", r#"{"method":"flowsom","k":"auto","seed":3}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let c = app.disc.clus.clone().unwrap();
+    assert!(!c.pac.is_empty(), "k auto keeps PAC by k");
+    let desc = run(&mut app, "describe_clusters", "{}");
+    let pacs: Vec<String> = c.pac.iter().map(|(k, p)| format!("{k}: {p:.3}")).collect();
+    assert!(desc.text.contains(&format!("PAC by k: {}", pacs.join(", "))), "{}", desc.text);
+    let st = run(&mut app, "check_cluster_stability", "{}");
+    let r = app.disc.stability.clone().expect("the tool stores its report");
+    assert_eq!(r.key, clus_key(&c));
+    assert!(st.text.contains(&format!("Mean adjusted Rand index to the original: {:.2}.", r.stab.ari)), "{}", st.text);
+    for k in 0..c.n_clusters {
+        let line = format!("({} events): Jaccard {:.2}, dissolved in {} of {} runs: {}", fmt_n(c.counts[k]), r.stab.jaccard[k], r.stab.dissolved[k], r.stab.runs, super::discover_panels::stability_verdict(r.stab.jaccard[k]));
+        assert!(st.text.contains(&line), "{line}\n{}", st.text);
+    }
+    app.set_module(Module::Clustering);
+    app.set_dock(Side::Right, true);
+    app.disc.stability_tab = true;
+    tall(&mut app, &ctx);
+    let text = drawn_text(&tall(&mut app, &ctx));
+    // the Cluster table (its own bottom dock, open by default) computed the MEM labels with describe_clusters' function
+    let mem = app.disc.mem.clone().expect("the table computes MEM labels");
+    assert_eq!(mem.0, clus_key(&c));
+    let labels = mem.1.expect("labels cover the pooled events");
+    let mut want = vec![
+        "k by consensus (PAC)".to_string(),
+        "check_cluster_stability".into(),
+        format!("{:.2} to the original", r.stab.ari),
+        "Cluster table".into(),
+        "Stability".into(),
+        "Per cluster".into(),
+        format!("{} runs on seeded 90% subsets", r.stab.runs),
+    ];
+    for k in 0..c.n_clusters {
+        want.push(format!("{:.2}", r.stab.jaccard[k]));
+        want.push(fmt_n(c.counts[k]));
+        want.push(format!("{:.1}", 100.0 * c.counts[k] as f64 / c.counts.iter().sum::<usize>() as f64));
+        if labels[k].is_empty() {
+            assert!(desc.text.contains(&format!("MEM: no marker enriched or depleted")), "{}", desc.text);
+        } else {
+            assert!(desc.text.contains(&format!("\n  MEM: {}", labels[k])), "{}: {}", labels[k], desc.text);
+            want.push(labels[k].clone());
+        }
+    }
+    for s in &want {
+        assert!(text.iter().any(|t| t == s), "Clustering: {s} not drawn: {text:?}");
+    }
+
+    // a new clustering: the old report is not shown beside it, and Check stability judges the new one
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":3}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let text = drawn_text(&tall(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "The clustering changed since the last check: check again."), "{text:?}");
+    app.check_stability_now();
+    for _ in 0..8 {
+        tall(&mut app, &ctx);
+    }
+    assert_eq!(app.disc.stability.as_ref().unwrap().key, clus_key(app.disc.clus.as_ref().unwrap()), "{}", app.status);
+    assert!(app.disc.mem.as_ref().is_some_and(|m| m.0 == clus_key(app.disc.clus.as_ref().unwrap())), "the MEM labels follow the new clustering");
+
+    // Add samples to this map: add_to_map, its answer under the button
+    app.set_module(Module::DimReduction);
+    app.disc.quality_tab = true;
+    app.map_add_sample(2, "c.fcs".into());
+    for _ in 0..8 {
+        tall(&mut app, &ctx);
+    }
+    let added = app.disc.added.clone().unwrap_or_else(|| panic!("not added: {}", app.status));
+    assert!(added.contains("Placed 300 events of 1 sample(s)") && added.contains("now holds 900 events"), "{added}");
+    let text = drawn_text(&tall(&mut app, &ctx));
+    let second = added.lines().nth(1).unwrap();
+    assert!(text.iter().any(|t| t == second), "{second}: {text:?}");
+    // a t-SNE map says why it cannot take samples
+    run(&mut app, "run_dim_reduction", r#"{"samples":[0],"markers":["CD3-A","CD4-A"],"events_per_sample":200,"method":"tsne","perplexity":10}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let text = drawn_text(&tall(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.starts_with("Only a UMAP or densMAP map takes new samples")), "{text:?}");
 }

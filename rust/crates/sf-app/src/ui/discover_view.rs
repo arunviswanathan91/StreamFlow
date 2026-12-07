@@ -17,7 +17,7 @@ use sf_core::discovery::Rule;
 use sf_core::stats;
 use std::collections::BTreeMap;
 
-const PALETTE: [Color32; 12] = [
+pub(super) const PALETTE: [Color32; 12] = [
     Color32::from_rgb(0x1F, 0x77, 0xB4),
     Color32::from_rgb(0xFF, 0x7F, 0x0E),
     Color32::from_rgb(0x2C, 0xA0, 0x2C),
@@ -128,6 +128,18 @@ pub struct State {
     pub drawing: Drawing,
     pub region_count: usize,
     new_rule: String,
+    /// Dim. Reduction's right dock shows the Quality tab instead of Clusters.
+    pub quality_tab: bool,
+    /// Clustering's right dock shows the Stability tab instead of Clusters.
+    pub stability_tab: bool,
+    /// check_cluster_stability's last result, for the clustering it was run on.
+    pub stability: Option<super::discover_panels::StabilityReport>,
+    /// MEM labels of the current clustering (its key, one label per cluster), as describe_clusters prints them.
+    pub mem: Option<(u64, Option<Vec<String>>)>,
+    /// The colouring to go back to when "Shade unreliable regions" is turned off.
+    pub shade_prev: Option<ColorBy>,
+    /// add_to_map's answer for the last sample added from the Quality tab.
+    pub added: Option<String>,
 }
 
 impl Default for State {
@@ -187,6 +199,12 @@ impl Default for State {
             drawing: Drawing::default(),
             region_count: 0,
             new_rule: String::new(),
+            quality_tab: false,
+            stability_tab: false,
+            stability: None,
+            mem: None,
+            shade_prev: None,
+            added: None,
         }
     }
 }
@@ -1866,6 +1884,7 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.disc_discovery(ui));
         });
         });
+        self.dock(ui, super::docks::Side::Bottom, 230.0, |app, ui| app.cluster_table(ui));
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             let (Some(input), Some(res)) = (&self.disc.input, &self.disc.clus) else {
                 ui.centered_and_justified(|ui| ui.label(RichText::new(if self.disc.cluster_job.is_some() { "Clustering…" } else { "Pool events, then cluster them." }).color(theme::muted()).size(15.0)));

@@ -44,6 +44,7 @@ mod compare_view;
 mod diff_view;
 mod cross_view;
 mod discover_view;
+mod discover_panels;
 mod map_compare_view;
 mod positivity_view;
 mod qc_view;

@@ -37,7 +37,7 @@ fn data_value(v: f64) -> String {
     if v.abs() >= 100.0 { format!("{v:.0}") } else { format!("{v:.2}") }
 }
 
-fn fmt_n(n: usize) -> String {
+pub(super) fn fmt_n(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -363,7 +363,9 @@ impl App {
         let runs = input.get("runs").and_then(Json::as_f64).map(|r| r.clamp(2.0, 20.0) as usize).unwrap_or(10);
         let max = input.get("max_events").and_then(Json::as_f64).map(|m| m.clamp(500.0, 100_000.0) as usize).unwrap_or(20_000);
         let s = embed::cluster_stability(&inp, &c, runs, 0.9, max)?;
-        let verdict = |j: f64| if j.is_nan() { "not judged" } else if j >= 0.75 { "stable" } else if j > 0.5 { "pattern, not a clear cluster" } else { "dissolves" };
+        // the Stability tab reads this report, so its numbers are the ones printed here
+        self.disc.stability = Some(super::discover_panels::StabilityReport { key: super::discover_panels::clus_key(&c), stab: s.clone() });
+        let verdict = super::discover_panels::stability_verdict;
         let mut t = format!(
             "Stability of {} clusters from {} (Hennig 2007, subsetting): re-run {runs} times on seeded 90% subsets of {} events{}, each with a new seed; each cluster matched to its most similar new cluster (Jaccard on shared events). Mean >= 0.75 = stable, 0.5-0.75 = a pattern rather than a clear cluster, <= 0.5 = dissolves. Mean adjusted Rand index to the original: {:.2}.
 ",
@@ -417,7 +419,7 @@ impl App {
         };
         let stats: Vec<(f64, f64)> = (0..d).map(col).collect();
         // MEM labels (Diggins 2017): each cluster against all other events, on the clustering scale
-        let mem = if c.labels.len() == inp.n() { sf_core::mem::mem_scores(&inp.feats, inp.n(), d, &c.labels, c.n_clusters).ok() } else { None };
+        let mem = embed::mem_labels(&inp, &c, &feats);
         if mem.is_some() {
             t.push_str("MEM = marker enrichment against all other events (Diggins et al. 2017: median difference plus IQR ratio, scaled so the strongest is 10; markers at |MEM| >= 2 shown, + enriched, - depleted).
 ");
@@ -434,7 +436,7 @@ impl App {
                 .collect();
             t.push_str(&cells.join(", "));
             if let Some(m) = &mem {
-                let label = sf_core::mem::mem_label(&m.scores[k * d..(k + 1) * d], &feats, 2.0);
+                let label = m[k].clone();
                 t.push_str(&format!("
   MEM: {}", if label.is_empty() { "no marker enriched or depleted (|MEM| < 2)".to_string() } else { label }));
             }
