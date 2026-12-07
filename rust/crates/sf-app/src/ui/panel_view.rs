@@ -2,7 +2,9 @@
 //! single-stain controls (the signatures spectral_unmix builds), the markers are the names on their detectors, and the
 //! brightness of each dye is either the same for all or the stain index compute_compensation measured on its control.
 //! Assign dyes runs assign_panel, which fills the report below; the screen only reads it, so its numbers are the tool's.
-//! There is no dye database: a dye without a control in this workspace cannot be proposed.
+//! Brightness can also be the dye library's 1-5 rating (`crate::dye_library`, the user's own dye files), and the
+//! library's spectra of this panel's dyes are drawn under the results. A dye without a control in this workspace
+//! still cannot be proposed: its signature on this instrument is not known.
 
 use super::docks::Side;
 use super::{theme, App};
@@ -78,6 +80,10 @@ pub struct PdDye {
 pub struct State {
     /// false: every dye equally bright; true: each dye's stain index from compute_compensation.
     pub measured: bool,
+    /// Each dye's 1-5 brightness rating from the dye library (wins over `measured`).
+    pub library: bool,
+    /// The brightness the last Assign dyes used, as the results caption says it.
+    pub assigned_with: Option<String>,
     /// Expression per marker name.
     pub expr: std::collections::BTreeMap<String, Level>,
     pub report: Option<PanelReport>,
@@ -141,6 +147,21 @@ impl App {
         Some(v).filter(|v| !v.is_empty())
     }
 
+    /// Each dye's library record (by its name), when the dye library is loaded: (dye, its brightness 1-5).
+    pub(crate) fn pd_library_dyes(&self) -> Vec<(String, Option<sf_core::dyelib::Dye>)> {
+        let lib = crate::dye_library::loaded();
+        self.pd_dyes().into_iter().map(|d| {
+            let rec = lib.as_ref().and_then(|l| l.get(&d.name).or_else(|| l.match_label(&d.name)).cloned());
+            (d.name, rec)
+        }).collect()
+    }
+
+    /// The library brightness of each dye, when two or more dyes have a rating.
+    pub(crate) fn pd_library_brightness(&self) -> Option<Vec<(String, Option<u8>)>> {
+        let v: Vec<(String, Option<u8>)> = self.pd_library_dyes().into_iter().map(|(n, r)| (n, r.and_then(|r| r.brightness))).collect();
+        (v.iter().filter(|(_, b)| b.is_some()).count() >= 2).then_some(v)
+    }
+
     pub(crate) fn pd_reason(&self) -> Option<&'static str> {
         if self.pd_dyes().len() < 2 {
             return Some("Needs two or more single-stain controls (files named like 'FITC alone', or the control table in Spectral Unmixing)");
@@ -148,7 +169,10 @@ impl App {
         if self.pd_markers().is_empty() {
             return Some("Name the markers on the detectors first (set_panel, or Markers in the Workstation)");
         }
-        if self.pd.measured && self.pd_stain_indexes().is_none() {
+        if self.pd.library && self.pd_library_brightness().is_none() {
+            return Some("The dye library rates fewer than two of these dyes");
+        }
+        if self.pd.measured && !self.pd.library && self.pd_stain_indexes().is_none() {
             return Some("Compute compensation from the controls first: the stain indexes come from compute_compensation");
         }
         None
@@ -161,6 +185,14 @@ impl App {
             Json::obj().with("name", Json::Str(m)).with("expression", Json::Str(e.label().into()))
         });
         let mut input = Json::obj().with("markers", Json::Arr(markers.collect())).with("seed", Json::Num(1.0));
+        if self.pd.library {
+            // an unrated dye counts as the middle of the scale, and the caption says so
+            let mut b = Json::obj();
+            for (d, r) in self.pd_library_brightness().unwrap_or_default() {
+                b = b.with(&d, Json::Num(r.unwrap_or(3) as f64));
+            }
+            return input.with("dye_brightness", b);
+        }
         if self.pd.measured {
             let mut b = Json::obj();
             for (d, si, _, _) in self.pd_stain_indexes().unwrap_or_default() {
@@ -180,6 +212,14 @@ impl App {
             return;
         }
         let input = self.pd_input();
+        self.pd.assigned_with = Some(if self.pd.library {
+            let unrated: Vec<String> = self.pd_library_brightness().unwrap_or_default().into_iter().filter(|(_, b)| b.is_none()).map(|(d, _)| d).collect();
+            if unrated.is_empty() { "dye brightness = the dye library's 1-5 rating".to_string() } else { format!("dye brightness = the dye library's 1-5 rating ({} unrated, counted as 3)", unrated.join(", ")) }
+        } else if self.pd.measured {
+            "dye brightness = stain index measured on this instrument".to_string()
+        } else {
+            "every dye equally bright".to_string()
+        });
         self.run_busy("Assigning dyes…", move |app| {
             let out = app.run_tool("assign_panel", &input);
             if out.is_error {
@@ -207,14 +247,28 @@ impl App {
     /// The toolbar's part: dye brightness and Assign dyes.
     pub(super) fn pd_tools(&mut self, ui: &mut egui::Ui, busy: bool) {
         ui.label(RichText::new("Dye brightness").color(theme::muted()));
-        if ui.add(egui::SelectableLabel::new(!self.pd.measured, "All equal")).clicked() {
+        if ui.add(egui::SelectableLabel::new(!self.pd.measured && !self.pd.library, "All equal")).clicked() {
             self.pd.measured = false;
+            self.pd.library = false;
         }
         let has_si = self.pd_stain_indexes().is_some();
-        let r = ui.add_enabled(has_si, egui::SelectableLabel::new(self.pd.measured, "Measured stain index"));
+        let r = ui.add_enabled(has_si, egui::SelectableLabel::new(self.pd.measured && !self.pd.library, "Measured stain index"));
         let r = if has_si { r.on_hover_text("Each dye's stain index on this instrument, from compute_compensation's controls") } else { r.on_disabled_hover_text("Compute compensation from the controls first: the stain indexes come from compute_compensation") };
         if r.clicked() {
             self.pd.measured = true;
+            self.pd.library = false;
+        }
+        let lib_b = self.pd_library_brightness();
+        let r = ui.add_enabled(lib_b.is_some(), egui::SelectableLabel::new(self.pd.library, "Library rating"));
+        let r = match &lib_b {
+            Some(v) => r.on_hover_text(format!(
+                "Each dye's 1-5 brightness from the dye library (published ratings, not this instrument): {}",
+                v.iter().map(|(d, b)| format!("{d} {}", b.map(|b| b.to_string()).unwrap_or_else(|| "unrated (3)".into()))).collect::<Vec<_>>().join(", ")
+            )),
+            None => r.on_disabled_hover_text(format!("The dye library rates fewer than two of these dyes; {}", crate::dye_library::where_text())),
+        };
+        if r.clicked() {
+            self.pd.library = true;
         }
         ui.separator();
         let reason = self.pd_reason();
@@ -236,6 +290,9 @@ impl App {
         if self.pd.measured && self.pd_stain_indexes().is_none() {
             self.pd.measured = false;
         }
+        if self.pd.library && self.pd_library_brightness().is_none() {
+            self.pd.library = false;
+        }
         self.dock(ui, Side::Left, 290.0, |app, ui| app.pd_setup(ui));
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -244,6 +301,8 @@ impl App {
                     ui.add_space(6.0);
                 }
                 self.pd_view(ui);
+                ui.add_space(10.0);
+                self.pd_spectra(ui);
             });
         });
     }
@@ -272,14 +331,25 @@ impl App {
                 ui.add_space(8.0);
                 theme::section(ui, "Dyes");
                 let dyes = self.pd_dyes();
+                let recs = self.pd_library_dyes();
                 let names: Vec<String> = dyes.iter().map(|d| d.control.trim_end_matches(".fcs").to_string()).collect();
                 egui::Grid::new("pd_dyes").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
-                    for (d, c) in dyes.iter().zip(&names) {
+                    for ((d, c), (_, rec)) in dyes.iter().zip(&names).zip(&recs) {
                         ui.label(RichText::new(d.name.as_str()).strong());
-                        let em = crate::panel_check::match_fluor(&d.name).map(|(_, nm)| format!("{nm} nm · "));
+                        let em = match rec {
+                            Some(r) => r.em_max_nm.map(|nm| format!("{nm:.0} nm · ")),
+                            None => crate::panel_check::match_fluor(&d.name).map(|(_, nm)| format!("{nm} nm · ")),
+                        };
                         let r = ui.label(RichText::new(format!("{}{c}", em.unwrap_or_default())).size(12.0).color(theme::muted()));
+                        let mut hover = Vec::new();
                         if let Some(p) = &d.peak {
-                            r.on_hover_text(format!("Peaks in {p}"));
+                            hover.push(format!("Peaks in {p}"));
+                        }
+                        if let Some(rec) = rec {
+                            hover.push(format!("Dye library: {}", super::assistant_panel::dye_line(rec)));
+                        }
+                        if !hover.is_empty() {
+                            r.on_hover_text(hover.join("\n"));
                         }
                         ui.end_row();
                     }
@@ -320,6 +390,59 @@ impl App {
         });
     }
 
+    // ---------------------------------------------------------------- spectra
+
+    /// The dye library's excitation (dashed) and emission (filled line) curves of this workspace's dyes, 350-850 nm,
+    /// with the common laser lines. Nothing is drawn when the library has none of the dyes.
+    fn pd_spectra(&mut self, ui: &mut egui::Ui) {
+        let recs: Vec<sf_core::dyelib::Dye> = self.pd_library_dyes().into_iter().filter_map(|(_, r)| r).filter(|r| r.has_spectra()).collect();
+        if recs.is_empty() {
+            if !self.pd_dyes().is_empty() {
+                theme::caption(ui, format!("Spectra: no dye of this panel is in the dye library ({}).", crate::dye_library::where_text()));
+            }
+            return;
+        }
+        Self::qc_panel(ui, "Spectra of this panel's dyes", "find_dyes", |ui| {
+            let w = ui.available_width().clamp(320.0, 900.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 190.0), egui::Sense::hover());
+            let p = ui.painter_at(rect);
+            let plot = rect.shrink2(egui::vec2(8.0, 14.0));
+            let (lo, hi) = (350.0_f64, 850.0_f64);
+            let x = |nm: f64| plot.left() + ((nm - lo) / (hi - lo)) as f32 * plot.width();
+            let y = |v: f64| plot.bottom() - v.clamp(0.0, 1.0) as f32 * plot.height();
+            p.rect_stroke(plot, 0.0_f32, egui::Stroke::new(1.0_f32, theme::muted().gamma_multiply(0.4)));
+            for l in sf_core::dyelib::GENERIC_LASERS {
+                p.line_segment([egui::pos2(x(l), plot.top()), egui::pos2(x(l), plot.bottom())], egui::Stroke::new(1.0_f32, theme::muted().gamma_multiply(0.5)));
+                p.text(egui::pos2(x(l), rect.top()), egui::Align2::CENTER_TOP, format!("{l:.0}"), egui::FontId::proportional(10.0), theme::muted());
+            }
+            for nm in (400..=800).step_by(100) {
+                p.text(egui::pos2(x(nm as f64), rect.bottom()), egui::Align2::CENTER_BOTTOM, format!("{nm}"), egui::FontId::proportional(10.0), theme::muted());
+            }
+            let n = recs.len();
+            for (i, d) in recs.iter().enumerate() {
+                let c = egui::Color32::from(egui::ecolor::Hsva::new(i as f32 / n.max(1) as f32, 0.75, 0.9, 1.0));
+                let curve = |cv: &[(f64, f64)]| cv.iter().filter(|q| q.0 >= lo && q.0 <= hi).map(|q| egui::pos2(x(q.0), y(q.1))).collect::<Vec<_>>();
+                let em = curve(&d.emission);
+                if em.len() > 1 {
+                    p.add(egui::Shape::line(em, egui::Stroke::new(1.8_f32, c)));
+                }
+                let ex = curve(&d.excitation);
+                if ex.len() > 1 {
+                    p.extend(egui::Shape::dashed_line(&ex, egui::Stroke::new(1.0_f32, c), 4.0, 3.0));
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (i, d) in recs.iter().enumerate() {
+                    let c = egui::Color32::from(egui::ecolor::Hsva::new(i as f32 / n.max(1) as f32, 0.75, 0.9, 1.0));
+                    let (sw, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().rect_filled(sw, 1.0, c);
+                    ui.label(RichText::new(d.name.as_str()).size(12.0)).on_hover_text(super::assistant_panel::dye_line(d));
+                }
+            });
+            theme::caption(ui, "Emission solid, excitation dashed, each scaled to its own peak; vertical lines are the 355, 405, 488, 561 and 640 nm lasers. From the dye library, not measured on this instrument.");
+        });
+    }
+
     // ---------------------------------------------------------------- results
 
     fn pd_view(&mut self, ui: &mut egui::Ui) {
@@ -337,7 +460,8 @@ impl App {
         };
         let si = self.pd_stain_indexes().unwrap_or_default();
         ui.label(RichText::new(format!("Panel: {} markers", r.rows.len())).strong().size(15.0));
-        theme::caption(ui, if r.given_brightness { "dye brightness = stain index measured on this instrument" } else { "every dye equally bright" });
+        let caption = self.pd.assigned_with.clone().unwrap_or_else(|| if r.given_brightness { "dye brightness = stain index measured on this instrument".into() } else { "every dye equally bright".into() });
+        theme::caption(ui, caption);
         ui.add_space(8.0);
         let mut go_comp = false;
         let moved = r.rows.iter().filter(|(m, _, d)| now(m).as_deref() != Some(d.as_str())).count();

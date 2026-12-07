@@ -12,6 +12,7 @@ pub mod crossentropy;
 pub mod discovery;
 pub mod distrib;
 pub mod dpt;
+pub mod dyelib;
 pub mod dose;
 pub mod esd;
 pub mod embedmetrics;

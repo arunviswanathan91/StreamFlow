@@ -452,6 +452,7 @@ impl App {
             }
         }
         out.push_str(&format!("\n{}", quality_lines(&r.matrix.spill, r.matrix.detectors.len(), &r.matrix.detectors)));
+        out.push_str(&self.physics_note(&r.matrix));
         out.push_str(" Spillover spreading is measured by methods refined, huber and ols (or see check_compensation).");
         self.status = format!("AI agent computed a {0}×{0} compensation matrix from {1} control(s).", used.len(), controls.len());
         Ok(out)
@@ -516,6 +517,7 @@ impl App {
             out.push_str(&format!("Refinement: {} round(s); largest slope left on a compensated control {:.4}.\n", r.rounds, r.residual_slope));
         }
         out.push_str(&quality_lines(&r.matrix.spill, used.len(), &used));
+        out.push_str(&self.physics_note(&r.matrix));
         // spillover spreading: the noise each stained detector adds to the others once compensated
         let d = used.len();
         let mut top: Vec<(f64, usize, usize)> = (0..d * d).filter(|k| k / d != k % d).map(|k| (r.spread[k], k / d, k % d)).filter(|t| t.0 > 0.0).collect();
@@ -666,6 +668,23 @@ impl App {
         Ok(format!("Removed compensation from {n} sample(s)."))
     }
 
+    /// Coefficients of 5 % or more that the two detectors' dyes cannot produce (ALTRA-8), as a line to append; empty
+    /// when every coefficient is possible or the dyes are not known.
+    pub(super) fn physics_note(&self, m: &CompInfo) -> String {
+        let chans: Vec<(String, Option<String>)> = m.detectors.iter().map(|d| (d.clone(), self.session.marker(d))).collect();
+        let lib = crate::dye_library::loaded();
+        let (matched, _) = crate::panel_check::conflicts(&chans, 30, lib.as_deref());
+        let bad = crate::panel_check::implausible(m, &matched, 0.05);
+        if bad.is_empty() {
+            return String::new();
+        }
+        format!(
+            "
+Physically impossible coefficient(s), likely a control on the wrong detector, a mislabelled or autofluorescent control, or a matrix from another panel: {}.",
+            bad.iter().take(8).map(|x| format!("{} into {} {:.1} % ({})", x.from, x.into, 100.0 * x.value, x.reason)).collect::<Vec<_>>().join("; ")
+        )
+    }
+
     fn c_check(&mut self, input: &Json) -> R<ToolOutput> {
         let si = self.comp_sample(input)?;
         let s = self.session.sample(si);
@@ -695,6 +714,11 @@ impl App {
         let s: &LoadedSample = gated.as_ref().unwrap_or_else(|| self.session.sample(si));
         let res = residual(s, &m, Mode::Standard, threshold)?;
         let mut text = format!("Sample {si} ({}), {}, {} events, matrix: {}.\n", s.name, population_note(input), res.n, m.source);
+        let physics = self.physics_note(&m);
+        if !physics.is_empty() {
+            text.push_str(physics.trim_start());
+            text.push('\n');
+        }
         // a single-stain control judges the matrix only through pairs with ITS dye's detector: correlation between two
         // unstained detectors comes from dead or autofluorescent events bright in both, not from the matrix
         let stained = input.get("control_detector").and_then(Json::as_str).and_then(|d| m.detectors.iter().find(|x| x.eq_ignore_ascii_case(d)).cloned()).or_else(|| detector_from_name(&s.name, &m.detectors));

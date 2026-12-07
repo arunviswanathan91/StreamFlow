@@ -7665,9 +7665,10 @@ fn the_compensation_and_spectral_panels_show_the_tools_numbers() {
     assert!(text.iter().any(|s| s == "Dyes on this panel"), "{text:?}");
     let s = app.session.sample(si);
     let chans: Vec<(String, Option<String>)> = s.base_channels().iter().map(|c| (c.clone(), app.session.marker(c))).collect();
-    let (matched, _) = crate::panel_check::conflicts(&chans, 30);
+    let (matched, _) = crate::panel_check::conflicts(&chans, 30, None);
     assert!(p.text.contains(&format!("{} channel(s) matched", matched.len())), "{}", p.text);
-    for (ch, f, e) in &matched {
+    for x in &matched {
+        let (ch, f, e) = (&x.channel, &x.dye, x.em);
         assert!(p.text.contains(&format!("{ch} = {f} ({e} nm)")), "{ch}: {}", p.text);
         assert!(text.iter().any(|s| s == f) && text.contains(&format!("{e} nm")), "{f} not drawn");
     }
@@ -8312,4 +8313,35 @@ fn the_panel_designer_shows_assign_panel_rows() {
         assert!(text.iter().any(|t| *t == shown), "missing {shown:?} in {text:?}");
     }
     assert!(text.iter().any(|t| t == "dye brightness = stain index measured on this instrument"), "{text:?}");
+}
+
+/// Panel Designer with a dye library: each dye's library rating as its brightness, the library facts on the dye
+/// list, and the library's spectra of the panel's dyes drawn under the results.
+#[test]
+fn the_panel_designer_uses_the_dye_library_ratings_and_draws_its_spectra() {
+    use super::panel_view::Level;
+    use sf_core::dyelib::{Dye, DyeLibrary};
+    let g = |c: f64| (300..=850).map(|x| (x as f64, (-((x as f64) - c).powi(2) / 800.0).exp())).collect::<Vec<_>>();
+    let d = |name: &str, ex: f64, em: f64, laser: f64, b: u8| Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: None, brightness: Some(b), tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "test.json".into(), note: None };
+    crate::dye_library::set_override(Some(DyeLibrary::from_dyes(vec![d("FITC", 495.0, 519.0, 488.0, 3), d("PE", 565.0, 578.0, 561.0, 5)])));
+    let mut app = comp_app();
+    app.set_headless();
+    let ctx = egui::Context::default();
+    app.set_module(Module::PanelDesigner);
+    assert!(!app.run_tool("set_panel", &j(r#"{"markers":{"FITC-A":"CD25","PE-A":"CD4"}}"#)).is_error);
+    app.pd.expr.insert("CD25".into(), Level::Dim);
+    app.pd.expr.insert("CD4".into(), Level::Bright);
+    assert_eq!(app.pd_library_brightness(), Some(vec![("FITC".to_string(), Some(3)), ("PE".to_string(), Some(5))]));
+    app.pd.library = true;
+    let input = app.pd_input();
+    let out = app.run_tool("assign_panel", &input);
+    assert!(!out.is_error && out.text.contains("CD25 -> PE (expression 0.1, importance 1, dye brightness 5)"), "the brightest dye goes to the dim marker: {}", out.text);
+    app.pd_assign();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    for w in ["dye brightness = the dye library's 1-5 rating", "Spectra of this panel's dyes", "FITC", "PE", "561"] {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+    let f = app.run_tool("find_dyes", &j(r#"{"compare":["FITC","PE"]}"#));
+    assert!(!f.is_error && f.text.contains("FITC ~ PE: 0."), "{}", f.text);
+    crate::dye_library::set_override(None);
 }

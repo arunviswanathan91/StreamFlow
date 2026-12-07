@@ -740,7 +740,7 @@ impl App {
         let s = self.session.sample(si);
         let chans: Vec<(String, Option<String>)> = s.base_channels().iter().map(|c| (c.clone(), self.session.marker(c))).collect();
         let m = s.comp.clone().or_else(|| s.embedded_spillover().and_then(Result::ok));
-        format!("Sample {si} ({}).\n{}", s.name, crate::panel_check::report(&chans, m.as_ref()))
+        format!("Sample {si} ({}).\n{}", s.name, crate::panel_check::report(&chans, m.as_ref(), crate::dye_library::loaded().as_deref()))
     }
 
     /// The QC verdict of a sample against the median event count of everything loaded.

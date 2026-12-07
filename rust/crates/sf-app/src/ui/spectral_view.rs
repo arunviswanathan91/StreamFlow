@@ -535,7 +535,8 @@ impl App {
         let chans: Vec<(String, Option<String>)> = s.base_channels().iter().map(|c| (c.clone(), self.session.marker(c))).collect();
         let m = s.comp.clone().or_else(|| s.embedded_spillover().and_then(Result::ok));
         let name = s.name.clone();
-        let (matched, conf) = crate::panel_check::conflicts(&chans, 30);
+        let lib = crate::dye_library::loaded();
+        let (matched, conf) = crate::panel_check::conflicts(&chans, 30, lib.as_deref());
         theme::caption(ui, format!("Sample {si} ({name})"));
         let mut go_comp = false;
         super::App::qc_panel(ui, "Dyes on this panel", "check_panel", |ui| {
@@ -549,20 +550,27 @@ impl App {
                     ui.label(RichText::new("Channel").color(theme::muted()));
                     ui.end_row();
                 }
-                for (c, f, e) in &matched {
-                    ui.label(*f);
-                    ui.label(format!("{e} nm"));
-                    ui.label(c);
+                for x in &matched {
+                    let r = ui.label(x.dye.as_str());
+                    if let Some(d) = &x.record {
+                        r.on_hover_text(format!("From the dye library ({})", d.source));
+                    }
+                    ui.label(format!("{} nm", x.em));
+                    ui.label(x.channel.as_str());
                     ui.end_row();
                 }
             });
             ui.add_space(4.0);
             if conf.is_empty() {
-                theme::caption(ui, "No two dyes emit within 30 nm of each other.");
+                theme::caption(ui, "No two dyes are likely to spill into each other.");
             }
             for c in &conf {
-                ui.label(RichText::new(format!("{} and {} emit {} nm apart: expect spillover between them.", c.fluor_a, c.fluor_b, c.em_a.abs_diff(c.em_b))).color(theme::warn()).size(12.0));
+                ui.label(RichText::new(format!("{} and {}: {}. Expect spillover between them.", c.fluor_a, c.fluor_b, c.why())).color(theme::warn()).size(12.0));
             }
+            theme::caption(ui, match &lib {
+                Some(l) => l.summary(),
+                None => format!("Built-in dye table; {}.", crate::dye_library::where_text()),
+            });
         });
         super::App::qc_panel(ui, "Measured spillover above 10%", "check_panel", |ui| match &m {
             Some(m) if m.is_identity() => theme::caption(ui, format!("The matrix ({}) is the identity: it records no spillover.", m.source)),

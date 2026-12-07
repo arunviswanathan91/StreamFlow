@@ -14,6 +14,7 @@ pub mod cross_sample;
 pub mod density;
 pub mod describe;
 pub mod drawing;
+pub mod dye_library;
 pub mod embed;
 pub mod fcs_diag;
 pub mod figure;

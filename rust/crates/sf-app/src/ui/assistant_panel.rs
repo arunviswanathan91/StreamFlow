@@ -24,10 +24,111 @@ fn level(v: Option<&Json>) -> R<f64> {
     }
 }
 
+fn range(v: Option<&Json>, what: &str) -> R<Option<(f64, f64)>> {
+    match v.and_then(Json::as_arr) {
+        None => Ok(None),
+        Some([a, b]) => match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) if a.is_finite() && b.is_finite() => Ok(Some((a.min(b), a.max(b)))),
+            _ => Err(format!("{what} is [min, max] in nm")),
+        },
+        Some(_) => Err(format!("{what} is [min, max] in nm")),
+    }
+}
+
+fn opt_nm(x: Option<f64>) -> String {
+    x.map(|v| format!("{v:.0} nm")).unwrap_or_else(|| "?".into())
+}
+
+/// One dye as find_dyes prints it.
+pub fn dye_line(d: &sf_core::dyelib::Dye) -> String {
+    let mut t = format!("{}: ex {}, em {}", d.name, opt_nm(d.ex_max_nm), opt_nm(d.em_max_nm));
+    if let Some(l) = d.laser_nm {
+        t.push_str(&format!(", {l:.0} nm laser"));
+    }
+    if let Some(f) = &d.filter {
+        t.push_str(&format!(", filter {f}"));
+    }
+    if let Some(b) = d.brightness {
+        t.push_str(&format!(", brightness {b}/5"));
+    }
+    if d.tandem == Some(true) {
+        t.push_str(", tandem");
+    }
+    t.push_str(&match (d.has_spectra(), d.excitation_is_absorption) {
+        (false, _) => ", no spectra".to_string(),
+        (true, true) => format!(", spectra (absorption, {})", d.note.as_deref().unwrap_or("measured")),
+        (true, false) => ", spectra".to_string(),
+    });
+    t.push_str(&format!(" [{}]", d.source));
+    t
+}
+
+/// `find_dyes`: search the dye library, or compare named dyes pairwise.
+pub fn find_dyes(lib: &sf_core::dyelib::DyeLibrary, input: &Json) -> ToolOutput {
+    let r = (|| -> R<String> {
+        if lib.is_empty() {
+            return Err(format!("the dye library is empty: {}", crate::dye_library::where_text()));
+        }
+        let mut t = format!("{}.\n", lib.summary());
+        if let Some(list) = input.get("compare").and_then(Json::as_arr) {
+            let names: Vec<&str> = list.iter().filter_map(Json::as_str).collect();
+            if names.len() < 2 || names.len() > 30 {
+                return Err("compare names 2 to 30 dyes".into());
+            }
+            let mut dyes = Vec::new();
+            let mut missing = Vec::new();
+            for n in &names {
+                match lib.get(n).or_else(|| lib.match_label(n)) {
+                    Some(d) => dyes.push(d),
+                    None => missing.push(*n),
+                }
+            }
+            if !missing.is_empty() {
+                t.push_str(&format!("Not in the library: {}.\n", missing.join(", ")));
+            }
+            for d in &dyes {
+                t.push_str(&format!("  {}\n", dye_line(d)));
+            }
+            let mut pairs = Vec::new();
+            for i in 0..dyes.len() {
+                for j in i + 1..dyes.len() {
+                    match sf_core::dyelib::similarity(dyes[i], dyes[j]) {
+                        Some(s) => pairs.push((s, format!("{} ~ {}: {s:.2}", dyes[i].name, dyes[j].name))),
+                        None => pairs.push((-1.0, format!("{} ~ {}: no similarity (a dye has no emission spectrum)", dyes[i].name, dyes[j].name))),
+                    }
+                }
+            }
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+            t.push_str("Predicted similarity (published spectra on a generic 355/405/488/561/640 nm instrument; 0.70 or more: expect spillover and spread, 0.90 or more: nearly identical), most alike first:\n");
+            for (_, l) in pairs {
+                t.push_str(&format!("  {l}\n"));
+            }
+            return Ok(t.trim_end().to_string());
+        }
+        let q = input.get("query").and_then(Json::as_str).unwrap_or("");
+        let ex = range(input.get("excitation_nm"), "excitation_nm")?;
+        let em = range(input.get("emission_nm"), "emission_nm")?;
+        let laser = input.get("laser_nm").and_then(Json::as_f64);
+        let limit = input.get("limit").and_then(Json::as_f64).map(|x| x.clamp(1.0, 500.0) as usize).unwrap_or(25);
+        let hits = lib.search(q, ex, em, laser);
+        if hits.is_empty() {
+            t.push_str("No dye matches.");
+            return Ok(t);
+        }
+        t.push_str(&format!("{} dye(s) match{}:\n", hits.len(), if hits.len() > limit { format!(", the first {limit}") } else { String::new() }));
+        for d in hits.iter().take(limit) {
+            t.push_str(&format!("  {}\n", dye_line(d)));
+        }
+        Ok(t.trim_end().to_string())
+    })();
+    r.map(ToolOutput::ok).unwrap_or_else(ToolOutput::err)
+}
+
 impl App {
     pub(super) fn run_panel_tool(&mut self, name: &str, input: &Json) -> Option<ToolOutput> {
         let r = match name {
             "assign_panel" => self.p_assign(input),
+            "find_dyes" => return Some(find_dyes(&crate::dye_library::get(), input)),
             _ => return None,
         };
         Some(r.map(ToolOutput::ok).unwrap_or_else(ToolOutput::err))
@@ -147,5 +248,31 @@ impl App {
         });
         t.push_str("Nothing was changed. Check the chosen dyes with spectral_unmix on single-stain controls before ordering reagents.");
         Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod dye_tests {
+    use super::*;
+    use sf_core::dyelib::{Dye, DyeLibrary};
+
+    fn d(name: &str, ex: f64, em: f64, laser: f64) -> Dye {
+        let g = |c: f64| (300..=850).map(|x| (x as f64, (-((x as f64) - c).powi(2) / 800.0).exp())).collect::<Vec<_>>();
+        Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: Some("530/30".into()), brightness: Some(4), tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "t.json".into(), note: None }
+    }
+
+    #[test]
+    fn find_dyes_searches_and_compares() {
+        let lib = DyeLibrary::from_dyes(vec![d("FITC", 495.0, 519.0, 488.0), d("BB515", 490.0, 515.0, 488.0), d("BV421", 405.0, 421.0, 405.0)]);
+        let j = |s: &str| Json::parse(s).unwrap();
+        let r = find_dyes(&lib, &j(r#"{"emission_nm":[500,530]}"#));
+        assert!(!r.is_error && r.text.contains("2 dye(s) match") && r.text.contains("FITC: ex 495 nm, em 519 nm, 488 nm laser, filter 530/30, brightness 4/5"), "{}", r.text);
+        let r = find_dyes(&lib, &j(r#"{"laser_nm":405}"#));
+        assert!(r.text.contains("1 dye(s) match") && r.text.contains("BV421"), "{}", r.text);
+        let r = find_dyes(&lib, &j(r#"{"compare":["FITC","BB515","BV421","Nope"]}"#));
+        assert!(r.text.contains("Not in the library: Nope") && r.text.contains("FITC ~ BB515: 0.9"), "{}", r.text);
+        assert!(find_dyes(&lib, &j(r#"{"emission_nm":[500]}"#)).is_error);
+        let empty = find_dyes(&DyeLibrary::default(), &j("{}"));
+        assert!(empty.is_error && empty.text.contains("dye library is empty"), "{}", empty.text);
     }
 }
