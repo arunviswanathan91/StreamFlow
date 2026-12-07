@@ -33,6 +33,7 @@ pub fn sides(m: Module) -> [(Side, Option<&'static str>); 3] {
         Module::DimReduction => (Some("Setup"), Some("Clusters"), None),
         Module::Clustering => (Some("Setup"), Some("Clusters"), Some("Cluster table")),
         Module::Spectral => (Some("Setup"), Some("Unmixing check"), None),
+        Module::PanelDesigner => (Some("Setup"), None, None),
         Module::Export | Module::Plugins | Module::AnalysisLog => (None, None, None),
         _ => (Some("Setup"), None, None),
     };
@@ -322,6 +323,7 @@ impl App {
                 }
             }
             Module::Assays => self.assays_tools(ui, busy),
+            Module::PanelDesigner => self.pd_tools(ui, busy),
             Module::Classifier => {
                 if primary(ui, "Run classifier") {
                     self.run_classifier();

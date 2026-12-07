@@ -120,15 +120,31 @@ impl App {
             "Score {:.3} = brightness benefit {:.3} - similarity penalty {:.3} - spreading penalty {:.3}; assigning by brightness alone would score {:.3} (its penalties {:.3} and {:.3}). The score ranks options; it is not a measured quantity.\n",
             s.total, s.benefit, s.similarity_penalty, s.spreading_penalty, r.brightness_only.total, r.brightness_only.similarity_penalty, r.brightness_only.spreading_penalty
         ));
+        let mut notes: Vec<String> = Vec::new();
         if !given_brightness {
-            t.push_str("No dye brightness was given, so every dye counted as equally bright and only the pairwise penalties separated them: give dye_brightness (e.g. each dye's stain index on this instrument) for a real recommendation.\n");
+            notes.push("No dye brightness was given, so every dye counted as equally bright and only the pairwise penalties separated them: give dye_brightness (e.g. each dye's stain index on this instrument) for a real recommendation.".into());
         }
         if !coexp.iter().any(|&c| c > 0.0) {
-            t.push_str("No co-expressed pairs were given, so similar dyes were not kept apart: name markers found on the same cells in co_expressed.\n");
+            notes.push("No co-expressed pairs were given, so similar dyes were not kept apart: name markers found on the same cells in co_expressed.".into());
         }
-        for n in &r.notes {
-            t.push_str(&format!("Note: {n}\n"));
+        notes.extend(r.notes.iter().map(|n| format!("Note: {n}")));
+        for n in &notes {
+            t.push_str(n);
+            t.push('\n');
         }
+        // the Panel Designer screen reads this report, so its numbers are this tool's
+        self.pd.report = Some(super::panel_view::PanelReport {
+            source: source.clone(),
+            detectors: d,
+            method: r.method.to_string(),
+            rows: markers.iter().enumerate().map(|(i, mk)| (mk.name.clone(), mk.expression, dyes[r.dye_of_marker[i]].name.clone())).collect(),
+            brightness: dyes.iter().map(|x| (x.name.clone(), x.brightness)).collect(),
+            given_brightness,
+            unused: unused.iter().map(|x| x.to_string()).collect(),
+            score: s.total,
+            brightness_only: r.brightness_only.total,
+            notes,
+        });
         t.push_str("Nothing was changed. Check the chosen dyes with spectral_unmix on single-stain controls before ordering reagents.");
         Ok(t)
     }

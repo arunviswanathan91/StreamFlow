@@ -44,6 +44,7 @@ mod compare_view;
 mod diff_view;
 mod cross_view;
 mod assays_view;
+mod panel_view;
 mod batches_view;
 mod discover_view;
 mod discover_panels;
@@ -102,6 +103,7 @@ pub enum Module {
     DimReduction,
     Clustering,
     Spectral,
+    PanelDesigner,
     CellCycle,
     Proliferation,
     Apoptosis,
@@ -121,7 +123,7 @@ pub enum Module {
 impl Module {
     pub const GROUPS: [(&'static str, &'static [Module]); 4] = [
         ("Workspace", &[Module::Workstation, Module::Compensation, Module::Statistics, Module::Qc]),
-        ("Discovery", &[Module::DimReduction, Module::Clustering, Module::Spectral]),
+        ("Discovery", &[Module::DimReduction, Module::Clustering, Module::Spectral, Module::PanelDesigner]),
         (
             "Analyses",
             &[Module::CellCycle, Module::Proliferation, Module::Apoptosis, Module::StatsComparison, Module::Kinetic, Module::Assays, Module::Classifier, Module::CrossSample, Module::Longitudinal, Module::Scatter3d],
@@ -138,6 +140,7 @@ impl Module {
             Module::DimReduction => "Dim. Reduction",
             Module::Clustering => "Clustering",
             Module::Spectral => "Spectral Unmixing",
+            Module::PanelDesigner => "Panel Designer",
             Module::CellCycle => "Cell Cycle",
             Module::Proliferation => "Proliferation",
             Module::Apoptosis => "Apoptosis",
@@ -164,6 +167,7 @@ impl Module {
             Module::DimReduction => "✺",
             Module::Clustering => "◍",
             Module::Spectral => "≋",
+            Module::PanelDesigner => "⊞",
             Module::CellCycle => "◔",
             Module::Proliferation => "⤴",
             Module::Apoptosis => "✕",
@@ -205,6 +209,7 @@ pub struct App {
     pub(crate) act: activity::State,
     pub qc: qc_view::State,
     pub assays: assays_view::State,
+    pub pd: panel_view::State,
     pub(crate) status: String,
     /// Everything the app reported doing, in order: `(UTC time, message)`. Fed from the status line, so no action
     /// can forget to log itself.
@@ -279,6 +284,7 @@ impl App {
             act: activity::State::default(),
             qc: qc_view::State::default(),
             assays: assays_view::State::default(),
+            pd: panel_view::State::default(),
             status: "Open FCS files from the File menu (Ctrl+O).".into(),
             journal: Vec::new(),
             journal_last: "Open FCS files from the File menu (Ctrl+O).".into(),
@@ -550,6 +556,7 @@ impl App {
                 Module::DimReduction => self.dimred(ui, ctx),
                 Module::Clustering => self.clustering(ui, ctx),
                 Module::Spectral => self.spectral(ui),
+                Module::PanelDesigner => self.pd_screen(ui),
                 Module::CellCycle => self.cell_cycle_screen(ui),
                 Module::Proliferation => self.proliferation_screen(ui),
                 Module::Apoptosis => self.apoptosis_screen(ui),

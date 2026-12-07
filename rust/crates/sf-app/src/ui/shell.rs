@@ -21,6 +21,7 @@ impl Module {
             Module::DimReduction => Icon::DimReduction,
             Module::Clustering => Icon::Clustering,
             Module::Spectral => Icon::Spectral,
+            Module::PanelDesigner => Icon::Panel,
             Module::CellCycle => Icon::CellCycle,
             Module::Proliferation => Icon::Proliferation,
             Module::Apoptosis => Icon::Apoptosis,

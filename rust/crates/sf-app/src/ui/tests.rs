@@ -102,7 +102,7 @@ fn every_module_renders_with_and_without_data() {
     // each module has a unique label and icon-bearing nav entry
     let all: Vec<Module> = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied()).collect();
     let labels: std::collections::HashSet<&str> = all.iter().map(|m| m.label()).collect();
-    assert_eq!((all.len(), labels.len()), (21, 21));
+    assert_eq!((all.len(), labels.len()), (22, 22));
 }
 
 #[test]
@@ -3954,6 +3954,34 @@ fn snapshots() {
         let rgba = snap.render(&ctx, &o, w, h);
         let suffix = if theme::is_dark() { "dark" } else { "light" };
         super::snapshot::write_png(&out.join(format!("differential-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "panel") {
+        // Panel Designer on the multi-stain single-stain controls: six named markers, dye brightness = each control's
+        // stain index from compute_compensation
+        let ms = sf_fcs::test_assets().join("fcs/multi stain");
+        let choice = app.theme_choice;
+        let mut app = App::new();
+        app.theme_choice = choice;
+        let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "bv711 alone", "unstained"].iter().map(|n| ms.join(format!("{n}.fcs"))).collect();
+        app.load_files(&files);
+        app.set_headless();
+        let p = app.run_tool("set_panel", &j(r#"{"markers":{"FITC-A":"CD3","PE-A":"CD25","APC-A":"CD4","Alexa Fluor 700-A":"CD8","BV421-A":"FoxP3","BV711-A":"CD127"}}"#));
+        assert!(!p.is_error, "{}", p.text);
+        let c = app.run_tool("compute_compensation", &j(r#"{"method":"refined"}"#));
+        assert!(!c.is_error, "{}", c.text);
+        for (m, l) in [("CD25", super::panel_view::Level::Dim), ("FoxP3", super::panel_view::Level::Dim), ("CD3", super::panel_view::Level::Bright), ("CD4", super::panel_view::Level::Bright)] {
+            app.pd.expr.insert(m.into(), l);
+        }
+        app.pd.measured = true;
+        app.set_module(Module::PanelDesigner);
+        app.pd_assign();
+        let _ = run(&mut app, &mut snap, &mut t, 6);
+        assert!(app.pd.report.is_some(), "{:?}", app.pd.note);
+        let o = run(&mut app, &mut snap, &mut t, 4);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("panel-{suffix}.png")), w, h, &rgba).unwrap();
         return;
     }
     if want.iter().any(|w| w == "assays") {
@@ -8129,4 +8157,66 @@ fn the_absolute_counts_tab_shows_absolute_counts_numbers() {
     for w in ["Cells per µL by acquired volume", "1500.0", "no $VOL keyword and no volume; no count"] {
         assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
     }
+}
+
+/// Panel Designer: the dyes are the workspace's single-stain controls and the markers the names on their detectors.
+/// Each row is assign_panel's, first with every dye equally bright, then with each dye's stain index from
+/// compute_compensation.
+#[test]
+fn the_panel_designer_shows_assign_panel_rows() {
+    use super::panel_view::Level;
+    let mut app = comp_app();
+    app.set_headless();
+    let ctx = egui::Context::default();
+    app.set_module(Module::PanelDesigner);
+    assays_settle(&mut app, &ctx);
+    assert_eq!(app.pd_dyes().iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["FITC", "PE"]);
+    assert!(app.pd_reason().unwrap().starts_with("Name the markers"), "{:?}", app.pd_reason());
+    assert!(!app.run_tool("set_panel", &j(r#"{"markers":{"FITC-A":"CD25","PE-A":"CD4"}}"#)).is_error);
+    app.pd.expr.insert("CD25".into(), Level::Dim);
+    app.pd.expr.insert("CD4".into(), Level::Bright);
+    assert_eq!(app.pd_reason(), None);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Press Assign dyes: each named marker gets a dye from this workspace's single-stain controls."), "{text:?}");
+    // every dye equally bright
+    app.pd_assign();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.pd.report.clone().expect("assign_panel stores its report");
+    assert!(!r.given_brightness);
+    assert_eq!(r.rows.iter().map(|(m, ..)| m.as_str()).collect::<Vec<_>>(), ["CD25", "CD4"]);
+    let input = app.pd_input();
+    let out = app.run_tool("assign_panel", &input);
+    assert!(!out.is_error, "{}", out.text);
+    for (m, e, d) in &r.rows {
+        assert!(out.text.contains(&format!("  {m} -> {d} (expression {e}, importance 1, dye brightness 1)")), "{m} -> {d}: {}", out.text);
+    }
+    assert!(out.text.contains(&format!("Score {:.3} =", r.score)) && out.text.contains(&format!("would score {:.3}", r.brightness_only)), "{}", out.text);
+    let score = format!("Score {:.3}; by brightness alone {:.3}.", r.score, r.brightness_only);
+    for w in ["Panel: 2 markers", "every dye equally bright", "assign_panel", "CD25", "CD4", "dim", "bright", "equal", "Predicted, not measured", score.as_str()] {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+    // each dye's stain index on this instrument
+    assert!(app.pd_stain_indexes().is_none());
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":40000,"x_max":60000,"apply_to":"all_samples"}"#));
+    let c = app.run_tool("compute_compensation", &j(r#"{"method":"refined","population":["Cells"],"unstained":-1}"#));
+    assert!(!c.is_error, "{}", c.text);
+    let si = app.pd_stain_indexes().expect("stain indexes from compute_compensation");
+    assert_eq!(si.len(), 2);
+    app.pd.measured = true;
+    app.pd_assign();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.pd.report.clone().unwrap();
+    assert!(r.given_brightness);
+    for (d, s, ..) in &si {
+        assert_eq!(r.brightness_of(d), Some(*s), "{d}");
+    }
+    let input = app.pd_input();
+    let out = app.run_tool("assign_panel", &input);
+    for (m, e, d) in &r.rows {
+        let b = r.brightness_of(d).unwrap();
+        assert!(out.text.contains(&format!("  {m} -> {d} (expression {e}, importance 1, dye brightness {b})")), "{m} -> {d}: {}", out.text);
+        let shown = format!("{b:.1}");
+        assert!(text.iter().any(|t| *t == shown), "missing {shown:?} in {text:?}");
+    }
+    assert!(text.iter().any(|t| t == "dye brightness = stain index measured on this instrument"), "{text:?}");
 }
