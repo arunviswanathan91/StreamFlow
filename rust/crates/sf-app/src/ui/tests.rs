@@ -7098,7 +7098,17 @@ fn a_workspace_finds_its_files_one_folder_down() {
     let ws = r#"<Workspace><SampleList><Sample><DataSet uri="file:x1.fcs"/><SampleNode name="x1.fcs" count="200"/></Sample></SampleList></Workspace>"#;
     let mut s = crate::session::Session::new();
     let rep = s.import_wsp(ws, &root).unwrap();
-    assert_eq!(rep.opened, vec!["x1.fcs".to_string()], "{:?}", rep.skipped);
+    assert!(rep.opened.len() == 1 && rep.opened[0].starts_with("x1.fcs (in ") && rep.opened[0].ends_with("fcs_files)"), "{:?} {:?}", rep.opened, rep.skipped);
+    // VAL-M1: a file elsewhere is found at the full path FlowJo recorded, and the report says so
+    let elsewhere = std::env::temp_dir().join(format!("sf-wsp-other-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::copy(sub.join("x1.fcs"), elsewhere.join("x2.fcs")).unwrap();
+    let uri = format!("file:/{}", elsewhere.join("x2.fcs").display().to_string().replace('\\', "/").replace(' ', "%20"));
+    let ws2 = format!(r#"<Workspace><SampleList><Sample><DataSet uri="{uri}"/><SampleNode name="x2.fcs" count="200"/></Sample></SampleList></Workspace>"#);
+    let mut s3 = crate::session::Session::new();
+    let rep3 = s3.import_wsp(&ws2, &root).unwrap();
+    assert_eq!(rep3.opened, vec!["x2.fcs (at the path the workspace recorded)".to_string()], "{:?}", rep3.skipped);
+    let _ = std::fs::remove_dir_all(&elsewhere);
     // a second copy in another folder: ambiguous, not guessed
     std::fs::create_dir_all(root.join("run2")).unwrap();
     std::fs::copy(sub.join("x1.fcs"), root.join("run2").join("x1.fcs")).unwrap();

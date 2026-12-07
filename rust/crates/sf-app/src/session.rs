@@ -1700,14 +1700,20 @@ impl Session {
                 None => {
                     // next to the workspace first; else the one folder directly inside it that holds the file
                     let found: Vec<std::path::PathBuf> = folders.iter().filter_map(|f| [f.join(&label), f.join(&spaced)].into_iter().find(|c| c.is_file())).collect();
-                    let p = match (found.first(), found.len()) {
-                        (Some(first), _) if first.parent() == Some(dir) => first.clone(),
-                        (Some(only), 1) => only.clone(),
+                    // which rule found it is said in the report (VAL-M1): beside the workspace, a folder inside its
+                    // folder, or the full path FlowJo recorded (a plain local path only; the agent-folder rules apply)
+                    let from_uri = ws.uri_path.as_ref().map(std::path::PathBuf::from).filter(|u| u.is_file() && u.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(&label) || f.to_string_lossy().eq_ignore_ascii_case(&spaced)));
+                    let (p, rule) = match (found.first(), found.len()) {
+                        (Some(first), _) if first.parent() == Some(dir) => (first.clone(), "beside the workspace".to_string()),
+                        (Some(only), 1) => (only.clone(), format!("in {}", only.parent().map(|f| f.display().to_string()).unwrap_or_default())),
                         (Some(_), n) => {
                             rep.skipped.push(format!("{label}: {n} folders inside the workspace's folder hold a file of this name; move the right one next to the workspace"));
                             continue;
                         }
-                        (None, _) => dir.join(&label),
+                        (None, _) => match &from_uri {
+                            Some(u) => (u.clone(), "at the path the workspace recorded".to_string()),
+                            None => (dir.join(&label), String::new()),
+                        },
                     };
                     if let Err(e) = self.guard_load(&p) {
                         rep.skipped.push(format!("{label}: not opened: {e}"));
@@ -1716,7 +1722,7 @@ impl Session {
                     if p.is_file() {
                         match self.load_fcs(&p) {
                             Ok(i) => {
-                                rep.opened.push(label.clone());
+                                rep.opened.push(if rule.is_empty() { label.clone() } else { format!("{label} ({rule})") });
                                 i
                             }
                             Err(e) => {
@@ -1725,7 +1731,7 @@ impl Session {
                             }
                         }
                     } else {
-                        rep.skipped.push(format!("{label}: FCS file not found next to the workspace or in a folder directly inside its folder"));
+                        rep.skipped.push(format!("{label}: FCS file not found next to the workspace, in a folder directly inside its folder, or at the path the workspace recorded{}", ws.uri_path.as_ref().map(|u| format!(" ({u})")).unwrap_or_default()));
                         continue;
                     }
                 }
