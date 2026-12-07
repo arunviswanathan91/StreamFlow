@@ -220,11 +220,11 @@ pub fn collect(session: &mut Session, req: &BatchRequest) -> Result<(PlotCommon,
                     let kids = session.tree(si).children(node).map(|c| c.to_vec()).unwrap_or_default();
                     for k in kids {
                         let (Ok(name), Ok(NodeKind::Gate(g))) = (session.tree(si).name(k).map(str::to_string), session.tree(si).kind(k).cloned()) else { continue };
-                        if on_axes(&g, req) {
-                            let pct = 100.0 * session.count(si, k) as f64 / cell.events.max(1) as f64;
-                            let label_offset = session.tree(si).path(k).ok().and_then(|p| session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
-                            cell.gates.push(PlotGate { gate: g, label: Some(format!("{name}\n{pct:.1}%")), label_offset });
-                        }
+                        // a one-channel gate on the y channel is drawn as horizontal lines (ALTRA-17)
+                        let g = if on_axes(&g, req) { g } else if req.kind != PlotKind::Histogram && crate::plot_figure::on_y_only(&g, &req.y_chan, &req.y_scale) { crate::plot_figure::y_interval(&g) } else { continue };
+                        let pct = 100.0 * session.count(si, k) as f64 / cell.events.max(1) as f64;
+                        let label_offset = session.tree(si).path(k).ok().and_then(|p| session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
+                        cell.gates.push(PlotGate { gate: g, label: Some(format!("{name}\n{pct:.1}%")), label_offset });
                     }
                 }
                 cell.points = Some(pts);

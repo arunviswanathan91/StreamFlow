@@ -210,11 +210,11 @@ pub fn render_page(session: &mut Session, doc: &LayoutDoc, unit: Option<&Unit>, 
                 if tile.show_gates {
                     for k in session.tree(r.sample).children(node).map(|c| c.to_vec()).unwrap_or_default() {
                         let (Ok(gname), Ok(NodeKind::Gate(g))) = (session.tree(r.sample).name(k).map(str::to_string), session.tree(r.sample).kind(k).cloned()) else { continue };
-                        if on_axes(&g, &ax, tile.kind) {
-                            let pct = 100.0 * session.count(r.sample, k) as f64 / events.max(1) as f64;
-                            let label_offset = session.tree(r.sample).path(k).ok().and_then(|p| session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
-                            gates.push(PlotGate { gate: g, label: Some(format!("{gname}\n{pct:.1}%")), label_offset });
-                        }
+                        // a one-channel gate on the y channel is drawn as horizontal lines (ALTRA-17)
+                        let g = if on_axes(&g, &ax, tile.kind) { g } else if tile.kind != PlotKind::Histogram && crate::plot_figure::on_y_only(&g, &ax.y_chan, &ax.y_scale) { crate::plot_figure::y_interval(&g) } else { continue };
+                        let pct = 100.0 * session.count(r.sample, k) as f64 / events.max(1) as f64;
+                        let label_offset = session.tree(r.sample).path(k).ok().and_then(|p| session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
+                        gates.push(PlotGate { gate: g, label: Some(format!("{gname}\n{pct:.1}%")), label_offset });
                     }
                 }
             }

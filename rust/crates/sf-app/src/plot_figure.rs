@@ -392,6 +392,21 @@ fn gate_box(g: &Gate, fr: &Frame) -> Option<(f32, f32, f32, f32)> {
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
 }
 
+/// Whether `g` is a one-channel gate (an interval) on `y_chan` drawn on that scale: on a 2-D plot it is shown as two
+/// horizontal lines (see [`y_interval`]).
+pub fn on_y_only(g: &Gate, y_chan: &str, y_scale: &sf_core::scale::ScaleSpec) -> bool {
+    matches!(g.kind, GateKind::Interval) && g.y_chan.is_none() && g.x_chan == y_chan && g.x_scale == *y_scale
+}
+
+/// The same interval laid on the y axis, for drawing only: its bounds move to `ys` and `xs` is left empty.
+pub fn y_interval(g: &Gate) -> Gate {
+    let mut t = g.clone();
+    t.y_chan = Some(std::mem::take(&mut t.x_chan));
+    t.ys = std::mem::take(&mut t.xs);
+    t.y_scale = std::mem::replace(&mut t.x_scale, sf_core::scale::ScaleSpec::Identity);
+    t
+}
+
 /// The items of one gate in plot coordinates, and where its label goes.
 fn gate_items(g: &Gate, fr: &Frame, hist: bool) -> (Vec<Item>, Option<(f32, f32)>) {
     let lo = |v: &[f64]| v.iter().cloned().fold(f64::INFINITY, f64::min);
@@ -402,6 +417,11 @@ fn gate_items(g: &Gate, fr: &Frame, hist: bool) -> (Vec<Item>, Option<(f32, f32)
         GateKind::Rectangle => {
             let (x0, x1, y0, y1) = (fr.gx(lo(&g.xs)), fr.gx(hi(&g.xs)), fr.gy(hi(&g.ys)), fr.gy(lo(&g.ys)));
             (vec![Item::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0, fill: None, stroke: st() }], Some((x0, y0)))
+        }
+        GateKind::Interval if g.xs.is_empty() && !g.ys.is_empty() => {
+            // on the y axis (see `y_interval`): two horizontal lines
+            let (y0, y1) = (fr.gy(hi(&g.ys)), fr.gy(lo(&g.ys)));
+            (vec![line((fr.l, y0), (fr.l + fr.w, y0), GATE, 1.0), line((fr.l, y1), (fr.l + fr.w, y1), GATE, 1.0)], Some((fr.l + 2.0, y0)))
         }
         GateKind::Interval => {
             let (x0, x1) = (fr.gx(lo(&g.xs)), fr.gx(hi(&g.xs)));
@@ -562,6 +582,20 @@ mod tests {
         let r = clip.iter().find_map(|i| if let Item::Rect { x, w, .. } = i { Some((*x, *w)) } else { None }).unwrap();
         assert!((r.0 - (46.0 + 0.1 * 204.0)).abs() < 0.01 && (r.1 - 0.2 * 204.0).abs() < 0.01, "{r:?}");
         assert_eq!(validate_pdf(&to_pdf(&[f], "g")), Ok(1));
+    }
+
+    #[test]
+    fn a_one_channel_gate_on_the_y_channel_is_drawn_across() {
+        let pts = points(2000);
+        let mut s = spec(&pts, PlotKind::Pseudocolor);
+        let g = Gate::interval("SSC-A", 100.0, 300.0).unwrap();
+        assert!(on_y_only(&g, "SSC-A", &sf_core::scale::ScaleSpec::Identity) && !on_y_only(&g, "FSC-A", &sf_core::scale::ScaleSpec::Identity));
+        s.gates = vec![PlotGate { gate: y_interval(&g), label: Some("Mid".into()), label_offset: (0.0, 0.0) }];
+        let f = plot_figure(&s);
+        let clip = f.items.iter().find_map(|i| if let Item::Clip { items, .. } = i { Some(items) } else { None }).unwrap();
+        let across: Vec<f32> = clip.iter().filter_map(|i| if let Item::Line { a, b, stroke } = i { (a.1 == b.1 && (b.0 - a.0) > 150.0 && stroke.dash.is_none()).then_some(a.1) } else { None }).collect();
+        assert_eq!(across.len(), 2, "two horizontal lines: {across:?}");
+        assert!(f.texts().iter().any(|t| t.contains("Mid")), "{:?}", f.texts());
     }
 
     #[test]
