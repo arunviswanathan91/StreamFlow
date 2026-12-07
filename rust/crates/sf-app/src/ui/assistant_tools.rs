@@ -922,6 +922,10 @@ impl App {
         let (_, pct) = self.pct_of_parent(si, node);
         self.status = format!("AI agent changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(&path));
         let mut out = format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent).{}", path_text(&path), fmt_count(before), fmt_count(after), self.outline_note(si, node));
+        if let Some(note) = self.edit_through_group(si, node, input)? {
+            out.push_str(&note);
+            return Ok(out);
+        }
         if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) {
             let mut done = Vec::new();
             for (s, n) in copies {
@@ -942,16 +946,40 @@ impl App {
 
     /// Other samples holding a copy of the gate at `path` (same population path, same gate type, same channels),
     /// e.g. made by apply_to_samples: an edit on one sample does not reach them unless the agent asks for it.
+    ///
+    /// A group-owned gate's copies are that group's members only; a sample whose gate another group owns keeps its
+    /// own on purpose (batch-specific positions) and is never a "copy left" (ALTRA-23).
     fn gate_copies(&self, si: usize, path: &[String], old: &Gate) -> Vec<(usize, NodeId)> {
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let owner = self.session.tree(si).find(&refs).and_then(|n| self.session.gate_owner(si, n)).map(|o| o.group);
+        let members = owner.as_deref().map(|g| self.session.member_indices(g));
         (0..self.session.samples().len())
             .filter(|&s| s != si)
+            .filter(|s| members.as_ref().map_or(true, |m| m.contains(s)))
+            .filter(|&s| match self.session.tree(s).find(&refs).and_then(|n| self.session.gate_owner(s, n)) {
+                Some(o) => Some(&o.group) == owner.as_ref(),
+                None => owner.is_none(),
+            })
             .filter_map(|s| {
                 let n = self.session.tree(s).find(&refs)?;
                 let g = self.session.gate_of(s, n)?;
                 (std::mem::discriminant(&g.kind) == std::mem::discriminant(&old.kind) && g.x_chan == old.x_chan && g.y_chan == old.y_chan).then_some((s, n))
             })
             .collect()
+    }
+
+    /// A gate a group owns follows an edit through the group (every member gets it, ALTRA-22), unless the agent asked
+    /// for this sample only. Returns the line to add to the answer.
+    fn edit_through_group(&mut self, si: usize, node: NodeId, input: &Json) -> R<Option<String>> {
+        let Some(o) = self.session.gate_owner(si, node) else { return Ok(None) };
+        if input.get("only_this_sample").and_then(Json::as_bool).unwrap_or(false) {
+            return Ok(Some(format!("
+Only sample {si} changed (only_this_sample): its copy now differs from the group '{}' version; revert or update the group in the app, or edit again without only_this_sample.", o.group)));
+        }
+        let n = self.session.update_group_from(si, node)?;
+        let name = if o.group == crate::session::ALL_SAMPLES { "all samples".to_string() } else { format!("group '{}'", o.group) };
+        Ok(Some(format!("
+The gate belongs to {name}: the same change was made on its {n} other member(s). Read their counts with population_stats.")))
     }
 
     /// "Only sample N changed": the copies on other samples that still differ from the edited gate.
@@ -984,6 +1012,10 @@ impl App {
         }
         self.status = format!("AI agent moved a quadrant under '{}' on sample {si}. Ctrl+Z to undo.", path_text(&parent));
         let now = self.session.gate_of(si, node).ok_or("the quadrant is gone")?;
+        if let Some(note) = self.edit_through_group(si, node, input)? {
+            out.push_str(note.trim_start());
+            return Ok(out.trim_end().to_string());
+        }
         if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) {
             let mut done = Vec::new();
             for (s, n) in copies {

@@ -445,6 +445,18 @@ impl App {
             if self.session.groups.is_empty() {
                 t.push_str("\n\nNo sample groups are defined (create_sample_group), so there is no comparison by group.");
             } else {
+                // only groups that share no pooled sample are tested (ALTRA-26); the agent may name them
+                let pooled: Vec<usize> = self.disc.input.as_ref().map(|i| i.request.samples.clone()).unwrap_or_default();
+                let named = strings(input, "groups");
+                if let Some(n) = &named {
+                    embed::check_test_groups(&self.session, &|s| pooled.contains(&s), n)?;
+                }
+                self.disc.test_groups = named;
+                let (tested, left) = embed::tested_groups(&self.session, &|s| pooled.contains(&s), self.disc.test_groups.as_deref());
+                t.push_str(&format!("\n\nGroups tested: {}.", tested.iter().map(|g| format!("{} ({} sample(s))", g.0, g.1.len())).collect::<Vec<_>>().join(", ")));
+                if !left.is_empty() {
+                    t.push_str(&format!(" Left out, because a sample counted in two groups makes the tests invalid: {}. Name the groups to compare (groups) to choose others.", left.join(", ")));
+                }
                 if let Some(g) = self.clusters_by_group_text() {
                     t.push_str("\n\nCluster sizes by group (tab-separated; % of each sample's pooled events, tests across groups):\n");
                     t.push_str(&g);
@@ -527,7 +539,17 @@ impl App {
             return Err("there is no map yet: run_dim_reduction, then wait_for_job".into());
         }
         let again = "call wait_for_job, then compare_on_map again with the same arguments to read the result";
-        match text(input, "test").unwrap_or("cross_entropy") {
+        // the groups this call compares: the ones named, else every group sharing no sample with another (ALTRA-30)
+        let test = text(input, "test").unwrap_or("cross_entropy");
+        self.disc.cmp.groups = match (test, strings(input, "groups")) {
+            ("changed_regions", _) => match (text(input, "group_a"), text(input, "group_b")) {
+                (Some(a), Some(b)) => Some(vec![a.to_string(), b.to_string()]),
+                _ => None,
+            },
+            (_, Some(g)) if g.len() < 2 => return Err("groups names two or more sample groups".into()),
+            (_, g) => g,
+        };
+        match test {
             "cross_entropy" => {
                 let by = match text(input, "by").unwrap_or("group") {
                     "group" | "groups" => Partition::Group,
@@ -699,7 +721,7 @@ impl App {
         self.disc_rename();
         let mut t = format!("Naming: {}. Thresholds: {}. Rules: {}.", self.disc.name_method.label(), if self.disc.thresholds.is_empty() { "none".to_string() } else { self.disc.thresholds.iter().map(|(c, v)| format!("{} {:.0} ({})", self.session.channel_label(c), tf.invert(*v), self.disc.thr_basis.get(c).cloned().unwrap_or_default())).collect::<Vec<_>>().join(", ") }, if self.disc.rules.is_empty() { "none".to_string() } else { self.disc.rules.iter().map(|r| format!("{} = {}", r.name, r.clauses.iter().map(|(c, p)| format!("{}{}", self.session.marker(c).unwrap_or_else(|| c.clone()), if *p { "+" } else { "-" })).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join("; ") });
         if !missing.is_empty() {
-            t.push_str(&format!(" Warning: no threshold for {}, so rules using them call nothing positive; set them with 'thresholds' (data values, e.g. from an FMO or a valley in channel_summary).", missing.join(", ")));
+            t.push_str(&format!(" Warning: no threshold for {}, so rules using them never match and name no cluster; set them with 'thresholds' (data values, e.g. from an FMO or a valley in channel_summary).", missing.join(", ")));
         }
         if !self.disc.names.is_empty() {
             t.push_str(&format!(" Cluster names now: {}.", self.disc.names.iter().enumerate().map(|(i, n)| format!("{} {n}", i + 1)).collect::<Vec<_>>().join(", ")));

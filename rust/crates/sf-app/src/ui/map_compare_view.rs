@@ -25,6 +25,8 @@ const COLOURS: [Color32; 10] = [
 pub struct CompareUi {
     pub open: bool,
     pub by: Partition,
+    /// The sample groups to compare, as an agent named them (None: every group that shares no sample with another).
+    pub groups: Option<Vec<String>>,
     job: Option<Job<PointCe>>,
     /// The cross entropy of every pooled event of the CURRENT map (dropped when the map changes).
     pub values: Option<PointCe>,
@@ -42,7 +44,7 @@ pub struct CompareUi {
 
 impl Default for CompareUi {
     fn default() -> Self {
-        CompareUi { open: false, by: Partition::Group, job: None, values: None, result: None, result_by: None, changed: None, pair: (0, 1), curves: None, inside_job: None, inside: None }
+        CompareUi { open: false, by: Partition::Group, groups: None, job: None, values: None, result: None, result_by: None, changed: None, pair: (0, 1), curves: None, inside_job: None, inside: None }
     }
 }
 
@@ -91,7 +93,8 @@ impl App {
         let input = self.disc.input.clone().ok_or("make a map first")?;
         let clus = self.disc.clus.clone();
         let names = self.disc.names.clone();
-        map_compare::labels(&mut self.session, &input, by, clus.as_ref().map(|c| (c, names.as_slice())))
+        let groups = self.disc.cmp.groups.clone();
+        map_compare::labels(&mut self.session, &input, by, clus.as_ref().map(|c| (c, names.as_slice())), groups.as_deref())
     }
 
     /// Start (or reuse) the cross entropy of the current map, then compare the chosen partition.

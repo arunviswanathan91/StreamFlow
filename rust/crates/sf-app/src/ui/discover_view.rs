@@ -88,6 +88,8 @@ pub struct State {
     pub thr_basis: BTreeMap<String, String>,
     /// Thresholds set from controls ("From controls…"), kept when the map is made again with the same transform.
     pub control_thr: BTreeMap<String, super::positivity_view::ControlThreshold>,
+    /// The sample groups the by-group tables compare, as an agent named them (None: groups sharing no sample).
+    pub test_groups: Option<Vec<String>>,
     /// The "From controls…" window.
     pub pos: super::positivity_view::PosUi,
     pub rules: Vec<RuleUi>,
@@ -169,6 +171,7 @@ impl Default for State {
             thresholds: BTreeMap::new(),
             thr_basis: BTreeMap::new(),
             control_thr: BTreeMap::new(),
+            test_groups: None,
             pos: Default::default(),
             rules: vec![],
             input: None,
@@ -217,10 +220,14 @@ impl State {
     /// the same transform; otherwise a marker's FMO line from the graph windows (`fmo_of`, raw units) is used; otherwise
     /// the marker has NO threshold, and a rule or name that needs it calls nothing positive. Nothing is guessed: an
     /// automatic split is only ever set by the user pressing "auto".
+    ///
+    /// A threshold the user or an agent set on the previous map is kept when the new map uses the same transform
+    /// (ALTRA-35: a new map dropped them while the rules stayed, and every cluster then met "IgD- CD27-").
     pub fn thresholds_for(&mut self, input: &EmbedInput, fmo_of: &dyn Fn(&str) -> Option<f64>) -> BTreeMap<String, f64> {
         let mut t = BTreeMap::new();
-        self.thr_basis.clear();
+        let old_basis = std::mem::take(&mut self.thr_basis);
         let tf = input.request.transform;
+        let same_transform = self.input.as_ref().map_or(false, |i| i.request.transform == tf);
         for ch in &input.request.features {
             if let Some(c) = self.control_thr.get(ch).filter(|c| c.transform == tf) {
                 t.insert(ch.clone(), c.value);
@@ -228,6 +235,10 @@ impl State {
             } else if let Some(level) = fmo_of(ch).filter(|l| l.is_finite()) {
                 t.insert(ch.clone(), tf.apply(level));
                 self.thr_basis.insert(ch.clone(), format!("FMO line set in a graph window ({level:.0})"));
+            } else if let Some(&v) = self.thresholds.get(ch).filter(|v| same_transform && v.is_finite()) {
+                t.insert(ch.clone(), v);
+                let was = old_basis.get(ch).cloned().unwrap_or_else(|| "set by hand".into());
+                self.thr_basis.insert(ch.clone(), if was.contains("previous map") { was } else { format!("{was}, kept from the previous map") });
             }
         }
         t
@@ -872,7 +883,7 @@ impl App {
     /// The cluster-by-group table as tab-separated text (what "Copy" puts on the clipboard).
     pub fn clusters_by_group_text(&self) -> Option<String> {
         let (input, res) = (self.disc.input.as_ref()?, self.disc.clus.as_ref()?);
-        let (groups, rows) = embed::clusters_by_group(&self.session, input, res);
+        let (groups, rows) = embed::clusters_by_group_in(&self.session, input, res, self.disc.test_groups.as_deref());
         let mut t = format!("cluster\t{}\tp\tp x clusters\n", groups.iter().map(|g| format!("{g} mean %\t{g} SD\t{g} n")).collect::<Vec<_>>().join("\t"));
         for r in &rows {
             let name = self.disc.names.get(r.cluster).cloned().unwrap_or_else(|| format!("Cluster {}", r.cluster + 1));
@@ -891,9 +902,10 @@ impl App {
         for g in &self.session.groups {
             (g.name.as_str(), self.session.member_indices(&g.name)).hash(&mut h);
         }
+        self.disc.test_groups.hash(&mut h);
         let key = h.finish();
         if self.disc.marker_rows.as_ref().map(|c| c.0) != Some(key) {
-            let (g, r) = embed::markers_by_group(&self.session, input, res);
+            let (g, r) = embed::markers_by_group_in(&self.session, input, res, self.disc.test_groups.as_deref());
             self.disc.marker_rows = Some((key, g, r));
         }
         self.disc.marker_rows.as_ref().map(|c| (c.1.clone(), c.2.clone()))

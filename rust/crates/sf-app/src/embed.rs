@@ -850,6 +850,54 @@ pub struct GroupRow {
 /// events that fell in the cluster, so every sample counts once whatever its size. Groups without a pooled sample
 /// are left out. Returns the group names and one row per cluster.
 pub fn clusters_by_group(session: &Session, input: &EmbedInput, res: &ClusterResult) -> (Vec<String>, Vec<GroupRow>) {
+    clusters_by_group_in(session, input, res, None)
+}
+
+/// The sample groups a by-group test compares, each with its pooled members, and the groups left out with why
+/// (ALTRA-26: tests across overlapping groups counted samples twice and their p values were not valid).
+/// `chosen`: the groups the user or agent named (checked with [`check_test_groups`]); otherwise every group with a
+/// pooled sample that shares none with a group before it.
+pub fn tested_groups(session: &Session, pooled: &dyn Fn(usize) -> bool, chosen: Option<&[String]>) -> (Vec<(String, Vec<usize>)>, Vec<String>) {
+    let all: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name).into_iter().filter(|&s| pooled(s)).collect::<Vec<_>>())).filter(|(_, m)| !m.is_empty()).collect();
+    let mut keep: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut left = Vec::new();
+    for g in all {
+        if let Some(c) = chosen {
+            if !c.contains(&g.0) {
+                continue;
+            }
+        }
+        match keep.iter().find(|k| k.1.iter().any(|s| g.1.contains(s))) {
+            Some(k) => left.push(format!("{} (shares samples with {})", g.0, k.0)),
+            None => keep.push(g),
+        }
+    }
+    (keep, left)
+}
+
+/// The named groups exist and share no pooled sample.
+pub fn check_test_groups(session: &Session, pooled: &dyn Fn(usize) -> bool, names: &[String]) -> Result<(), String> {
+    if names.len() < 2 {
+        return Err("name two or more sample groups to compare".into());
+    }
+    for n in names {
+        if session.group(n).is_none() {
+            return Err(format!("no sample group '{n}'; groups: {}", session.groups.iter().map(|g| g.name.clone()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    for (i, a) in names.iter().enumerate() {
+        for b in &names[i + 1..] {
+            let mb = session.member_indices(b);
+            if let Some(s) = session.member_indices(a).into_iter().find(|s| pooled(*s) && mb.contains(s)) {
+                return Err(format!("sample {} is in both '{a}' and '{b}': a sample counted in two groups makes the test invalid; name groups that share no pooled sample", session.sample(s).name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`clusters_by_group`] on the groups [`tested_groups`] picks.
+pub fn clusters_by_group_in(session: &Session, input: &EmbedInput, res: &ClusterResult, chosen: Option<&[String]>) -> (Vec<String>, Vec<GroupRow>) {
     let k = res.n_clusters;
     // per sample: pooled events, and how many in each cluster
     let mut total: BTreeMap<usize, f64> = BTreeMap::new();
@@ -860,7 +908,7 @@ pub fn clusters_by_group(session: &Session, input: &EmbedInput, res: &ClusterRes
             inside.entry(s).or_insert_with(|| vec![0.0; k])[c] += 1.0;
         }
     }
-    let groups: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name).into_iter().filter(|s| total.contains_key(s)).collect::<Vec<_>>())).filter(|(_, m)| !m.is_empty()).collect();
+    let (groups, _) = tested_groups(session, &|s| total.contains_key(&s), chosen);
     let names: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
     let testable = groups.len() >= 2 && groups.iter().all(|g| g.1.len() >= 2);
     let rows = (0..k)
@@ -946,6 +994,11 @@ pub struct MarkerRow {
 /// in the cluster, in raw channel units, so every sample counts once. Returns the group names and one row per
 /// cluster x marker, clusters in order.
 pub fn markers_by_group(session: &Session, input: &EmbedInput, res: &ClusterResult) -> (Vec<String>, Vec<MarkerRow>) {
+    markers_by_group_in(session, input, res, None)
+}
+
+/// [`markers_by_group`] on the groups [`tested_groups`] picks.
+pub fn markers_by_group_in(session: &Session, input: &EmbedInput, res: &ClusterResult, chosen: Option<&[String]>) -> (Vec<String>, Vec<MarkerRow>) {
     let (k, d) = (res.n_clusters, input.d());
     // raw values per (sample, cluster), one vector per marker
     let mut vals: BTreeMap<(usize, usize), Vec<Vec<f64>>> = BTreeMap::new();
@@ -971,7 +1024,7 @@ pub fn markers_by_group(session: &Session, input: &EmbedInput, res: &ClusterResu
             }
         }
     }
-    let groups: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name).into_iter().filter(|s| samples.contains(s)).collect::<Vec<_>>())).filter(|(_, m)| !m.is_empty()).collect();
+    let (groups, _) = tested_groups(session, &|s| samples.contains(&s), chosen);
     let names: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
     let mut rows: Vec<MarkerRow> = Vec::with_capacity(k * d);
     for c in 0..k {
@@ -1049,13 +1102,24 @@ pub fn name_clusters(input: &EmbedInput, res: &ClusterResult, how: NameMethod, t
         // a marker with no threshold set can never be called positive
         NameMethod::Threshold => (discovery::CallMethod::Threshold, Some(feats.iter().map(|f| thresholds.get(f).copied().unwrap_or(f64::INFINITY)).collect())),
     };
+    // with "My marker thresholds" a clause on a marker that has no threshold is never met, whatever its sign: an
+    // unset threshold read as "everything is negative" and named every cluster "IgD- CD27-" (ALTRA-35)
+    let rules: Vec<Rule> = match how {
+        NameMethod::Threshold => rules.iter().filter(|r| rule_has_thresholds(r, thresholds)).cloned().collect(),
+        _ => rules.to_vec(),
+    };
     let names: Vec<String> = (0..k)
         .map(|c| {
             let calls = discovery::relative_calls(feats, &all_med[c], &all_med, cuts.as_deref(), method);
-            discovery::name_cluster(&calls, rules, tag_of, &format!("Cluster {}", c + 1))
+            discovery::name_cluster(&calls, &rules, tag_of, &format!("Cluster {}", c + 1))
         })
         .collect();
     unique_names(names)
+}
+
+/// Every marker a rule's clauses name has a finite threshold.
+pub fn rule_has_thresholds(r: &Rule, thresholds: &BTreeMap<String, f64>) -> bool {
+    r.clauses.iter().all(|c| thresholds.get(&c.channel).map_or(false, |t| t.is_finite()))
 }
 
 /// Make repeated names distinct ("Eosinophils", "Eosinophils (2)"): two clusters of one name become two populations
@@ -1490,6 +1554,16 @@ mod tests {
         // unset thresholds: nothing can be positive, so everything falls back to plain names
         let none = name_clusters(&input, &res, NameMethod::Threshold, &BTreeMap::new(), &rules, &|c| Some(c.to_string()));
         assert!(none.iter().all(|n| n.starts_with("Cluster ")), "{none:?}");
+        // ALTRA-35: a NEGATIVE clause on a marker with no threshold is not met either (it named every cluster)
+        let neg = vec![Rule::new("Double negative", &[("CD4", false), ("CD8", false)])];
+        let none = name_clusters(&input, &res, NameMethod::Threshold, &BTreeMap::new(), &neg, &|c| Some(c.to_string()));
+        assert!(!none.iter().any(|n| n.starts_with("Double negative")), "{none:?}");
+        let mut only_cd4 = BTreeMap::new();
+        only_cd4.insert("CD4".to_string(), thr["CD4"]);
+        let half = name_clusters(&input, &res, NameMethod::Threshold, &only_cd4, &neg, &|c| Some(c.to_string()));
+        assert!(!half.iter().any(|n| n.starts_with("Double negative")), "CD8 has no threshold: {half:?}");
+        let all = name_clusters(&input, &res, NameMethod::Threshold, &thr, &neg, &|c| Some(c.to_string()));
+        assert!(all.iter().any(|n| n.starts_with("Double negative")) && !all.iter().all(|n| n.starts_with("Double negative")), "{all:?}");
     }
 
     #[test]

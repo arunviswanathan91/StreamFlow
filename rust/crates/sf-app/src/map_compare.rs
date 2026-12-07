@@ -44,7 +44,9 @@ fn sample_title(session: &Session, s: usize) -> String {
 
 /// Assign every pooled event to a partition. Partitions that hold no pooled event are left out; fewer than two
 /// remaining is an error that says what to do.
-pub fn labels(session: &mut Session, input: &EmbedInput, by: Partition, clusters: Option<(&ClusterResult, &[String])>) -> Result<Labels, String> {
+/// `groups`: the sample groups to compare (by group), as the user or agent named them; `None` takes every group that
+/// shares no pooled sample with a group before it (a sample counted in two groups makes the tests invalid, ALTRA-30).
+pub fn labels(session: &mut Session, input: &EmbedInput, by: Partition, clusters: Option<(&ClusterResult, &[String])>, groups: Option<&[String]>) -> Result<Labels, String> {
     let n = input.n();
     let mut notes = Vec::new();
     let (mut names, mut label): (Vec<String>, Vec<Option<usize>>) = match by {
@@ -53,12 +55,39 @@ pub fn labels(session: &mut Session, input: &EmbedInput, by: Partition, clusters
             (order.iter().map(|&s| sample_title(session, s)).collect(), input.rows.iter().map(|r| order.iter().position(|s| *s == r.0)).collect())
         }
         Partition::Group => {
-            let groups: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name))).collect();
+            let all: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name))).collect();
+            let pooled = &input.request.samples;
+            let shared = |a: &[usize], b: &[usize]| a.iter().copied().find(|s| pooled.contains(s) && b.contains(s));
+            let groups: Vec<(String, Vec<usize>)> = match groups {
+                Some(want) => {
+                    let mut v: Vec<(String, Vec<usize>)> = Vec::new();
+                    for w in want {
+                        let g = all.iter().find(|g| &g.0 == w).ok_or_else(|| format!("no sample group '{w}'; groups: {}", all.iter().map(|g| g.0.clone()).collect::<Vec<_>>().join(", ")))?;
+                        if let Some((o, s)) = v.iter().find_map(|o| shared(&o.1, &g.1).map(|s| (o.0.clone(), s))) {
+                            return Err(format!("sample {} is in both '{o}' and '{w}': a sample counted in two groups makes the test invalid; name groups that share no pooled sample", sample_title(session, s)));
+                        }
+                        if !v.iter().any(|x| x.0 == g.0) {
+                            v.push(g.clone());
+                        }
+                    }
+                    v
+                }
+                None => {
+                    let mut v: Vec<(String, Vec<usize>)> = Vec::new();
+                    let mut left = Vec::new();
+                    for g in all {
+                        match v.iter().find(|o| shared(&o.1, &g.1).is_some()) {
+                            Some(o) => left.push(format!("{} (shares samples with {})", g.0, o.0)),
+                            None => v.push(g),
+                        }
+                    }
+                    if !left.is_empty() {
+                        notes.push(format!("Groups compared: {}. Left out, because a sample counted in two groups makes the test invalid: {}. Name the groups to compare (groups) to choose others.", v.iter().map(|g| g.0.clone()).collect::<Vec<_>>().join(", "), left.join(", ")));
+                    }
+                    v
+                }
+            };
             let group_of = |s: usize| groups.iter().position(|g| g.1.contains(&s));
-            let twice: Vec<String> = input.request.samples.iter().filter(|s| groups.iter().filter(|g| g.1.contains(s)).count() > 1).map(|&s| sample_title(session, s)).collect();
-            if !twice.is_empty() {
-                notes.push(format!("In more than one group, counted in the first only: {}.", twice.join(", ")));
-            }
             let loose = input.request.samples.iter().filter(|s| group_of(**s).is_none()).count();
             if loose > 0 {
                 notes.push(format!("{loose} pooled sample(s) belong to no group and are left out."));

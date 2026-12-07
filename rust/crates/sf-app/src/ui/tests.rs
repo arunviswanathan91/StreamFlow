@@ -3669,7 +3669,7 @@ fn measure_what_the_cross_entropy_test_detects() {
             }
             let emb = app.disc.emb.clone().unwrap();
             let v = crate::map_compare::point_cross_entropy(&emb).unwrap();
-            let labels = crate::map_compare::labels(&mut app.session, &emb.input, crate::map_compare::Partition::Group, None).unwrap();
+            let labels = crate::map_compare::labels(&mut app.session, &emb.input, crate::map_compare::Partition::Group, None, None).unwrap();
             let c = crate::map_compare::compare(&emb.input, &v, &labels, crate::map_compare::Partition::Group).unwrap();
             eprintln!("kind {kind} {}: D {:.3} p {:.2e} samples p {:?}", if umap { "UMAP" } else { "t-SNE" }, c.cells.pairs[0].d, c.cells.pairs[0].p, c.samples.as_ref().map(|s| s.test.p));
             // the paper's text: a SEPARATE map per data set (here per group), cross entropies taken on each
@@ -3865,10 +3865,19 @@ fn cluster_frequencies_are_compared_between_groups_per_sample_and_the_map_differ
     let text = app.clusters_by_group_text().unwrap();
     assert!(text.lines().count() == 3 && text.contains("Control mean %") && text.contains("0.33333"), "{text}");
     settle(&mut app, &ctx);
-    // a group with a single sample cannot be tested, and no p is invented
+    // ALTRA-26: a group sharing samples with one before it is left out (its samples would count twice)
     app.session.create_group("Solo", &[0]).unwrap();
     let (g3, r3) = embed::clusters_by_group(&app.session, &input, &res);
-    assert_eq!(g3.len(), 3);
+    assert_eq!(g3, vec!["Control", "Treated"]);
+    assert!(r3.iter().all(|r| r.p.is_some()));
+    let pooled = |s: usize| s < 4;
+    assert_eq!(embed::tested_groups(&app.session, &pooled, None).1, vec!["Solo (shares samples with Control)".to_string()]);
+    assert!(embed::check_test_groups(&app.session, &pooled, &["Control".into(), "Solo".into()]).unwrap_err().contains("is in both"));
+    // a group with a single sample cannot be tested, and no p is invented
+    let named = ["Solo".to_string(), "Treated".to_string()];
+    assert!(embed::check_test_groups(&app.session, &pooled, &named).is_ok());
+    let (g3, r3) = embed::clusters_by_group_in(&app.session, &input, &res, Some(&named));
+    assert_eq!(g3, vec!["Treated", "Solo"], "the named groups, in the workspace's order");
     assert!(r3.iter().all(|r| r.p.is_none() && r.p_adjusted.is_none()));
 
     // the difference of two panels: blue where the first has fewer events, red where it has more, white where alike
@@ -5077,6 +5086,12 @@ fn an_agent_maps_clusters_names_and_approves_populations_without_a_window() {
     assert!(dir.join("map.png").is_file());
     assert!(app.run_tool("approve_clusters", &j(r#"{"clusters":[9]}"#)).is_error);
     let _ = std::fs::remove_dir_all(&dir);
+    // ALTRA-35: a new map on the same transform keeps the thresholds the rules rest on
+    run(&mut app, "run_dim_reduction", r#"{"markers":["CD3-A","CD4-A"],"events_per_sample":300,"method":"umap","n_neighbors":10,"seed":4}"#);
+    run(&mut app, "wait_for_job", "{}");
+    assert_eq!(app.disc.thresholds.len(), 2, "{:?}", app.disc.thresholds);
+    let again = run(&mut app, "set_cluster_naming", "{}");
+    assert!(again.text.contains("kept from the previous map") && !again.text.contains("Warning: no threshold"), "{}", again.text);
 }
 
 #[test]
@@ -5139,6 +5154,19 @@ fn an_agent_compares_groups_on_the_map_gates_on_it_and_approves_under_the_pooled
     // another partition reuses the computed values at once
     let by_sample = run(&mut app, "compare_on_map", r#"{"test":"cross_entropy","by":"sample"}"#);
     assert!(by_sample.text.contains("c1") && by_sample.text.contains("t2"), "{}", by_sample.text);
+    // ALTRA-30: groups that overlap earlier ones are left out (and named); the agent can name the groups to compare
+    run(&mut app, "create_sample_group", r#"{"name":"Early","samples":[0,2]}"#);
+    run(&mut app, "create_sample_group", r#"{"name":"Late","samples":[1,3]}"#);
+    let dflt = run(&mut app, "compare_on_map", r#"{"test":"cross_entropy","by":"group"}"#);
+    assert!(dflt.text.contains("Early (shares samples with Control)") && dflt.text.contains("Treated"), "{}", dflt.text);
+    let named = run(&mut app, "compare_on_map", r#"{"test":"cross_entropy","by":"group","groups":["Early","Late"]}"#);
+    assert!(named.text.contains("Early") && named.text.contains("Late") && !named.text.contains("Left out") && !named.text.contains("Treated"), "{}", named.text);
+    let both = app.run_tool("compare_on_map", &j(r#"{"test":"cross_entropy","by":"group","groups":["Control","Early"]}"#));
+    assert!(both.is_error && both.text.contains("is in both 'Control' and 'Early'"), "{}", both.text);
+    assert!(app.run_tool("compare_on_map", &j(r#"{"test":"cross_entropy","by":"group","groups":["Early"]}"#)).is_error);
+    for g in ["Early", "Late"] {
+        app.session.delete_group(g, crate::session::GroupDelete::ToSamples).unwrap();
+    }
 
     // changed regions: the CD3+ CD4+ cluster is dominated by Treated, the other by Control
     let ch = run(&mut app, "compare_on_map", r#"{"test":"changed_regions","group_a":"Control","group_b":"Treated"}"#);
@@ -5256,10 +5284,11 @@ fn fresh_run_fixes_gate_copies_panels_stacked_n_spillover_signs_and_control_tube
     };
     run(&mut app, "create_gate", r#"{"sample":0,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000}"#);
     run(&mut app, "apply_to_samples", r#"{"sample":0,"population":["Big"],"target":"all_samples"}"#);
-    let one = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":120000,"x_max":200000}"#);
-    assert!(one.text.contains("Only sample 0 changed") && one.text.contains("1, 2"), "{}", one.text);
-    let all = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":130000,"x_max":200000,"all_samples":true}"#);
-    assert!(all.text.contains("on 2 other sample(s)"), "{}", all.text);
+    // applied to all samples, the gate belongs to them: an edit reaches every copy unless asked otherwise (ALTRA-22)
+    let one = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":120000,"x_max":200000,"only_this_sample":true}"#);
+    assert!(one.text.contains("Only sample 0 changed"), "{}", one.text);
+    let all = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":130000,"x_max":200000}"#);
+    assert!(all.text.contains("on its 2 other member(s)"), "{}", all.text);
     let g0 = app.session.gate_of(0, app.session.tree(0).find(&["Big"]).unwrap()).unwrap();
     assert!((1..3).all(|s| app.session.gate_of(s, app.session.tree(s).find(&["Big"]).unwrap()).as_ref() == Some(&g0)), "the copies moved with it");
 
@@ -5605,7 +5634,7 @@ fn an_agent_works_on_a_workspace_holding_two_panels() {
     assert!(!r.is_error, "{}", r.text);
     let q = ["Cells", "FITC+ PerCP+"];
     let before = app.session.count(1, app.session.tree(1).find(&q).unwrap());
-    let r = app.run_tool("edit_gate", &j(r#"{"sample":1,"population":["Cells","FITC+ PerCP+"],"x":10000,"y":10000}"#));
+    let r = app.run_tool("edit_gate", &j(r#"{"sample":1,"population":["Cells","FITC+ PerCP+"],"x":10000,"y":10000,"only_this_sample":true}"#));
     assert!(!r.is_error && r.text.contains("Moved the quadrant"), "{}", r.text);
     let after = app.session.count(1, app.session.tree(1).find(&q).unwrap());
     assert!(after < before, "{before} -> {after}");
@@ -8344,4 +8373,59 @@ fn the_panel_designer_uses_the_dye_library_ratings_and_draws_its_spectra() {
     let f = app.run_tool("find_dyes", &j(r#"{"compare":["FITC","PE"]}"#));
     assert!(!f.is_error && f.text.contains("FITC ~ PE: 0."), "{}", f.text);
     crate::dye_library::set_override(None);
+}
+
+/// ALTRA-21/22/23: a quadrant goes to a group as all four parts (they still add up to the parent), an edit of a
+/// group-owned quadrant reaches the whole group, and another group's quadrant (a different position on purpose) is
+/// neither touched nor called a copy left behind.
+#[test]
+fn a_quadrant_copies_and_edits_as_one_gate_within_its_group_only() {
+    let mut app = App::new();
+    for i in 0..4 {
+        let mut rng = Rng::new(70 + i as u64);
+        let events: Vec<f32> = (0..2000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 200_000.0) as f32]).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("q{i}.fcs"), &["FSC-A", "SSC-A"], vec![262_144.0, 262_144.0], events));
+    }
+    app.session.create_group("Batch1", &[0, 1]).unwrap();
+    app.session.create_group("Batch3", &[2, 3]).unwrap();
+    for (s, at) in [(0, 50_000), (2, 100_000)] {
+        let q = app.run_tool("create_gate", &j(&format!(r#"{{"sample":{s},"parent":[],"type":"quadrant","x_channel":"FSC-A","y_channel":"SSC-A","x":{at},"y":{at}}}"#)));
+        assert!(!q.is_error, "{}", q.text);
+    }
+    let names: Vec<String> = { let t = app.session.tree(2); t.children(GateTree::ROOT).unwrap().iter().map(|&k| t.name(k).unwrap().to_string()).collect() };
+    assert_eq!(names.len(), 4);
+    let one = &names[0];
+    // ALTRA-21: applying one part copies all four
+    for (s, g) in [(0, "Batch1"), (2, "Batch3")] {
+        let a = app.run_tool("apply_to_samples", &j(&format!(r#"{{"sample":{s},"population":["{}"],"target":"{g}"}}"#, one)));
+        assert!(!a.is_error, "{}", a.text);
+    }
+    let sum = |app: &mut App, s: usize| -> usize { names.iter().map(|n| { let k = app.session.tree(s).find(&[n.as_str()]).unwrap_or_else(|| panic!("sample {s} lacks {n}")); app.session.count(s, k) }).sum() };
+    for s in 0..4 {
+        assert_eq!(sum(&mut app, s), 2000, "sample {s}: the four parts partition the parent");
+    }
+    let cross = |app: &App, s: usize| app.session.gate_of(s, app.session.tree(s).find(&[names[1].as_str()]).unwrap()).unwrap().xs[0];
+    let (b1, b3) = (cross(&app, 1), cross(&app, 3));
+    assert!(b1 != b3, "the batches sit at different crosshairs on purpose");
+    // ALTRA-22: an edit of a group-owned part moves the whole quadrant in the whole group
+    let e = app.run_tool("edit_gate", &j(&format!(r#"{{"sample":2,"population":["{}"],"x":150000,"y":150000}}"#, one)));
+    assert!(!e.is_error && e.text.contains("group 'Batch3'") && !e.text.contains("Only sample 2 changed"), "{}", e.text);
+    assert_eq!(cross(&app, 3), cross(&app, 2), "sample 3 follows its group");
+    assert_ne!(cross(&app, 3), b3);
+    // ALTRA-23: Batch1 keeps its own position and is not listed as a copy
+    assert_eq!(cross(&app, 1), b1);
+    assert!(!e.text.contains("sample(s) 0") && !e.text.contains("sample(s) 1"), "{}", e.text);
+    for s in 0..4 {
+        assert_eq!(sum(&mut app, s), 2000, "sample {s} after the edit");
+    }
+    // this sample only, when asked
+    let o = app.run_tool("edit_gate", &j(&format!(r#"{{"sample":2,"population":["{}"],"x":120000,"y":120000,"only_this_sample":true}}"#, one)));
+    assert!(!o.is_error && o.text.contains("only_this_sample"), "{}", o.text);
+    assert_ne!(cross(&app, 3), cross(&app, 2));
+    // Batch1's edit stays in Batch1
+    let c2 = cross(&app, 2);
+    let a = app.run_tool("edit_gate", &j(&format!(r#"{{"sample":0,"population":["{}"],"x":60000,"y":60000}}"#, one)));
+    assert!(!a.is_error && a.text.contains("group 'Batch1'"), "{}", a.text);
+    assert_eq!(cross(&app, 1), cross(&app, 0));
+    assert_eq!(cross(&app, 2), c2, "Batch3 untouched by Batch1's edit");
 }

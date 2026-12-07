@@ -226,7 +226,22 @@ impl Session {
 
     /// Give this gate to a group: every member gets the same gate at the same place in its hierarchy (children of
     /// an existing copy are kept), and the group becomes its owner. Returns how many other samples received it.
+    ///
+    /// A quadrant population goes with the other three parts of its quadrant (ALTRA-21: copying one part moved only
+    /// that part, and the four no longer added up to the parent).
     pub fn apply_to_group(&mut self, sample: usize, node: NodeId, group: &str) -> Result<usize, String> {
+        let set = self.quadrant_set(sample, node);
+        if set.len() > 1 {
+            let mut done = 0;
+            for k in set {
+                done = done.max(self.apply_one_to_group(sample, k, group)?);
+            }
+            return Ok(done);
+        }
+        self.apply_one_to_group(sample, node, group)
+    }
+
+    fn apply_one_to_group(&mut self, sample: usize, node: NodeId, group: &str) -> Result<usize, String> {
         let path = self.states[sample].tree.path(node).map_err(|e| e.to_string())?;
         if path.is_empty() {
             return Err("Select a population first".into());
