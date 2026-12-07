@@ -1150,12 +1150,70 @@ pub fn name_clusters(input: &EmbedInput, res: &ClusterResult, how: NameMethod, t
         NameMethod::Threshold => rules.iter().filter(|r| rule_has_thresholds(r, thresholds)).cloned().collect(),
         _ => rules.to_vec(),
     };
-    let names: Vec<String> = (0..k)
+    let calls: Vec<Vec<(String, bool)>> = (0..k).map(|c| discovery::relative_calls(feats, &all_med[c], &all_med, cuts.as_deref(), method)).collect();
+    // how far each cluster's median sits from the other clusters', per marker (SDs between clusters)
+    let z: Vec<Vec<f64>> = {
+        let (mean, sd): (Vec<f64>, Vec<f64>) = (0..d)
+            .map(|j| {
+                let m = all_med.iter().map(|r| r[j]).sum::<f64>() / k.max(1) as f64;
+                let v = all_med.iter().map(|r| (r[j] - m) * (r[j] - m)).sum::<f64>() / k.max(1) as f64;
+                (m, v.sqrt())
+            })
+            .unzip();
+        (0..k).map(|c| (0..d).map(|j| if sd[j] > 0.0 { (all_med[c][j] - mean[j]) / sd[j] } else { 0.0 }).collect()).collect()
+    };
+    // a marker can be named only where the method can call it: with "My marker thresholds", only markers with one
+    let nameable: Vec<bool> = (0..d).map(|j| cuts.as_ref().map_or(true, |c| c[j].is_finite())).collect();
+    // "CD21lo" for a marker called positive but far below the other clusters, else + or - as called
+    let tag = |c: usize, j: usize| -> String {
+        let t = tag_of(&feats[j]).unwrap_or_else(|| feats[j].clone());
+        let pos = calls[c][j].1;
+        if pos && z[c][j] <= -1.0 { format!("{t}lo") } else if pos { format!("{t}+") } else { format!("{t}-") }
+    };
+    // the few markers that most set a cluster apart, positive and negative (ALTRA-27: "Ambiguous (5)", and a
+    // cluster defined by CD21 far below the rest went unnamed)
+    let describe = |c: usize| -> Option<String> {
+        let mut js: Vec<usize> = (0..d).filter(|&j| nameable[j] && z[c][j].abs() >= 1.0).collect();
+        js.sort_by(|&a, &b| z[c][b].abs().total_cmp(&z[c][a].abs()));
+        js.truncate(3);
+        (!js.is_empty()).then(|| js.iter().map(|&j| tag(c, j)).collect::<Vec<_>>().join(" "))
+    };
+    let mut names: Vec<String> = (0..k)
         .map(|c| {
-            let calls = discovery::relative_calls(feats, &all_med[c], &all_med, cuts.as_deref(), method);
-            discovery::name_cluster(&calls, &rules, tag_of, &format!("Cluster {}", c + 1))
+            let n = discovery::name_cluster(&calls[c], &rules, tag_of, "");
+            if n.is_empty() || n.starts_with("Ambiguous (") {
+                describe(c).unwrap_or_else(|| if n.is_empty() { format!("Cluster {}", c + 1) } else { n })
+            } else {
+                n
+            }
         })
         .collect();
+    // clusters sharing a name are told apart by the marker that differs most between them ("IgG memory CD73+",
+    // "IgG memory CD45RB-"), not by "(2)" (FR-11, ALTRA-33); a number only when no marker tells them apart
+    for _round in 0..2 {
+        let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (c, n) in names.iter().enumerate() {
+            by_name.entry(n.clone()).or_default().push(c);
+        }
+        for (_, set) in by_name.into_iter().filter(|(_, v)| v.len() > 1) {
+            for &c in &set {
+                let others: Vec<usize> = set.iter().copied().filter(|&o| o != c).collect();
+                // the marker on which this cluster stands furthest from the others of its name, not already in the name
+                let best = (0..d)
+                    .filter(|&j| nameable[j] && !names[c].split(' ').any(|w| w.starts_with(&tag_of(&feats[j]).unwrap_or_else(|| feats[j].clone()))))
+                    .map(|j| (j, others.iter().map(|&o| (z[c][j] - z[o][j]).abs()).fold(f64::INFINITY, f64::min)))
+                    .filter(|(_, gap)| *gap >= 0.5)
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((j, _)) = best {
+                    let others_mean = others.iter().map(|&o| z[o][j]).sum::<f64>() / others.len() as f64;
+                    let t = tag_of(&feats[j]).unwrap_or_else(|| feats[j].clone());
+                    // + / - as called when the call differs within the set, else hi / lo against the others
+                    let word = if others.iter().any(|&o| calls[o][j].1 != calls[c][j].1) { tag(c, j) } else if z[c][j] > others_mean { format!("{t}hi") } else { format!("{t}lo") };
+                    names[c] = format!("{} {word}", names[c]);
+                }
+            }
+        }
+    }
     unique_names(names)
 }
 
@@ -1591,7 +1649,9 @@ mod tests {
             let mut sorted = names.clone();
             sorted.sort();
             assert!(names.contains(&"Treg".to_string()) && names.contains(&"CD8 T".to_string()) && names.contains(&"CD4 T".to_string()), "{how:?}: {names:?}");
-            assert_eq!(sorted.iter().filter(|n| n.starts_with("Cluster ")).count(), 1, "{how:?}: only the non-T cluster has no rule: {names:?}");
+            // the non-T cluster matches no rule: it is named by what sets it apart, its negatives (ALTRA-27)
+            let rest: Vec<&String> = sorted.iter().filter(|n| !["Treg", "CD8 T", "CD4 T"].contains(&n.as_str())).collect();
+            assert!(rest.len() == 1 && rest[0].contains("CD3-") && !rest[0].contains('('), "{how:?}: {names:?}");
         }
         // unset thresholds: nothing can be positive, so everything falls back to plain names
         let none = name_clusters(&input, &res, NameMethod::Threshold, &BTreeMap::new(), &rules, &|c| Some(c.to_string()));
@@ -1606,6 +1666,24 @@ mod tests {
         assert!(!half.iter().any(|n| n.starts_with("Double negative")), "CD8 has no threshold: {half:?}");
         let all = name_clusters(&input, &res, NameMethod::Threshold, &thr, &neg, &|c| Some(c.to_string()));
         assert!(all.iter().any(|n| n.starts_with("Double negative")) && !all.iter().all(|n| n.starts_with("Double negative")), "{all:?}");
+    }
+
+    #[test]
+    fn clusters_of_one_name_are_told_apart_by_a_marker_not_a_number() {
+        // medians k x d over CD3 CD4 CD8 FoxP3: two CD4 T clusters that differ in FoxP3, one CD8 T, one negative
+        let medians = vec![
+            5.0, 5.0, 0.0, 0.2, // CD4 T, FoxP3 low
+            5.0, 5.0, 0.0, 4.0, // CD4 T, FoxP3 high
+            5.0, 0.0, 5.0, 0.2, // CD8 T
+            0.0, 0.0, 0.0, 0.2, // nothing
+        ];
+        let input = EmbedInput { rows: vec![], feats: vec![], request: req(vec![0], 10), notes: vec![] };
+        let res = ClusterResult { labels: vec![], n_clusters: 4, counts: vec![10; 4], medians, requested: ClusterMethod::KMeans, actual: ClusterMethod::KMeans, model: None, separation: 0.5, confidence: None, notes: vec![], request: ClusterRequest { method: ClusterMethod::KMeans, k: 4, scale: Scale::ZScore, seed: 1 }, pac: vec![] };
+        let rules = vec![Rule::new("CD4 T", &[("CD3", true), ("CD4", true)])];
+        let names = name_clusters(&input, &res, NameMethod::ZScore, &BTreeMap::new(), &rules, &|c| Some(c.to_string()));
+        assert!(names[0].starts_with("CD4 T ") && names[1].starts_with("CD4 T ") && names[0] != names[1], "{names:?}");
+        assert!(names[1].contains("FoxP3") && !names.iter().any(|n| n.contains('(')), "{names:?}");
+        assert!(names[3].contains('-') && !names[3].starts_with("Cluster"), "the negative cluster is named by its negatives: {names:?}");
     }
 
     #[test]
