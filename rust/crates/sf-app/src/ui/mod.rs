@@ -679,6 +679,24 @@ impl App {
     /// A methods paragraph written from what is actually in the session: files, compensation, markers, the gating
     /// hierarchy with its axes and scales, and the analysis steps in the order they were run.
     pub fn methods_text(&mut self) -> String {
+        /// A Boolean population as words: "CD4+ AND NOT CD8+", with each population by its path.
+        fn bool_text(t: &GateTree, e: &sf_gating::BoolExpr) -> String {
+            use sf_gating::BoolExpr;
+            let name = |r: NodeId| t.path(r).map(|p| p.join("/")).unwrap_or_else(|_| "?".into());
+            let part = |x: &BoolExpr| match x {
+                BoolExpr::Ref(r) => name(*r),
+                BoolExpr::Not(inner) => match &**inner {
+                    BoolExpr::Ref(r) => format!("NOT {}", name(*r)),
+                    _ => "NOT (...)".into(),
+                },
+                _ => "(...)".into(),
+            };
+            match e {
+                BoolExpr::And(v) => v.iter().map(part).collect::<Vec<_>>().join(" AND "),
+                BoolExpr::Or(v) => v.iter().map(part).collect::<Vec<_>>().join(" OR "),
+                other => part(other),
+            }
+        }
         let s = &self.session;
         let n = s.samples().len();
         let mut out = format!("Flow cytometry data were analysed with StreamFLOW {}.\n\n", env!("CARGO_PKG_VERSION"));
@@ -699,16 +717,32 @@ impl App {
             *comp.entry(x.comp.as_ref().map_or("none".to_string(), |c| c.source.clone())).or_default() += 1;
         }
         out += &format!("Compensation: {}.\n", comp.iter().map(|(k, v)| format!("{k} ({v} file(s))")).collect::<Vec<_>>().join("; "));
-        let marked: Vec<String> = s.sample(0).channels.iter().filter(|c| s.marker(c).is_some() && !c.starts_with(crate::sample::COMP_PREFIX)).map(|c| s.channel_label(c)).collect();
-        if !marked.is_empty() {
-            out += &format!("Markers: {}.\n", marked.join(", "));
+        // the markers of every panel (FR-21: only sample 0's panel was described)
+        let mut panels: Vec<(Vec<String>, Vec<String>)> = Vec::new(); // markers, sample names
+        for x in s.samples() {
+            let marked: Vec<String> = x.base_channels().iter().filter(|c| s.marker(c).is_some() && !c.starts_with(crate::sample::COMP_PREFIX)).map(|c| s.channel_label(c)).collect();
+            match panels.iter_mut().find(|p| p.0 == marked) {
+                Some(p) => p.1.push(x.name.clone()),
+                None => panels.push((marked, vec![x.name.clone()])),
+            }
+        }
+        panels.retain(|p| !p.0.is_empty());
+        match panels.as_slice() {
+            [] => {}
+            [one] => out += &format!("Markers: {}.\n", one.0.join(", ")),
+            many => {
+                out += &format!("Markers, {} panels:\n", many.len());
+                for (k, (m, names)) in many.iter().enumerate() {
+                    out += &format!("  Panel {} ({} file(s): {}{}): {}.\n", k + 1, names.len(), names.iter().take(3).cloned().collect::<Vec<_>>().join(", "), if names.len() > 3 { ", ..." } else { "" }, m.join(", "));
+                }
+            }
         }
         if let Some(m) = &s.map_info {
             out += &format!("Map (channels Map-1 / Map-2, population '{}'): {m}.\n", crate::embed::MAP_POPULATION);
         }
-        // the gating hierarchy: every distinct population path, with the gate that defines it (first sample that has it)
-        let mut seen: Vec<Vec<String>> = Vec::new();
-        let mut lines: Vec<String> = Vec::new();
+        // the gating hierarchy: every distinct population path, with the gate that defines it (first sample that has
+        // it); a path first met in a later sample goes under its parent, not at the end (FR-23)
+        let mut entries: Vec<(Vec<String>, String)> = Vec::new();
         for si in 0..n {
             let t = s.tree(si);
             let mut stack: Vec<NodeId> = t.children(GateTree::ROOT).map(|c| c.iter().rev().copied().collect()).unwrap_or_default();
@@ -717,10 +751,9 @@ impl App {
                     stack.extend(kids.iter().rev().copied());
                 }
                 let Ok(path) = t.path(node) else { continue };
-                if seen.contains(&path) {
+                if entries.iter().any(|e| e.0 == path) {
                     continue;
                 }
-                seen.push(path.clone());
                 let what = match t.kind(node) {
                     Ok(sf_gating::NodeKind::Gate(g)) => {
                         let kind = match &g.kind {
@@ -736,11 +769,19 @@ impl App {
                             None => format!("{kind} gate on {} ({})", s.channel_label(&g.x_chan), g.x_scale.to_text()),
                         }
                     }
-                    _ => "Boolean combination of populations".to_string(),
+                    Ok(sf_gating::NodeKind::Boolean(e)) => format!("Boolean: {}", bool_text(t, e)),
+                    _ => "population".to_string(),
                 };
-                lines.push(format!("  {}{}: {what}", "  ".repeat(path.len().saturating_sub(1)), path.last().cloned().unwrap_or_default()));
+                // after the last entry below its parent; a top-level population at the end
+                let parent = &path[..path.len() - 1];
+                let at = match entries.iter().position(|e| e.0 == parent) {
+                    Some(p) => p + 1 + entries[p + 1..].iter().take_while(|e| e.0.starts_with(parent) && e.0.len() > parent.len()).count(),
+                    None => entries.len(),
+                };
+                entries.insert(at, (path, what));
             }
         }
+        let lines: Vec<String> = entries.iter().map(|(path, what)| format!("  {}{}: {what}", "  ".repeat(path.len().saturating_sub(1)), path.last().cloned().unwrap_or_default())).collect();
         if lines.is_empty() {
             out += "Gating: no gates were drawn.\n";
         } else {

@@ -8552,3 +8552,27 @@ fn view_plot_shares_its_axes_across_samples() {
     assert!(!own.is_error && !own.text.contains("Axes shared"), "{}", own.text);
     assert!(app.run_tool("view_plot", &j(r#"{"sample":1,"x_channel":"FSC-A","axes":"mine"}"#)).is_error);
 }
+
+/// FR-21, FR-23: the methods text lists the markers of every panel, and a population first met in a later sample
+/// sits under its parent in the hierarchy; a Boolean gives its expression.
+#[test]
+fn the_methods_text_covers_every_panel_and_nests_every_population_under_its_parent() {
+    let mut app = App::new();
+    let ev: Vec<f32> = (0..400).flat_map(|i| [i as f32 * 100.0, 50.0, (i % 40) as f32 * 100.0]).collect();
+    app.session.add_sample(LoadedSample::synthetic("p1.fcs", &["FSC-A", "SSC-A", "FITC-A"], vec![262_144.0; 3], ev.clone()));
+    app.session.add_sample(LoadedSample::synthetic("p2.fcs", &["FSC-A", "SSC-A", "PE-A"], vec![262_144.0; 3], ev));
+    app.session.set_marker("FITC-A", Some("CD3"));
+    app.session.set_marker("PE-A", Some("CD19"));
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":30000}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Other","type":"interval","x_channel":"FSC-A","x_min":30000,"x_max":40000}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":30000}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":["Cells"],"name":"Small","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":10000}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":["Cells"],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":20000,"x_max":30000}"#));
+    let r = app.run_tool("create_boolean", &j(r#"{"sample":1,"parent":["Cells"],"name":"Ends","op":"or","populations":[["Cells","Small"],["Cells","Big"]]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let m = app.methods_text();
+    assert!(m.contains("Markers, 2 panels:") && m.contains("CD3") && m.contains("CD19"), "{m}");
+    let (cells, small, other) = (m.find("  Cells:").unwrap(), m.find("    Small:").unwrap(), m.find("  Other:").unwrap());
+    assert!(cells < small && small < other, "Small (first met in sample 1) goes under Cells, before Other:\n{m}");
+    assert!(m.contains("Ends: Boolean: Cells/Small OR Cells/Big"), "{m}");
+}
