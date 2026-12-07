@@ -492,7 +492,7 @@ impl App {
         let hist = y.is_none();
         let yc = y.clone().unwrap_or_else(|| x.clone());
         let (xs, ys) = (self.scale_of(si, &x), self.scale_of(si, &yc));
-        let req = BatchRequest {
+        let mut req = BatchRequest {
             population: path.clone(),
             x_chan: x.clone(),
             y_chan: yc.clone(),
@@ -505,6 +505,30 @@ impl App {
             show_gates: input.get("show_gates").and_then(Json::as_bool).unwrap_or(true),
             show_fmo: true,
         };
+        // one range per channel pair across the samples that have the population (ALTRA-13: each sample picked its
+        // own, so the same value sat at a different place on each picture); "axes": "own" fits this sample alone
+        let own = match text(input, "axes") {
+            None | Some("shared") => false,
+            Some("own") => true,
+            Some(o) => return Err(format!("'axes' is \"shared\" or \"own\", not \"{o}\"")),
+        };
+        let mut shared_note = String::new();
+        if !own {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            let has = |s: &crate::sample::LoadedSample| s.channels.contains(&x) && s.channels.contains(&yc);
+            let with: Vec<usize> = (0..self.session.samples().len()).filter(|&s| s != si && has(self.session.sample(s)) && (refs.is_empty() || self.session.tree(s).find(&refs).is_some())).collect();
+            if !with.is_empty() {
+                // at most 24 others, spread over the list, so a 90-sample workspace stays quick
+                let step = with.len().div_ceil(24);
+                let mut pick: Vec<usize> = with.iter().step_by(step).copied().collect();
+                pick.push(si);
+                let all = BatchRequest { samples: pick.clone(), show_gates: false, show_fmo: false, ..req.clone() };
+                if let Ok((c, _)) = collect(&mut self.session, &all) {
+                    req.view = View::Fixed(c.range);
+                    shared_note = format!(" Axes shared with {} other sample(s) of the workspace (axes \"own\" fits this sample alone).", pick.len() - 1);
+                }
+            }
+        }
         let (common, cells) = collect(&mut self.session, &req)?;
         let cell = &cells[0];
         let pts = cell.points.as_ref().ok_or_else(|| cell.note.clone().unwrap_or_else(|| "nothing to plot".into()))?;
@@ -538,6 +562,7 @@ impl App {
             t.push_str(&format!("{x} ({} axis) × {yc} ({} axis). ", scale(&xs), scale(&req.y_scale)));
         }
         t.push_str(&gates);
+        t.push_str(&shared_note);
         self.status = format!("AI agent looked at sample {si} {} ({x}{})", path_text(&path), y.map(|y| format!(" × {y}")).unwrap_or_default());
         Ok(ToolOutput { text: t, png: Some(png), is_error: false })
     }

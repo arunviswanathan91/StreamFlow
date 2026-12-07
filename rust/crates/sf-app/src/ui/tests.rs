@@ -8533,3 +8533,22 @@ fn finding_controls_among_many_stained_samples_sums_them_up() {
     let found = app.run_tool("find_single_stain_controls", &j("{}")).text;
     assert!(found.contains("9 samples are not named as controls") && found.contains("No single-stain, FMO or unstained tube") && !found.contains("4: donor4.fcs"), "{found}");
 }
+
+/// ALTRA-13: view_plot of different samples shares one range per channel, so a value sits at the same place on each
+/// picture; "axes": "own" fits one sample.
+#[test]
+fn view_plot_shares_its_axes_across_samples() {
+    let mut app = App::new();
+    for (i, shift) in [0.0f32, 30_000.0].iter().enumerate() {
+        let ev: Vec<f32> = (0..2000).flat_map(|k| [10_000.0 + shift + (k % 100) as f32 * 100.0, 5_000.0 + (k % 50) as f32 * 100.0]).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{i}.fcs"), &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+    }
+    let a = app.run_tool("view_plot", &j(r#"{"sample":0,"x_channel":"FSC-A","y_channel":"SSC-A"}"#));
+    assert!(!a.is_error && a.text.contains("Axes shared with 1 other sample(s)"), "{}", a.text);
+    let b = app.run_tool("view_plot", &j(r#"{"sample":1,"x_channel":"FSC-A","y_channel":"SSC-A"}"#));
+    assert_eq!(a.png.as_ref().map(|p| p.len() > 0), Some(true));
+    assert!(b.text.contains("Axes shared"), "{}", b.text);
+    let own = app.run_tool("view_plot", &j(r#"{"sample":1,"x_channel":"FSC-A","y_channel":"SSC-A","axes":"own"}"#));
+    assert!(!own.is_error && !own.text.contains("Axes shared"), "{}", own.text);
+    assert!(app.run_tool("view_plot", &j(r#"{"sample":1,"x_channel":"FSC-A","axes":"mine"}"#)).is_error);
+}
