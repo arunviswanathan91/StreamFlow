@@ -102,7 +102,7 @@ fn every_module_renders_with_and_without_data() {
     // each module has a unique label and icon-bearing nav entry
     let all: Vec<Module> = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied()).collect();
     let labels: std::collections::HashSet<&str> = all.iter().map(|m| m.label()).collect();
-    assert_eq!((all.len(), labels.len()), (19, 19));
+    assert_eq!((all.len(), labels.len()), (20, 20));
 }
 
 #[test]
@@ -3975,6 +3975,7 @@ fn snapshots() {
                 app.compute_statistics();
             }
             Module::CrossSample => app.run_cross_sample(),
+            Module::Qc => app.run_qc_screen(),
             _ => {}
         }
         let o = run(&mut app, &mut snap, &mut t, 5);
@@ -7313,4 +7314,78 @@ fn block_states_and_provenance_tags_draw_and_link_to_their_step() {
     }
     let row = agent_dock::JobRow { time: String::new(), label: "x".into(), by: None, secs: 1.0, result: String::new(), ok: true, requested: Some("FlowSOM".into()), actual: Some("k-means".into()) };
     assert!(row.fell_back());
+}
+
+/// Plan fuse step 3: the QC screen shows run_qc's numbers (score, margin, flow rate, slices, cause), lowest score
+/// first; its QC pass gate holds the events run_qc's create_gate keeps; the Instrument dock is fcs_diagnostics'
+/// text; the Levey-Jennings view is levey_jennings' target, SD and rejected runs; a view that cannot run says why.
+#[test]
+fn the_qc_screen_shows_the_qc_tools_numbers() {
+    let make = || {
+        let mut app = App::new();
+        let mut rng = Rng::new(31);
+        for s in 0..3 {
+            let mut ev: Vec<f32> = Vec::new();
+            let mut i = 0;
+            while ev.len() / 3 < 20_000 {
+                let t = rng.next_f64() * 1000.0;
+                i += 1;
+                if s == 1 && (400.0..450.0).contains(&t) && i % 10 != 0 {
+                    continue;
+                }
+                let fsc = if s == 1 && rng.next_f64() < 0.02 { 262_143.9 } else { 50_000.0 + 5000.0 * rng.next_f64() };
+                ev.extend([fsc as f32, (1000.0 * (0.8 + 0.4 * rng.next_f64()) + 30.0 * s as f64) as f32, t as f32]);
+            }
+            app.session.add_sample(LoadedSample::synthetic(&format!("q{s}.fcs"), &["FSC-A", "CD3-A", "Time"], vec![262_144.0, 262_144.0, 1000.0], ev));
+        }
+        app.set_headless();
+        app
+    };
+    let mut tool = make();
+    let r = tool.run_tool("run_qc", &j(r#"{"create_gate":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let mut app = make();
+    let ctx = egui::Context::default();
+    app.set_module(Module::Qc);
+    frame(&mut app, &ctx);
+    assert_eq!(app.qc_view_reason(qc_view::QcView::Library), Some("Needs an unmixing model (Spectral Unmixing) to compare with a saved library"));
+    assert!(app.qc_view_reason(qc_view::QcView::LeveyJennings).is_none() && app.qc_view_reason(qc_view::QcView::Limits).is_none());
+    app.qc.make_gate = true;
+    app.run_qc_screen();
+    let order: Vec<usize> = app.qc.scores.iter().map(|s| s.0).collect();
+    assert_eq!(order[0], 1, "lowest score first: {order:?}");
+    assert!(app.qc.scores.windows(2).all(|w| w[0].1.score <= w[1].1.score));
+    assert_eq!(app.qc.picked, Some(1));
+    for (si, q) in &app.qc.scores {
+        let line = r.text.lines().find(|l| l.trim_start().starts_with(&format!("sample {si} "))).unwrap();
+        let slices = if q.slow + q.fast > 0 { format!(" ({} slow / {} fast slices)", q.slow, q.fast) } else { String::new() };
+        let want = format!("score {:.0}; margin {:.2}%, flow rate {:.2}%{slices}", q.score, 100.0 * q.margin, 100.0 * q.flow);
+        assert!(line.contains(&want) && line.contains(&format!("main cause: {}", q.cause)), "screen {want} / {} vs tool {line}", q.cause);
+        let (a, b) = (app.session.tree(*si).find(&["QC pass"]).unwrap(), tool.session.tree(*si).find(&["QC pass"]).unwrap());
+        assert_eq!(app.session.count(*si, a), tool.session.count(*si, b), "QC pass of sample {si}");
+        assert!(q.keep.is_empty(), "the masks are dropped once used");
+    }
+    // every view draws, in both themes
+    for v in qc_view::QcView::ALL {
+        if app.qc_view_reason(v).is_none() {
+            app.qc.view = v;
+            for _ in 0..2 {
+                assert!(!frame(&mut app, &ctx).shapes.is_empty(), "{v:?} drew nothing");
+            }
+        }
+    }
+    app.qc.view = qc_view::QcView::Score;
+    // the Instrument dock starts folded (as in the demo); its text is made when it is drawn
+    app.set_dock(super::docks::Side::Right, true);
+    frame(&mut app, &ctx);
+    frame(&mut app, &ctx);
+    let d = tool.run_tool("fcs_diagnostics", &j(r#"{"sample":1}"#));
+    assert_eq!(app.qc.diag_text(), Some((1, d.text.as_str())), "the Instrument dock is fcs_diagnostics");
+    // Levey-Jennings over the three runs, median of CD3-A on All Events
+    let lj = app.lj_report(&[0, 1, 2], &[], &["CD3-A".to_string()], false, 3).unwrap();
+    let t = tool.run_tool("levey_jennings", &j(r#"{"samples":[0,1,2],"population":[],"channels":["CD3-A"]}"#));
+    assert!(!t.is_error, "{}", t.text);
+    let c = &lj.channels[0];
+    assert!(t.text.contains(&format!("target {} +/- {} (CV {:.1}%)", assistant_tools::fmt_val(c.mean), assistant_tools::fmt_val(c.sd), 100.0 * c.sd / c.mean.abs())), "{}", t.text);
+    assert_eq!(lj.rejected.is_empty(), t.text.contains("No run is rejected."));
 }

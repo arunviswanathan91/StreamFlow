@@ -50,21 +50,18 @@ impl App {
     fn sl_check(&mut self, input: &Json) -> R<String> {
         let path = input.get("path").and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("'path' is required (a .sfl file)")?;
         let tol = input.get("tolerance").and_then(Json::as_f64).filter(|t| *t > 0.0 && *t < 1.0).unwrap_or(0.03);
-        let text = std::fs::read_to_string(path).map_err(|e| format!("could not read {path}: {e}"))?;
-        let lib = Json::parse(&text).map_err(|e| format!("{path}: {e}"))?;
-        let model = self.sl_model()?;
-        let (diffs, only_lib, lib_inst) = crate::spectral_app::compare_library(model, &lib, tol)?;
-        let inst = self.sl_instrument();
+        let rep = self.library_report(path, tol)?;
+        let (diffs, only_lib, lib_inst, inst) = (&rep.diffs, &rep.only_lib, &rep.lib_inst, &rep.inst);
         let mut out = format!("Spectra now vs the library {path} (peak-scaled; changed = more than {tol} in any detector):\n");
         if !lib_inst.is_empty() && !inst.is_empty() && lib_inst != inst {
             out.push_str(&format!("Note: the library was made on {lib_inst}, these controls on {inst}: differences may be the instrument, not the dyes.\n"));
         }
-        for x in &diffs {
+        for x in diffs {
             out.push_str(&format!("  {:<10} largest difference {:.3} in {}: {}\n", x.dye, x.max_diff, x.at, if x.changed { "CHANGED (new lot of a tandem, a laser or filter change, or a different control: check before reusing old settings)" } else { "same" }));
         }
         let changed = diffs.iter().filter(|x| x.changed).count();
         out.push_str(&format!("{} dye(s) compared, {changed} changed.", diffs.len()));
-        let not_in = model.fluors.iter().filter(|f| !diffs.iter().any(|x| &x.dye == *f)).cloned().collect::<Vec<_>>();
+        let not_in = &rep.not_in;
         if !not_in.is_empty() {
             out.push_str(&format!(" Not in the library: {}.", not_in.join(", ")));
         }
@@ -73,4 +70,25 @@ impl App {
         }
         Ok(out)
     }
+
+    /// `check_spectral_library`'s numbers: each dye's largest peak-scaled difference from the library at `path`,
+    /// the library's dyes without a control now, this model's dyes not in the library, and both instruments.
+    pub(crate) fn library_report(&self, path: &str, tol: f64) -> R<LibraryReport> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("could not read {path}: {e}"))?;
+        let lib = Json::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+        let model = self.sl_model()?;
+        let (diffs, only_lib, lib_inst) = crate::spectral_app::compare_library(model, &lib, tol)?;
+        let not_in = model.fluors.iter().filter(|f| !diffs.iter().any(|x| &x.dye == *f)).cloned().collect();
+        Ok(LibraryReport { diffs, only_lib, lib_inst, inst: self.sl_instrument(), not_in })
+    }
+}
+
+/// `check_spectral_library`.
+#[derive(Debug, Clone)]
+pub(crate) struct LibraryReport {
+    pub diffs: Vec<crate::spectral_app::LibraryDiff>,
+    pub only_lib: Vec<String>,
+    pub lib_inst: String,
+    pub inst: String,
+    pub not_in: Vec<String>,
 }

@@ -9,7 +9,7 @@ use sf_core::json::Json;
 type R<T> = Result<T, String>;
 
 /// A frequency (a fraction of the parent) as % with enough digits for rare events.
-fn pct(f: f64) -> String {
+pub(crate) fn pct(f: f64) -> String {
     let v = 100.0 * f;
     if v == 0.0 {
         "0%".into()
@@ -57,20 +57,8 @@ impl App {
             Some(v) => vec![self.ep_samples(v)?],
         };
         let cv = input.get("cv_target").and_then(Json::as_f64).unwrap_or(20.0);
-        let mut parents: Vec<f64> = Vec::new();
-        let mut freq = |app: &mut App, si: usize| -> R<f64> {
-            let node = app.node_at(si, &path)?;
-            let (c, p) = app.pct_of_parent(si, node);
-            parents.push(if p > 0.0 { 100.0 * c as f64 / p } else { 0.0 });
-            // fractions of the parent, the units sf_core::ep17 counts in (its Poisson LoQ is events / parent)
-            Ok(p / 100.0)
-        };
-        let fb: Vec<f64> = blanks.iter().map(|&s| freq(self, s)).collect::<R<_>>()?;
-        let fl: Vec<Vec<f64>> = low.iter().map(|g| g.iter().map(|&s| freq(self, s)).collect::<R<Vec<f64>>>()).collect::<R<_>>()?;
-        parents.retain(|&p| p > 0.0);
-        parents.sort_by(f64::total_cmp);
-        let parent = (!parents.is_empty()).then(|| parents[parents.len() / 2]);
-        let l = sf_core::ep17::limits(&fb, &fl, cv, parent)?;
+        let rep = self.limits_report(&path, &blanks, &low, cv)?;
+        let (fb, fl, parent, l) = (&rep.blanks, &rep.low, rep.parent, &rep.limits);
         let mut out = format!("Detection limits for {} (% of parent), after CLSI EP17 (Armbruster & Pry 2008):\n", path_text(&path));
         out.push_str(&format!("  Blanks ({}): {}\n", fb.len(), fb.iter().map(|&v| pct(v)).collect::<Vec<_>>().join(", ")));
         out.push_str(&format!(
@@ -95,4 +83,33 @@ impl App {
         out.push_str("A result below the LoB is 'not detected'; between LoB and LoD 'detected, below the limit of detection'; between LoD and LoQ 'detected, not quantifiable'; at or above the LoQ it can be reported as a number.");
         Ok(out)
     }
+
+    /// `detection_limits`'s numbers: each blank's and low-level replicate's frequency (fractions of the parent),
+    /// the median parent count, and EP17's LoB / LoD / LoQ.
+    pub(crate) fn limits_report(&mut self, path: &[String], blanks: &[usize], low: &[Vec<usize>], cv: f64) -> R<LimitsReport> {
+        let mut parents: Vec<f64> = Vec::new();
+        let mut freq = |app: &mut App, si: usize| -> R<f64> {
+            let node = app.node_at(si, path)?;
+            let (c, p) = app.pct_of_parent(si, node);
+            parents.push(if p > 0.0 { 100.0 * c as f64 / p } else { 0.0 });
+            // fractions of the parent, the units sf_core::ep17 counts in (its Poisson LoQ is events / parent)
+            Ok(p / 100.0)
+        };
+        let fb: Vec<f64> = blanks.iter().map(|&s| freq(self, s)).collect::<R<_>>()?;
+        let fl: Vec<Vec<f64>> = low.iter().map(|g| g.iter().map(|&s| freq(self, s)).collect::<R<Vec<f64>>>()).collect::<R<_>>()?;
+        parents.retain(|&p| p > 0.0);
+        parents.sort_by(f64::total_cmp);
+        let parent = (!parents.is_empty()).then(|| parents[parents.len() / 2]);
+        let limits = sf_core::ep17::limits(&fb, &fl, cv, parent)?;
+        Ok(LimitsReport { blanks: fb, low: fl, parent, limits })
+    }
+}
+
+/// `detection_limits`: frequencies are fractions of the parent; `parent` is the median parent count.
+#[derive(Debug, Clone)]
+pub(crate) struct LimitsReport {
+    pub blanks: Vec<f64>,
+    pub low: Vec<Vec<f64>>,
+    pub parent: Option<f64>,
+    pub limits: sf_core::ep17::Limits,
 }

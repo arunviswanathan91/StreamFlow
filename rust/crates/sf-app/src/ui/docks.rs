@@ -28,6 +28,7 @@ pub fn sides(m: Module) -> [(Side, Option<&'static str>); 3] {
     let (l, r, b): (Option<&str>, Option<&str>, Option<&str>) = match m {
         Module::Workstation => (Some("Populations"), Some("Inspector"), Some("Statistics table")),
         Module::Compensation => (Some("Compensation"), None, Some("Check this matrix")),
+        Module::Qc => (Some("Files"), Some("Instrument"), None),
         Module::DimReduction | Module::Clustering => (Some("Setup"), Some("Clusters"), None),
         Module::Export | Module::Plugins | Module::AnalysisLog => (None, None, None),
         _ => (Some("Setup"), None, None),
@@ -253,6 +254,14 @@ impl App {
                 if primary(ui, "Compute") {
                     self.compute_statistics();
                 }
+            }
+            Module::Qc => {
+                if primary(ui, "Run QC") {
+                    self.run_busy("Scoring every file…", |app| app.run_qc_screen());
+                }
+                ui.checkbox(&mut self.qc.make_gate, "QC pass gate").on_hover_text("Run QC also makes a 'QC pass' population of the events that pass, under All Events in every sample (one undo step each)");
+                ui.separator();
+                self.qc_view_tabs(ui);
             }
             Module::DimReduction => {
                 if primary(ui, "Run embedding") {

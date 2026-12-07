@@ -17,6 +17,7 @@ impl Module {
             Module::Workstation => Icon::Workstation,
             Module::Compensation => Icon::Compensation,
             Module::Statistics => Icon::Statistics,
+            Module::Qc => Icon::Qc,
             Module::DimReduction => Icon::DimReduction,
             Module::Clustering => Icon::Clustering,
             Module::Spectral => Icon::Spectral,

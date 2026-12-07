@@ -73,8 +73,7 @@ impl App {
                 line.push_str(" (no Time channel or too few events: the flow rate was not judged)");
             }
             if gate {
-                let rows: Vec<u32> = q.keep.iter().enumerate().filter(|(_, &k)| k).map(|(i, _)| i as u32).collect();
-                match self.session.set_index_population(si, GateTree::ROOT, &name, rows) {
+                match self.put_qc_pass(si, &q.keep, &name) {
                     Ok(_) => {
                         made += 1;
                         line.push_str(&format!(" -> '{name}' holds {kept} of {} events", self.session.sample(si).n_events));
@@ -92,6 +91,13 @@ impl App {
         }
         out.push_str("The score is a summary, not a verdict: look at a low one with fcs_diagnostics and a Time plot before excluding a sample.");
         Ok(out)
+    }
+
+    /// The events `keep` marks as a population `name` under All Events (made, or updated in place keeping the gates
+    /// below it): `run_qc` with create_gate, and the QC screen's "QC pass gate".
+    pub(crate) fn put_qc_pass(&mut self, si: usize, keep: &[bool], name: &str) -> R<()> {
+        let rows: Vec<u32> = keep.iter().enumerate().filter(|(_, &k)| k).map(|(i, _)| i as u32).collect();
+        self.session.set_index_population(si, GateTree::ROOT, name, rows).map(|_| ())
     }
 
     /// PeacoQC-style signal-stability cleaning (`sf_core::peacoqc`), per sample.
@@ -139,8 +145,7 @@ impl App {
                 line.push_str(" - more than 20 % removed: look at the Time plots before trusting this acquisition");
             }
             if gate {
-                let rows: Vec<u32> = r.keep.iter().enumerate().filter(|(_, &k)| k).map(|(i, _)| i as u32).collect();
-                match self.session.set_index_population(si, GateTree::ROOT, name, rows) {
+                match self.put_qc_pass(si, &r.keep, name) {
                     Ok(_) => {
                         made += 1;
                         line.push_str(&format!(" -> '{name}' holds {kept} events"));

@@ -44,6 +44,7 @@ mod cross_view;
 mod discover_view;
 mod map_compare_view;
 mod positivity_view;
+mod qc_view;
 mod layout_editor;
 mod gate_menu;
 mod group_export;
@@ -92,6 +93,7 @@ pub enum Module {
     Workstation,
     Compensation,
     Statistics,
+    Qc,
     DimReduction,
     Clustering,
     Spectral,
@@ -112,7 +114,7 @@ pub enum Module {
 
 impl Module {
     pub const GROUPS: [(&'static str, &'static [Module]); 4] = [
-        ("Workspace", &[Module::Workstation, Module::Compensation, Module::Statistics]),
+        ("Workspace", &[Module::Workstation, Module::Compensation, Module::Statistics, Module::Qc]),
         ("Discovery", &[Module::DimReduction, Module::Clustering, Module::Spectral]),
         (
             "Analyses",
@@ -126,6 +128,7 @@ impl Module {
             Module::Workstation => "Workstation",
             Module::Compensation => "Compensation",
             Module::Statistics => "Statistics",
+            Module::Qc => "QC",
             Module::DimReduction => "Dim. Reduction",
             Module::Clustering => "Clustering",
             Module::Spectral => "Spectral Unmixing",
@@ -150,6 +153,7 @@ impl Module {
             Module::Workstation => "▦",
             Module::Compensation => "⇄",
             Module::Statistics => "∑",
+            Module::Qc => "✓",
             Module::DimReduction => "✺",
             Module::Clustering => "◍",
             Module::Spectral => "≋",
@@ -191,6 +195,7 @@ pub struct App {
     pub(crate) disc_last_click: Option<(f64, eframe::egui::Pos2)>,
     pub spec: spectral_view::State,
     pub(crate) act: activity::State,
+    pub qc: qc_view::State,
     pub(crate) status: String,
     /// Everything the app reported doing, in order: `(UTC time, message)`. Fed from the status line, so no action
     /// can forget to log itself.
@@ -263,6 +268,7 @@ impl App {
             disc_last_click: None,
             spec: spectral_view::State::default(),
             act: activity::State::default(),
+            qc: qc_view::State::default(),
             status: "Open FCS files from the File menu (Ctrl+O).".into(),
             journal: Vec::new(),
             journal_last: "Open FCS files from the File menu (Ctrl+O).".into(),
@@ -530,6 +536,7 @@ impl App {
                 Module::Workstation => self.workstation(ui, ctx),
                 Module::Compensation => self.compensation(ui),
                 Module::Statistics => self.statistics(ui),
+                Module::Qc => self.qc_screen(ui),
                 Module::DimReduction => self.dimred(ui, ctx),
                 Module::Clustering => self.clustering(ui, ctx),
                 Module::Spectral => self.spectral(ui),
