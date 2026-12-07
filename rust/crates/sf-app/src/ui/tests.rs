@@ -8464,3 +8464,41 @@ fn already_compensated_channels_are_recognised_and_checked_without_a_matrix() {
     let e = raw.run_tool("check_compensation", &j(r#"{"sample":0}"#));
     assert!(e.is_error && e.text.contains("no matrix to check"), "{}", e.text);
 }
+
+/// ALTRA-11, -31, -37, -24, -1: groups from a metadata table, edited and deleted by an agent; members without the
+/// parent are named when a gate is applied; deleting everywhere counts the samples it really left.
+#[test]
+fn an_agent_groups_samples_from_a_table_edits_the_groups_and_hears_what_was_skipped() {
+    let mut app = three_sample_app();
+    let dir = std::env::temp_dir().join(format!("sf-meta-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("design.csv");
+    std::fs::write(&csv, "\u{feff}File name;Condition;Donor\nC:\\data\\s0.fcs;Stim;HC1\ns1;Unstim;HC1\nS2.FCS;Stim;\"ARI, 2\"\nmissing.fcs;Stim;X\n").unwrap();
+    let p = sf_core::json::Json::Str(csv.display().to_string()).write();
+    let r = app.run_tool("create_sample_group", &j(&format!(r#"{{"path":{p},"columns":["Condition"]}}"#)));
+    assert!(!r.is_error && r.text.contains("Stim (2)") && r.text.contains("Unstim (1)") && r.text.contains("missing.fcs"), "{}", r.text);
+    assert_eq!(app.session.member_indices("Stim"), vec![0, 2]);
+    let r = app.run_tool("create_sample_group", &j(&format!(r#"{{"path":{p}}}"#)));
+    assert!(r.text.contains("Donor: ARI, 2 (1)") && r.text.contains("Condition: Stim (2)"), "{}", r.text);
+    // edit: rename, add, remove, sync
+    let e = app.run_tool("edit_sample_group", &j(r#"{"name":"Stim","new_name":"Stimulated","add":[1],"remove":[0],"synced":true}"#));
+    assert!(!e.is_error && e.text.contains("'Stimulated' (was 'Stim'): 2 sample(s) (1, 2)") && e.text.contains("synchronized"), "{}", e.text);
+    // a gate applied to a group whose member lacks the parent: named
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":150000}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":["Cells"],"name":"Small","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":50000}"#));
+    let a = app.run_tool("apply_to_samples", &j(r#"{"sample":1,"population":["Cells","Small"],"target":"Stimulated"}"#));
+    assert!(!a.is_error && a.text.contains("1 member(s) did not receive it") && a.text.contains("2 s2.fcs"), "{}", a.text);
+    // deleting a group that owns gates needs "release"
+    let d = app.run_tool("edit_sample_group", &j(r#"{"name":"Stimulated","delete":true}"#));
+    assert!(d.is_error && d.text.contains("gates \"release\""), "{}", d.text);
+    // delete everywhere: counted by what is really gone
+    app.run_tool("apply_to_samples", &j(r#"{"sample":1,"population":["Cells"],"target":"all_samples"}"#));
+    let del = app.run_tool("delete_population", &j(r#"{"population":["Cells"],"all_samples":true}"#));
+    assert!(!del.is_error && del.text.contains("from 3 sample(s)"), "{}", del.text);
+    let d = app.run_tool("edit_sample_group", &j(r#"{"name":"Stimulated","delete":true,"gates":"release"}"#));
+    assert!(!d.is_error && app.session.group("Stimulated").is_none(), "{}", d.text);
+    // the agent is told every command that takes a file, from the same table that checks them
+    let f = app.run_tool("agent_folders", &j("{}"));
+    assert!(f.text.contains("create_sample_group reads .csv/.tsv/.txt") && f.text.contains("summary_plot writes"), "{}", f.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}

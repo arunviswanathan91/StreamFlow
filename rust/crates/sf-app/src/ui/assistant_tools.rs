@@ -1065,20 +1065,20 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
                 return Err("All Events cannot be deleted".into());
             }
             let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-            let mut gone = Vec::new();
-            for s in 0..self.session.samples().len() {
+            // counted before and after: deleting a group-owned copy removes it from the whole group at once, and
+            // counting the calls reported 3 samples for a gate on 90 (ALTRA-24)
+            let had: Vec<usize> = (0..self.session.samples().len()).filter(|&s| self.session.tree(s).find(&refs).is_some()).collect();
+            for s in had.clone() {
                 let Some(node) = self.session.tree(s).find(&refs) else { continue };
-                let r = match self.session.gate_owner(s, node) {
+                let _ = match self.session.gate_owner(s, node) {
                     Some(_) => self.session.delete_from_group(s, node, crate::session::GroupDelete::Entirely).map(|_| ()),
                     None => self.session.delete(s, node).map(|_| ()),
                 };
-                if r.is_ok() {
-                    gone.push(s);
-                }
             }
-            if gone.is_empty() {
+            if had.is_empty() {
                 return Err(format!("no sample has \"{}\"", path_text(&path)));
             }
+            let gone: Vec<usize> = had.into_iter().filter(|&s| self.session.tree(s).find(&refs).is_none()).collect();
             self.status = format!("AI agent deleted '{}' from {} sample(s).", path_text(&path), gone.len());
             return Ok(format!("Deleted \"{}\" (and what was gated below it) from {} sample(s): {:?}. Each sample can undo its own.", path_text(&path), gone.len(), gone));
         }
@@ -1133,6 +1133,18 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
         let mut out = format!("Applied \"{}\"{what} to {n} sample(s) of {}.", path_text(path), if group == crate::session::ALL_SAMPLES { "all samples".to_string() } else { format!("group {group}") });
         if !skipped.is_empty() {
             out.push_str(&format!(" Not placed: {}.", skipped.join("; ")));
+        }
+        // members that did not receive it: they lack the parent population (ALTRA-37: skipped silently)
+        let parent = &path[..path.len().saturating_sub(1)];
+        let missing: Vec<String> = self.session.member_indices(&group).into_iter().filter(|&s| s != si && self.node_at(s, path).is_err()).map(|s| format!("{s} {}", self.session.sample(s).name)).collect();
+        if !missing.is_empty() {
+            out.push_str(&format!(
+                " {} member(s) did not receive it because they have no \"{}\" to put it under: {}{}. Apply the parent first (apply_to_samples with include_children), or gate them on their own.",
+                missing.len(),
+                if parent.is_empty() { "All Events".to_string() } else { path_text(parent) },
+                missing.iter().take(10).cloned().collect::<Vec<_>>().join(", "),
+                if missing.len() > 10 { ", ..." } else { "" }
+            ));
         }
         // the copies whose share of the parent is far from the source's: a control tube, another panel, or a gate
         // that does not fit that sample (validation 2026-12-06: CD69 tubes at 9% against 65% went unnoticed)

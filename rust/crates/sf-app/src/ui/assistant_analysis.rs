@@ -28,6 +28,7 @@ impl App {
             "screen_populations" => self.a_screen(input),
             "summary_plot" => return Some(self.a_summary(input).unwrap_or_else(ToolOutput::err)),
             "create_sample_group" => self.a_group(input),
+            "edit_sample_group" => self.a_edit_group(input),
             "show_module" => self.a_show(input),
             _ => return None,
         };
@@ -528,6 +529,9 @@ impl App {
     }
 
     fn a_group(&mut self, input: &Json) -> R<String> {
+        if let Some(p) = text(input, "path") {
+            return self.a_group_from_table(p, input);
+        }
         if let Some(k) = text(input, "keyword") {
             let made = self.session.groups_from_keyword(k)?;
             return Ok(format!("Made {} group(s) from keyword {k}: {}.", made.len(), made.iter().map(|g| format!("{g} ({} samples)", self.session.member_indices(g).len())).collect::<Vec<_>>().join(", ")));
@@ -537,6 +541,128 @@ impl App {
         let members: Vec<usize> = input.get("samples").and_then(Json::as_arr).ok_or("'samples' is required")?.iter().map(|v| v.as_f64().filter(|&i| i >= 0.0 && (i as usize) < n).map(|i| i as usize).ok_or(format!("samples are numbered 0 to {}", n.saturating_sub(1)))).collect::<R<_>>()?;
         self.session.create_group(name, &members)?;
         Ok(format!("Made group {name} with {} sample(s).", members.len()))
+    }
+
+    /// Groups from a sample metadata table (ALTRA-11): a CSV / TSV with a header row, one row per file; the column
+    /// holding file names is found by its header (file, filename, fcs, sample, name) or is the first. One group per
+    /// value of each chosen column; a group that already has that name gets the new membership.
+    fn a_group_from_table(&mut self, path: &str, input: &Json) -> R<String> {
+        let text_all = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let table = parse_table(&text_all)?;
+        let (header, rows) = (&table[0], &table[1..]);
+        let key = |h: &str| h.trim().to_ascii_lowercase().replace(['_', ' '], "");
+        let file_col = header.iter().position(|h| ["file", "filename", "fcs", "fcsfile", "sample", "samplename", "name"].contains(&key(h).as_str())).unwrap_or(0);
+        let wanted: Vec<usize> = match input.get("columns").and_then(Json::as_arr) {
+            Some(list) => list
+                .iter()
+                .map(|c| {
+                    let c = c.as_str().ok_or("columns are column names")?;
+                    header.iter().position(|h| h.trim().eq_ignore_ascii_case(c.trim())).ok_or_else(|| format!("no column '{c}'; columns: {}", header.join(", ")))
+                })
+                .collect::<R<_>>()?,
+            None => (0..header.len()).filter(|&c| c != file_col).collect(),
+        };
+        if wanted.is_empty() {
+            return Err(format!("the table has no column besides the file names ({})", header[file_col]));
+        }
+        // a row matches a sample by its file name, with or without folder and .fcs, case ignored
+        let norm = |n: &str| {
+            let n = n.trim().replace('\\', "/");
+            let n = n.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            n.strip_suffix(".fcs").map(str::to_string).unwrap_or(n)
+        };
+        let names: Vec<String> = self.session.samples().iter().map(|s| norm(&s.name)).collect();
+        let mut matched: Vec<Option<usize>> = Vec::new();
+        let mut unmatched = Vec::new();
+        for r in rows {
+            let f = r.get(file_col).map(String::as_str).unwrap_or("");
+            match names.iter().position(|n| *n == norm(f)) {
+                Some(i) => matched.push(Some(i)),
+                None => {
+                    matched.push(None);
+                    if !f.trim().is_empty() {
+                        unmatched.push(f.trim().to_string());
+                    }
+                }
+            }
+        }
+        let rowless: Vec<String> = (0..names.len()).filter(|i| !matched.contains(&Some(*i))).map(|i| self.session.sample(i).name.clone()).collect();
+        let mut made = Vec::new();
+        for &c in &wanted {
+            let mut by_value: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+            for (r, m) in rows.iter().zip(&matched) {
+                if let (Some(i), Some(v)) = (m, r.get(c).map(|v| v.trim()).filter(|v| !v.is_empty())) {
+                    by_value.entry(v.to_string()).or_default().push(*i);
+                }
+            }
+            for (v, members) in by_value {
+                let name = if wanted.len() == 1 { v.clone() } else { format!("{}: {v}", header[c].trim()) };
+                if name == crate::session::ALL_SAMPLES {
+                    continue;
+                }
+                if self.session.group(&name).is_some() {
+                    let g = self.session.group(&name).cloned().unwrap();
+                    self.session.modify_group(&name, &name, &members, g.color, g.synced)?;
+                } else {
+                    self.session.create_group(&name, &members)?;
+                }
+                made.push(format!("{name} ({})", members.len()));
+            }
+        }
+        let mut out = format!("Read {} row(s) of {path} (file names in column '{}'). Made or updated {} group(s): {}.", rows.len(), header[file_col].trim(), made.len(), made.join(", "));
+        if !unmatched.is_empty() {
+            out.push_str(&format!(" {} row(s) name no loaded sample: {}{}.", unmatched.len(), unmatched.iter().take(8).cloned().collect::<Vec<_>>().join(", "), if unmatched.len() > 8 { ", ..." } else { "" }));
+        }
+        if !rowless.is_empty() {
+            out.push_str(&format!(" {} loaded sample(s) have no row: {}{}.", rowless.len(), rowless.iter().take(8).cloned().collect::<Vec<_>>().join(", "), if rowless.len() > 8 { ", ..." } else { "" }));
+        }
+        Ok(out)
+    }
+
+    /// edit_sample_group: rename, change members, synchronize, or delete a group (ALTRA-31).
+    fn a_edit_group(&mut self, input: &Json) -> R<String> {
+        let name = text(input, "name").ok_or("'name' is required")?.to_string();
+        let g = self.session.group(&name).cloned().ok_or_else(|| format!("no sample group '{name}'; groups: {}", self.session.groups.iter().map(|g| g.name.clone()).collect::<Vec<_>>().join(", ")))?;
+        let n = self.session.samples().len();
+        let list = |key: &str| -> R<Option<Vec<usize>>> {
+            input.get(key).and_then(Json::as_arr).map(|a| a.iter().map(|v| v.as_f64().filter(|&i| i >= 0.0 && (i as usize) < n).map(|i| i as usize).ok_or(format!("samples are numbered 0 to {}", n.saturating_sub(1)))).collect::<R<Vec<usize>>>()).transpose()
+        };
+        if input.get("delete").and_then(Json::as_bool).unwrap_or(false) {
+            use crate::session::GroupDelete;
+            let owned = self.session.applied.iter().filter(|a| a.group == name).count();
+            // the group's gates are released (every sample keeps its copy); removing gates is delete_population's
+            // job (group "delete"), a command marked as destructive
+            match text(input, "gates") {
+                Some("release") => {}
+                None if owned == 0 => {}
+                Some(o) => return Err(format!("'gates' can only be \"release\" here, not \"{o}\": to remove the group's gates, delete_population each with group \"delete\" first")),
+                None => return Err(format!("the group '{name}' owns {owned} gate(s): pass gates \"release\" to delete the group and leave every sample its own copy (or remove the gates first with delete_population, group \"delete\")")),
+            }
+            self.session.delete_group(&name, GroupDelete::ToSamples)?;
+            return Ok(format!("Deleted the sample group '{name}'{}.", if owned == 0 { String::new() } else { format!("; its {owned} gate(s) stay in each sample as that sample's own") }));
+        }
+        let mut members = self.session.member_indices(&name);
+        if let Some(v) = list("samples")? {
+            members = v;
+        }
+        for s in list("add")?.unwrap_or_default() {
+            if !members.contains(&s) {
+                members.push(s);
+            }
+        }
+        let drop = list("remove")?.unwrap_or_default();
+        members.retain(|s| !drop.contains(s));
+        members.sort_unstable();
+        let new_name = text(input, "new_name").unwrap_or(&name).to_string();
+        let synced = input.get("synced").and_then(Json::as_bool).unwrap_or(g.synced);
+        self.session.modify_group(&name, &new_name, &members, g.color, synced)?;
+        Ok(format!(
+            "Group '{new_name}'{}: {} sample(s) ({}){}.",
+            if new_name != name { format!(" (was '{name}')") } else { String::new() },
+            members.len(),
+            members.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", "),
+            if synced { "; synchronized: an edit of a gate it owns, in any member, reaches every member" } else { "" }
+        ))
     }
 
     fn a_show(&mut self, input: &Json) -> R<String> {
@@ -552,4 +678,33 @@ impl App {
 fn binomial(n: usize, k: usize) -> f64 {
     let k = k.min(n - k.min(n));
     (0..k).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
+}
+
+/// A CSV / TSV / semicolon table: rows of cells (quotes allowed around a cell), the first row the header.
+pub(crate) fn parse_table(text: &str) -> Result<Vec<Vec<String>>, String> {
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_start_matches('\u{feff}')).filter(|l| !l.trim().is_empty()).collect();
+    let first = *lines.first().ok_or("the table is empty")?;
+    let sep = [('\t', first.matches('\t').count()), (';', first.matches(';').count()), (',', first.matches(',').count())].into_iter().max_by_key(|x| x.1).filter(|x| x.1 > 0).map(|x| x.0).ok_or("the table has one column only: it needs the file names and at least one more")?;
+    let split = |l: &str| -> Vec<String> {
+        let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+        let mut it = l.chars().peekable();
+        while let Some(c) = it.next() {
+            match c {
+                '"' if quoted && it.peek() == Some(&'"') => {
+                    cur.push('"');
+                    it.next();
+                }
+                '"' => quoted = !quoted,
+                c if c == sep && !quoted => out.push(std::mem::take(&mut cur)),
+                c => cur.push(c),
+            }
+        }
+        out.push(cur);
+        out
+    };
+    let rows: Vec<Vec<String>> = lines.iter().map(|l| split(l)).collect();
+    if rows.len() < 2 {
+        return Err("the table has a header but no rows".into());
+    }
+    Ok(rows)
 }

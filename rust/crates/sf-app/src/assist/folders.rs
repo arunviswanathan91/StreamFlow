@@ -142,21 +142,36 @@ impl Folders {
             Some(v) => v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; "),
         };
         format!(
-            "You may read files from: {}.\nYou may write files to: {}.\n(Set by the user in StreamFLOW's AI agent panel; paths elsewhere are refused.)\n{RULES}",
+            "You may read files from: {}.\nYou may write files to: {}.\n(Set by the user in StreamFLOW's AI agent panel; paths elsewhere are refused.)\n{}",
             l(&self.read),
-            l(&self.write)
+            l(&self.write),
+            rules()
         )
     }
 }
 
-/// The rules that hold whatever the folder settings say (told to agents and shown in the F2 panel).
-pub const RULES: &str = "Always: give full paths (C:\\...\\file.ext); relative, network (\\\\server) and device paths are refused. \
-Each command takes only its own kinds of file: open_files .fcs/.lmd/.wsp, open_workspace and save_workspace .sfw, \
-export_statistics .csv/.xlsx, save_gating_template and apply_gating_template .sfg, export_flowjo_workspace .wsp, \
-gating_strategy and export_plot .png/.svg/.pdf, export_map .csv/.png/.svg/.pdf; export_events writes into a folder. \
-Never written: AppData, StreamFLOW's settings folder, hidden folders (.ssh, .claude, .cursor ...), the Start Menu and \
-Startup folders, and program or script files (.exe, .cmd, .ps1, .js, .lnk ...). An existing file you did not write in \
-this session is replaced only with \"overwrite\": true (ask the user first). Files larger than 4 GB are not opened.";
+/// Every command that takes a file, for [`rules`] (ALTRA-1: a hand-written list went out of date).
+const FILE_COMMANDS: [&str; 18] = [
+    "open_files", "open_workspace", "apply_gating_template", "create_sample_group", "verify_certificate", "check_spectral_library", "save_workspace", "export_statistics", "gating_strategy",
+    "save_gating_template", "export_flowjo_workspace", "export_map", "export_plot", "summary_plot", "save_analysis_log", "save_certificate", "save_spectral_library", "export_events",
+];
+
+/// The rules that hold whatever the folder settings say (told to agents and shown in the F2 panel): which kinds of
+/// file each command takes, from [`file_arg`] itself.
+pub fn rules() -> String {
+    let mut kinds = Vec::new();
+    for t in FILE_COMMANDS {
+        let Some(a) = file_arg(t) else { continue };
+        kinds.push(match a.access {
+            Access::Folder => format!("{t} writes into a folder"),
+            _ => format!("{t} {} {}", if a.access == Access::Read { "reads" } else { "writes" }, a.exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join("/")),
+        });
+    }
+    format!(
+        "Always: give full paths (C:\\...\\file.ext); relative, network (\\\\server) and device paths are refused. Each command takes only its own kinds of file: {}. Never written: AppData, StreamFLOW's settings folder, hidden folders (.ssh, .claude, .cursor ...), the Start Menu and Startup folders, and program or script files (.exe, .cmd, .ps1, .js, .lnk ...). An existing file you did not write in this session is replaced only with \"overwrite\": true (ask the user first). Files larger than 4 GB are not opened.",
+        kinds.join(", ")
+    )
+}
 
 /// The real, absolute path: `..` and `.` removed, links and 8.3 short names resolved through the deepest part that
 /// exists (a file being written does not exist yet).
@@ -321,6 +336,7 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
     use Access::*;
     let (key, access, exts): (&'static str, Access, &'static [&'static str]) = match tool {
         "open_files" => ("paths", Read, &["fcs", "lmd", "wsp"]),
+        "create_sample_group" => ("path", Read, &["csv", "tsv", "txt"]),
         "open_workspace" => ("path", Read, &["sfw", "wsp"]),
         "apply_gating_template" => ("path", Read, &["sfg", "xml"]),
         "save_workspace" => ("path", Write, &["sfw"]),
@@ -680,5 +696,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_file_rules_name_every_command_that_takes_a_file() {
+        let r = rules();
+        for t in super::super::tools::names() {
+            if file_arg(&t).is_some() {
+                assert!(r.contains(&format!("{t} ")), "{t} missing from the rules agents are told: {r}");
+            }
+        }
+        assert!(r.contains("summary_plot writes .png/.svg/.pdf/.csv/.pzfx") && r.contains("create_sample_group reads .csv/.tsv/.txt"), "{r}");
     }
 }
