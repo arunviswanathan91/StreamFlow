@@ -148,6 +148,8 @@ fn wait_for_app() -> Result<(), String> {
 /// one, run `headless` (a windowless app in this process, for the rest of the session), or refuse.
 pub fn run_bridged(when: WhenClosed, mode: Mode, headless: &mut dyn FnMut(&str, &Json) -> Reply) {
     let mut windowless = false;
+    // the window this session works in (MR07-4)
+    let mut pin: Option<super::bridge::Pin> = None;
     let mut call = |name: &str, args: &Json| -> Result<Reply, String> {
         if windowless {
             return Ok(headless(name, args));
@@ -178,7 +180,10 @@ pub fn run_bridged(when: WhenClosed, mode: Mode, headless: &mut dyn FnMut(&str, 
                 }
             };
             client.mode = Some(mode);
-            return match client.call(name, args) {
+            client.pin = pin.take();
+            let result = client.call(name, args);
+            pin = client.pin.take();
+            return match result {
                 // a window this call started is a NEW, empty session: say so, or the agent is surprised that nothing
                 // it did before is loaded (the user had closed StreamFLOW between messages)
                 Ok(mut r) if launched => {
