@@ -3939,6 +3939,23 @@ fn snapshots() {
         super::snapshot::write_png(&out.join(format!("review-{suffix}.png")), w, h, &rgba).unwrap();
         return;
     }
+    if want.iter().any(|w| w == "differential") {
+        // Stats Comparison asking which clusters change in abundance (MASC), after clustering the three samples
+        app.set_headless();
+        let c = app.run_tool("run_clustering", &j(r#"{"method":"kmeans","k":6,"seed":3,"events_per_sample":3000}"#));
+        assert!(!c.is_error, "{}", c.text);
+        app.run_tool("wait_for_job", &j("{}"));
+        app.set_module(Module::StatsComparison);
+        let _ = run(&mut app, &mut snap, &mut t, 2);
+        app.cmp.groups = vec!["G1".into(), "G1".into(), "G2".into()];
+        app.cmp.question = 1;
+        app.run_comparison();
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("differential-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
     if want.iter().any(|w| w == "grid") {
         // four graphs: three samples and a histogram, with the Inspector and the statistics table open
         for si in 1..3 {
@@ -7487,4 +7504,145 @@ fn the_compensation_and_spectral_panels_show_the_tools_numbers() {
         let pct = line.rsplit(": ").next().unwrap().trim_end_matches(" %").trim();
         assert!(text.iter().any(|s| s == pct), "{pct} from '{line}' not drawn");
     }
+}
+
+#[test]
+fn the_differential_panels_show_the_tools_numbers() {
+    use super::diff_view::{fmt_p, QUESTIONS};
+    use sf_core::json::Json;
+    // four donors, each a control and a treated sample; treatment raises the CD3+ share and pSTAT5 inside CD3+ cells;
+    // three index populations under All Events for the composition question
+    let base = [0.20, 0.35, 0.25, 0.40];
+    let mut app = App::new();
+    for s in 0..8 {
+        let (donor, treated) = (s / 2, s % 2 == 1);
+        let share = base[donor] * if treated { 1.25 } else { 1.0 };
+        let mut rng = Rng::new(900 + s as u64);
+        let n = 1200usize;
+        let events: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let hi = (i as f64 + 0.5) / (n as f64) < share;
+                let jit = |r: &mut Rng| 0.8 + 0.4 * r.next_f64();
+                let p5 = if hi && treated { 3000.0 } else { 800.0 };
+                [(if hi { 6000.0 } else { 150.0 } * jit(&mut rng)) as f32, (300.0 * jit(&mut rng)) as f32, (p5 * jit(&mut rng)) as f32]
+            })
+            .collect();
+        let mut smp = LoadedSample::synthetic(&format!("d{donor}{}.fcs", if treated { "t" } else { "c" }), &["CD3-A", "CD4-A", "pSTAT5-A"], vec![262_144.0; 3], events);
+        smp.keywords.insert("DONOR".into(), format!("d{donor}"));
+        smp.keywords.insert("AGE".into(), [31, 44, 52, 38, 35, 47, 58, 40][s].to_string());
+        app.session.add_sample(smp);
+        let a = (n as f64 * if treated { 0.35 } else { 0.2 } + 7.0 * rng.next_f64()) as u32;
+        let b = a + (n as f64 * 0.3) as u32;
+        let parts = vec![("P1".to_string(), (0..a).collect()), ("P2".to_string(), (a..b).collect()), ("P3".to_string(), (b..n as u32).collect())];
+        app.session.add_index_populations(s, GateTree::ROOT, parts).unwrap();
+    }
+    app.set_headless();
+    app.run_tool("set_panel", &j(r#"{"markers":{"CD3-A":"CD3","CD4-A":"CD4","pSTAT5-A":"pSTAT5"}}"#));
+    app.cmp.groups = (0..8).map(|s| if s % 2 == 0 { "C".to_string() } else { "T".to_string() }).collect();
+    app.cmp.subject_kw = "DONOR".into();
+    app.cmp.paired = true;
+    app.cmp.covariates = vec!["AGE".into()];
+
+    // what can run before clustering, and the inputs the screen builds
+    assert!(app.diff_blocked(1).is_some_and(|w| w.contains("needs clusters")) && app.diff_blocked(2).is_some() && app.diff_blocked(3).is_some());
+    assert!(app.diff_blocked(5).is_none(), "All Events has three parts");
+    let i1 = app.diff_input(1).unwrap();
+    assert_eq!(i1.get("subjects").and_then(|m| m.get("5")).and_then(Json::as_str), Some("d2"), "MASC takes the donor as its unit");
+    assert_eq!(i1.get("covariates").and_then(|c| c.get("AGE")).and_then(|m| m.get("3")).and_then(Json::as_f64), Some(38.0), "a numeric keyword is a numeric covariate");
+    let i3 = app.diff_input(3).unwrap();
+    assert!(i3.get("subjects").is_none() && i3.get("covariates").and_then(|c| c.get("subject")).and_then(|m| m.get("0")).and_then(Json::as_str) == Some("d0"), "the linear model blocks on the subject");
+    let i5 = app.diff_input(5).unwrap();
+    assert_eq!(i5.get("strata").and_then(Json::as_str), Some("subject"));
+    assert!(app.diff_input(4).unwrap().get("covariates").is_none(), "conditional_markers takes no covariates");
+    assert!(app.diff_keywords().contains(&"DONOR".to_string()) && app.diff_keywords().contains(&"AGE".to_string()));
+
+    let r = app.run_tool("run_clustering", &j(r#"{"method":"kmeans","k":2,"seed":4,"markers":["CD3-A","CD4-A"],"events_per_sample":1200}"#));
+    assert!(!r.is_error, "{}", r.text);
+    app.run_tool("wait_for_job", &j("{}"));
+    assert!((1..=5).all(|q| app.diff_blocked(q).is_none()), "{:?}", (1..=5).map(|q| app.diff_blocked(q)).collect::<Vec<_>>());
+
+    // each question through its tool, from the screen's input: the report the panel reads is what the tool printed
+    let mut texts = vec![String::new(); 6];
+    for q in 1..=5 {
+        let mut input = app.diff_input(q).unwrap();
+        if q == 2 {
+            input = input.with("hyperspheres", Json::Num(300.0));
+        }
+        if q == 4 {
+            input = input.with("cells_per_sample", Json::Num(300.0)).with("bootstrap", Json::Num(60.0));
+        }
+        let out = app.run_tool(QUESTIONS[q].2, &input);
+        assert!(!out.is_error, "{}: {}", QUESTIONS[q].2, out.text);
+        texts[q] = out.text;
+    }
+    let d = &app.cmp.diff;
+    let m = d.masc.clone().expect("MASC report");
+    assert!(m.by_subject && m.units == 4 && m.samples == 8 && m.rows.len() == 2, "{} units", m.units);
+    for x in &m.rows {
+        assert!(texts[1].contains(&format!("{:>9.3} {:>8.3} to {:<8.3}", x.or, x.lo, x.hi)) && texts[1].contains(&fmt_p(x.q)), "{}: {}", x.cluster, texts[1]);
+    }
+    let h = d.hyper.clone().expect("hypersphere report");
+    assert!(texts[2].contains(&format!("{} hypersphere(s) with spatial FDR < {}: {} more abundant in T", h.up + h.down, h.alpha, h.up)), "{}", texts[2]);
+    for t in &h.top {
+        assert!(texts[2].contains(&format!("logFC {:+.2}  p {}  q {}", t.logfc, fmt_p(t.p), fmt_p(t.q))), "{}", texts[2]);
+    }
+    let ds = d.ds.clone().expect("DS report");
+    assert!(!ds.rows.is_empty());
+    for x in ds.rows.iter().take(ds.top) {
+        assert!(texts[3].contains(&format!("{:>9.3} {:>9.3} {:>+9.3} {:>8.2}", x.mean_ref, x.mean_other, x.estimate, x.t)), "{} {}: {}", x.cluster, x.marker, texts[3]);
+    }
+    let cg = d.cg.clone().expect("CytoGLMM report");
+    assert_eq!(cg.subjects, 4, "paired by donor");
+    for x in &cg.rows {
+        assert!(texts[4].contains(&format!("{}: {:+.3} (95% {:+.3} to {:+.3}), p {}, q {}", x.marker, x.beta, x.lo, x.hi, fmt_p(x.p), fmt_p(x.q))), "{}: {}", x.marker, texts[4]);
+    }
+    let c = d.composition.clone().expect("composition report");
+    assert_eq!(c.rows.len(), 3);
+    for x in &c.rows {
+        let mut want = format!("  {:<22}", x.name);
+        for v in &x.means {
+            want.push_str(&format!(" {:>9.2}", v));
+        }
+        want.push_str(&format!(" {:>9} {:>9}", fmt_p(x.clr_p), fmt_p(x.clr_q)));
+        assert!(texts[5].contains(&want), "{want}\n{}", texts[5]);
+    }
+    assert!(texts[5].contains(&format!("pseudo-F {:.3}, R² {:.3}, p {}", c.permanova.0, c.permanova.1, fmt_p(c.permanova.2))) && texts[5].contains("within strata"), "{}", texts[5]);
+
+    // the screen draws them
+    let ctx = egui::Context::default();
+    app.set_module(Module::StatsComparison);
+    let tall = |app: &mut App, ctx: &egui::Context| ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 2600.0))), ..Default::default() }, |c| app.show(c));
+    let mx = m.rows[0].clone();
+    let checks: [(usize, String, String); 5] = [
+        (1, "Abundance per cluster: MASC mixed model".into(), format!("{:.3} ({:.3} to {:.3})", mx.or, mx.lo, mx.hi)),
+        (2, "Abundance without clusters: hyperspheres".into(), h.top.first().map_or("Top hyperspheres".into(), |t| format!("{:+.2}", t.logfc))),
+        (3, "Marker state in clusters: diffcyt-DS".into(), format!("{:+.3}", ds.rows[0].estimate)),
+        (4, format!("Which markers separate the groups in {}", cg.population), format!("{:+.3} ({:+.3} to {:+.3})", cg.rows[0].beta, cg.rows[0].lo, cg.rows[0].hi)),
+        (5, format!("Composition of {}", c.parent), format!("{:.2}", c.rows[0].means[0])),
+    ];
+    for (q, title, num) in &checks {
+        app.cmp.question = *q;
+        tall(&mut app, &ctx);
+        let text = drawn_text(&tall(&mut app, &ctx));
+        assert!(text.iter().any(|s| s == title), "q{q}: missing {title}: {text:?}");
+        assert!(text.iter().any(|s| s == num), "q{q}: {num} not drawn: {text:?}");
+        for want in ["QUESTION", "DESIGN", "Comparison C (4) vs T (4)", "The subject, never the cell, is the unit of every test.", "Subject from DONOR", QUESTIONS[*q].2] {
+            assert!(text.iter().any(|s| s == want), "q{q}: missing {want}");
+        }
+    }
+
+    // Compare on the screen runs the chosen question's tool
+    app.cmp.question = 3;
+    app.cmp.diff.ds = None;
+    app.run_comparison();
+    for _ in 0..6 {
+        tall(&mut app, &ctx);
+    }
+    assert!(app.cmp.diff.ds.is_some() && app.cmp.diff_error.is_none(), "{}", app.status);
+    // too few groups: the reason, not a run
+    app.cmp.groups[0].clear();
+    app.cmp.groups[1].clear();
+    app.cmp.groups[2] = "U".into();
+    app.run_comparison();
+    assert!(app.cmp.diff_error.as_deref().is_some_and(|e| e.contains("exactly two groups")), "{:?}", app.cmp.diff_error);
 }

@@ -5,6 +5,7 @@
 //! run_clustering, on their transformed scale.
 
 use super::assistant_composition::{parse_covariates, Covariate};
+use super::diff_view::{HyperReport, HyperTop};
 use super::App;
 use crate::assist::ToolOutput;
 use sf_core::glm::{abundance_test, AbundanceMethod, Design};
@@ -118,6 +119,20 @@ impl App {
         );
         let untestable = res.rows.iter().filter(|r| r.is_err()).count();
         out.push_str(&format!("{} hypersphere(s) with spatial FDR < {alpha}: {up} more abundant in {}, {} less.{}\n", sig.len(), groups[1].0, sig.len() - up, if untestable > 0 { format!(" {untestable} could not be fitted (e.g. all zero in one group).") } else { String::new() }));
+        let mut report = HyperReport {
+            reference: groups[0].0.clone(),
+            other: groups[1].0.clone(),
+            alpha,
+            drawn: centres.len(),
+            tested: tested.len(),
+            up,
+            down: sig.len() - up,
+            untestable,
+            by_cluster: Vec::new(),
+            points: (0..tested.len()).map(|t| (est[t], p[t], q[t])).collect(),
+            markers: (0..d).take(12).map(|j| mname(j)).collect(),
+            top: Vec::new(),
+        };
         // by cluster, when there are clusters: where the changed hyperspheres sit
         if let Some(clus) = self.disc.clus.as_ref().filter(|c| c.labels.len() == inp.n()) {
             let mut per: BTreeMap<usize, (usize, usize, usize)> = BTreeMap::new();
@@ -133,6 +148,7 @@ impl App {
             out.push_str("By cluster (hyperspheres centred in it: tested / up / down):\n");
             for (k, (tt, u, dn)) in &per {
                 let name = self.disc.names.get(*k).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Cluster {}", k + 1));
+                report.by_cluster.push((name.clone(), *tt, *u, *dn));
                 out.push_str(&format!("  {name}: {tt} / {u} / {dn}{}\n", if *u + *dn > 0 && (*u + *dn) * 2 >= *tt { "  <- most of it changed" } else { "" }));
             }
         }
@@ -143,15 +159,19 @@ impl App {
         out.push_str(&format!("Top {} (centre's marker values: {}):\n", top.min(order.len()), shown.iter().map(|&j| mname(j)).collect::<Vec<_>>().join(", ")));
         for &t in order.iter().take(top) {
             let c = centres[tested[t]];
+            report.top.push(HyperTop { logfc: est[t], p: p[t], q: q[t], mean_events: counts[tested[t]].iter().sum::<f64>() / samples.len() as f64, at: shown.iter().map(|&j| x[c * d + j]).collect() });
+        }
+        for h in &report.top {
             out.push_str(&format!(
                 "  logFC {:+.2}  p {}  q {}  mean events {:.1}  at [{}]\n",
-                est[t],
-                fmt_p(p[t]),
-                fmt_p(q[t]),
-                counts[tested[t]].iter().sum::<f64>() / samples.len() as f64,
-                shown.iter().map(|&j| format!("{:.2}", x[c * d + j])).collect::<Vec<_>>().join(", ")
+                h.logfc,
+                fmt_p(h.p),
+                fmt_p(h.q),
+                h.mean_events,
+                h.at.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join(", ")
             ));
         }
+        self.cmp.diff.hyper = Some(report);
         out.push_str("Each sample is one unit (its counts, not its cells, are the data). Hyperspheres overlap, so neighbouring ones report the same change: read them as regions, and see where they sit with the clusters or on the map.");
         Ok(out)
     }

@@ -4,6 +4,7 @@
 //! composition as a whole (PERMANOVA on Aitchison distances, its dispersion check, the CODAK kernel test and a
 //! Dirichlet-multinomial likelihood-ratio test).
 
+use super::diff_view::{CompositionReport, CompositionRow};
 use super::App;
 use crate::assist::ToolOutput;
 use sf_core::compositional::{clr_tests, dm_lrt, kernel_test, permanova_aitchison, permdisp_aitchison, replace_zeros, CompositionKernel, ZeroHandling};
@@ -210,18 +211,23 @@ impl App {
             out.push_str(&format!(" {:>10} {:>9} {:>9}", "model est", "model p", "model q"));
         }
         out.push('\n');
+        // the rows as the Stats Comparison panel shows them, printed from the same report
+        let mut report = CompositionReport { parent: parent_name.clone(), groups: groups.iter().map(|g| g.0.clone()).collect(), rows: Vec::new(), permanova: (f64::NAN, f64::NAN, f64::NAN), dispersion_p: None, kernel_p: None, dm_p: None };
         for j in 0..k {
-            out.push_str(&format!("  {:<22}", names[j].chars().take(22).collect::<String>()));
-            for gi in 0..groups.len() {
-                let v: Vec<f64> = (0..samples.len()).filter(|&i| group[i] == gi).map(|i| share(i, j)).collect();
-                out.push_str(&format!(" {:>9.2}", v.iter().sum::<f64>() / v.len() as f64));
+            let means = (0..groups.len()).map(|gi| { let v: Vec<f64> = (0..samples.len()).filter(|&i| group[i] == gi).map(|i| share(i, j)).collect(); v.iter().sum::<f64>() / v.len() as f64 }).collect();
+            let model = glm_rows.as_ref().map(|(res, qs, _)| res.rows[j].as_ref().map(|r| (r.estimate, r.p, qs[j])).map_err(|e| e.to_string()));
+            report.rows.push(CompositionRow { name: names[j].clone(), means, clr_p: clr[j].p, clr_q: clr_q[j], model });
+        }
+        for x in &report.rows {
+            out.push_str(&format!("  {:<22}", x.name.chars().take(22).collect::<String>()));
+            for m in &x.means {
+                out.push_str(&format!(" {:>9.2}", m));
             }
-            out.push_str(&format!(" {:>9} {:>9}", fmt_p(clr[j].p), fmt_p(clr_q[j])));
-            if let Some((res, qs, _)) = &glm_rows {
-                match &res.rows[j] {
-                    Ok(r) => out.push_str(&format!(" {:>10.3} {:>9} {:>9}", r.estimate, fmt_p(r.p), fmt_p(qs[j]))),
-                    Err(e) => out.push_str(&format!("  not tested: {e}")),
-                }
+            out.push_str(&format!(" {:>9} {:>9}", fmt_p(x.clr_p), fmt_p(x.clr_q)));
+            match &x.model {
+                Some(Ok((est, p, q))) => out.push_str(&format!(" {:>10.3} {:>9} {:>9}", est, fmt_p(*p), fmt_p(*q))),
+                Some(Err(e)) => out.push_str(&format!("  not tested: {e}")),
+                None => {}
             }
             out.push('\n');
         }
@@ -261,9 +267,11 @@ impl App {
         let st = strata.as_deref();
         out.push_str(&format!("\nThe composition as a whole ({perms} permutations{}, seed {seed}):\n", if st.is_some() { " within strata" } else { "" }));
         let pm = permanova_aitchison(&rep.data, &group, st, perms, seed)?;
+        report.permanova = (pm.pseudo_f, pm.r2, pm.p);
         out.push_str(&format!("  PERMANOVA (Aitchison distance): pseudo-F {:.3}, R² {:.3}, p {}\n", pm.pseudo_f, pm.r2, fmt_p(pm.p)));
         match permdisp_aitchison(&rep.data, &group, st, perms, seed) {
             Ok(pd) => {
+                report.dispersion_p = Some(pd.p_permutation);
                 out.push_str(&format!(
                     "  Dispersion (PERMDISP): mean distance to the group centre {}; F {:.3}, p {}\n",
                     groups.iter().zip(&pd.group_mean_distance).map(|((g, _), d)| format!("{g} {d:.3}")).collect::<Vec<_>>().join(", "),
@@ -277,12 +285,16 @@ impl App {
             Err(e) => out.push_str(&format!("  Dispersion check not possible: {e}\n")),
         }
         match kernel_test(&rep.data, &group, CompositionKernel::Aitchison, st, perms, seed) {
-            Ok(kt) => out.push_str(&format!("  Kernel test (CODAK, Aitchison kernel): statistic {:.4}, p {}\n", kt.statistic, fmt_p(kt.p))),
+            Ok(kt) => {
+                report.kernel_p = Some(kt.p);
+                out.push_str(&format!("  Kernel test (CODAK, Aitchison kernel): statistic {:.4}, p {}\n", kt.statistic, fmt_p(kt.p)));
+            }
             Err(e) => out.push_str(&format!("  Kernel test not possible: {e}\n")),
         }
         let int_counts: Vec<Vec<u64>> = counts.iter().map(|r| r.iter().map(|&v| v as u64).collect()).collect();
         match dm_lrt(&int_counts, &group) {
             Ok(dm) => {
+                report.dm_p = Some(dm.p);
                 out.push_str(&format!("  Dirichlet-multinomial likelihood ratio: statistic {:.2} on {:.0} df, p {} (chi-square approximation)\n", dm.statistic, dm.df, fmt_p(dm.p)));
                 for n in &dm.notes {
                     out.push_str(&format!("    note: {n}\n"));
@@ -290,6 +302,7 @@ impl App {
             }
             Err(e) => out.push_str(&format!("  Dirichlet-multinomial test not possible: {e}\n")),
         }
+        self.cmp.diff.composition = Some(report);
         out.push_str("Read the per-population q values for which populations changed and the whole-composition tests for whether the mix changed at all; a percentage change in one population alone can come from another population growing.");
         Ok(out)
     }

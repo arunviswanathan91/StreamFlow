@@ -5,6 +5,7 @@
 //! (Smyth 2004; `sf_core::glm::moderated_linear`), with Benjamini-Hochberg q values.
 
 use super::assistant_composition::{parse_covariates, Covariate};
+use super::diff_view::{DsReport, DsRow};
 use super::App;
 use crate::assist::ToolOutput;
 use sf_core::glm::{moderated_linear, Design};
@@ -129,30 +130,37 @@ impl App {
         );
         out.push_str(&format!("{hits} row(s) with q < {alpha}. Top {}:\n", top.min(table.len())));
         out.push_str(&format!("  {:<18} {:<22} {:>9} {:>9} {:>9} {:>8} {:>10} {:>9}\n", "cluster", "marker", groups[0].0.chars().take(9).collect::<String>(), groups[1].0.chars().take(9).collect::<String>(), "estimate", "t", "p", "q"));
-        for &(r, qv) in table.iter().take(top) {
+        // every tested row, smallest q first, as the Stats Comparison panel shows them; the top ones are printed
+        let mut report = DsReport { reference: groups[0].0.clone(), other: groups[1].0.clone(), alpha, rows: Vec::new(), top, skipped: 0, type_markers: n_state < m };
+        for &(r, qv) in &table {
             let (c, j) = keys[r];
             let x = rows[r].as_ref().unwrap();
             let mean = |g: &str| {
                 let v: Vec<f64> = (0..samples.len()).filter(|&i| labels[i] == g && y[r][i].is_finite()).map(|i| y[r][i]).collect();
                 if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 }
             };
+            report.rows.push(DsRow { cluster: name(c), marker: mname(j), mean_ref: mean(&groups[0].0), mean_other: mean(&groups[1].0), estimate: x.estimate, t: x.t, p: x.p, q: qv });
+        }
+        for x in report.rows.iter().take(top) {
             out.push_str(&format!(
                 "  {:<18} {:<22} {:>9.3} {:>9.3} {:>+9.3} {:>8.2} {:>10} {:>9}{}\n",
-                name(c).chars().take(18).collect::<String>(),
-                mname(j).chars().take(22).collect::<String>(),
-                mean(&groups[0].0),
-                mean(&groups[1].0),
+                x.cluster.chars().take(18).collect::<String>(),
+                x.marker.chars().take(22).collect::<String>(),
+                x.mean_ref,
+                x.mean_other,
                 x.estimate,
                 x.t,
                 fmt_p(x.p),
-                fmt_p(qv),
-                if qv < alpha { " *" } else { "" }
+                fmt_p(x.q),
+                if x.q < alpha { " *" } else { "" }
             ));
         }
         let skipped: Vec<String> = rows.iter().enumerate().filter_map(|(r, x)| x.as_ref().err().map(|e| format!("{} / {}: {e}", name(keys[r].0), mname(keys[r].1)))).collect();
         if !skipped.is_empty() {
             out.push_str(&format!("{} row(s) not tested (a sample needs at least {min_events} events in a cluster to count): {}{}\n", skipped.len(), skipped.iter().take(5).cloned().collect::<Vec<_>>().join("; "), if skipped.len() > 5 { "; ..." } else { "" }));
         }
+        report.skipped = skipped.len();
+        self.cmp.diff.ds = Some(report);
         out.push_str("Group means are of the per-sample medians; the estimate is the adjusted difference on the same scale. Each sample is one unit of analysis.");
         if n_state < m {
             out.push_str(" A marker that was used to make the clusters partly defines them, so a difference in it can reflect where the cluster borders fall: test 'state' markers left out of the clustering by naming them in 'markers' (diffcyt's type/state split).");

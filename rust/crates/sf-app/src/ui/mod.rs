@@ -41,6 +41,7 @@ mod assistant_view;
 mod activity;
 mod comp_wizard_view;
 mod compare_view;
+mod diff_view;
 mod cross_view;
 mod discover_view;
 mod map_compare_view;

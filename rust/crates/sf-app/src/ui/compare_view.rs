@@ -25,6 +25,15 @@ pub struct State {
     pub k_result: Option<KineticRun>,
     /// The summary graph "Save graph" writes: index into [`GRAPHS`].
     pub graph: usize,
+    /// The question asked: index into [`super::diff_view::QUESTIONS`]; 0 is this module's own comparison.
+    pub question: usize,
+    /// The FCS keyword naming each sample's subject (donor); empty = each sample is its own subject.
+    pub subject_kw: String,
+    /// FCS keywords the models adjust for.
+    pub covariates: Vec<String>,
+    /// The differential tools' last answers, which the results panels show.
+    pub diff: super::diff_view::Reports,
+    pub diff_error: Option<String>,
 }
 
 /// The summary graphs the comparison can be saved as (see `crate::summary_plot`).
@@ -45,7 +54,7 @@ pub struct KineticRun {
 
 impl Default for State {
     fn default() -> Self {
-        State { groups: vec![], restrict: vec![], metric: 3, channel: String::new(), paired: false, result: None, values: vec![], k_sel: vec![], k_channel: String::new(), k_time: "Time".into(), k_bins: 100, k_result: None, graph: 0 }
+        State { groups: vec![], restrict: vec![], metric: 3, channel: String::new(), paired: false, result: None, values: vec![], k_sel: vec![], k_channel: String::new(), k_time: "Time".into(), k_bins: 100, k_result: None, graph: 0, question: 0, subject_kw: String::new(), covariates: vec![], diff: Default::default(), diff_error: None }
     }
 }
 
@@ -106,6 +115,13 @@ impl App {
 
     pub fn run_comparison(&mut self) {
         self.cmp_sync();
+        if self.cmp.question != 0 {
+            return self.run_diff();
+        }
+        // pairing by a subject keyword is compare_groups' own pairing: run the tool, which shows its result here
+        if self.cmp.paired && !self.cmp.subject_kw.trim().is_empty() {
+            return self.cmp_by_subject();
+        }
         let metric = Metric::COMMON[self.cmp.metric.min(Metric::COMMON.len() - 1)];
         let path = self.cmp.restrict.clone();
         let mut order: Vec<String> = Vec::new();
@@ -136,6 +152,29 @@ impl App {
                 self.status = e;
                 self.cmp.result = None;
             }
+        }
+    }
+
+    /// The comparison paired by subject (the Design's subject keyword), through compare_groups.
+    fn cmp_by_subject(&mut self) {
+        let metric = Metric::COMMON[self.cmp.metric.min(Metric::COMMON.len() - 1)];
+        let mut g = sf_core::json::Json::obj();
+        for (name, m) in self.diff_groups() {
+            g = g.with(&name, sf_core::json::Json::Arr(m.iter().map(|&s| sf_core::json::Json::num(s as f64)).collect()));
+        }
+        let mut input = sf_core::json::Json::obj()
+            .with("groups", g)
+            .with("population", sf_core::json::Json::Arr(self.cmp.restrict.iter().map(|s| sf_core::json::Json::Str(s.clone())).collect()))
+            .with("metric", sf_core::json::Json::Str(metric.code().unwrap_or_else(|| "pct_parent".into())))
+            .with("paired", sf_core::json::Json::Bool(true))
+            .with("subject_keyword", sf_core::json::Json::Str(self.cmp.subject_kw.trim().to_string()));
+        if metric.needs_channel() {
+            input = input.with("channel", sf_core::json::Json::Str(self.cmp.channel.clone()));
+        }
+        let out = self.run_tool("compare_groups", &input);
+        if out.is_error {
+            self.status = out.text;
+            self.cmp.result = None;
         }
     }
 
@@ -245,6 +284,7 @@ impl App {
             |app, ui| {
                 ui.label(RichText::new("Stats comparison").strong().size(16.0));
                 theme::caption(ui, "Compare one statistic of one population between groups of samples. The test is chosen from the design: two groups use Mann-Whitney U (or Wilcoxon signed-rank when paired); three or more use Kruskal-Wallis with Dunn's post-hoc test.");
+                app.diff_question_section(ui);
                 theme::section(ui, "Statistic");
                 app.cmp_population_picker(ui, "cmp_pop");
                 let cur = Metric::COMMON[app.cmp.metric.min(Metric::COMMON.len() - 1)].label();
@@ -269,15 +309,19 @@ impl App {
                 theme::caption(ui, "Type a group name next to each sample; blank samples are left out.");
                 app.cmp_group_table(ui, false);
                 ui.checkbox(&mut app.cmp.paired, "Paired (two groups, same order)");
-                if app.cmp.paired {
+                if app.cmp.paired && app.cmp.subject_kw.trim().is_empty() {
                     theme::caption(ui, "The i-th sample of the first group is paired with the i-th of the second, in the order the samples are listed.");
                 }
+                app.diff_design_section(ui);
                 ui.add_space(8.0);
                 if ui.add(egui::Button::new(RichText::new("Compare").strong()).fill(theme::accent_dim()).min_size(egui::vec2(280.0, 32.0))).clicked() {
                     app.run_comparison();
                 }
             },
             |app, ui| {
+                if app.cmp.question != 0 {
+                    return app.diff_results(ui);
+                }
                 let Some((label, c)) = app.cmp.result.as_ref() else {
                     ui.label(RichText::new("Assign samples to groups and press Compare.").color(theme::muted()));
                     return;

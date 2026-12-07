@@ -3,6 +3,7 @@
 //! al. 2021); see `sf_core::cytoglm` for the model, the bootstrap and its small-sample correction.
 
 use super::assistant_tools::{path_arg, path_text};
+use super::diff_view::{CgReport, CgRow};
 use super::App;
 use crate::assist::ToolOutput;
 use sf_core::json::Json;
@@ -110,6 +111,16 @@ impl App {
             res.df,
             groups[1].0
         );
+        let report = CgReport {
+            population: path_text(&path),
+            reference: groups[0].0.clone(),
+            other: groups[1].0.clone(),
+            alpha,
+            cells: res.n_cells,
+            subjects: res.n_subjects,
+            rows: order.iter().map(|&j| { let e = &res.effects[j]; CgRow { marker: self.session.channel_label(&chans[j]), beta: e.beta, lo: e.lo, hi: e.hi, p: e.p, q: e.q } }).collect(),
+        };
+        self.cmp.diff.cg = Some(report);
         for &j in &order {
             let e = &res.effects[j];
             out.push_str(&format!(

@@ -4,6 +4,7 @@
 //! condition, odds ratio with a Wald interval, Benjamini-Hochberg q (`sf_core::glmm`).
 
 use super::assistant_composition::{parse_covariates, Covariate};
+use super::diff_view::{MascReport, MascRow};
 use super::App;
 use crate::assist::ToolOutput;
 use sf_core::glm::Design;
@@ -112,32 +113,38 @@ impl App {
             let v: Vec<f64> = (0..samples.len()).filter(|&i| labels[i] == g).map(|i| 100.0 * cnt[c][i] / tot[i].max(1.0)).collect();
             v.iter().sum::<f64>() / v.len().max(1) as f64
         };
-        let mut hits = 0;
-        let mut failed = Vec::new();
+        // the rows as the Stats Comparison panel shows them, printed from the same report
+        let mut report = MascReport { reference: groups[0].0.clone(), other: groups[1].0.clone(), by_subject, units: ids.len(), samples: samples.len(), rows: Vec::new(), failed: Vec::new() };
         for c in order {
             match &rows[c].1 {
                 Ok((_, pv, fit)) => {
                     let (est, se) = (fit.beta[gcol], fit.se[gcol]);
-                    let sig = qs[c] < 0.05;
-                    hits += sig as usize;
-                    out.push_str(&format!(
-                        "  {:<20} {:>7.2}% {:>7.2}% {:>9.3} {:>8.3} to {:<8.3} {:>8.3} {:>10} {:>9}{}{}\n",
-                        name(c).chars().take(20).collect::<String>(),
-                        pct(c, &groups[0].0),
-                        pct(c, &groups[1].0),
-                        est.exp(),
-                        (est - 1.959964 * se).exp(),
-                        (est + 1.959964 * se).exp(),
-                        fit.sigma,
-                        fmt_p(*pv),
-                        fmt_p(qs[c]),
-                        if sig { " *" } else { "" },
-                        if fit.converged { "" } else { " (not converged)" }
-                    ));
+                    report.rows.push(MascRow { cluster: name(c), pct_ref: pct(c, &groups[0].0), pct_other: pct(c, &groups[1].0), or: est.exp(), lo: (est - 1.959964 * se).exp(), hi: (est + 1.959964 * se).exp(), sigma: fit.sigma, p: *pv, q: qs[c], converged: fit.converged });
                 }
-                Err(e) => failed.push(format!("{}: {e}", name(c))),
+                Err(e) => report.failed.push(format!("{}: {e}", name(c))),
             }
         }
+        let mut hits = 0;
+        for r in &report.rows {
+            let sig = r.q < 0.05;
+            hits += sig as usize;
+            out.push_str(&format!(
+                "  {:<20} {:>7.2}% {:>7.2}% {:>9.3} {:>8.3} to {:<8.3} {:>8.3} {:>10} {:>9}{}{}\n",
+                r.cluster.chars().take(20).collect::<String>(),
+                r.pct_ref,
+                r.pct_other,
+                r.or,
+                r.lo,
+                r.hi,
+                r.sigma,
+                fmt_p(r.p),
+                fmt_p(r.q),
+                if sig { " *" } else { "" },
+                if r.converged { "" } else { " (not converged)" }
+            ));
+        }
+        let failed = report.failed.clone();
+        self.cmp.diff.masc = Some(report);
         out.push_str(&format!("{hits} cluster(s) with q < 0.05."));
         if !failed.is_empty() {
             out.push_str(&format!(" Not fitted: {}.", failed.join("; ")));
