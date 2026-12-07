@@ -583,15 +583,51 @@ impl App {
     fn t_review_gate(&mut self, input: &Json) -> R<String> {
         let si = self.sample_arg(input)?;
         let path = path_arg(input, "population")?;
+        let r = self.review_report(si, &path)?;
+        let mut out = format!(
+            "{} in sample {si}: {} of {} parent events = {:.2}% of parent (95% CI {:.2}-{:.2}%, Clopper-Pearson: the counting error alone).\n",
+            path_text(&path),
+            fmt_count(r.n_in),
+            fmt_count(r.n_parent),
+            r.pct,
+            r.ci.0,
+            r.ci.1
+        );
+        out.push_str(&format!("Edge: {}.\n", r.verdict));
+        let moved: Vec<String> = r.moved.iter().map(|&(m, p)| format!("{}{:.0}%: {:.2}%", if m > 0.0 { "out " } else { "in " }, 100.0 * m.abs(), p)).collect();
+        out.push_str(&format!("Count with the edge moved (by % of the axis span; result as % of parent): {}.\n", moved.join(" | ")));
+        out.push_str(&format!(
+            "Within 1% of the edge: {:.2}% of parent events just inside, {:.2}% just outside{}.\n",
+            r.edge_inside,
+            r.edge_outside,
+            if r.looked_at < r.parent_events { format!(" (from a seeded sample of {} of {} events)", fmt_count(r.looked_at), fmt_count(r.parent_events)) } else { String::new() }
+        ));
+        if let Some((med, mad)) = r.spread {
+            let mine = r.freqs.iter().find(|f| f.0 == si).map_or(0.0, |f| f.2);
+            let odd: Vec<String> = r.freqs.iter().filter(|f| f.2.abs() > 3.0).map(|f| format!("sample {} ({:.2}%, robust z {:+.1})", f.0, f.1, f.2)).collect();
+            out.push_str(&format!(
+                "Across {} samples with this population: median {:.2}% of parent (robust SD {:.2}); this sample's robust z {:+.1}. {}",
+                r.freqs.len(),
+                med,
+                mad,
+                mine,
+                if odd.is_empty() { "No sample stands out (|z| > 3).".to_string() } else { format!("Standing out (|z| > 3): {}: look at their plots: the gate may not fit them.", odd.join(", ")) }
+            ));
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    /// The numbers behind `review_gate` for the gate of `path` in sample `si`.
+    pub(crate) fn review_report(&mut self, si: usize, path: &[String]) -> R<GateReview> {
         if path.is_empty() {
             return Err("All Events has no gate: name a gated population".into());
         }
-        let node = self.node_at(si, &path)?;
+        let node = self.node_at(si, path)?;
         let (gate, parent) = {
             let tree = self.session.tree(si);
             let gate = match tree.kind(node).map_err(|e| e.to_string())? {
                 NodeKind::Gate(g) => g.clone(),
-                NodeKind::Boolean(_) => return Err(format!("{} is a Boolean combination of other populations: review the gates it combines", path_text(&path))),
+                NodeKind::Boolean(_) => return Err(format!("{} is a Boolean combination of other populations: review the gates it combines", path_text(path))),
                 NodeKind::Root => return Err("All Events has no gate".into()),
             };
             (gate, tree.parent(node).map_err(|e| e.to_string())?.unwrap_or(GateTree::ROOT))
@@ -615,53 +651,40 @@ impl App {
         let (n_in, n_parent) = (self.session.count(si, node), self.session.count(si, parent));
         let pct = |c: f64| if n_parent > 0 { 100.0 * c / n_parent as f64 } else { 0.0 };
         let (lo, hi) = sf_core::ptest::clopper_pearson(n_in as u64, n_parent as u64, 0.95);
-        let mut out = format!(
-            "{} in sample {si}: {} of {} parent events = {:.2}% of parent (95% CI {:.2}-{:.2}%, Clopper-Pearson: the counting error alone).\n",
-            path_text(&path),
-            fmt_count(n_in),
-            fmt_count(n_parent),
-            pct(n_in as f64),
-            100.0 * lo,
-            100.0 * hi
-        );
-        out.push_str(&format!("Edge: {}.\n", sf_gating::review::verdict(&r)));
-        let moved: Vec<String> = r.moved.iter().map(|&(m, c)| format!("{}{:.0}%: {:.2}%", if m > 0.0 { "out " } else { "in " }, 100.0 * m.abs(), pct(c))).collect();
-        out.push_str(&format!("Count with the edge moved (by % of the axis span; result as % of parent): {}.\n", moved.join(" | ")));
         let share = |c: usize| 100.0 * c as f64 / r.looked_at.max(1) as f64;
-        out.push_str(&format!(
-            "Within 1% of the edge: {:.2}% of parent events just inside, {:.2}% just outside{}.\n",
-            share(r.edge_inside),
-            share(r.edge_outside),
-            if r.looked_at < r.parent_events { format!(" (from a seeded sample of {} of {} events)", fmt_count(r.looked_at), fmt_count(r.parent_events)) } else { String::new() }
-        ));
         // the same population across samples: does this one stand out?
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-        let mut freqs: Vec<(usize, f64)> = Vec::new();
+        let mut freqs: Vec<(usize, f64, f64)> = Vec::new();
         for s in 0..self.session.samples().len() {
             let Some(n) = self.session.tree(s).find(&refs) else { continue };
             let p = self.session.tree(s).parent(n).ok().flatten().unwrap_or(GateTree::ROOT);
             let (c, cp) = (self.session.count(s, n), self.session.count(s, p));
             if cp > 0 {
-                freqs.push((s, 100.0 * c as f64 / cp as f64));
+                freqs.push((s, 100.0 * c as f64 / cp as f64, 0.0));
             }
         }
+        let mut spread = None;
         if freqs.len() >= 3 {
             let v: Vec<f64> = freqs.iter().map(|f| f.1).collect();
             let med = sf_core::stats::median(&v);
             let mad = 1.4826 * sf_core::stats::median(&v.iter().map(|x| (x - med).abs()).collect::<Vec<_>>());
-            let z = |x: f64| if mad > 0.0 { (x - med) / mad } else { 0.0 };
-            let mine = freqs.iter().find(|f| f.0 == si).map_or(0.0, |f| z(f.1));
-            let odd: Vec<String> = freqs.iter().filter(|f| z(f.1).abs() > 3.0).map(|f| format!("sample {} ({:.2}%, robust z {:+.1})", f.0, f.1, z(f.1))).collect();
-            out.push_str(&format!(
-                "Across {} samples with this population: median {:.2}% of parent (robust SD {:.2}); this sample's robust z {:+.1}. {}",
-                freqs.len(),
-                med,
-                mad,
-                mine,
-                if odd.is_empty() { "No sample stands out (|z| > 3).".to_string() } else { format!("Standing out (|z| > 3): {}: look at their plots: the gate may not fit them.", odd.join(", ")) }
-            ));
+            freqs.iter_mut().for_each(|f| f.2 = if mad > 0.0 { (f.1 - med) / mad } else { 0.0 });
+            spread = Some((med, mad));
         }
-        Ok(out.trim_end().to_string())
+        Ok(GateReview {
+            n_in,
+            n_parent,
+            pct: pct(n_in as f64),
+            ci: (100.0 * lo, 100.0 * hi),
+            verdict: sf_gating::review::verdict(&r).to_string(),
+            moved: r.moved.iter().map(|&(m, c)| (m, pct(c))).collect(),
+            edge_inside: share(r.edge_inside),
+            edge_outside: share(r.edge_outside),
+            looked_at: r.looked_at,
+            parent_events: r.parent_events,
+            freqs,
+            spread,
+        })
     }
 
     fn t_stats(&mut self, input: &Json) -> R<String> {
@@ -1609,4 +1632,26 @@ pub(crate) fn shape_text(sh: &sf_core::shape::Shape, at: &dyn Fn(f64) -> String)
     }
     t.push_str(&format!("; skewness {:.2}; bimodality coefficient {:.2} ({})", sh.skewness, sh.bimodality, if sh.bimodality > 5.0 / 9.0 { "above 0.555: two modes or a heavy tail" } else { "below 0.555: one mode" }));
     t
+}
+
+/// `review_gate`'s numbers for one gate in one sample.
+#[derive(Clone, Debug)]
+pub(crate) struct GateReview {
+    pub n_in: usize,
+    pub n_parent: usize,
+    /// % of parent, and its exact 95% interval (Clopper-Pearson), in %.
+    pub pct: f64,
+    pub ci: (f64, f64),
+    pub verdict: String,
+    /// (edge move as a share of the axis span, + = outward; % of parent with the edge there).
+    pub moved: Vec<(f64, f64)>,
+    /// % of the parent events looked at lying within 1% of the edge, inside and outside.
+    pub edge_inside: f64,
+    pub edge_outside: f64,
+    pub looked_at: usize,
+    pub parent_events: usize,
+    /// Every sample with this population: (sample, % of parent, robust z; 0 when fewer than 3 samples).
+    pub freqs: Vec<(usize, f64, f64)>,
+    /// (median % of parent, robust SD) across samples, when 3 or more have the population.
+    pub spread: Option<(f64, f64)>,
 }

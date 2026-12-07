@@ -8,6 +8,7 @@ use super::assistant_tools::{fmt_count, path_arg, path_text};
 use super::App;
 use crate::assist::ToolOutput;
 use sf_core::json::Json;
+use sf_core::scale::ScaleSpec;
 use sf_gating::Gate;
 
 type R<T> = Result<T, String>;
@@ -25,6 +26,24 @@ fn span(v: &[f64]) -> R<(f64, f64)> {
     let (lo, hi) = (sf_core::stats::percentile(&fin, 0.1), sf_core::stats::percentile(&fin, 99.9));
     let pad = 0.05 * (hi - lo).max(1e-9);
     Ok((lo - pad, hi + pad))
+}
+
+/// The wand on two channels of a population, in the display space of the given scales: the region outlined from the
+/// density around `start` (display units), or around the highest peak. The agents' auto_gate and the W tool both call
+/// this, so the outline they make from the same click is the same. Returns the region and the grid bounds it used.
+pub(crate) fn wand_2d_on(session: &mut crate::session::Session, si: usize, parent: sf_gating::NodeId, x: &str, y: &str, xs: &ScaleSpec, ys: &ScaleSpec, start: Option<(f64, f64)>) -> R<(sf_core::wand::Wand, [f64; 4])> {
+    let pts = session.population_points(si, parent, x, y, xs, ys)?;
+    let (vx, vy): (Vec<f64>, Vec<f64>) = pts.into_iter().filter(|p| p.0.is_finite() && p.1.is_finite()).unzip();
+    let ((x0, x1), (y0, y1)) = (span(&vx)?, span(&vy)?);
+    Ok((sf_core::wand::wand_2d(&vx, &vy, [x0, x1, y0, y1], start)?, [x0, x1, y0, y1]))
+}
+
+/// The wand on one channel: the valley threshold (display units) and the span it searched.
+pub(crate) fn wand_1d_on(session: &mut crate::session::Session, si: usize, parent: sf_gating::NodeId, x: &str, xs: &ScaleSpec) -> R<(sf_core::wand::Valley, f64, f64)> {
+    let tx = xs.build()?;
+    let v: Vec<f64> = session.population_values(si, parent, x)?.into_iter().map(|a| tx.forward(a)).filter(|a| a.is_finite()).collect();
+    let (lo, hi) = span(&v)?;
+    Ok((sf_core::wand::valley_1d(&v, lo, hi)?, lo, hi))
 }
 
 impl App {
@@ -62,11 +81,8 @@ impl App {
             Some(yc) => {
                 let ys = self.scale_of(si, yc);
                 let ty = ys.build()?;
-                let pts = self.session.population_points(si, parent, &x, yc, &xs, &ys)?;
-                let (vx, vy): (Vec<f64>, Vec<f64>) = pts.into_iter().filter(|p| p.0.is_finite() && p.1.is_finite()).unzip();
-                let ((x0, x1), (y0, y1)) = (span(&vx)?, span(&vy)?);
                 let start = at.map(|(a, b)| (tx.forward(a), ty.forward(b)));
-                let w = sf_core::wand::wand_2d(&vx, &vy, [x0, x1, y0, y1], start)?;
+                let (w, [x0, x1, y0, y1]) = wand_2d_on(&mut self.session, si, parent, &x, yc, &xs, &ys, start)?;
                 let peak = (tx.inverse(w.peak.0), ty.inverse(w.peak.1));
                 let stop = if w.saddle_cells > 0 { "where the density fell to 8% of the peak or began to rise towards a neighbouring population (a saddle)" } else { "where the density fell to 8% of the peak (no neighbouring population met it)" };
                 let mut how = format!("Magic wand from {} to the density peak at ({}, {}) [{x}, {yc}], grown {stop}; outlined as a {}-vertex polygon.", if at.is_some() { "the starting point" } else { "the highest peak" }, sig(peak.0), sig(peak.1), w.polygon.len());
@@ -79,9 +95,7 @@ impl App {
                 (Gate::polygon(&x, yc, &w.polygon).map_err(|e| e.to_string())?.with_scales(xs.clone(), ys), how)
             }
             None => {
-                let v: Vec<f64> = self.session.population_values(si, parent, &x)?.into_iter().map(|a| tx.forward(a)).filter(|a| a.is_finite()).collect();
-                let (lo, hi) = span(&v)?;
-                let valley = sf_core::wand::valley_1d(&v, lo, hi)?;
+                let (valley, lo, hi) = wand_1d_on(&mut self.session, si, parent, &x, &xs)?;
                 let side = text(input, "side").unwrap_or("above").to_ascii_lowercase();
                 let far = 10.0 * (hi - lo);
                 let (a, b) = match side.as_str() {

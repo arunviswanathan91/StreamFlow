@@ -20,7 +20,7 @@ impl App {
         Some(r.map(ToolOutput::ok).unwrap_or_else(ToolOutput::err))
     }
 
-    fn gp_run(&mut self, input: &Json) -> R<String> {
+    pub(super) fn gp_run(&mut self, input: &Json) -> R<String> {
         if self.disc.is_busy() {
             return Err("a map or a clustering is still running: wait_for_job first".into());
         }

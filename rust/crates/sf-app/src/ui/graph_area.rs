@@ -254,8 +254,8 @@ impl App {
         }
         ui.separator();
         // gate tools
-        for (t, icon, key) in [(Tool::Pointer, Icon::Pointer, "N"), (Tool::Polygon, Icon::Polygon, "P"), (Tool::Rectangle, Icon::Rectangle, "R"), (Tool::Ellipse, Icon::Ellipse, "E"), (Tool::Interval, Icon::Interval, "I"), (Tool::Quadrant, Icon::Quadrant, "Q")] {
-            let usable = w.kind != PlotKind::Histogram || matches!(t, Tool::Interval | Tool::Pointer);
+        for (t, icon, key) in [(Tool::Pointer, Icon::Pointer, "N"), (Tool::Polygon, Icon::Polygon, "P"), (Tool::Rectangle, Icon::Rectangle, "R"), (Tool::Ellipse, Icon::Ellipse, "E"), (Tool::Interval, Icon::Interval, "I"), (Tool::Quadrant, Icon::Quadrant, "Q"), (Tool::Wand, Icon::Wand, "W"), (Tool::Lasso, Icon::Lasso, "L")] {
+            let usable = w.kind != PlotKind::Histogram || matches!(t, Tool::Interval | Tool::Pointer | Tool::Wand);
             let r = ui.add_enabled_ui(usable, |ui| icons::button(ui, icon, 28.0, w.tool == t, &format!("{} ({key})", t.label()))).inner;
             if r.clicked() {
                 if let Some(win) = self.session.window_mut(id) {

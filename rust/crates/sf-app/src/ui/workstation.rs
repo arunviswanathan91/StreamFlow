@@ -57,6 +57,9 @@ pub struct State {
     /// A graph header being dragged onto another, and a finished drop (from, onto).
     pub dragging: Option<u64>,
     pub drop: Option<(u64, u64)>,
+    /// The right dock shows Gate review instead of the Inspector.
+    pub review_tab: bool,
+    pub review: super::gate_review::Review,
 }
 
 impl Default for State {
@@ -68,6 +71,8 @@ impl Default for State {
             maxed: None,
             dragging: None,
             drop: None,
+            review_tab: false,
+            review: Default::default(),
             detached: HashSet::new(),
             tab: Tab::Overview,
             graphs: HashMap::new(),
@@ -103,6 +108,7 @@ impl State {
         self.stat_cache.clear();
         self.rename = None;
         self.thumbs.clear();
+        self.review = Default::default();
     }
 }
 

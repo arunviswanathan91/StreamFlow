@@ -340,7 +340,7 @@ impl App {
             let tool_key = if i.modifiers.command || i.modifiers.alt {
                 None
             } else {
-                [(egui::Key::P, Tool::Polygon), (egui::Key::R, Tool::Rectangle), (egui::Key::E, Tool::Ellipse), (egui::Key::I, Tool::Interval), (egui::Key::Q, Tool::Quadrant), (egui::Key::B, Tool::Bisector), (egui::Key::N, Tool::Pointer)]
+                [(egui::Key::P, Tool::Polygon), (egui::Key::R, Tool::Rectangle), (egui::Key::E, Tool::Ellipse), (egui::Key::I, Tool::Interval), (egui::Key::Q, Tool::Quadrant), (egui::Key::B, Tool::Bisector), (egui::Key::N, Tool::Pointer), (egui::Key::W, Tool::Wand), (egui::Key::L, Tool::Lasso)]
                     .into_iter()
                     .find(|(k, _)| i.key_pressed(*k))
                     .map(|(_, t)| t)
@@ -563,8 +563,8 @@ impl App {
                 }
             }
             ui.separator();
-            for (tool, icon) in [(Tool::Pointer, "↖"), (Tool::Polygon, "⬠"), (Tool::Rectangle, "▭"), (Tool::Ellipse, "◯"), (Tool::Interval, "↔"), (Tool::Quadrant, "✚")] {
-                let disabled = w.kind == PlotKind::Histogram && !matches!(tool, Tool::Interval | Tool::Pointer);
+            for (tool, icon) in [(Tool::Pointer, "↖"), (Tool::Polygon, "⬠"), (Tool::Rectangle, "▭"), (Tool::Ellipse, "◯"), (Tool::Interval, "↔"), (Tool::Quadrant, "✚"), (Tool::Wand, "✳"), (Tool::Lasso, "➰")] {
+                let disabled = w.kind == PlotKind::Histogram && !matches!(tool, Tool::Interval | Tool::Pointer | Tool::Wand);
                 let r = ui.add_enabled(!disabled, egui::SelectableLabel::new(w.tool == tool, RichText::new(icon).size(15.0))).on_hover_text(tool.label());
                 if r.clicked() {
                     if let Some(win) = self.session.window_mut(id) {
@@ -1124,6 +1124,7 @@ impl App {
         let mut finished: Option<Shape> = None;
         let mut quadrant_at: Option<(f64, f64)> = None;
         let mut bisect_at: Option<f64> = None;
+        let mut wand_at: Option<(f64, f64)> = None;
         let mut clicked_gate: Option<(Option<NodeId>, bool)> = None;
         if let Some(win) = self.session.window_mut(id) {
             match win.tool {
@@ -1143,6 +1144,11 @@ impl App {
                 Tool::Bisector => {
                     if resp.clicked() {
                         bisect_at = pointer.map(|p| p.0);
+                    }
+                }
+                Tool::Wand => {
+                    if resp.clicked() {
+                        wand_at = pointer;
                     }
                 }
                 Tool::Polygon => {
@@ -1193,6 +1199,12 @@ impl App {
         if w.tool == Tool::Polygon && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             if let Some(win) = self.session.window_mut(id) {
                 finished = win.drawing.finish_polygon();
+            }
+        }
+        if let Some(at) = wand_at {
+            match self.wand_shape(&w, at, hist) {
+                Ok(shape) => finished = Some(shape),
+                Err(e) => self.status = format!("The wand found no region there: {e}"),
             }
         }
         if let Some(cx) = bisect_at {
@@ -1415,6 +1427,18 @@ impl App {
     }
 
     /// Maps a data position to the nearest valley within 12 px on each axis (identity when snapping is off).
+    /// The W tool: the region the wand outlines around a click (display units), by the same function as auto_gate.
+    /// On a histogram, the valley threshold, keeping the side that was clicked.
+    pub(super) fn wand_shape(&mut self, w: &GraphWindow, at: (f64, f64), hist: bool) -> Result<Shape, String> {
+        if hist {
+            let (v, lo, hi) = super::assistant_wand::wand_1d_on(&mut self.session, w.sample, w.node, &w.x_chan, &w.x_scale)?;
+            let far = 10.0 * (hi - lo);
+            return Ok(if at.0 >= v.threshold { Shape::Interval { x0: v.threshold, x1: hi + far } } else { Shape::Interval { x0: lo - far, x1: v.threshold } });
+        }
+        let (r, _) = super::assistant_wand::wand_2d_on(&mut self.session, w.sample, w.node, &w.x_chan, &w.y_chan, &w.x_scale, &w.y_scale, Some(at))?;
+        Ok(Shape::Polygon(r.polygon))
+    }
+
     fn snapper(&self, id: u64, map: &Mapper, hist: bool) -> impl Fn((f64, f64)) -> (f64, f64) {
         let g = self.ws.graphs.get(&id);
         let on = g.map_or(false, |g| g.style.snap);
@@ -2435,6 +2459,9 @@ fn draw_in_progress(p: &egui::Painter, map: &Mapper, d: &Drawing, tool: Tool) {
     let stroke = Stroke::new(1.5_f32, Color32::from_rgb(10, 124, 255));
     let pts = d.points();
     match tool {
+        Tool::Lasso if pts.len() >= 2 => {
+            p.add(egui::Shape::line(pts.iter().map(|&q| map.to_screen(q)).collect(), stroke));
+        }
         Tool::Polygon => {
             let mut s: Vec<Pos2> = pts.iter().map(|&q| map.to_screen(q)).collect();
             if let Some(h) = d.hover().filter(|_| !pts.is_empty()) {

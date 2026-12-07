@@ -131,6 +131,11 @@ impl App {
     }
 
     fn mv_run(&mut self, input: &Json) -> R<String> {
+        self.robustness(input).map(|r| r.0)
+    }
+
+    /// `check_robustness`: its answer, and the verdict with how many specifications agree.
+    pub(crate) fn robustness(&mut self, input: &Json) -> R<(String, Robustness)> {
         self.need_samples()?;
         let n = self.session.samples().len();
         let path: Vec<String> = input.get("population").and_then(Json::as_arr).ok_or("'population' is required (the population whose statistic is compared)")?.iter().filter_map(|v| v.as_str().map(str::to_string)).filter(|s| s != "All Events").collect();
@@ -273,8 +278,17 @@ impl App {
             }
         }
         out.push_str("Method: a multiverse analysis (Steegen et al. 2016). It shows how far the result depends on analysis choices; it is not a correction for multiple testing.");
-        Ok(out)
+        let total = results.len();
+        Ok((out, Robustness { verdict, agree: n_ok, total }))
     }
+}
+
+/// `check_robustness`'s verdict: ROBUST, MOSTLY ROBUST or FRAGILE, and how many of the specifications agree.
+#[derive(Clone, Debug)]
+pub(crate) struct Robustness {
+    pub verdict: &'static str,
+    pub agree: usize,
+    pub total: usize,
 }
 
 #[cfg(test)]

@@ -3925,6 +3925,20 @@ fn snapshots() {
         super::snapshot::write_png(&out.join(format!("wizard-{suffix}.png")), w, h, &rgba).unwrap();
         return;
     }
+    if want.iter().any(|w| w == "review") {
+        // the Inspector's Gate review tab on a scatter gate drawn on the first sample
+        let g = app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":40000,"x_max":230000,"y_min":10000,"y_max":200000}"#));
+        assert!(!g.is_error, "{}", g.text);
+        app.set_module(Module::Workstation);
+        app.set_dock(super::docks::Side::Right, true);
+        app.ws.review_tab = true;
+        app.run_gate_review(0, vec!["Cells".into()]);
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("review-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
     if want.iter().any(|w| w == "grid") {
         // four graphs: three samples and a histogram, with the Inspector and the statistics table open
         for si in 1..3 {
@@ -6029,6 +6043,137 @@ fn an_agent_gates_a_population_from_the_shape_of_the_data() {
     // one undo takes the last gate back
     assert!(!app.run_tool("undo", &j(r#"{"sample":0}"#)).is_error);
     assert!(app.session.tree(0).find(&["Lymphocytes", "CD3-"]).is_none());
+}
+
+#[test]
+fn the_wand_tool_outlines_the_same_population_as_the_agents_auto_gate() {
+    // the data of an_agent_gates_a_population_from_the_shape_of_the_data: a click with W on the graph and auto_gate
+    // with the same point must make the same gate (one function, sf_core::wand, behind both)
+    let mut app = App::new();
+    let mut rng = Rng::new(31);
+    let mut g = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let ev: Vec<f32> = (0..6000)
+        .flat_map(|i| {
+            let (fx, sx) = if i % 3 != 0 { (60_000.0, 30_000.0) } else { (120_000.0, 90_000.0) };
+            let cd3 = if i % 5 < 2 { 5_000.0 * (1.0 + 0.3 * g()) } else { 100.0 + 80.0 * g() };
+            [(fx + 7_000.0 * g()) as f32, (sx + 7_000.0 * g()) as f32, cd3 as f32]
+        })
+        .collect();
+    app.session.add_sample(LoadedSample::synthetic("s.fcs", &["FSC-A", "SSC-A", "CD3-A"], vec![262_144.0; 3], ev));
+    assert!(!app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"Lymphocytes","x_channel":"FSC-A","y_channel":"SSC-A","at":[55000,28000]}"#)).is_error);
+    assert!(!app.run_tool("auto_gate", &j(r#"{"sample":0,"parent":["Lymphocytes"],"name":"CD3+","x_channel":"CD3-A"}"#)).is_error);
+    let lymph = app.session.tree(0).find(&["Lymphocytes"]).unwrap();
+    let (agent_l, agent_cd3) = (app.session.count(0, lymph), app.session.count(0, app.session.tree(0).find(&["Lymphocytes", "CD3+"]).unwrap()));
+    // two channels: W at the same point on the All Events dot plot
+    let (xs, ys) = (app.scale_of(0, "FSC-A"), app.scale_of(0, "SSC-A"));
+    let id = app.session.open_population(0, GateTree::ROOT).unwrap();
+    let w = {
+        let w = app.session.window_mut(id).unwrap();
+        (w.x_chan, w.y_chan, w.x_scale, w.y_scale, w.kind, w.tool) = ("FSC-A".into(), "SSC-A".into(), xs.clone(), ys.clone(), crate::density::PlotKind::Dot, Tool::Wand);
+        w.clone()
+    };
+    let at = (xs.build().unwrap().forward(55_000.0), ys.build().unwrap().forward(28_000.0));
+    let shape = app.wand_shape(&w, at, false).unwrap();
+    assert!(matches!(&shape, Shape::Polygon(v) if v.len() >= 3));
+    let mine = app.session.commit_shape(id, &shape, "Wand").unwrap();
+    assert_eq!(app.session.count(0, mine), agent_l, "the W tool and auto_gate outline the same lymphocytes");
+    // one channel: W on the bright side of the CD3 histogram of the lymphocytes is auto_gate's CD3+
+    let cs = app.scale_of(0, "CD3-A");
+    let id = app.session.open_population(0, lymph).unwrap();
+    let w = {
+        let w = app.session.window_mut(id).unwrap();
+        (w.x_chan, w.x_scale, w.kind) = ("CD3-A".into(), cs.clone(), crate::density::PlotKind::Histogram);
+        w.clone()
+    };
+    let bright = cs.build().unwrap().forward(5_000.0);
+    let shape = app.wand_shape(&w, (bright, 0.0), true).unwrap();
+    let mine = app.session.commit_shape(id, &shape, "Bright").unwrap();
+    assert_eq!(app.session.count(0, mine), agent_cd3, "the W tool on a histogram keeps the clicked side of auto_gate's valley");
+    let dim = app.wand_shape(&w, (cs.build().unwrap().forward(100.0), 0.0), true).unwrap();
+    let mine = app.session.commit_shape(id, &dim, "Dim").unwrap();
+    assert_eq!(app.session.count(0, mine) + agent_cd3, app.session.count(0, lymph), "the two sides cover the population");
+    // the key: W and L choose the tools
+    assert_eq!(Tool::ALL.iter().filter(|t| matches!(t, Tool::Wand | Tool::Lasso)).count(), 2);
+}
+
+/// The data of an_agent_carries_a_gate_to_shifted_samples_and_it_follows_the_population, with CD4+ drawn on sample 0.
+fn shifted_cd4_app() -> App {
+    let mut app = App::new();
+    let mut rng = Rng::new(9);
+    for (s, gain) in [1.0f64, 4.0, 4.0, 4.0].iter().enumerate() {
+        let events: Vec<f32> = (0..8000)
+            .flat_map(|_| {
+                let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
+                let z = (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
+                let r = rng.next_f64();
+                let pos = r < if s == 0 || s == 3 { 0.3 } else { 0.5 };
+                let base: f64 = if pos { 3000.0 } else if s == 3 && r < 0.5 { 800.0 } else { 150.0 };
+                [(50_000.0 + 5000.0 * z) as f32, (gain * base * (0.25 * z).exp()) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("d{s}.fcs"), &["FSC-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    let lg = ScaleSpec::Logicle { t: 262_144.0, w: 0.5, m: 4.5, a: 0.0 };
+    let t = lg.build().unwrap();
+    let gate = Gate::interval("CD4-A", t.forward(700.0), t.forward(200_000.0)).unwrap().with_scales(lg, ScaleSpec::Identity);
+    app.session.paste_gate(0, GateTree::ROOT, gate, "CD4+").unwrap();
+    app
+}
+
+#[test]
+fn the_gate_review_tab_shows_the_numbers_of_review_gate_adapt_gate_and_check_robustness() {
+    let path = vec!["CD4+".to_string()];
+    let mut app = shifted_cd4_app();
+    app.run_gate_review(0, path.clone());
+    assert!(app.ws.review.error.is_none(), "{:?}", app.ws.review.error);
+    // review_gate: the share, its interval and the edge verdict are the tool's
+    let rv = app.ws.review.review.clone().unwrap();
+    let mcp = app.run_tool("review_gate", &j(r#"{"sample":0,"population":["CD4+"]}"#));
+    assert!(!mcp.is_error, "{}", mcp.text);
+    assert!(mcp.text.contains(&format!("= {:.2}% of parent (95% CI {:.2}-{:.2}%", rv.pct, rv.ci.0, rv.ci.1)), "{rv:?}\n{}", mcp.text);
+    assert!(mcp.text.contains(&format!("Edge: {}.", rv.verdict)), "{}", mcp.text);
+    // adapt_gate: every row of the table is the tool's line for that sample
+    let a = app.ws.review.adapt.clone().unwrap();
+    let tool = app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"]}"#));
+    assert_eq!(a.rows.len(), 3);
+    for r in &a.rows {
+        assert!(tool.text.contains(&format!("{}\n", r.line)), "{}\nnot in\n{}", r.line, tool.text);
+        assert!(tool.text.contains(&format!("plain copy {:.2}%, adapted {:.2}%", r.plain, r.adapted)), "{}", tool.text);
+    }
+    // the ticks are what adapt_gate with apply puts in place by default (confidence at least 0.5)
+    let ticked: Vec<usize> = a.rows.iter().zip(&app.ws.review.accept).filter(|(_, &t)| t).map(|(r, _)| r.sample).collect();
+    assert!(ticked.contains(&1) && ticked.contains(&2), "the clean shifts are ticked: {ticked:?}");
+    // Accept N samples = adapt_gate apply on a twin workspace: the same gate in every sample
+    assert_eq!(app.accept_adapted().unwrap(), ticked.len());
+    let mut twin = shifted_cd4_app();
+    let applied = twin.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"],"apply":true}"#));
+    assert!(applied.text.contains(&format!("Applied to {} sample(s)", ticked.len())), "{}", applied.text);
+    for s in 0..4 {
+        let count = |app: &mut App| app.session.tree(s).find(&["CD4+"]).map(|n| app.session.count(s, n));
+        assert_eq!(count(&mut app), count(&mut twin), "sample {s}");
+    }
+    // each accepted sample is one undo step, and the review was run again on the new gates
+    let after = app.ws.review.review.clone().unwrap();
+    assert_eq!(after.freqs.len(), 1 + ticked.len());
+    assert!(app.ws.review.note.as_deref().unwrap_or("").contains(&format!("on {} sample(s), one undo step each", ticked.len())));
+    // robustness between two groups is check_robustness on the population's % of parent
+    for s in 0..4 {
+        if app.session.tree(s).find(&["CD4+"]).is_none() {
+            let g = app.session.gate_of(0, app.session.tree(0).find(&["CD4+"]).unwrap()).unwrap();
+            app.session.paste_gate(s, GateTree::ROOT, g, "CD4+").unwrap();
+        }
+    }
+    for g in [r#"{"name":"Early","samples":[0,1]}"#, r#"{"name":"Late","samples":[2,3]}"#] {
+        let r = app.run_tool("create_sample_group", &j(g));
+        assert!(!r.is_error, "{}", r.text);
+    }
+    let (text, r) = app.review_robustness(&path, "Early", "Late").unwrap();
+    let tool = app.run_tool("check_robustness", &j(r#"{"population":["CD4+"],"metric":"pct_parent","groups":{"Early":[0,1],"Late":[2,3]}}"#));
+    assert_eq!(text, tool.text);
+    assert!(tool.text.contains(&format!("{}: {} of {} specifications", r.verdict, r.agree, r.total)), "{}", tool.text);
 }
 
 #[test]

@@ -53,6 +53,7 @@ mod layout_view;
 mod longitudinal_view;
 mod scatter3d_view;
 mod export_view;
+mod gate_review;
 mod graph;
 mod modules;
 mod spectral_view;

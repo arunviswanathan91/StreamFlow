@@ -2227,7 +2227,7 @@ mod navigation_and_plot_tests {
         assert_eq!(d.release(Tool::Quadrant, (3.0, 4.0)), Some(Shape::Quadrant { cx: 3.0, cy: 4.0 }));
         let e = crate::drawing::to_gate(&Shape::Quadrant { cx: 0.0, cy: 0.0 }, "X", "Y", &ScaleSpec::Identity, &ScaleSpec::Identity);
         assert!(e.is_err());
-        assert_eq!(Tool::ALL.len(), 7, "the six drawing tools and the bisector");
+        assert_eq!(Tool::ALL.len(), 9, "the six drawing tools, the bisector, the wand and the lasso");
     }
 
     #[test]

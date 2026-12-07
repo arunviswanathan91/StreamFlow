@@ -162,7 +162,16 @@ impl App {
                 }
                 return;
             }
-            if dock_header(ui, title, side) {
+            if side == Side::Right && app.module == Module::Workstation {
+                // the Workstation's right dock: the Inspector and Gate review as tabs
+                if app.right_tabs(ui) {
+                    app.set_dock(side, false);
+                }
+                if app.ws.review_tab {
+                    egui::ScrollArea::vertical().id_salt(id.with("review")).auto_shrink([false, false]).show(ui, |ui| app.gate_review(ui));
+                    return;
+                }
+            } else if dock_header(ui, title, side) {
                 app.set_dock(side, false);
             }
             // A dock scrolls when its content is larger than the dock, in BOTH directions. An egui panel otherwise
