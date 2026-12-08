@@ -239,9 +239,11 @@ impl App {
         let key = egui::Id::new("ws_tool_widths");
         // head (sample picker at full width, gate tools, undo), target, kind, view icons, menus
         let mut wd: [f32; 5] = ui.ctx().data(|d| d.get_temp(key)).unwrap_or([700.0, 172.0, 126.0, 144.0, 150.0]);
+        let measured = wd;
         const MORE_W: f32 = 70.0;
         const SAMPLE_W: f32 = 200.0;
-        let avail = ui.available_width();
+        // a few points kept free: a part measured a pixel short must not push the last button under the edge
+        let avail = ui.available_width() - 6.0;
         let [head, target, kind_w, view_w, menus_w] = wd;
         let (show_target, show_kind, show_view, show_menus) = if avail >= head + target + kind_w + view_w + menus_w {
             (true, true, true, true)
@@ -264,7 +266,11 @@ impl App {
         }
         let n = self.session.samples().len();
         let mut pick = w.sample;
-        super::theme::combo("tb_sample").width(sample_w).truncate().selected_text(self.session.samples()[w.sample].name.clone()).show_ui(ui, |ui| {
+        // the name is fitted to the picker here: the combo grew to a long name whatever its width was set to, which
+        // pushed the row's end (Export) under the edge and made the measured width creep up every frame (S08-1)
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let shown = super::theme::elide_middle(ui, &self.session.samples()[w.sample].name, &font, sample_w - 40.0);
+        super::theme::combo("tb_sample").width(sample_w).truncate().selected_text(shown).show_ui(ui, |ui| {
             for i in 0..n {
                 let nm = self.session.samples()[i].name.clone();
                 ui.selectable_value(&mut pick, i, nm);
@@ -392,6 +398,12 @@ impl App {
             .on_hover_text("The tools that do not fit in this row");
         }
         ui.ctx().data_mut(|d| d.insert_temp(key, wd));
+        // the choice above used the widths of the last frame: when a part grew (a longer group name in the new-gates
+        // combo, a longer sample name), this frame overflowed and, with no input to trigger a repaint, stayed cut
+        // ("Exp" at 1860 px, S08-1). Lay the row out again with the new widths.
+        if wd.iter().zip(&measured).any(|(a, b)| (a - b).abs() > 0.5) {
+            ui.ctx().request_repaint();
+        }
     }
 
     /// The toolbar's Axes menu: transpose and step through the parameters (also Alt+T and Alt+arrows).

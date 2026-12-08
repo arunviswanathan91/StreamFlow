@@ -153,3 +153,40 @@ fn distinct_names_keep_the_part_that_tells_samples_apart() {
     assert_eq!(theme::distinct_names(&["a.fcs".to_string()]), vec!["a"]);
     assert_eq!(theme::distinct_names(&["x.fcs".to_string(), "x.fcs".to_string()]), vec!["x", "x"]);
 }
+
+/// S08-1: the graph toolbar decides what fits from the widths measured on the last frame. When a part has grown
+/// since, the frame overflows; it must ask for another frame so the row is laid out again, and the widths settle.
+#[test]
+fn a_toolbar_part_that_grew_gets_the_row_laid_out_again() {
+    let ctx = egui::Context::default();
+    let mut app = app_named(LONG);
+    app.open_tab(0, GateTree::ROOT).unwrap();
+    settle(&mut app, &ctx);
+    let key = egui::Id::new("ws_tool_widths");
+    let real: [f32; 5] = ctx.data(|d| d.get_temp(key)).expect("toolbar drawn");
+    // stale widths, as if every part had been narrower on the last frame
+    ctx.data_mut(|d| d.insert_temp(key, real.map(|w| w * 0.5)));
+    let out = run(&mut app, &ctx, vec![]);
+    let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap();
+    assert_eq!(delay, std::time::Duration::ZERO, "no new frame asked for after the toolbar's parts were measured wider");
+    settle(&mut app, &ctx);
+    let a: [f32; 5] = ctx.data(|d| d.get_temp(key)).unwrap();
+    run(&mut app, &ctx, vec![]);
+    let b: [f32; 5] = ctx.data(|d| d.get_temp(key)).unwrap();
+    assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 0.5), "the widths keep changing: {a:?} then {b:?}");
+}
+
+/// S08-1: the sample picker keeps its width whatever the sample's name: a long name used to widen the toolbar's head
+/// by hundreds of points and push Export under the edge.
+#[test]
+fn a_long_sample_name_never_widens_the_graph_toolbar() {
+    let head = |name: &str| {
+        let ctx = egui::Context::default();
+        let mut app = app_named(name);
+        app.open_tab(0, GateTree::ROOT).unwrap();
+        settle(&mut app, &ctx);
+        ctx.data(|d| d.get_temp::<[f32; 5]>(egui::Id::new("ws_tool_widths"))).expect("toolbar drawn")[0]
+    };
+    let (short, long) = (head("a.fcs"), head(LONG));
+    assert!((long - short).abs() < 2.0, "toolbar head {long} with a long name, {short} with a short one");
+}
