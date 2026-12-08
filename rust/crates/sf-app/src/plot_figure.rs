@@ -215,6 +215,8 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
 
     // ---- data
     let mut clipped: Vec<Item> = Vec::new();
+    // the base layer's binned events, kept for placing gate names off dense data
+    let mut density_grid: Option<crate::density::Grid> = None;
     if hist {
         let base = fr.t + fr.h;
         let many = layers.len() > 1;
@@ -255,9 +257,26 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
             }
         }
         clipped.push(Item::Image { x: fr.l, y: fr.t, w: fr.w, h: fr.h, px_w: gw as u32, px_h: gh as u32, rgb });
+        density_grid = Some(grid);
     }
 
     // ---- gates and FMO lines
+    // share of the plot's events under a page rectangle (x0, y0, x1, y1): a label is kept off dense data (FR-14)
+    let ink = |b: (f32, f32, f32, f32)| -> f32 {
+        let Some(g) = &density_grid else { return 0.0 };
+        let total = g.inside.max(1) as f32;
+        let cx = |x: f32| ((((x - fr.l) / fr.w) * g.w as f32).floor().max(0.0) as usize).min(g.w - 1);
+        // grid row 0 is the LOWEST y: the page's top is the last row
+        let cy = |y: f32| ((((fr.t + fr.h - y) / fr.h) * g.h as f32).floor().max(0.0) as usize).min(g.h - 1);
+        let (x0, x1, y0, y1) = (cx(b.0), cx(b.2), cy(b.3), cy(b.1));
+        let mut n = 0u64;
+        for r in y0..=y1 {
+            for c in x0..=x1 {
+                n += g.counts[r * g.w + c] as u64;
+            }
+        }
+        n as f32 / total
+    };
     let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new(); // label blocks already drawn: x0, y0, x1, y1
     for pg in &spec.gates {
         let (items, anchor) = gate_items(&pg.gate, &fr, hist);
@@ -278,16 +297,27 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
                 Some(b) => (b.0 + 1.0, b.1 + bh + 5.0),
                 None => (ax, ay),
             };
-            let x = (ax + 2.0 + pg.label_offset.0 * fr.w).clamp(fr.l + 2.0, (fr.l + fr.w - bw - 2.0).max(fr.l + 2.0));
-            let mut bottom = (ay - 2.0 + pg.label_offset.1 * fr.h).clamp(lo, (fr.t + fr.h - 2.0).max(lo));
-            // two gates meeting at one corner put their names on top of each other: move this one below
-            for _ in 0..placed.len() {
-                let hit = placed.iter().find(|r| x < r.2 && x + bw > r.0 && bottom - bh < r.3 && bottom > r.1);
-                match hit {
-                    Some(r) if r.3 + bh + 2.0 <= fr.t + fr.h - 2.0 => bottom = r.3 + bh + 2.0,
-                    _ => break,
-                }
-            }
+            let fit_x = |x: f32| x.clamp(fr.l + 2.0, (fr.l + fr.w - bw - 2.0).max(fr.l + 2.0));
+            let fit_b = |b: f32| b.clamp(lo, (fr.t + fr.h - 2.0).max(lo));
+            let (x0, b0) = (fit_x(ax + 2.0 + pg.label_offset.0 * fr.w), fit_b(ay - 2.0 + pg.label_offset.1 * fr.h));
+            let overlap = |x: f32, b: f32| -> f32 {
+                placed.iter().map(|r| ((x + bw).min(r.2) - x.max(r.0)).max(0.0) * (b.min(r.3) - (b - bh).max(r.1)).max(0.0)).sum()
+            };
+            let (x, bottom) = if pg.label_offset != (0.0, 0.0) {
+                // dragged by hand: stays where it was put
+                (x0, b0)
+            } else {
+                // FR-14: near the gate, the spot that touches no other name and covers the fewest events; moving
+                // further from the gate costs a little, so a name stays by its gate when there is room there
+                let mut cands = vec![(x0, b0), (x0, b0 + bh + 2.0), (x0, b0 - bh - 2.0), (x0 - bw - 4.0, b0), (x0 + bw + 4.0, b0), (x0, b0 + 2.0 * (bh + 2.0)), (x0, b0 - 2.0 * (bh + 2.0))];
+                cands.extend(placed.iter().flat_map(|r| [(x0, r.3 + bh + 2.0), (x0, r.1 - 2.0), (r.2 + 3.0, b0), (r.0 - bw - 3.0, b0)]));
+                let area = (bw * bh).max(1.0);
+                let cost = |&(x, b): &(f32, f32)| {
+                    let d = ((x - x0).powi(2) + (b - b0).powi(2)).sqrt() / (fr.w.max(fr.h)).max(1.0);
+                    10.0 * overlap(x, b) / area + 4.0 * ink((x, b - bh, x + bw, b)) + d
+                };
+                cands.into_iter().map(|(x, b)| (fit_x(x), fit_b(b))).min_by(|a, b| cost(a).total_cmp(&cost(b))).unwrap_or((x0, b0))
+            };
             placed.push((x, bottom - bh, x + bw, bottom));
             for (i, ln) in lines.iter().enumerate() {
                 clipped.push(Item::Text(Text::new(x, bottom - (lines.len() - 1 - i) as f32 * lh, ln.to_string(), 6.6 * k).align(Align::Left, VAlign::Bottom).color(GATE_TEXT)));
@@ -572,6 +602,53 @@ mod tests {
         // it writes as valid SVG and PDF
         assert!(sf_core::xml::parse(&to_svg(&f)).is_ok());
         assert_eq!(validate_pdf(&to_pdf(&[f], "t")), Ok(1));
+    }
+
+    /// Every gate name drawn in the clip, as its page box (x0, y0, x1, y1).
+    fn label_boxes(f: &Figure, names: &[&str]) -> Vec<(String, (f32, f32, f32, f32))> {
+        let clip = f.items.iter().find_map(|i| if let Item::Clip { items, .. } = i { Some(items) } else { None }).unwrap();
+        clip.iter()
+            .filter_map(|i| if let Item::Text(t) = i { names.contains(&t.text.as_str()).then(|| (t.text.clone(), (t.x, t.y - t.size * 7.6 / 6.6, t.x + text_width(&t.text, t.size, false), t.y))) } else { None })
+            .collect()
+    }
+
+    /// FR-14: two small gates side by side at the bottom of the plot: there is no room below, so the second name used
+    /// to be drawn over the first. It now goes where it touches no other name.
+    #[test]
+    fn two_gate_names_at_the_bottom_of_a_plot_do_not_overlap() {
+        let pts = points(500);
+        let mut s = spec(&pts, PlotKind::Pseudocolor);
+        let a = Gate::rectangle("FSC-A", "SSC-A", 100.0, 110.0, 0.0, 8.0).unwrap();
+        let b = Gate::rectangle("FSC-A", "SSC-A", 112.0, 122.0, 0.0, 8.0).unwrap();
+        s.gates = vec![PlotGate { gate: a, label: Some("Debris low".into()), label_offset: (0.0, 0.0) }, PlotGate { gate: b, label: Some("Beads low".into()), label_offset: (0.0, 0.0) }];
+        let f = plot_figure(&s);
+        let boxes = label_boxes(&f, &["Debris low", "Beads low"]);
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        let (p, q) = (boxes[0].1, boxes[1].1);
+        let ov = ((p.2.min(q.2) - p.0.max(q.0)).max(0.0)) * ((p.3.min(q.3) - p.1.max(q.1)).max(0.0));
+        assert!(ov < 0.5, "names overlap: {boxes:?}");
+    }
+
+    /// FR-14: a name is moved off a dense blob of events beside its spot, but stays near its gate.
+    #[test]
+    fn a_gate_name_avoids_dense_data_near_its_spot() {
+        let mut rng = Rng::new(8);
+        // a dense blob over the gate's top-left corner, where its name would go, and sparse events elsewhere
+        let mut pts: Vec<(f64, f64)> = (0..4000).map(|_| (100.0 + rng.next_f64() * 120.0, 320.0 + rng.next_f64() * 80.0)).collect();
+        pts.extend((0..300).map(|_| (rng.next_f64() * 1000.0, rng.next_f64() * 500.0)));
+        let mut s = spec(&pts, PlotKind::Pseudocolor);
+        s.gates = vec![PlotGate { gate: Gate::rectangle("FSC-A", "SSC-A", 100.0, 700.0, 100.0, 400.0).unwrap(), label: Some("Big".into()), label_offset: (0.0, 0.0) }];
+        let f = plot_figure(&s);
+        let b = label_boxes(&f, &["Big"])[0].1;
+        // the blob on the page: x 100..220 and y 320..400 of the 0..1000 x 0..500 range
+        let fr = (f.items.iter().find_map(|i| if let Item::Clip { x, y, w, h, .. } = i { Some((*x, *y, *w, *h)) } else { None })).unwrap();
+        let (bx0, bx1) = (fr.0 + 0.10 * fr.2, fr.0 + 0.22 * fr.2);
+        let (by0, by1) = (fr.1 + (1.0 - 400.0 / 500.0) * fr.3, fr.1 + (1.0 - 320.0 / 500.0) * fr.3);
+        let ov = ((b.2.min(bx1) - b.0.max(bx0)).max(0.0)) * ((b.3.min(by1) - b.1.max(by0)).max(0.0));
+        assert!(ov < 0.25 * (b.2 - b.0) * (b.3 - b.1), "the name sits on the blob: {b:?} vs blob x {bx0}..{bx1} y {by0}..{by1}");
+        // and it is still next to the gate (within a quarter of the plot of its top-left corner)
+        let (gx, gy) = (fr.0 + 0.1 * fr.2, fr.1 + 0.2 * fr.3);
+        assert!((b.0 - gx).abs() < 0.25 * fr.2 && (b.3 - gy).abs() < 0.25 * fr.3, "{b:?} far from the gate at {gx},{gy}");
     }
 
     #[test]
