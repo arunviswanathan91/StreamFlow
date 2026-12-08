@@ -39,10 +39,11 @@ fn tokens(s: &str) -> Vec<String> {
     s.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_string).collect()
 }
 
-/// The fully stained tube made as the FMOs' reference: "PBMC multicolor for FMOs", "Full stain for FMO".
+/// The fully stained tube made as the FMOs' reference: "PBMC multicolor for FMOs", "Full stain for FMO", and
+/// "activated PBMC multi for FMOCD69 and CD83" (the full stain for two FMO tubes, the FMO word run into a marker).
 pub fn is_fmo_reference_name(name: &str) -> bool {
     let t = tokens(name.trim_end_matches(".fcs"));
-    t.iter().any(|x| x == "fmos") || t.windows(2).any(|w| w[0] == "for" && (w[1] == "fmo" || w[1] == "fmos"))
+    t.iter().any(|x| x == "fmos") || t.windows(2).any(|w| w[0] == "for" && w[1].starts_with("fmo"))
 }
 
 /// An FMO tube by its name: "FMO CD25", "CD4 FMO", "CD197FMO", "FMOCD25". A full stain named for the FMOs ("PBMC
@@ -319,7 +320,7 @@ mod tests {
     #[test]
     fn an_fmo_tube_names_the_marker_it_leaves_out_and_the_full_stain_for_the_fmos_is_not_one() {
         // validation B-1: the full stain of an FMO series is named for the FMOs, and is a stained sample
-        for n in ["PBMC multicolor for FMOs_Unmixed.fcs", "Full stain for FMO.fcs", "FMOs reference.fcs"] {
+        for n in ["PBMC multicolor for FMOs_Unmixed.fcs", "Full stain for FMO.fcs", "FMOs reference.fcs", "activated PBMC multi for FMOCD69 and CD83_Unmixed.fcs"] {
             assert!(!is_fmo_name(n) && is_fmo_reference_name(n) && !looks_like_control_tube(n), "{n}");
         }
         for n in ["FMO CD25_Unmixed.fcs", "TREG_CD4 FMO_012.fcs", "TREG_CD197FMO_011.fcs", "FMOCD25.fcs", "fmo.fcs"] {
@@ -337,6 +338,7 @@ mod tests {
         assert_eq!(m("FMOCD25.fcs").as_deref(), Some("CD25"));
         assert_eq!(m("FMO_Unmixed.fcs"), None, "no marker named");
         assert_eq!(m("PBMC multicolor for FMOs_Unmixed.fcs"), None);
+        assert_eq!(m("activated PBMC multi for FMOCD69 and CD83_Unmixed.fcs"), None, "the activated full stain of the same set");
         // the role guess uses the same reading
         let n = names(&["FMO CD25_Unmixed.fcs", "FMO FoxP3_Unmixed.fcs", "PBMC multicolor for FMOs_Unmixed.fcs"]);
         assert_eq!(guess_roles(&n, Some("CD25")), vec![Role::Fmo, Role::Ignore, Role::Ignore]);
