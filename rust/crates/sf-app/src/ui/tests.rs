@@ -8610,3 +8610,35 @@ fn compare_groups_stratified_by_batch_sees_through_a_batch_shift() {
     // overlapping strata are refused
     assert!(app.run_tool("compare_groups", &j(r#"{"groups":["A","B"],"metric":"count","strata":["Batch1","A"]}"#)).is_error);
 }
+
+/// ALTRA-16: a threshold from a pooled group of control tubes, per batch, placed as bisectors in every tube of the batch.
+#[test]
+fn a_threshold_from_pooled_control_tubes_is_set_per_batch_and_placed() {
+    let mut app = App::new();
+    let mut rng = Rng::new(9);
+    // batch b shifts everything by 1000 x b; tube 2 of each batch is stimulated (half its events bright)
+    for b in 0..2 {
+        for k in 0..3 {
+            let ev: Vec<f32> = (0..2000).flat_map(|i| {
+                let bright = k == 2 && i % 2 == 0;
+                [50_000.0, (1000.0 * b as f64 + if bright { 20_000.0 } else { 0.0 } + rng.next_f64() * 500.0) as f32]
+            }).collect();
+            app.session.add_sample(LoadedSample::synthetic(&format!("b{b}_{k}.fcs"), &["FSC-A", "FITC-A"], vec![262_144.0; 2], ev));
+        }
+    }
+    for (name, s) in [("Unstim", "[0,1,3,4]"), ("Batch1", "[0,1,2]"), ("Batch2", "[3,4,5]")] {
+        assert!(!app.run_tool("create_sample_group", &j(&format!(r#"{{"name":"{name}","samples":{s}}}"#))).is_error);
+    }
+    let look = app.run_tool("threshold_from_group", &j(r#"{"group":"Unstim","population":[],"channel":"FITC-A","strata":["Batch1","Batch2"]}"#));
+    assert!(!look.is_error && look.text.contains("Batch1: ") && look.text.contains("Batch2: ") && look.text.contains("of 2 tube(s)") && look.text.contains("Nothing was changed"), "{}", look.text);
+    assert!(app.session.tree(2).children(GateTree::ROOT).unwrap().is_empty());
+    let r = app.run_tool("threshold_from_group", &j(r#"{"group":"Unstim","population":[],"channel":"FITC-A","strata":["Batch1","Batch2"],"place_bisectors":true}"#));
+    assert!(!r.is_error && r.text.contains("Bisectors placed") && r.text.contains("in 6 sample(s)"), "{}", r.text);
+    // each batch's cut sits above its own negatives: about half of each stimulated tube is positive
+    for s in [2usize, 5] {
+        let kids = app.session.tree(s).children(GateTree::ROOT).unwrap().to_vec();
+        let pos = kids.iter().copied().find(|&k| app.session.tree(s).name(k).unwrap().ends_with('+')).unwrap();
+        let share = app.session.count(s, pos) as f64 / 2000.0;
+        assert!((share - 0.5).abs() < 0.03, "sample {s}: {share}");
+    }
+}

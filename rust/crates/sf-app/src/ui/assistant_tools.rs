@@ -248,6 +248,7 @@ impl App {
             "export_statistics" => self.t_export_stats(input).map(ToolOutput::ok),
             "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
             "set_fmo_threshold" => self.t_set_fmo(input).map(ToolOutput::ok),
+            "threshold_from_group" => self.t_threshold_group(input).map(ToolOutput::ok),
             "set_panel" => self.t_set_panel(input).map(ToolOutput::ok),
             "save_analysis_log" => self.t_save_log(input).map(ToolOutput::ok),
             "new_workspace" => self.t_new_workspace(input).map(ToolOutput::ok),
@@ -1348,6 +1349,111 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
 
     /// An FMO tube's percentile as the channel's positivity threshold, recorded for the app (plots draw it, get_overview
     /// lists it, cluster naming uses it), with the share above it in the same population of every stained sample.
+    /// A positivity threshold from a group of control tubes pooled (e.g. the unstimulated tubes), per stratum (e.g. per
+    /// batch), and optionally a bisector at it in every sample of that stratum (ALTRA-16: done by hand per tube).
+    fn t_threshold_group(&mut self, input: &Json) -> R<String> {
+        let group = text(input, "group").ok_or("'group' is required: the sample group of control tubes (e.g. the unstimulated tubes)")?.to_string();
+        if self.session.group(&group).is_none() {
+            return Err(format!("there is no sample group '{group}'"));
+        }
+        let controls = self.session.member_indices(&group);
+        if controls.is_empty() {
+            return Err(format!("the group '{group}' has no loaded samples"));
+        }
+        let path = path_arg(input, "population")?;
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let ch = self.channel_arg(controls[0], text(input, "channel").ok_or("'channel' is required")?)?;
+        let pct = input.get("percentile").and_then(Json::as_f64).unwrap_or(99.0);
+        if !(0.0..=100.0).contains(&pct) {
+            return Err("the percentile must be between 0 and 100".into());
+        }
+        let place = input.get("place_bisectors").and_then(Json::as_bool).unwrap_or(false);
+        let all: Vec<usize> = (0..self.session.samples().len()).collect();
+        let strata: Vec<(String, Vec<usize>)> = match input.get("strata").and_then(Json::as_arr) {
+            Some(a) if !a.is_empty() => a
+                .iter()
+                .map(|v| {
+                    let g = v.as_str().ok_or("strata are sample group names")?;
+                    if self.session.group(g).is_none() {
+                        return Err(format!("there is no sample group '{g}'"));
+                    }
+                    Ok((g.to_string(), self.session.member_indices(g)))
+                })
+                .collect::<R<_>>()?,
+            _ => vec![("all samples".to_string(), all.clone())],
+        };
+        for i in 0..strata.len() {
+            for j in i + 1..strata.len() {
+                if let Some(s) = strata[i].1.iter().find(|s| strata[j].1.contains(s)) {
+                    return Err(format!("sample {s} is in both '{}' and '{}': strata must not overlap", strata[i].0, strata[j].0));
+                }
+            }
+        }
+        let label = self.session.channel_label(&ch);
+        let mut out = format!("{label} threshold = the {pct}th percentile of \"{}\" pooled over the '{group}' tubes{}:\n", path_text(&path), if strata.len() > 1 { ", per stratum" } else { "" });
+        let mut placed = 0;
+        let mut problems: Vec<String> = Vec::new();
+        for (name, members) in &strata {
+            let tubes: Vec<usize> = controls.iter().copied().filter(|c| members.contains(c)).collect();
+            let mut pooled = Vec::new();
+            let mut used = 0;
+            for &t in &tubes {
+                if !self.session.sample(t).channels.contains(&ch) {
+                    continue;
+                }
+                let node = if refs.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(t).find(&refs) };
+                if let Some(nd) = node {
+                    if let Ok(v) = self.session.population_values(t, nd, &ch) {
+                        if !v.is_empty() {
+                            pooled.extend(v);
+                            used += 1;
+                        }
+                    }
+                }
+            }
+            if pooled.len() < 100 {
+                out.push_str(&format!("  {name}: not set: {} event(s) from {used} of {} control tube(s), fewer than 100\n", pooled.len(), tubes.len()));
+                continue;
+            }
+            let level = sf_core::stats::percentile(&pooled, pct);
+            out.push_str(&format!("  {name}: {} (from {} events of {used} tube(s))\n", fmt_val(level), fmt_count(pooled.len())));
+            if place {
+                for &s in members {
+                    let node = if refs.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(s).find(&refs) };
+                    let Some(nd) = node else { continue };
+                    if !self.session.sample(s).channels.contains(&ch) {
+                        continue;
+                    }
+                    let sc = self.scale_of(s, &ch);
+                    let at = sc.build()?.forward(level);
+                    // each sample gets its own stratum's cut: not copied to the draw target's group, which would put
+                    // the first sample's cut in every sample
+                    let target = std::mem::replace(&mut self.session.draw_target, crate::session::DrawTarget::ThisSample);
+                    let r = self.session.add_bisector(s, nd, &ch, &sc, at);
+                    self.session.draw_target = target;
+                    match r {
+                        Ok(_) => placed += 1,
+                        Err(e) => problems.push(format!("{s} {}: {e}", self.session.sample(s).name)),
+                    }
+                }
+            }
+        }
+        if place {
+            let outside: Vec<usize> = all.iter().copied().filter(|s| !strata.iter().any(|(_, m)| m.contains(s))).collect();
+            out.push_str(&format!("Bisectors placed under \"{}\" in {placed} sample(s), each at its own stratum's threshold.", path_text(&path)));
+            if !problems.is_empty() {
+                out.push_str(&format!(" Not placed: {}.", problems.join("; ")));
+            }
+            if !outside.is_empty() && strata.len() > 1 {
+                out.push_str(&format!(" Not in any stratum, so not gated: sample(s) {}.", outside.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")));
+            }
+            self.status = format!("AI agent placed {label} bisectors from the '{group}' tubes in {placed} sample(s).");
+        } else {
+            out.push_str("Nothing was changed; place_bisectors true puts a bisector at each stratum's threshold in its samples.");
+        }
+        Ok(out.trim_end().to_string())
+    }
+
     fn t_set_fmo(&mut self, input: &Json) -> R<String> {
         let si = self.sample_arg(input)?;
         let path = path_arg(input, "population")?;
