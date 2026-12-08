@@ -208,8 +208,11 @@ pub struct UnmixedCheck {
 }
 
 /// The residual check for data that are already compensated or unmixed and come with no matrix (ALTRA-5): it judges
-/// the data as they are. Cuts between negative and positive are Otsu on asinh(x / 150).
-pub fn unmixed_check(sample: &LoadedSample, channels: &[String]) -> Result<UnmixedCheck, String> {
+/// the data as they are. Cuts between negative and positive are Otsu on asinh(x / cofactor): 150 for conventional
+/// data, the spectral cofactor (thousands) for spectral data, whose negatives spread far wider. With `only_a`, only
+/// pairs with that channel as A are measured: in a single-stain control the other channels carry no stain to judge.
+pub fn unmixed_check(sample: &LoadedSample, channels: &[String], cofactor: f64, only_a: Option<&str>) -> Result<UnmixedCheck, String> {
+    let cof = if cofactor > 0.0 { cofactor } else { 150.0 };
     let cols: Vec<usize> = channels.iter().map(|c| sample.channel_index(c).ok_or_else(|| format!("{}: no channel {c}", sample.name))).collect::<Result<_, _>>()?;
     if cols.len() < 2 {
         return Err("the check needs at least two channels".into());
@@ -222,8 +225,8 @@ pub fn unmixed_check(sample: &LoadedSample, channels: &[String]) -> Result<Unmix
     }
     let k = cols.len();
     let val = |r: usize, j: usize| sample.events[r * d + cols[j]] as f64;
-    let asinh = |x: f64| (x / 150.0).asinh();
-    let cuts: Vec<f64> = (0..k).map(|j| stats::otsu(&rows.iter().map(|&r| asinh(val(r, j))).collect::<Vec<_>>()).sinh() * 150.0).collect();
+    let asinh = |x: f64| (x / cof).asinh();
+    let cuts: Vec<f64> = (0..k).map(|j| stats::otsu(&rows.iter().map(|&r| asinh(val(r, j))).collect::<Vec<_>>()).sinh() * cof).collect();
     let mut levels = Vec::with_capacity(k);
     for j in 0..k {
         let neg: Vec<f64> = rows.iter().map(|&r| val(r, j)).filter(|&v| v <= cuts[j]).collect();
@@ -231,7 +234,7 @@ pub fn unmixed_check(sample: &LoadedSample, channels: &[String]) -> Result<Unmix
         levels.push(NegativeLevel { channel: channels[j].clone(), centre, spread, n_negative: neg.len(), offset: neg.len() >= 100 && centre.abs() > 2.0 * spread && centre.abs() > 500.0 });
     }
     let mut drifts = Vec::new();
-    for a in 0..k {
+    for a in (0..k).filter(|&a| only_a.map_or(true, |o| channels[a] == o)) {
         // A-negative and A-bright (the top quarter of A's positives)
         let pos: Vec<f64> = rows.iter().map(|&r| val(r, a)).filter(|&v| v > cuts[a]).collect();
         if pos.len() < 200 {
@@ -243,7 +246,7 @@ pub fn unmixed_check(sample: &LoadedSample, channels: &[String]) -> Result<Unmix
             // negative and positive peaks when they are well apart, else B's own cut. A cut from all events moved with
             // the very drift being measured and lost the shifted negatives.
             let reference: Vec<f64> = rows.iter().filter(|&&r| val(r, a) <= cuts[a]).map(|&r| val(r, b)).collect();
-            let c_ref = stats::otsu(&reference.iter().map(|&v| asinh(v)).collect::<Vec<_>>()).sinh() * 150.0;
+            let c_ref = stats::otsu(&reference.iter().map(|&v| asinh(v)).collect::<Vec<_>>()).sinh() * cof;
             let (neg_ref, pos_ref): (Vec<f64>, Vec<f64>) = reference.iter().partition(|&&v| v <= c_ref);
             let cut_b = match (stats::median(&neg_ref), stats::median(&pos_ref)) {
                 (n, p) if pos_ref.len() * 100 >= reference.len() && p > n + 6.0 * stats::rsd(&neg_ref).max(1.0) => (n + p) / 2.0,
@@ -361,7 +364,7 @@ mod tests {
         }
         let s = LoadedSample::synthetic("u.fcs", &["FJComp-A", "FJComp-B", "FJComp-C", "FJComp-D"], vec![262_144.0; 4], ev);
         let names: Vec<String> = ["FJComp-A", "FJComp-B", "FJComp-C", "FJComp-D"].iter().map(|x| x.to_string()).collect();
-        let r = unmixed_check(&s, &names).unwrap();
+        let r = unmixed_check(&s, &names, 150.0, None).unwrap();
         let off: Vec<&str> = r.levels.iter().filter(|l| l.offset).map(|l| l.channel.as_str()).collect();
         assert_eq!(off, ["FJComp-D"], "{:?}", r.levels);
         assert!(r.drifts.first().is_some_and(|x| x.a == "FJComp-A" && x.b == "FJComp-C" && x.drift > 1000.0), "{:?}", r.drifts);

@@ -8658,3 +8658,37 @@ fn an_unmixed_spectral_file_with_an_identity_matrix_is_checked_as_unmixed() {
     let r = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
     assert!(!r.is_error && r.text.contains("no matrix") && r.text.contains("already compensated or unmixed"), "{}", r.text);
 }
+
+/// Found on the Spasic Aurora reference group: an unmixed single-stain control is judged only through its own dye's
+/// channel, with the spectral cofactor, and the autofluorescence parameter is named as such.
+#[test]
+fn an_unmixed_single_stain_control_is_judged_through_its_own_channel() {
+    // BV421 stained (30 %); AF carries its own bright events and PE's negatives fall as AF rises (an AF residual
+    // between two channels without this control's stain)
+    let make = |name: &str| {
+        let mut rng = Rng::new(12);
+        let mut g = move |sd: f64| (rng.next_f64() + rng.next_f64() + rng.next_f64() - 1.5) * 2.0 * sd;
+        let ev: Vec<f32> = (0..6000)
+            .flat_map(|i| {
+                let bv = if i % 10 < 3 { 60_000.0 + g(8000.0) } else { g(900.0) };
+                let af = if i % 7 < 2 { 40_000.0 + g(6000.0) } else { g(900.0) };
+                let pe = g(900.0) - if af > 20_000.0 { 1500.0 } else { 0.0 };
+                [50_000.0, bv as f32, pe as f32, af as f32]
+            })
+            .collect();
+        let mut s = LoadedSample::synthetic(name, &["FSC-A", "BV421-A", "PE-A", "AF-A"], vec![4_194_304.0; 4], ev);
+        s.keywords.insert("$CYT".into(), "Aurora".into());
+        s.keywords.insert("$SPILLOVER".into(), "3,BV421-A,PE-A,AF-A,1,0.000001,0,0,1,0,0,0,1".into());
+        s
+    };
+    let mut app = App::new();
+    app.session.add_sample(make("CD3 BV421 (Cells).fcs"));
+    let r = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(!r.is_error && r.text.contains("single-stain control for BV421-A") && r.text.contains("spectral cofactor"), "{}", r.text);
+    assert!(!r.text.contains("-> PE-A"), "only BV421-A is A in its own control: {}", r.text);
+    // a fully stained sample: every pair is measured, and the AF residual is named as autofluorescence
+    let mut app = App::new();
+    app.session.add_sample(make("donor 7.fcs"));
+    let r = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(!r.is_error && !r.text.contains("single-stain") && r.text.contains("AF-A (autofluorescence) -> PE-A"), "{}", r.text);
+}

@@ -738,15 +738,34 @@ Physically impossible coefficient(s), likely a control on the wrong detector, a 
         if chans.is_empty() {
             chans = s.channels.iter().filter(|c| c.starts_with(crate::sample::UNMIX_PREFIX)).cloned().collect();
         }
-        let r = crate::comp_check::unmixed_check(s, &chans)?;
-        let label = |c: &str| self.session.marker(c).map(|m| format!("{c} ({m})")).unwrap_or_else(|| c.to_string());
+        // spectral data spread their negatives over thousands: a cut on asinh(x/150) splits the negatives themselves
+        let (cof, cof_note) = match crate::embed::suggest_cofactor(&[s], &chans) {
+            Some((c, why)) => (c, format!("asinh(x/{c}), the spectral cofactor ({why})")),
+            None => (150.0, "asinh(x/150)".to_string()),
+        };
+        // a single-stain control judges the unmixing only through its own dye's channel: the others carry no stain
+        let stained = input.get("control_detector").and_then(Json::as_str).and_then(|d| chans.iter().find(|x| x.eq_ignore_ascii_case(d)).cloned()).or_else(|| detector_from_name(&s.name, &chans));
+        let r = crate::comp_check::unmixed_check(s, &chans, cof, stained.as_deref())?;
+        // the extracted autofluorescence parameter (AF-A, Unmix-AF, AF1-A), not an Alexa Fluor dye (AF647-A)
+        let is_af = |c: &str| {
+            let u = c.to_ascii_uppercase();
+            let base = u.trim_start_matches("UNMIX-").trim_end_matches("-A").trim_end_matches("-H");
+            base == "AF" || base.ends_with("-AF") || (base.len() == 3 && base.starts_with("AF") && base.as_bytes()[2].is_ascii_digit())
+        };
+        let label = |c: &str| {
+            let af = if is_af(c) { " (autofluorescence)" } else { "" };
+            self.session.marker(c).map(|m| format!("{c} ({m}){af}")).unwrap_or_else(|| format!("{c}{af}"))
+        };
         let mut t = format!(
-            "Sample {si} ({}), {}, {} events: no matrix; the {} channel(s) are already compensated or unmixed, so they are judged as they are. Cuts between negative and positive: Otsu on asinh(x/150).\n",
+            "Sample {si} ({}), {}, {} events: no matrix; the {} channel(s) are already compensated or unmixed, so they are judged as they are. Cuts between negative and positive: Otsu on {cof_note}.\n",
             s.name,
             population_note(input),
             r.n,
             chans.len()
         );
+        if let Some(d) = &stained {
+            t.push_str(&format!("This is a single-stain control for {d}: only pairs with {d} as A judge the unmixing (pass control_detector to name another).\n"));
+        }
         let off: Vec<&crate::comp_check::NegativeLevel> = r.levels.iter().filter(|l| l.offset).collect();
         if off.is_empty() {
             t.push_str("Every negative population sits near 0 (within twice its own spread, or under 500).\n");
