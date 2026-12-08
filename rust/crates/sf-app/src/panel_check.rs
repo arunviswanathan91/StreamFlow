@@ -108,6 +108,19 @@ pub fn match_fluor(label: &str) -> Option<(&'static str, u32)> {
     match_builtin(label).map(|x| (x.name, x.em))
 }
 
+/// The marker written into a channel's own name, as FlowJo/FlowKit exports do when `$PnS` is empty:
+/// "CD8 PerCP-Cy55 FLR-A" -> "CD8". The marker is the words before the first word that is a dye, and only when those
+/// words are not a dye themselves ("Aqua Amine FLR-A", "FITC-A" and "PE-Cy7-A" carry no marker).
+pub fn marker_in_name(name: &str) -> Option<String> {
+    if is_scatter_or_time(name) {
+        return None;
+    }
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let i = (1..words.len()).find(|&i| match_fluor(words[i]).is_some())?;
+    let head = words[..i].join(" ");
+    (match_fluor(&head).is_none()).then_some(head)
+}
+
 fn is_scatter_or_time(c: &str) -> bool {
     let u = c.to_ascii_uppercase();
     ["FSC", "SSC", "TIME", "EVENT", "WIDTH"].iter().any(|p| u.starts_with(p))
@@ -349,6 +362,14 @@ pub fn report(channels: &[(String, Option<String>)], matrix: Option<&CompInfo>, 
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_marker_written_into_the_channel_name_is_read() {
+        // the FlowKit 8-colour file's $PnN (no $PnS)
+        for (n, want) in [("CD8 PerCP-Cy55 FLR-A", Some("CD8")), ("TNFa FITC FLR-A", Some("TNFa")), ("CD3 APC-H7 FLR-A", Some("CD3")), ("CD107a PE FLR-A", Some("CD107a")), ("IL2 BV421 FLR-A", Some("IL2")), ("Aqua Amine FLR-A", None), ("FITC-A", None), ("PE-Cy7-A", None), ("FSC-A", None), ("Time", None)] {
+            assert_eq!(marker_in_name(n).as_deref(), want, "{n}");
+        }
+    }
+
     fn ch(c: &str, m: Option<&str>) -> (String, Option<String>) {
         (c.to_string(), m.map(str::to_string))
     }
@@ -455,3 +476,4 @@ mod tests {
         assert!(r.contains("4 of the 5 matched from it"), "{r}");
     }
 }
+

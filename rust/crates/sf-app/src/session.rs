@@ -1261,7 +1261,8 @@ impl Session {
                 }
             }
         }
-        None
+        // no $PnS: a marker written into the channel's own name ("CD8 PerCP-Cy55 FLR-A", S08-3)
+        crate::panel_check::marker_in_name(base)
     }
 
     /// What the user typed for a channel, if anything (see [`Session::marker`] for what is shown).
