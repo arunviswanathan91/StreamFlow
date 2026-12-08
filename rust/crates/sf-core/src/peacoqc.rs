@@ -6,10 +6,20 @@
 //!    its peaks: local maxima at least `peak_fraction` of that bin's highest density.
 //! 3. The channel's reference peaks are the main peaks of the whole channel (as many as bins most often have); each
 //!    bin's peak nearest a reference peak continues that peak's trajectory over the run.
-//! 4. Each trajectory is lightly smoothed (running median of 3 bins), and a bin whose value lies more than `mad`
-//!    scaled MADs from the trajectory's median is flagged (the paper's MAD step; its isolation-tree step is not done
-//!    here).
-//! 5. A stretch of fewer than `consecutive_bins` good bins between flagged bins is removed as well.
+//! 4. Isolation tree (when there are at least `it_min_bins` bins): the bins x trajectories matrix (a bin missing a
+//!    peak takes that trajectory's median) is split recursively, each time on the trajectory and value that reduce
+//!    the spread most; a node is split only while the relative reduction of its standard deviation reaches `it_limit`.
+//!    The largest leaf holds the good bins; every other bin is flagged. The paper describes the tree (deterministic,
+//!    split on the largest SD reduction, stop below a gain limit, keep the largest leaf) but not the gain's exact
+//!    formula: here it is the relative SD reduction on the split trajectory, `1 - (n_l sd_l + n_r sd_r) / (n sd)`.
+//!    Checked against the R package (PeacoQC 1.x run as a program on the same matrices, 2026-12-08): the tree's
+//!    kept bins matched R's exactly on 6 of 6 files (4 real, 2 with an injected shift).
+//! 5. On the bins the tree kept, each trajectory is smoothed (Gaussian over `smooth_bins` bins; the paper uses a
+//!    smoothing spline) and a bin whose value lies more than `mad` scaled MADs from the trajectory's median is
+//!    flagged (the paper's MAD step). Peak positions are refined between grid points, so a small sustained move is
+//!    not lost to the grid. Against R on the same 6 files: kappa 0.955-1.0 on 4; on one Aria file R's MAD step
+//!    removes 7.4 % (small scatter drifts) where this removes none.
+//! 6. A stretch of fewer than `consecutive_bins` good bins between flagged bins is removed as well.
 //!
 //! An event is kept when every bin holding it is good. The values given should be on the scale the data are gated
 //! on (compensated, fluorescence transformed), since peaks are found on an even grid of that scale.
@@ -29,11 +39,19 @@ pub struct Options {
     pub consecutive_bins: usize,
     /// Smallest peak kept, as a fraction of the bin's highest density.
     pub peak_fraction: f64,
+    /// SD, in bins, of the Gaussian that smooths each peak trajectory before the MAD test.
+    pub smooth_bins: f64,
+    /// Run the isolation-tree step (step 4).
+    pub isolation_tree: bool,
+    /// Smallest relative SD reduction that splits a node.
+    pub it_limit: f64,
+    /// The tree runs only with at least this many bins (fewer bins make its leaves meaningless).
+    pub it_min_bins: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { events_per_bin: None, min_cells: 150, max_bins: 500, mad: 6.0, consecutive_bins: 5, peak_fraction: 1.0 / 3.0 }
+        Self { events_per_bin: None, min_cells: 150, max_bins: 500, mad: 6.0, consecutive_bins: 5, peak_fraction: 1.0 / 3.0, smooth_bins: 4.0, isolation_tree: true, it_limit: 0.6, it_min_bins: 150 }
     }
 }
 
@@ -43,10 +61,12 @@ pub struct Cleaned {
     pub events_per_bin: usize,
     /// Bin `k` starts at event `k * events_per_bin / 2`.
     pub bad_bins: Vec<bool>,
-    /// Bins flagged by the MAD step, per channel (in the order given).
+    /// Bins flagged by the MAD step, per channel (in the order given); bins the tree already removed are not counted.
     pub flagged_per_channel: Vec<usize>,
     /// Bins removed only because they were a short good stretch between flagged bins.
     pub consecutive_removed: usize,
+    /// Bins outside the isolation tree's largest leaf; `None` when the tree did not run (switched off, too few bins).
+    pub it_flagged: Option<usize>,
 }
 
 impl Cleaned {
@@ -62,7 +82,7 @@ pub fn events_per_bin(n: usize, min_cells: usize, max_bins: usize) -> usize {
     (m / step * step + step).max(min_cells)
 }
 
-const GRID: usize = 256;
+const GRID: usize = 512;
 
 /// The density of `v` on the grid `lo..hi`: a histogram smoothed by a Gaussian of `bw_bins` grid steps.
 fn density(v: &[f64], lo: f64, hi: f64, kernel: &[f64]) -> Vec<f64> {
@@ -85,7 +105,16 @@ fn peaks(d: &[f64], frac: f64) -> Vec<f64> {
                 j += 1;
             }
             if j + 1 < d.len() && d[j + 1] < d[i] && d[i] >= frac * top {
-                out.push(0.5 * (i + j) as f64);
+                // a single-point maximum is refined by the parabola through it and its neighbours, so a peak's
+                // position is continuous rather than snapped to the grid
+                let pos = if i == j {
+                    let (a, b, c) = (d[i - 1], d[i], d[i + 1]);
+                    let den = a - 2.0 * b + c;
+                    if den < 0.0 { i as f64 + (0.5 * (a - c) / den).clamp(-0.5, 0.5) } else { i as f64 }
+                } else {
+                    0.5 * (i + j) as f64
+                };
+                out.push(pos);
             }
             i = j + 1;
         } else {
@@ -137,7 +166,8 @@ pub fn clean(channels: &[Vec<f64>], opt: &Options) -> Result<Cleaned, String> {
     let span = |k: usize| (k * step, if k + 1 == n_bins { n } else { k * step + epb });
     let mut flagged = vec![false; n_bins];
     let mut per_channel = Vec::with_capacity(channels.len());
-    for ch in channels {
+    let mut trajectories: Vec<(usize, Vec<Option<f64>>)> = Vec::new();
+    for (ci, ch) in channels.iter().enumerate() {
         let fin: Vec<f64> = ch.iter().copied().filter(|x| x.is_finite()).collect();
         if fin.len() < epb {
             per_channel.push(0);
@@ -176,36 +206,63 @@ pub fn clean(channels: &[Vec<f64>], opt: &Options) -> Result<Cleaned, String> {
             per_channel.push(0);
             continue;
         }
-        let mut mine = vec![false; n_bins];
+        per_channel.push(usize::MAX); // filled after the MAD step
         for (r, &rp) in refs.iter().enumerate() {
             // a bin's peak belongs to this reference when it is nearer to it than to the neighbouring references
             let left = if r > 0 { 0.5 * (refs[r - 1] + rp) } else { f64::NEG_INFINITY };
             let right = if r + 1 < refs.len() { 0.5 * (refs[r + 1] + rp) } else { f64::INFINITY };
             let traj: Vec<Option<f64>> = bin_peaks.iter().map(|p| p.iter().copied().filter(|&x| x > left && x <= right).min_by(|a, b| (a - rp).abs().total_cmp(&(b - rp).abs()))).collect();
-            let present: Vec<f64> = traj.iter().flatten().copied().collect();
-            if present.len() < 3 {
-                continue;
-            }
-            // running median of 3 over the bins that have the peak
-            let idx: Vec<usize> = (0..n_bins).filter(|&k| traj[k].is_some()).collect();
-            let smooth: Vec<f64> = (0..idx.len())
-                .map(|i| {
-                    let w: Vec<f64> = idx[i.saturating_sub(1)..(i + 2).min(idx.len())].iter().map(|&k| traj[k].unwrap()).collect();
-                    stats::median(&w)
-                })
-                .collect();
-            let med = stats::median(&smooth);
-            let mad = 1.4826 * stats::mad(&smooth);
-            // a trajectory that never moves has MAD 0: one grid step is the resolution
-            let lim = opt.mad * mad.max(0.5);
-            for (i, &k) in idx.iter().enumerate() {
-                if (smooth[i] - med).abs() > lim {
-                    mine[k] = true;
-                    flagged[k] = true;
-                }
+            if traj.iter().flatten().count() >= 3 {
+                trajectories.push((ci, traj));
             }
         }
-        per_channel.push(mine.iter().filter(|&&b| b).count());
+    }
+    // step 4: the isolation tree on every trajectory (a bin missing a peak takes the trajectory's median)
+    let it_good = if opt.isolation_tree && n_bins >= opt.it_min_bins && !trajectories.is_empty() {
+        let filled: Vec<Vec<f64>> = trajectories
+            .iter()
+            .map(|(_, t)| {
+                let fill = stats::median(&t.iter().flatten().copied().collect::<Vec<_>>());
+                t.iter().map(|v| v.unwrap_or(fill)).collect()
+            })
+            .collect();
+        Some(isolation_tree_good(&filled, n_bins, opt.it_limit))
+    } else {
+        None
+    };
+    let it_flagged = it_good.as_ref().map(|g| g.iter().filter(|&&x| !x).count());
+    if let Some(g) = &it_good {
+        for (k, &ok) in g.iter().enumerate() {
+            if !ok {
+                flagged[k] = true;
+            }
+        }
+    }
+    // step 5: the MAD test on the bins the tree kept, each trajectory smoothed over neighbouring bins (Gaussian,
+    // `smooth_bins` SD; the paper smooths with a spline) so that noise shrinks and a sustained move stays
+    let mut mine = vec![vec![false; n_bins]; channels.len()];
+    for (ci, traj) in &trajectories {
+        let idx: Vec<usize> = (0..n_bins).filter(|&k| traj[k].is_some() && it_good.as_ref().map_or(true, |g| g[k])).collect();
+        if idx.len() < 3 {
+            continue;
+        }
+        let vals: Vec<f64> = idx.iter().map(|&k| traj[k].unwrap()).collect();
+        let smooth = smooth_series(&vals, opt.smooth_bins);
+        let med = stats::median(&smooth);
+        let mad = 1.4826 * stats::mad(&smooth);
+        // a trajectory that never moves has MAD 0: a hundredth of a grid step is the floor
+        let lim = opt.mad * mad.max(0.01);
+        for (i, &k) in idx.iter().enumerate() {
+            if (smooth[i] - med).abs() > lim {
+                mine[*ci][k] = true;
+                flagged[k] = true;
+            }
+        }
+    }
+    for (ci, m) in mine.iter().enumerate() {
+        if per_channel[ci] == usize::MAX {
+            per_channel[ci] = m.iter().filter(|&&b| b).count();
+        }
     }
     let mut bad = flagged;
     let consecutive_removed = fill_short_runs(&mut bad, opt.consecutive_bins);
@@ -218,7 +275,85 @@ pub fn clean(channels: &[Vec<f64>], opt: &Options) -> Result<Cleaned, String> {
             }
         }
     }
-    Ok(Cleaned { keep, events_per_bin: epb, bad_bins: bad, flagged_per_channel: per_channel, consecutive_removed })
+    Ok(Cleaned { keep, events_per_bin: epb, bad_bins: bad, flagged_per_channel: per_channel, consecutive_removed, it_flagged })
+}
+
+/// Gaussian smoothing of a series (edges renormalised); `sd` <= 0 returns it unchanged.
+fn smooth_series(v: &[f64], sd: f64) -> Vec<f64> {
+    if !(sd > 0.0) || v.len() < 3 {
+        return v.to_vec();
+    }
+    let r = (3.0 * sd).ceil() as isize;
+    let w: Vec<f64> = (-r..=r).map(|i| (-0.5 * (i as f64 / sd).powi(2)).exp()).collect();
+    (0..v.len() as isize)
+        .map(|i| {
+            let (mut s, mut ws) = (0.0, 0.0);
+            for (j, wj) in (-r..=r).zip(&w) {
+                let k = i + j;
+                if k >= 0 && (k as usize) < v.len() {
+                    s += wj * v[k as usize];
+                    ws += wj;
+                }
+            }
+            s / ws
+        })
+        .collect()
+}
+
+/// The bins in the isolation tree's largest leaf (step 4). `traj[t][k]`: trajectory `t` in bin `k`.
+fn isolation_tree_good(traj: &[Vec<f64>], n_bins: usize, limit: f64) -> Vec<bool> {
+    let sdv = |s: f64, q: f64, m: f64| if m < 2.0 { 0.0 } else { ((q - s * s / m).max(0.0) / (m - 1.0)).sqrt() };
+    // the best split of one node over every trajectory: (gain, left ids, right ids)
+    let best_split = |ids: &[usize]| -> Option<(f64, Vec<usize>, Vec<usize>)> {
+        let n = ids.len();
+        if n < 4 {
+            return None;
+        }
+        let mut best: Option<(f64, Vec<usize>, Vec<usize>)> = None;
+        for t in traj {
+            let mut order = ids.to_vec();
+            order.sort_by(|&a, &b| t[a].total_cmp(&t[b]).then(a.cmp(&b)));
+            let (s_all, q_all) = order.iter().fold((0.0, 0.0), |(s, q), &k| (s + t[k], q + t[k] * t[k]));
+            let all = sdv(s_all, q_all, n as f64);
+            if !(all > 0.0) {
+                continue;
+            }
+            // running sums give each side's SD in O(1)
+            let (mut ls, mut lq) = (0.0, 0.0);
+            for i in 1..n {
+                let x = t[order[i - 1]];
+                ls += x;
+                lq += x * x;
+                if t[order[i]] == x {
+                    continue; // split only between different values
+                }
+                let (ml, mr) = (i as f64, (n - i) as f64);
+                let gain = 1.0 - (ml * sdv(ls, lq, ml) + mr * sdv(s_all - ls, q_all - lq, mr)) / (n as f64 * all);
+                if best.as_ref().map_or(true, |b| gain > b.0 + 1e-12) {
+                    best = Some((gain, order[..i].to_vec(), order[i..].to_vec()));
+                }
+            }
+        }
+        best
+    };
+    let mut leaves: Vec<Vec<usize>> = Vec::new();
+    let mut stack = vec![(0..n_bins).collect::<Vec<usize>>()];
+    while let Some(ids) = stack.pop() {
+        match best_split(&ids) {
+            Some((gain, l, r)) if gain >= limit => {
+                stack.push(r);
+                stack.push(l);
+            }
+            _ => leaves.push(ids),
+        }
+    }
+    // the largest leaf (ties: the one holding the earliest bin) is the good bins
+    let big = leaves.iter().max_by(|a, b| a.len().cmp(&b.len()).then(b.iter().min().cmp(&a.iter().min()))).cloned().unwrap_or_default();
+    let mut good = vec![false; n_bins];
+    for k in big {
+        good[k] = true;
+    }
+    good
 }
 
 #[cfg(test)]
@@ -262,7 +397,37 @@ mod tests {
         let removed_out: usize = (0..100_000).filter(|&i| !(39_000..47_000).contains(&i) && !c.keep[i]).count();
         assert!(removed_in >= 5_900, "only {removed_in} of the 6,000 shifted events removed");
         assert!(removed_out < 1_000, "{removed_out} events removed away from the shift");
-        assert!(c.flagged_per_channel[2] > 10 && c.flagged_per_channel[0] < 3 && c.flagged_per_channel[1] < 3, "{:?}", c.flagged_per_channel);
+        // the tree took the shift; on its own, the MAD step names the channel that moved
+        assert!(c.it_flagged.unwrap() > 10);
+        let mad_only = clean(&run(Some((40_000, 46_000, 1.5)), 2), &Options { isolation_tree: false, ..Options::default() }).unwrap();
+        let f = &mad_only.flagged_per_channel;
+        assert!(f[2] > 10 && f[0] < 3 && f[1] < 3, "{f:?}");
+        assert!((40_000..46_000).filter(|&i| !mad_only.keep[i]).count() >= 5_900);
+    }
+
+    #[test]
+    fn the_isolation_tree_isolates_a_shifted_block_and_leaves_a_stable_run_alone() {
+        // 300,000 events -> 1,500 events per bin (rule) -> 399 half-overlapping bins: enough for the tree
+        let big = |shift: Option<(usize, usize, f64)>, seed| {
+            let mut r = Rng::new(seed);
+            let n = 300_000;
+            let mut c = vec![Vec::with_capacity(n); 2];
+            for i in 0..n {
+                c[0].push(2.0 + 0.4 * normal(&mut r));
+                let s = shift.filter(|&(a, b, _)| (a..b).contains(&i)).map_or(0.0, |t| t.2);
+                c[1].push(2.5 + s + 0.35 * normal(&mut r));
+            }
+            c
+        };
+        let stable = clean(&big(None, 5), &Options::default()).unwrap();
+        assert_eq!(stable.it_flagged, Some(0), "a stable run has nothing to isolate (removed {:.2} %)", stable.removed_pct());
+        let c = clean(&big(Some((120_000, 150_000, 1.5)), 6), &Options::default()).unwrap();
+        let it = c.it_flagged.unwrap();
+        assert!(it >= 35 && it <= 45, "the tree flagged {it} bins; the shift covers about 40");
+        assert!((120_000..150_000).filter(|&i| !c.keep[i]).count() >= 29_900);
+        // too few bins: the tree does not run
+        let few = Options { events_per_bin: Some(5_000), ..Options::default() };
+        assert_eq!(clean(&run(None, 1), &few).unwrap().it_flagged, None);
     }
 
     #[test]

@@ -7317,14 +7317,130 @@ fn run_qc_peacoqc_removes_an_unstable_stretch_and_gates_the_rest() {
     app.set_headless();
     let r = app.run_tool("run_qc", &j(r#"{"method":"peacoqc","create_gate":true}"#));
     assert!(!r.is_error, "{}", r.text);
-    assert!(r.text.contains("unstable: PE-A"), "{}", r.text);
+    // the isolation tree (enough bins here) or the MAD step takes the moved stretch
+    assert!(r.text.contains("by the isolation tree") || r.text.contains("unstable: PE-A"), "{}", r.text);
     let pass = app.node_at(0, &["QC pass".to_string()]).unwrap();
     let kept = app.session.count(0, pass);
     assert!((55_000..=56_500).contains(&kept), "kept {kept}: {}", r.text);
     let u = app.run_tool("undo", &j(r#"{"sample":0}"#));
     assert!(!u.is_error && app.node_at(0, &["QC pass".to_string()]).is_err(), "{}", u.text);
-    let bad = app.run_tool("run_qc", &j(r#"{"method":"flowai"}"#));
-    assert!(bad.is_error && bad.text.contains("'score' (default) or 'peacoqc'"), "{}", bad.text);
+    let bad = app.run_tool("run_qc", &j(r#"{"method":"cleanall"}"#));
+    assert!(bad.is_error && bad.text.contains("'score' (default), 'peacoqc', 'flowai', 'flowcut' or 'flowclean'"), "{}", bad.text);
+}
+
+/// run_qc methods flowcut and flowclean: flowCut cleans the sharp burst in one detector and reports its tests;
+/// flowClean says plainly why it cannot run on two fluorescence channels (too few phenotypes).
+#[test]
+fn run_qc_flowcut_and_flowclean_report_what_they_did() {
+    let mut rng = sf_core::rng::Rng::new(33);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let n = 60_000;
+    let mut ev: Vec<f32> = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let burst = if (30_000..31_000).contains(&i) { 6.0 } else { 1.0 };
+        ev.extend([i as f32 / 1000.0, (60_000.0 + 8_000.0 * normal()) as f32, (2_000.0 * burst * (1.0 + 0.15 * normal())) as f32, (500.0 * (1.0 + 0.2 * normal())) as f32]);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("run.fcs", &["Time", "FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 4], ev));
+    app.set_headless();
+    let r = app.run_tool("run_qc", &j(r#"{"method":"flowcut","create_gate":true}"#));
+    assert!(!r.is_error && r.text.contains("failed a test"), "{}", r.text);
+    let pass = app.node_at(0, &["QC pass".to_string()]).unwrap();
+    let kept = app.session.count(0, pass);
+    assert!((58_000..=59_200).contains(&kept), "kept {kept}: {}", r.text);
+    let c = app.run_tool("run_qc", &j(r#"{"method":"flowclean"}"#));
+    assert!(!c.is_error && c.text.contains("not run: only") && c.text.contains("phenotypes"), "{}", c.text);
+}
+
+/// The QC screen's Cleaning view: the same mask as run_qc with the same method, the removed burst shaded in the
+/// trace (events per second once $TIMESTEP says Time is in seconds), and every method draws in both themes.
+#[test]
+fn the_cleaning_view_shows_what_run_qc_removes_over_the_run() {
+    let mut rng = sf_core::rng::Rng::new(33);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let n = 60_000;
+    let mut ev: Vec<f32> = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let burst = if (30_000..31_000).contains(&i) { 6.0 } else { 1.0 };
+        ev.extend([i as f32 / 1000.0, (60_000.0 + 8_000.0 * normal()) as f32, (2_000.0 * burst * (1.0 + 0.15 * normal())) as f32, (500.0 * (1.0 + 0.2 * normal())) as f32]);
+    }
+    let mut s = LoadedSample::synthetic("run.fcs", &["Time", "FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 4], ev);
+    s.keywords.insert("$TIMESTEP".into(), "1".into());
+    let mut app = App::new();
+    app.session.add_sample(s);
+    app.set_headless();
+    let r = app.run_tool("run_qc", &j(r#"{"method":"flowcut","create_gate":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let kept_by_tool = app.session.count(0, app.node_at(0, &["QC pass".to_string()]).unwrap());
+    app.qc.picked = Some(0);
+    app.qc.clean_method = 2;
+    app.qc_clean_picked();
+    let (si, m, res) = app.qc.cleaned.clone().unwrap();
+    let (keep, detail, trace) = res.unwrap();
+    assert_eq!((si, m), (0, 2));
+    assert_eq!(keep.iter().filter(|k| **k).count(), kept_by_tool, "screen and run_qc agree: {detail}");
+    assert!(trace.seconds && trace.x.len() == 300, "Time in seconds, 300 stretches");
+    assert!((trace.rate[150] - 1000.0).abs() < 60.0, "1,000 events per second: {}", trace.rate[150]);
+    // the burst (30-31 s) is the shaded part; stretches far from it keep everything
+    let burst: Vec<usize> = (0..300).filter(|&b| (30.0..31.0).contains(&trace.x[b])).collect();
+    assert!(burst.iter().all(|&b| trace.removed[b] > 0.5), "{:?}", burst.iter().map(|&b| trace.removed[b]).collect::<Vec<_>>());
+    assert!(trace.removed[..120].iter().chain(&trace.removed[180..]).all(|&r| r == 0.0));
+    let pe = &trace.channels.iter().find(|c| c.0 == "PE-A").unwrap().1;
+    assert!(pe[burst[0]] > pe[100] + 1.0, "the burst shows in the PE-A medians");
+    let ctx = egui::Context::default();
+    app.set_module(Module::Qc);
+    app.qc.view = qc_view::QcView::Cleaning;
+    for method in 0..4 {
+        app.qc.clean_method = method;
+        app.qc_clean_picked();
+        for dark in [false, true] {
+            theme::apply(&ctx, dark);
+            assert!(!frame(&mut app, &ctx).shapes.is_empty(), "method {method} drew nothing");
+        }
+    }
+}
+
+/// run_qc method flowai: a shift in one detector for events 20,000-24,000. StreamFLOW rules (default) remove only
+/// that stretch; the paper's rules keep the longest stretch with no changepoint (24,000 onwards) and so also drop the
+/// good events before the shift. Without $TIMESTEP the flow-rate check says why it did not run.
+#[test]
+fn run_qc_flowai_keeps_the_longest_stable_stretch() {
+    let mut rng = sf_core::rng::Rng::new(32);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let n = 60_000;
+    let mut ev: Vec<f32> = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let drift = if (20_000..24_000).contains(&i) { 4.0 } else { 1.0 };
+        ev.extend([i as f32 / 1000.0, (60_000.0 + 8_000.0 * normal()) as f32, (2_000.0 * drift * (1.0 + 0.15 * normal())) as f32, (500.0 * (1.0 + 0.2 * normal())) as f32]);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("run.fcs", &["Time", "FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 4], ev));
+    app.set_headless();
+    let r = app.run_tool("run_qc", &j(r#"{"method":"flowai","create_gate":true}"#));
+    assert!(!r.is_error && r.text.contains("StreamFLOW rules"), "{}", r.text);
+    assert!(r.text.contains("flow rate not checked: no $TIMESTEP") && r.text.contains("changepoints in PE-A"), "{}", r.text);
+    let pass = app.node_at(0, &["QC pass".to_string()]).unwrap();
+    let kept = app.session.count(0, pass);
+    // 4,000 shifted events (to the nearest 500-event bin) and about 1 % by the dynamic-range check
+    assert!((54_500..=56_000).contains(&kept), "kept {kept}: {}", r.text);
+    let r = app.run_tool("run_qc", &j(r#"{"method":"flowai","rules":"paper","create_gate":true}"#));
+    assert!(!r.is_error && r.text.contains("the paper's rules") && r.text.contains("changepoints in PE-A"), "{}", r.text);
+    let kept = app.session.count(0, pass);
+    assert!((35_000..=36_000).contains(&kept), "kept {kept}: {}", r.text);
+    assert!(app.run_tool("run_qc", &j(r#"{"method":"flowai","rules":"best"}"#)).is_error);
+    let only_range = app.run_tool("run_qc", &j(r#"{"method":"flowai","checks":["range"]}"#));
+    assert!(!only_range.is_error && !only_range.text.contains("signal"), "{}", only_range.text);
+    let bad = app.run_tool("run_qc", &j(r#"{"method":"flowai","checks":["speed"]}"#));
+    assert!(bad.is_error, "{}", bad.text);
 }
 
 /// Plan G4: a differentiation path where one marker falls and another rises; pseudotime from the high end of the
@@ -8691,4 +8807,31 @@ fn an_unmixed_single_stain_control_is_judged_through_its_own_channel() {
     app.session.add_sample(make("donor 7.fcs"));
     let r = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
     assert!(!r.is_error && !r.text.contains("single-stain") && r.text.contains("AF-A (autofluorescence) -> PE-A"), "{}", r.text);
+}
+
+/// QC benchmark (run by hand): every .fcs in $SF_QC_BENCH is cleaned by the four methods exactly as the QC screen and
+/// run_qc clean it (defaults), and each mask is written next to it as <name>.SF_<method> (one byte per event, 1 kept).
+#[test]
+#[ignore]
+fn qc_bench_writes_the_apps_cleaning_masks() {
+    let Some(dir) = std::env::var_os("SF_QC_BENCH").map(std::path::PathBuf::from) else { return };
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "fcs")).collect();
+    files.sort();
+    let tag = std::env::var("SF_QC_TAG").unwrap_or_else(|_| "SF".into());
+    let paper = std::env::var_os("SF_QC_PAPER").is_some();
+    for p in files {
+        let name = p.file_stem().unwrap().to_string_lossy().to_string();
+        let s = LoadedSample::from_fcs(&p).unwrap();
+        for (m, _) in super::assistant_qc::CLEAN_METHODS {
+            let t0 = std::time::Instant::now();
+            match super::assistant_qc::clean_sample(&s, m, paper) {
+                Ok((keep, detail)) => {
+                    std::fs::write(dir.join(format!("{name}.{tag}_{m}")), keep.iter().map(|&k| k as u8).collect::<Vec<u8>>()).unwrap();
+                    let gone = keep.iter().filter(|k| !**k).count();
+                    println!("BENCH {name:<13} {m:<9} removed {:6.2} %  ({:.1} s)  {detail}", 100.0 * gone as f64 / keep.len() as f64, t0.elapsed().as_secs_f64());
+                }
+                Err(e) => println!("BENCH {name:<13} {m:<9} ERROR {e}"),
+            }
+        }
+    }
 }

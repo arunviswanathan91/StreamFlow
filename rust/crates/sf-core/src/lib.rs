@@ -4,6 +4,10 @@
 pub mod analysis;
 pub mod batchnorm;
 pub mod bgmm;
+pub mod changepoint;
+pub mod flowai;
+pub mod flowcut;
+pub mod flowclean;
 pub mod classify;
 pub mod cluster;
 pub mod compensation;

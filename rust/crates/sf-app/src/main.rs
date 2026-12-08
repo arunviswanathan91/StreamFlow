@@ -90,6 +90,10 @@ fn main() -> eframe::Result<()> {
         app.ana.cycle_channel = c.clone();
         app.ana.prolif_channel = c;
     }
+    // `--qc-clean=peacoqc|flowai|flowcut|flowclean`: the QC screen's Cleaning view, the first file cleaned (screenshots)
+    if let Some(m) = flag("qc-clean") {
+        app.show_qc_cleaning(&m);
+    }
     if args.iter().any(|a| a == "--run-cell-cycle") {
         app.set_module(sf_app::ui::Module::CellCycle);
         app.run_cell_cycle();

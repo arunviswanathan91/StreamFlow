@@ -6,6 +6,7 @@
 
 use super::assistant_beadqc::{is_scatter_or_time, BeadChannel, LjReport};
 use super::assistant_ep17::{pct, LimitsReport};
+use super::assistant_qc::{clean_sample, qc_trace, QcTrace, CLEAN_METHODS};
 use super::assistant_speclib::LibraryReport;
 use super::assistant_tools::fmt_val;
 use super::docks::Side;
@@ -26,6 +27,7 @@ pub const QC_PASS: &str = "QC pass";
 pub enum QcView {
     #[default]
     Score,
+    Cleaning,
     LeveyJennings,
     Bead,
     Limits,
@@ -33,11 +35,12 @@ pub enum QcView {
 }
 
 impl QcView {
-    pub const ALL: [QcView; 5] = [QcView::Score, QcView::LeveyJennings, QcView::Bead, QcView::Limits, QcView::Library];
+    pub const ALL: [QcView; 6] = [QcView::Score, QcView::Cleaning, QcView::LeveyJennings, QcView::Bead, QcView::Limits, QcView::Library];
 
     pub fn label(self) -> &'static str {
         match self {
             QcView::Score => "Score",
+            QcView::Cleaning => "Cleaning",
             QcView::LeveyJennings => "Levey-Jennings",
             QcView::Bead => "Bead QC",
             QcView::Limits => "Detection limits",
@@ -78,6 +81,10 @@ pub struct State {
     pub lib_path: String,
     pub tol: f64,
     pub(crate) lib: Option<R<LibraryReport>>,
+    /// Cleaning: the method (index into `CLEAN_METHODS`) and the last result as (sample, method, keep mask, what each
+    /// part removed, the run's trace).
+    pub clean_method: usize,
+    pub(crate) cleaned: Option<(usize, usize, R<(Vec<bool>, String, QcTrace)>)>,
 }
 
 impl State {
@@ -148,7 +155,30 @@ impl App {
 
     /// The toolbar's view selector; a view that cannot run is greyed with its reason.
     pub(super) fn qc_view_tabs(&mut self, ui: &mut egui::Ui) {
-        for v in QcView::ALL {
+        // the tabs that fit before the panel buttons; the rest fold into More (the picked one always shows)
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let pad = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+        let width = |v: QcView| ui.fonts(|f| f.layout_no_wrap(v.label().to_string(), font.clone(), Color32::WHITE).size().x) + pad;
+        let more_w = width(QcView::Score).max(70.0);
+        let total: f32 = QcView::ALL.iter().map(|&v| width(v)).sum();
+        let room = ui.available_width();
+        let (mut shown, mut folded) = (Vec::new(), Vec::new());
+        if total <= room {
+            shown = QcView::ALL.to_vec();
+        } else {
+            let mut used = more_w + width(self.qc.view);
+            for v in QcView::ALL {
+                if v == self.qc.view || (folded.is_empty() && used + width(v) <= room) {
+                    if v != self.qc.view {
+                        used += width(v);
+                    }
+                    shown.push(v);
+                } else {
+                    folded.push(v);
+                }
+            }
+        }
+        for v in shown {
             let reason = self.qc_view_reason(v);
             let r = ui.add_enabled(reason.is_none(), egui::SelectableLabel::new(self.qc.view == v, v.label()));
             let r = match reason {
@@ -158,6 +188,22 @@ impl App {
             if r.clicked() {
                 self.qc.view = v;
             }
+        }
+        if !folded.is_empty() {
+            ui.menu_button("More", |ui| {
+                for v in folded {
+                    let reason = self.qc_view_reason(v);
+                    let r = ui.add_enabled(reason.is_none(), egui::Button::new(v.label()));
+                    let r = match reason {
+                        Some(why) => r.on_disabled_hover_text(why),
+                        None => r,
+                    };
+                    if r.clicked() {
+                        self.qc.view = v;
+                        ui.close_menu();
+                    }
+                }
+            });
         }
     }
 
@@ -211,6 +257,7 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.qc.view {
                 QcView::Score => self.qc_score_view(ui),
+                QcView::Cleaning => self.qc_clean_view(ui),
                 QcView::LeveyJennings => self.qc_lj_view(ui),
                 QcView::Bead => self.qc_bead_view(ui),
                 QcView::Limits => self.qc_limits_view(ui),
@@ -410,6 +457,116 @@ impl App {
             text_scale: 1.0,
         });
         crate::raster::rasterize(&fig, 110.0, false)
+    }
+
+    /// Opens the QC screen's Cleaning view on the first file, cleaned by `method` (by name, as `run_qc` takes it).
+    pub fn show_qc_cleaning(&mut self, method: &str) {
+        self.set_module(super::Module::Qc);
+        self.qc_sync();
+        self.qc.view = QcView::Cleaning;
+        self.qc.picked = Some(0).filter(|_| !self.session.samples().is_empty());
+        self.qc.clean_method = CLEAN_METHODS.iter().position(|m| m.0 == method).unwrap_or(0);
+        self.qc_clean_picked();
+    }
+
+    /// Cleans the picked file with one method (the same function `run_qc` calls) and keeps the result for the charts.
+    pub(crate) fn qc_clean_picked(&mut self) {
+        let Some(si) = self.qc.picked else { return };
+        let m = self.qc.clean_method.min(CLEAN_METHODS.len() - 1);
+        let s = self.session.sample(si);
+        let r = clean_sample(s, CLEAN_METHODS[m].0, false).map(|(keep, detail)| {
+            let trace = qc_trace(s, &keep, 300);
+            (keep, detail, trace)
+        });
+        self.qc.cleaned = Some((si, m, r));
+    }
+
+    /// Cleaning: one file cleaned by a published method, and the run drawn with the stretches it removed.
+    fn qc_clean_view(&mut self, ui: &mut egui::Ui) {
+        let Some(si) = self.qc.picked else { return };
+        Self::qc_heading(
+            ui,
+            "Cleaning",
+            "run_qc",
+            "Removes the events acquired while the run was unstable, with one of four published methods, each written from its paper and checked against the authors' R package. The charts show the whole run; shaded stretches are where events were removed.",
+        );
+        const TIPS: [&str; 4] = [
+            "PeacoQC (Emmaneel 2022): per channel, the density peaks of each stretch of events traced over the run; an isolation tree and a MAD test remove stretches that move.",
+            "flowAI (Monaco 2016): flow rate (clogs, bursts), signal (keeps the longest stretch with no shift in any channel) and dynamic range.",
+            "flowCut (Meskas 2023): short, sharp disturbances in segments of 500 events; cleans only when the file fails its tests.",
+            "flowClean (Fletez-Brant 2016): stretches where the mix of marker-high and marker-low cells shifts.",
+        ];
+        ui.horizontal(|ui| {
+            ui.label("Method");
+            for (i, (_, label)) in CLEAN_METHODS.iter().enumerate() {
+                ui.selectable_value(&mut self.qc.clean_method, i, *label).on_hover_text(TIPS[i]);
+            }
+            ui.add_space(8.0);
+            if ui.add(egui::Button::new(RichText::new("Clean this file").strong()).fill(theme::accent_dim())).clicked() {
+                self.qc_clean_picked();
+            }
+        });
+        ui.add_space(6.0);
+        let current = self.qc.cleaned.as_ref().filter(|c| c.0 == si && c.1 == self.qc.clean_method);
+        let Some((_, m, r)) = current else {
+            theme::caption(ui, "Pick a method and clean this file; nothing changes until you make the QC pass population from the result.");
+            return;
+        };
+        let (m, r) = (*m, r.clone());
+        let (keep, detail, trace) = match r {
+            Ok(v) => v,
+            Err(e) => {
+                theme::caption(ui, format!("{} could not clean this file: {e}", CLEAN_METHODS[m].1));
+                return;
+            }
+        };
+        let n = keep.len();
+        let gone = keep.iter().filter(|k| !**k).count();
+        Self::qc_panel(ui, &format!("{} result", CLEAN_METHODS[m].1), "run_qc", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("{:.2}% removed", 100.0 * gone as f64 / n.max(1) as f64)).strong());
+                ui.label(RichText::new(format!("{} of {} events · {detail}", super::assistant_tools::fmt_count(gone), super::assistant_tools::fmt_count(n))).color(theme::muted()));
+            });
+            if gone as f64 > 0.2 * n as f64 {
+                ui.label(RichText::new("⚠  More than 20% removed: look at the run below before trusting this acquisition.").color(theme::warn()));
+            }
+            ui.add_space(4.0);
+            if ui.button(format!("Make '{QC_PASS}' from this")).on_hover_text("The kept events become the QC pass population under All Events (updated in place if it exists; one undo step).").clicked() {
+                let msg = match self.put_qc_pass(si, &keep, QC_PASS) {
+                    Ok(()) => format!("'{QC_PASS}' holds the {} events {} kept.", super::assistant_tools::fmt_count(n - gone), CLEAN_METHODS[m].1),
+                    Err(e) => format!("'{QC_PASS}' not made: {e}"),
+                };
+                self.status = msg.clone();
+                self.qc.note = Some(msg);
+            }
+            if let Some(note) = &self.qc.note {
+                theme::caption(ui, note.clone());
+            }
+        });
+        let unit = if trace.seconds { "events / s" } else { "events per stretch" };
+        Self::qc_panel(ui, "Flow rate", "run_qc", |ui| {
+            removed_key(ui, &trace);
+            line_chart(ui, "qc_rate", unit, &trace, &trace.rate, 120.0, 2.0);
+        });
+        Self::qc_panel(ui, "Signal over the run", "run_qc", |ui| {
+            theme::caption(ui, "Median of each fluorescence channel per stretch (arcsinh(x/150), compensated when the sample is), before cleaning.");
+            removed_key(ui, &trace);
+            let cols = if ui.available_width() > 720.0 { 2 } else { 1 };
+            let gap = 16.0;
+            let cw = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+            for row in trace.channels.chunks(cols) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (name, med) in row {
+                        ui.allocate_ui(egui::vec2(cw, 96.0), |ui| {
+                            ui.set_width(cw);
+                            ui.label(RichText::new(name.as_str()).size(11.5));
+                            line_chart(ui, &format!("qc_sig_{name}"), "", &trace, med, 64.0, 1.5);
+                        });
+                    }
+                });
+            }
+        });
     }
 
     /// The population picker the bead, Levey-Jennings and detection-limit views share (sample 0's tree).
@@ -709,5 +866,105 @@ impl App {
                 }
             }
         }
+    }
+}
+
+/// The key for the shaded stretches: what the colour means, in words, and what is removed evenly (not shaded).
+fn removed_key(ui: &mut egui::Ui, t: &QcTrace) {
+    let evenly = t.evenly;
+    if !t.removed.iter().any(|r| removed_fill(r - evenly).is_some()) {
+        theme::caption(ui, if evenly >= 0.005 { format!("{:.1}% of every stretch's events removed evenly across the run; no stretch lost more.", 100.0 * evenly) } else { "No stretch of the run lost events.".to_string() });
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 10.0), egui::Sense::hover());
+        ui.painter().rect_filled(r, 2.0, removed_fill(1.0).unwrap_or_default());
+        ui.label(RichText::new("most of the stretch removed").size(11.0).color(theme::muted()));
+        let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 10.0), egui::Sense::hover());
+        ui.painter().rect_filled(r, 2.0, removed_fill(0.2).unwrap_or_default());
+        ui.label(RichText::new("10-50% removed").size(11.0).color(theme::muted()));
+        if evenly >= 0.005 {
+            ui.label(RichText::new(format!("· {:.1}% of every stretch's events removed evenly across the run (not shaded)", 100.0 * evenly)).size(11.0).color(theme::muted()));
+        }
+    });
+}
+
+/// The fill of a stretch that lost `extra` of its events beyond the even share; none below 10 %.
+fn removed_fill(extra: f64) -> Option<Color32> {
+    let w = theme::warn();
+    let a = if extra > 0.5 {
+        if theme::is_dark() { 90 } else { 80 }
+    } else if extra >= 0.1 {
+        if theme::is_dark() { 45 } else { 36 }
+    } else {
+        return None;
+    };
+    Some(Color32::from_rgba_unmultiplied(w.r(), w.g(), w.b(), a))
+}
+
+/// One series over the run: a line on the trace's stretches, removed stretches shaded behind it, the range at the
+/// left, the run's start and end below, and on hover the stretch's time, value and share removed.
+fn line_chart(ui: &mut egui::Ui, id: &str, unit: &str, t: &QcTrace, y: &[f64], h: f32, stroke: f32) {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h + 14.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let plot = egui::Rect::from_min_max(egui::pos2(rect.left() + 46.0, rect.top() + 4.0), egui::pos2(rect.right() - 4.0, rect.bottom() - 14.0));
+    let fin: Vec<f64> = y.iter().copied().filter(|v| v.is_finite()).collect();
+    if fin.is_empty() || t.x.len() < 2 {
+        return;
+    }
+    let (mut lo, mut hi) = fin.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, &v| (a.0.min(v), a.1.max(v)));
+    if hi - lo < 1e-9 {
+        lo -= 1.0;
+        hi += 1.0;
+    }
+    let pad = 0.06 * (hi - lo);
+    let (lo, hi) = (lo - pad, hi + pad);
+    let (x0, x1) = (t.x[0], t.x[t.x.len() - 1]);
+    let bw = (x1 - x0) / (t.x.len() - 1) as f64;
+    let sx = |x: f64| plot.left() + ((x - x0 + 0.5 * bw) / (x1 - x0 + bw)) as f32 * plot.width();
+    let sy = |v: f64| plot.bottom() - ((v - lo) / (hi - lo)) as f32 * plot.height();
+    for (i, &share) in t.removed.iter().enumerate() {
+        if let Some(fill) = removed_fill(share - t.evenly) {
+            let (a, b) = (sx(t.x[i] - 0.5 * bw), sx(t.x[i] + 0.5 * bw));
+            p.rect_filled(egui::Rect::from_min_max(egui::pos2(a, plot.top()), egui::pos2(b.max(a + 1.0), plot.bottom())), 0.0, fill);
+        }
+    }
+    let axis = egui::Stroke::new(1.0f32, theme::plot_axis());
+    p.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
+    p.line_segment([plot.left_top(), plot.left_bottom()], axis);
+    let small = egui::FontId::proportional(10.0);
+    let fmt = |v: f64| super::assistant_tools::fmt_val(v);
+    p.text(egui::pos2(plot.left() - 4.0, plot.top()), egui::Align2::RIGHT_TOP, fmt(hi), small.clone(), theme::muted());
+    p.text(egui::pos2(plot.left() - 4.0, plot.bottom()), egui::Align2::RIGHT_BOTTOM, fmt(lo), small.clone(), theme::muted());
+    let xl = |x: f64| if t.seconds { format!("{x:.0} s") } else { format!("{x:.0}") };
+    p.text(egui::pos2(plot.left(), plot.bottom() + 2.0), egui::Align2::LEFT_TOP, xl(x0 - 0.5 * bw), small.clone(), theme::muted());
+    p.text(egui::pos2(plot.right(), plot.bottom() + 2.0), egui::Align2::RIGHT_TOP, xl(x1 + 0.5 * bw), small.clone(), theme::muted());
+    if !unit.is_empty() {
+        p.text(egui::pos2(plot.left() + 4.0, plot.top()), egui::Align2::LEFT_TOP, unit, small, theme::muted());
+    }
+    // the line, broken where a stretch has no events
+    let ink = egui::Stroke::new(stroke, theme::plot_ink());
+    let mut run: Vec<egui::Pos2> = Vec::new();
+    for (i, &v) in y.iter().enumerate() {
+        if v.is_finite() {
+            run.push(egui::pos2(sx(t.x[i]), sy(v)));
+        } else if !run.is_empty() {
+            p.add(egui::Shape::line(std::mem::take(&mut run), ink));
+        }
+    }
+    if !run.is_empty() {
+        p.add(egui::Shape::line(run, ink));
+    }
+    if let Some(pos) = resp.hover_pos().filter(|q| plot.contains(*q)) {
+        let f = ((pos.x - plot.left()) / plot.width()) as f64;
+        let i = ((f * t.x.len() as f64) as usize).min(t.x.len() - 1);
+        p.line_segment([egui::pos2(sx(t.x[i]), plot.top()), egui::pos2(sx(t.x[i]), plot.bottom())], egui::Stroke::new(1.0f32, theme::plot_axis()));
+        let at = if t.seconds { format!("{:.1} s", t.x[i]) } else { format!("event {:.0}", t.x[i]) };
+        let removed = if t.removed[i] > 0.0 { format!(" · {:.0}% removed", 100.0 * t.removed[i]) } else { String::new() };
+        let value = if y[i].is_finite() { fmt(y[i]) } else { "no events".into() };
+        egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new(id), |ui| {
+            ui.label(format!("{at}: {value}{}{removed}", if unit.is_empty() { String::new() } else { format!(" {unit}") }));
+        });
     }
 }
