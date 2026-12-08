@@ -67,7 +67,12 @@ pub fn saturated_fraction(s: &LoadedSample, c: usize) -> f64 {
 /// The verdict for a sample; `median_events` is the median event count of all loaded samples (0 = unknown).
 pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
     let mut f: Vec<(Status, String)> = Vec::new();
-    if median_events > 0.0 {
+    // a file exported from an analysis (FlowJo's FJComp- channels: an already gated, compensated population) holds
+    // as many events as the population had, which is biology (cells dying in culture), not acquisition (ALTRA-4)
+    let exported = s.channels.iter().any(|c| c.starts_with("FJComp-"));
+    if exported && median_events > 0.0 {
+        f.push((Status::Pass, format!("{} events; the event count is not judged: an exported, already gated population (FJComp- channels), so its size is the population's", s.n_events)));
+    } else if median_events > 0.0 {
         let dev = (s.n_events as f64 - median_events) / median_events;
         let text = format!("{} events, {:.0} % {} the median of the samples ({:.0})", s.n_events, 100.0 * dev.abs(), if dev < 0.0 { "below" } else { "above" }, median_events);
         if dev <= -0.5 {
@@ -76,7 +81,7 @@ pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
             f.push((Status::Warn, text));
         }
     }
-    if s.n_events < 1000 {
+    if s.n_events < 1000 && !exported {
         f.push((Status::Warn, format!("only {} events", s.n_events)));
     }
     // the run over time: measured on 57 real files, 0-15 % of time slices ran outside half..twice the median rate
@@ -713,5 +718,14 @@ mod rate_tests {
         let v = verdict(&s, 0.0);
         assert_eq!(v.status, Status::Warn, "{}", v.line());
         assert!(v.line().contains("1 event(s) on FSC-A lie far outside") && v.line().contains("-5500000"), "{}", v.line());
+    }
+
+    #[test]
+    fn an_exported_gated_population_is_not_judged_by_its_event_count() {
+        let ev: Vec<f32> = (0..300).flat_map(|i| [i as f32, 10.0]).collect();
+        let s = LoadedSample::synthetic("x.fcs", &["FSC-A", "FJComp-PE-A"], vec![262_144.0; 2], ev);
+        let v = verdict(&s, 5000.0);
+        assert_eq!(v.status, Status::Pass, "{}", v.line());
+        assert!(v.line().contains("not judged"), "{}", v.line());
     }
 }

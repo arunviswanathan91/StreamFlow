@@ -425,13 +425,26 @@ fn gate_items(g: &Gate, fr: &Frame, hist: bool) -> (Vec<Item>, Option<(f32, f32)
         }
         GateKind::Interval => {
             let (x0, x1) = (fr.gx(lo(&g.xs)), fr.gx(hi(&g.xs)));
+            // which ends lie inside the view: a bisector's halves each run off one side, and shading both made the
+            // whole histogram pink and put both names on the cut (ALTRA-18)
+            let (in0, in1) = (x0 > fr.l + 0.5, x1 < fr.l + fr.w - 0.5);
             let mut v = Vec::new();
-            if hist {
+            if hist && in0 && in1 {
                 v.push(Item::Rect { x: x0, y: fr.t, w: x1 - x0, h: fr.h, fill: Some(tint), stroke: None });
             }
-            v.push(line((x0, fr.t), (x0, fr.t + fr.h), GATE, 1.0));
-            v.push(line((x1, fr.t), (x1, fr.t + fr.h), GATE, 1.0));
-            (v, Some((x0, fr.t + 9.0)))
+            if in0 {
+                v.push(line((x0, fr.t), (x0, fr.t + fr.h), GATE, 1.0));
+            }
+            if in1 {
+                v.push(line((x1, fr.t), (x1, fr.t + fr.h), GATE, 1.0));
+            }
+            // the name beside the line, on its own side: the upper half right of the cut, the lower half at the left
+            let ax = match (in0, in1) {
+                (true, false) => x0 + 3.0,
+                (false, true) => fr.l,
+                _ => x0,
+            };
+            (v, Some((ax, fr.t + 9.0)))
         }
         GateKind::Ellipse => {
             let (cx, cy) = ((lo(&g.xs) + hi(&g.xs)) / 2.0, (lo(&g.ys) + hi(&g.ys)) / 2.0);
@@ -582,6 +595,22 @@ mod tests {
         let r = clip.iter().find_map(|i| if let Item::Rect { x, w, .. } = i { Some((*x, *w)) } else { None }).unwrap();
         assert!((r.0 - (46.0 + 0.1 * 204.0)).abs() < 0.01 && (r.1 - 0.2 * 204.0).abs() < 0.01, "{r:?}");
         assert_eq!(validate_pdf(&to_pdf(&[f], "g")), Ok(1));
+    }
+
+    #[test]
+    fn a_bisector_on_a_histogram_shades_neither_half_and_names_each_beside_the_cut() {
+        let pts = points(3000);
+        let mut s = spec(&pts, PlotKind::Histogram);
+        let low = Gate::interval("FSC-A", -1e9, 400.0).unwrap();
+        let high = Gate::interval("FSC-A", 400.0, 1e9).unwrap();
+        s.gates = vec![PlotGate { gate: low, label: Some("X-".into()), label_offset: (0.0, 0.0) }, PlotGate { gate: high, label: Some("X+".into()), label_offset: (0.0, 0.0) }];
+        let f = plot_figure(&s);
+        let clip = f.items.iter().find_map(|i| if let Item::Clip { items, .. } = i { Some(items) } else { None }).unwrap();
+        assert!(!clip.iter().any(|i| matches!(i, Item::Rect { fill: Some(c), .. } if c[3] == 28)), "no half is shaded");
+        let cuts: Vec<f32> = clip.iter().filter_map(|i| if let Item::Line { a, b, stroke } = i { (a.0 == b.0 && stroke.dash.is_none() && (b.1 - a.1) > 50.0).then_some(a.0) } else { None }).collect();
+        assert!(!cuts.is_empty() && cuts.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01), "only the cut is drawn: {cuts:?}");
+        let label_x = |t: &str| clip.iter().find_map(|i| if let Item::Text(x) = i { (x.text == t).then_some(x.x) } else { None }).unwrap();
+        assert!(label_x("X+") > cuts[0] + 2.0 && label_x("X-") < cuts[0] - 10.0, "names beside the cut, each on its side: {} {} {}", label_x("X-"), cuts[0], label_x("X+"));
     }
 
     #[test]

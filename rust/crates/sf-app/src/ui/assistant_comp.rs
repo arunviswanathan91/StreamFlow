@@ -675,8 +675,18 @@ impl App {
         let n = m.detectors.len();
         let old = 100.0 * m.spill[i * n + j];
         let same: Vec<usize> = (0..self.session.samples().len()).filter(|&k| self.session.sample(k).comp.as_ref() == Some(&m)).collect();
+        let before = m.clone();
         m.spill[i * n + j] = pct / 100.0;
         m.source = "edited".into();
+        // the compensation editor follows when it holds the same matrix (FR-4: the edit reached the samples only)
+        let editor = match &self.comp.matrix {
+            Some(e) if e.detectors == before.detectors && e.spill == before.spill => {
+                self.comp.matrix = Some(m.clone());
+                " The compensation editor's matrix was changed the same way."
+            }
+            Some(_) => " The compensation editor holds a different matrix and was left as it is.",
+            None => "",
+        };
         // each sample is re-applied in the mode it was compensated with (a non-negative compensation stays one)
         let modes: Vec<Mode> = same.iter().map(|&k| self.session.sample(k).comp_mode).collect();
         let mut applied = Vec::new();
@@ -687,7 +697,7 @@ impl App {
             }
         }
         let applied = applied.join(" ");
-        Ok(format!("{} into {}: {old:.2} % → {pct:.2} %. {applied}", m.detectors[i], m.detectors[j]))
+        Ok(format!("{} into {}: {old:.2} % → {pct:.2} %. {applied}{editor}", m.detectors[i], m.detectors[j]))
     }
 
     fn c_remove(&mut self, input: &Json) -> R<String> {

@@ -4524,6 +4524,11 @@ fn an_agent_computes_applies_checks_and_tunes_compensation_and_sees_it() {
     // a deliberately wrong value shows up as under-compensation, and the agent can put it right
     let t = app.run_tool("set_spillover", &j(r#"{"from":"FITC-A","into":"PE-A","percent":5}"#));
     assert!(t.text.contains("15.") && t.text.contains("→ 5.00 %") && t.text.contains("Applied to 3 sample(s)"), "{}", t.text);
+    // FR-4: the editor held the same matrix, so it follows the edit
+    assert!(t.text.contains("editor's matrix was changed"), "{}", t.text);
+    let em = app.comp.matrix.clone().unwrap();
+    let (fi, pi) = (em.detectors.iter().position(|d| d == "FITC-A").unwrap(), em.detectors.iter().position(|d| d == "PE-A").unwrap());
+    assert!((em.spill[fi * em.detectors.len() + pi] - 0.05).abs() < 1e-9);
     let bad = app.run_tool("check_compensation", &j(r#"{"sample":0}"#)).text;
     assert!(bad.contains("FITC-A vs PE-A: r = +") && bad.contains("under-compensated"), "{bad}");
     // the value to try is worked back through the matrix (ALTRA-7): about the true 15 %, not 5 % plus a residual
