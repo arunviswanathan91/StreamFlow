@@ -278,6 +278,13 @@ const EXECUTABLE: [&str; 40] = [
     "jar", "py", "pyw", "sh", "scf", "appref-ms", "settingcontent-ms", "library-ms", "application",
 ];
 
+/// The file begins "FCS" followed by a version digit ("FCS2.0", "FCS3.1"): an FCS file whatever its name.
+fn has_fcs_magic(p: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 6];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head.starts_with(b"FCS") && head[3].is_ascii_digit() && head[4] == b'.'
+}
+
 fn extension(p: &Path) -> String {
     p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
@@ -457,7 +464,9 @@ pub fn check_command(tool: &str, input: &Json, folders: &Folders, created: &Hash
             for p in &paths {
                 folders.check(p, false)?;
                 let ext = extension(p);
-                if !rule.exts.contains(&ext.as_str()) {
+                // CellQuest-era FCS 2.0 files carry no .fcs ("!TNF2598.002"): one that opens with the FCS magic is
+                // still an FCS file (S08-2). Read only after the folder check above has passed.
+                if !rule.exts.contains(&ext.as_str()) && !(rule.exts.contains(&"fcs") && has_fcs_magic(p)) {
                     return Err(format!("refused: {tool} reads only {} files, not '{}'", rule.exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", "), p.display()));
                 }
                 if let Ok(m) = std::fs::metadata(p) {
@@ -636,6 +645,12 @@ mod tests {
         assert!(check_command("save_gating_template", &Json::obj().with("path", s(&base.join("t.json"))), &any, &created, None).is_err());
         assert!(check_command("export_plot", &Json::obj().with("path", s(&base.join("p.jpg"))), &any, &created, None).is_err());
         assert!(check_command("open_files", &Json::obj().with("paths", Json::Arr(vec![s(&base.join("id_rsa"))])), &any, &created, None).is_err());
+        // S08-2: a CellQuest FCS 2.0 file without .fcs opens when it starts with the FCS magic; other files do not
+        std::fs::write(base.join("!TNF2598.002"), b"FCS2.0    000058").unwrap();
+        std::fs::write(base.join("notes.002"), b"FCSx is not a header").unwrap();
+        assert!(check_command("open_files", &Json::obj().with("paths", Json::Arr(vec![s(&base.join("!TNF2598.002"))])), &any, &created, None).is_ok());
+        assert!(check_command("open_files", &Json::obj().with("paths", Json::Arr(vec![s(&base.join("notes.002"))])), &any, &created, None).is_err());
+        assert!(check_command("create_sample_group", &Json::obj().with("path", s(&base.join("!TNF2598.002"))), &any, &created, None).is_err(), "only commands that read .fcs take it");
         // a path with spaces around it is checked and used trimmed
         let padded = Json::Str(format!("  {}  ", base.join("s.csv").display()));
         let c = check_command("export_statistics", &Json::obj().with("path", padded).with("populations", Json::Arr(vec![])), &any, &created, None).unwrap();
