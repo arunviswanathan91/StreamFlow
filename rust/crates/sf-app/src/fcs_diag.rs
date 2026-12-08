@@ -199,8 +199,10 @@ pub fn flow_rate_esd(s: &LoadedSample) -> Option<RateEsd> {
     if !(hi > lo) {
         return None;
     }
-    // a $TIMESTEP that makes the run shorter than half a second or longer than a day is not in seconds per unit
-    let step = kw(s, "timestep").and_then(|x| x.trim().parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0 && ((hi - lo) * x) >= 0.5 && ((hi - lo) * x) <= 86_400.0);
+    // with a $TIMESTEP the reader has already turned Time into seconds (stored ticks x $TIMESTEP), so the values are
+    // seconds and must not be scaled again; a run that then lasts under half a second or over a day is not in seconds
+    let has_step = kw(s, "timestep").and_then(|x| x.trim().parse::<f64>().ok()).is_some_and(|x| x.is_finite() && x > 0.0);
+    let step = Some(1.0).filter(|_| has_step && (hi - lo) >= 0.5 && (hi - lo) <= 86_400.0);
     // slices of 0.1 s when the time unit is known, else 200 equal slices; widened to a median of 20 events per slice
     let mut slices = match step {
         Some(st) => (((hi - lo) * st) / 0.1).ceil().clamp(20.0, 5000.0) as usize,
@@ -587,10 +589,27 @@ mod tests {
         assert!(e.slow >= 5 && e.slow <= 7, "the clog spans 6 slices: {e:?}");
         assert!(e.fast >= 2 && e.fast <= 3, "the burst spans 2 slices: {e:?}");
         assert!(report(&s, 40_000.0).contains("slow (a clog or air)"));
-        // with $TIMESTEP 0.01 s per unit the run lasts 1 s: 0.1 s slices widened to keep 20 events each
+        // with a $TIMESTEP the reader has already made Time seconds: this 100 s run gets 0.1 s slices (1,000, a median
+        // of 40 events each), not the 20 that scaling Time by $TIMESTEP a second time gave (a "1 s" run)
         s.keywords.insert("$TIMESTEP".into(), "0.01".into());
         let e = flow_rate_esd(&s).unwrap();
-        assert!(e.slice_seconds.is_some() && e.slices == 20, "{e:?}");
+        assert!(e.slices == 1000 && e.slice_seconds.is_some_and(|w| (w - 0.1).abs() < 1e-3), "{e:?}");
+        assert!(e.slow >= 25 && e.fast >= 8, "the clog (3 s) and the burst (1 s) at 0.1 s resolution: {e:?}");
+    }
+
+    /// A real Aria file ($TIMESTEP 0.01, about 212 s): Time comes from the reader in seconds, so the flow rate is
+    /// judged in 0.1 s slices (about 2,100), not in the ~21 a second scaling by $TIMESTEP gave.
+    #[test]
+    fn a_real_run_is_judged_in_tenth_of_a_second_slices() {
+        let p = sf_fcs::test_assets().join("fcs/multi stain/multistain-bv421-pe-fitc-apc-bv711-AF700.fcs");
+        if !p.exists() {
+            eprintln!("SKIPPED: fixture missing");
+            return;
+        }
+        let s = LoadedSample::from_fcs(&p).unwrap();
+        let e = flow_rate_esd(&s).unwrap();
+        assert!((1_800..=2_400).contains(&e.slices), "{} slices", e.slices);
+        assert!(e.slice_seconds.is_some_and(|w| (w - 0.1).abs() < 0.005), "{:?}", e.slice_seconds);
     }
 
     #[test]
