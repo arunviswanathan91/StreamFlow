@@ -8642,3 +8642,19 @@ fn a_threshold_from_pooled_control_tubes_is_set_per_batch_and_placed() {
         assert!((share - 0.5).abs() < 0.03, "sample {s}: {share}");
     }
 }
+
+/// Found on real Aurora files (Spasic PBMC reference group): an unmixed file from a spectral cytometer carries an
+/// identity $SPILLOVER; it is recognised as unmixed and checked as such, not "compensated" with the identity.
+#[test]
+fn an_unmixed_spectral_file_with_an_identity_matrix_is_checked_as_unmixed() {
+    let mut app = App::new();
+    let mut rng = Rng::new(4);
+    let ev: Vec<f32> = (0..4000).flat_map(|i| [50_000.0, if i % 3 == 0 { 30_000.0 } else { 0.0 } as f32 + (rng.next_f64() * 400.0 - 200.0) as f32, (rng.next_f64() * 400.0 - 200.0) as f32]).collect();
+    let mut s = LoadedSample::synthetic("CD4 BV421 (Cells).fcs", &["FSC-A", "BV421-A", "PE-A"], vec![4_194_304.0; 3], ev);
+    s.keywords.insert("$CYT".into(), "Aurora".into());
+    s.keywords.insert("$SPILLOVER".into(), "2,BV421-A,PE-A,1,0,0,1".into());
+    assert!(s.unmixed_in_file() && s.precompensated() == vec!["BV421-A".to_string(), "PE-A".to_string()]);
+    app.session.add_sample(s);
+    let r = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(!r.is_error && r.text.contains("no matrix") && r.text.contains("already compensated or unmixed"), "{}", r.text);
+}

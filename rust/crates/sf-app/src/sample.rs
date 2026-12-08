@@ -199,7 +199,18 @@ impl LoadedSample {
             let u = c.to_ascii_uppercase();
             !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
         };
-        self.base_channels().iter().filter(|c| is_precompensated_name(c) && fl(c)).cloned().collect()
+        // a spectral cytometer's unmixed file names its channels by dye, with no prefix: all of them are unmixed
+        let whole = self.unmixed_in_file();
+        self.base_channels().iter().filter(|c| (whole || is_precompensated_name(c)) && fl(c)).cloned().collect()
+    }
+
+    /// The file was written already unmixed by a spectral cytometer: its embedded matrix is the identity (Cytek's
+    /// SpectroFlo writes one over the unmixed dye channels) and $CYT names a spectral instrument. Compensating such a
+    /// file with its identity matrix changes nothing, and its checks must be those for unmixed data.
+    pub fn unmixed_in_file(&self) -> bool {
+        let cyt = self.keywords.iter().find(|(k, _)| k.trim().trim_start_matches('$').eq_ignore_ascii_case("CYT")).map(|(_, v)| v.to_ascii_lowercase()).unwrap_or_default();
+        let spectral = ["aurora", "northern lights", "id7000", "sp6800", "discover s8", "facsdiscover"].iter().any(|k| cyt.contains(k));
+        spectral && self.embedded_spillover().and_then(Result::ok).is_some_and(|m| m.is_identity())
     }
 
     /// Fluorescence detectors that are not already derived `Comp-` channels.

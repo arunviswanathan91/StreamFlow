@@ -779,7 +779,8 @@ Physically impossible coefficient(s), likely a control on the wrong detector, a 
             Some("editor") => self.comp.matrix.clone().ok_or("the Compensation editor holds no matrix")?,
             Some("embedded") => s.embedded_spillover().ok_or(format!("sample {si}'s file has no matrix"))??,
             Some(o) => return Err(format!("matrix must be applied, editor or embedded, not '{o}'")),
-            None => match s.comp.clone().or_else(|| self.comp.matrix.clone()).or_else(|| s.embedded_spillover().and_then(Result::ok)) {
+            // an identity matrix in an unmixed file (SpectroFlo writes one) is no matrix to check
+            None => match s.comp.clone().or_else(|| self.comp.matrix.clone()).or_else(|| s.embedded_spillover().and_then(Result::ok).filter(|m| !m.is_identity())) {
                 Some(m) => m,
                 // already compensated or unmixed data: judged as they are (ALTRA-5)
                 None if !s.precompensated().is_empty() || s.unmixed => return self.c_check_unmixed(si, input),
@@ -852,7 +853,9 @@ Physically impossible coefficient(s), likely a control on the wrong detector, a 
                             let jj = m.detectors.iter().position(|x| x == det).unwrap_or(0);
                             let now = 100.0 * m.spill[i * n + jj];
                             let worked = now + 100.0 * (0..n).filter(|&k| k != i).map(|k| r[k] * m.spill[k * n + jj]).sum::<f64>();
-                            let advice = if (worked - now).abs() < 0.01 {
+                            let advice = if now < 0.005 && worked < 0.005 {
+                                format!("{d} into {det} is already 0.00 %, so a downward tilt cannot be spillover the matrix adds: look for an unmixing or autofluorescence error, or a control whose cells differ from the negatives")
+                            } else if (worked - now).abs() < 0.01 {
                                 format!("{d} into {det} is {now:.2} %, and changing it would not remove the tilt: it is carried through other rows of the matrix (the spillover of the detectors {d} spills into); correct those first")
                             } else {
                                 format!("{d} into {det} is {now:.2} %, try about {:.2} %", worked.max(0.0))
