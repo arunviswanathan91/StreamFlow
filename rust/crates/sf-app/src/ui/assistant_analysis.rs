@@ -255,6 +255,10 @@ impl App {
 ", no_subject.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")));
             }
         }
+        // stratified by batch (ALTRA-32): van Elteren's test, a Mann-Whitney within each stratum, combined
+        if let Some(strata) = input.get("strata").and_then(Json::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<String>>()) {
+            return self.a_compare_stratified(&groups, &raw, &strata, paired, family, &table, &metric.label(), &path, &chan);
+        }
         let c = sf_core::htest::compare_groups_with(&raw, paired, family)?;
         // -0.0 prints as "-0.0000"
         let stat = if c.statistic == 0.0 { 0.0 } else { c.statistic };
@@ -309,6 +313,67 @@ impl App {
             self.cmp.result = Some((format!("{} · {}", crate::stats_table::pop_label(&path), metric.label()), c.clone()));
         }
         self.status = format!("AI agent compared groups: {} p = {:.4}.", c.test, c.p);
+        Ok(out.trim_end().to_string())
+    }
+
+    /// compare_groups with `strata` (sample groups such as batches): van Elteren's stratified Mann-Whitney, so a
+    /// level that differs between batches does not hide or fake a group difference (ALTRA-32).
+    #[allow(clippy::too_many_arguments)]
+    fn a_compare_stratified(&mut self, groups: &[(String, Vec<usize>)], raw: &[(String, Vec<f64>)], strata: &[String], paired: bool, family: sf_core::htest::Family, table: &str, metric: &str, path: &[String], chan: &str) -> R<String> {
+        if groups.len() != 2 || paired || family != sf_core::htest::Family::Rank {
+            return Err("strata works with two unpaired groups and the rank test (van Elteren's stratified Mann-Whitney)".into());
+        }
+        if strata.len() < 2 {
+            return Err("name at least two sample groups as strata (e.g. the batches)".into());
+        }
+        let members: Vec<Vec<usize>> = strata.iter().map(|g| if self.session.group(g).is_some() { Ok(self.session.member_indices(g)) } else { Err(format!("there is no sample group '{g}'")) }).collect::<R<_>>()?;
+        let stratum_of = |si: usize| -> R<Option<usize>> {
+            let hits: Vec<usize> = (0..strata.len()).filter(|&k| members[k].contains(&si)).collect();
+            match hits.as_slice() {
+                [] => Ok(None),
+                [k] => Ok(Some(*k)),
+                _ => Err(format!("sample {si} is in more than one stratum ({}): strata must not overlap", hits.iter().map(|&k| strata[k].clone()).collect::<Vec<_>>().join(", "))),
+            }
+        };
+        let mut per: Vec<(Vec<f64>, Vec<f64>)> = vec![(vec![], vec![]); strata.len()];
+        let mut outside = Vec::new();
+        for (gi, (_, ms)) in groups.iter().enumerate() {
+            for (vi, &si) in ms.iter().enumerate() {
+                let v = raw[gi].1[vi];
+                if !v.is_finite() {
+                    continue;
+                }
+                match stratum_of(si)? {
+                    Some(k) => if gi == 0 { per[k].0.push(v) } else { per[k].1.push(v) },
+                    None => outside.push(si),
+                }
+            }
+        }
+        let pairs: Vec<(&[f64], &[f64])> = per.iter().map(|(a, b)| (a.as_slice(), b.as_slice())).collect();
+        let r = sf_core::htest::van_elteren(&pairs)?;
+        let (ga, gb) = (&groups[0].0, &groups[1].0);
+        let mut out = format!(
+            "{metric} of {}{}, per sample:\n{table}Van Elteren test ({ga} vs {gb}, Mann-Whitney within each of {} strata, combined): z = {:.4}, p = {:.4}{}.\n",
+            if path.is_empty() { "All Events".to_string() } else { path.join(" > ") },
+            if chan.is_empty() { String::new() } else { format!(" ({chan})") },
+            strata.len(),
+            r.statistic,
+            r.p,
+            if r.statistic > 0.0 { format!(" ({ga} higher)") } else if r.statistic < 0.0 { format!(" ({gb} higher)") } else { String::new() }
+        );
+        for (k, (a, b)) in per.iter().enumerate() {
+            if a.is_empty() || b.is_empty() {
+                out.push_str(&format!("  {}: {} {ga} and {} {gb} value(s): left out, a stratum needs both groups\n", strata[k], a.len(), b.len()));
+                continue;
+            }
+            let mw = sf_core::htest::mann_whitney_u(a, b).map(|t| format!("Mann-Whitney alone p = {:.4}", t.p)).unwrap_or_default();
+            out.push_str(&format!("  {}: {ga} n = {}, median {:.4}; {gb} n = {}, median {:.4}; {mw}\n", strata[k], a.len(), sf_core::stats::median(a), b.len(), sf_core::stats::median(b)));
+        }
+        if !outside.is_empty() {
+            out.push_str(&format!("  Left out, in no stratum: sample(s) {}\n", outside.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")));
+        }
+        out.push_str("  Normal approximation; with few samples per stratum read the per-stratum values too.\n");
+        self.status = format!("AI agent compared groups stratified by {}: van Elteren p = {:.4}.", strata.join(", "), r.p);
         Ok(out.trim_end().to_string())
     }
 

@@ -8586,3 +8586,27 @@ fn the_methods_text_covers_every_panel_and_nests_every_population_under_its_pare
     assert!(cells < small && small < other, "Small (first met in sample 1) goes under Cells, before Other:\n{m}");
     assert!(m.contains("Ends: Boolean: Cells/Small OR Cells/Big"), "{m}");
 }
+
+/// ALTRA-32: compare_groups stratified by batch (van Elteren) finds a difference that a batch shift hides.
+#[test]
+fn compare_groups_stratified_by_batch_sees_through_a_batch_shift() {
+    let mut app = App::new();
+    // event counts: within each batch group A has more; batch 2 has 1000 more for everyone
+    let counts = [[150, 160, 170, 180, 110, 120, 130, 140], [1150, 1160, 1170, 1180, 1110, 1120, 1130, 1140]];
+    for (b, row) in counts.iter().enumerate() {
+        for (k, &n) in row.iter().enumerate() {
+            let ev: Vec<f32> = (0..n).flat_map(|i| [i as f32, 1.0]).collect();
+            app.session.add_sample(LoadedSample::synthetic(&format!("b{b}_{k}.fcs"), &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+        }
+    }
+    for (name, s) in [("A", "[0,1,2,3,8,9,10,11]"), ("B", "[4,5,6,7,12,13,14,15]"), ("Batch1", "[0,1,2,3,4,5,6,7]"), ("Batch2", "[8,9,10,11,12,13,14,15]")] {
+        assert!(!app.run_tool("create_sample_group", &j(&format!(r#"{{"name":"{name}","samples":{s}}}"#))).is_error);
+    }
+    let plain = app.run_tool("compare_groups", &j(r#"{"groups":["A","B"],"metric":"count"}"#));
+    let strat = app.run_tool("compare_groups", &j(r#"{"groups":["A","B"],"metric":"count","strata":["Batch1","Batch2"]}"#));
+    assert!(!strat.is_error && strat.text.contains("Van Elteren test") && strat.text.contains("(A higher)") && strat.text.contains("Batch2: A n = 4"), "{}", strat.text);
+    let p = |t: &str, key: &str| -> f64 { let i = t.find(key).unwrap() + key.len(); t[i..].split(|c: char| !(c.is_ascii_digit() || c == '.')).next().unwrap().parse().unwrap() };
+    assert!(p(&strat.text, "p = ") < p(&plain.text, "p = "), "stratified\n{}\nplain\n{}", strat.text, plain.text);
+    // overlapping strata are refused
+    assert!(app.run_tool("compare_groups", &j(r#"{"groups":["A","B"],"metric":"count","strata":["Batch1","A"]}"#)).is_error);
+}

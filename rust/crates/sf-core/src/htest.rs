@@ -195,6 +195,42 @@ pub fn mann_whitney_u(x: &[f64], y: &[f64]) -> Result<TestResult, String> {
     Ok(TestResult { statistic: u1, p: (2.0 * normal_sf(z.abs())).min(1.0), method: "asymptotic" })
 }
 
+/// Van Elteren's test: Mann-Whitney stratified by blocks (batches), two-sided. Each stratum is ranked on its own
+/// (average ranks for ties) and its rank sum of `x` is weighted by 1 / (N_k + 1), so a batch that shifts every value
+/// does not count as a group difference (van Elteren 1960; SAS PROC FREQ CMH "row mean scores" with modified ridit
+/// scores). Normal approximation; a stratum missing either group adds nothing and is skipped. `statistic` is z.
+pub fn van_elteren(strata: &[(&[f64], &[f64])]) -> Result<TestResult, String> {
+    let (mut t, mut e, mut v, mut used) = (0.0, 0.0, 0.0, 0);
+    for (x, y) in strata {
+        if x.is_empty() || y.is_empty() {
+            continue;
+        }
+        if !all_finite(x) || !all_finite(y) {
+            return Err("van Elteren received non-finite values.".into());
+        }
+        let (n1, n2) = (x.len() as f64, y.len() as f64);
+        let n = n1 + n2;
+        let xy: Vec<f64> = x.iter().chain(y.iter()).copied().collect();
+        let (ranks, ties) = rank_average(&xy);
+        let w_k: f64 = ranks[..x.len()].iter().sum();
+        let tie_term: f64 = ties.iter().map(|t| t * t * t - t).sum();
+        let var = n1 * n2 / 12.0 * ((n + 1.0) - if n > 1.0 { tie_term / (n * (n - 1.0)) } else { 0.0 });
+        let w = 1.0 / (n + 1.0);
+        t += w * w_k;
+        e += w * n1 * (n + 1.0) / 2.0;
+        v += w * w * var;
+        used += 1;
+    }
+    if used == 0 {
+        return Err("no stratum has values in both groups".into());
+    }
+    if !(v > 0.0) {
+        return Ok(TestResult { statistic: 0.0, p: 1.0, method: "all values identical" });
+    }
+    let z = (t - e) / v.sqrt();
+    Ok(TestResult { statistic: z, p: (2.0 * normal_sf(z.abs())).min(1.0), method: "asymptotic" })
+}
+
 // ---- Wilcoxon signed-rank -------------------------------------------------------------------------------------
 
 /// Number of ways each signed-rank sum `0..=n(n+1)/2` arises from the subsets of `{1..n}`.
@@ -739,5 +775,23 @@ mod tests {
         assert!(close(out[0].mfi[0], 2.0, 1e-12) && close(out[0].mfi[4], 6.0, 1e-12));
         assert!(out[0].mfi[1].is_nan() && out[0].mfi[2].is_nan() && out[0].sd[3].is_nan(), "no events means NaN, never zero");
         assert!(kinetics(&[], 5).is_err());
+    }
+
+    #[test]
+    fn van_elteren_removes_a_batch_shift_and_keeps_a_group_difference() {
+        // within each batch group A is above group B; batch 2 is 100 higher for everyone
+        let (a1, b1) = ([5.0, 6.0, 7.0, 8.0], [1.0, 2.0, 3.0, 4.0]);
+        let (a2, b2) = ([105.0, 106.0, 107.0, 108.0], [101.0, 102.0, 103.0, 104.0]);
+        let r = van_elteren(&[(&a1, &b1), (&a2, &b2)]).unwrap();
+        assert!(r.statistic > 0.0 && r.p < 0.01, "{r:?}");
+        // the same values pooled: the batch shift swamps the difference
+        let pooled = mann_whitney_u(&[5.0, 6.0, 7.0, 8.0, 105.0, 106.0, 107.0, 108.0], &[1.0, 2.0, 3.0, 4.0, 101.0, 102.0, 103.0, 104.0]).unwrap();
+        assert!(pooled.p > r.p * 10.0, "pooled {} vs stratified {}", pooled.p, r.p);
+        // opposite directions in the two batches cancel
+        let c = van_elteren(&[(&a1, &b1), (&b2, &a2)]).unwrap();
+        assert!(c.p > 0.5, "{c:?}");
+        // a stratum with one group missing is skipped; none usable is an error
+        assert!(van_elteren(&[(&a1, &b1), (&a2, &[])]).is_ok());
+        assert!(van_elteren(&[(&a1, &[])]).is_err());
     }
 }
