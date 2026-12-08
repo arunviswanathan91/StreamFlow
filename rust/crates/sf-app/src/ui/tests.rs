@@ -8652,7 +8652,7 @@ fn an_unmixed_spectral_file_with_an_identity_matrix_is_checked_as_unmixed() {
     let ev: Vec<f32> = (0..4000).flat_map(|i| [50_000.0, if i % 3 == 0 { 30_000.0 } else { 0.0 } as f32 + (rng.next_f64() * 400.0 - 200.0) as f32, (rng.next_f64() * 400.0 - 200.0) as f32]).collect();
     let mut s = LoadedSample::synthetic("CD4 BV421 (Cells).fcs", &["FSC-A", "BV421-A", "PE-A"], vec![4_194_304.0; 3], ev);
     s.keywords.insert("$CYT".into(), "Aurora".into());
-    s.keywords.insert("$SPILLOVER".into(), "2,BV421-A,PE-A,1,0,0,1".into());
+    s.keywords.insert("$SPILLOVER".into(), "2,BV421-A,PE-A,1,0.000001,0.000001,1".into());
     assert!(s.unmixed_in_file() && s.precompensated() == vec!["BV421-A".to_string(), "PE-A".to_string()]);
     app.session.add_sample(s);
     let r = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));

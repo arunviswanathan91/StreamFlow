@@ -42,9 +42,11 @@ impl CompInfo {
         CompInfo { detectors, spill, source: "identity".into() }
     }
 
+    /// No spillover recorded: every coefficient within 1e-4 of the identity's. SpectroFlo writes 1e-6 off the diagonal
+    /// of an unmixed file's matrix, which is an identity for every purpose (0.0001 %).
     pub fn is_identity(&self) -> bool {
         let n = self.detectors.len();
-        (0..n * n).all(|q| self.spill[q] == if q / n == q % n { 1.0 } else { 0.0 })
+        (0..n * n).all(|q| (self.spill[q] - if q / n == q % n { 1.0 } else { 0.0 }).abs() <= 1e-4)
     }
 }
 
