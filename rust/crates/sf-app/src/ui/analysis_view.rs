@@ -911,7 +911,9 @@ impl App {
                 y0 = y0.min(b);
                 y1 = y1.max(b);
             }
-            let frame = Frame::new(rect, x0, x1.max(x0 + 1e-9), y0, y1.max(y0 + 1e-9));
+            let mut frame = Frame::new(rect, x0, x1.max(x0 + 1e-9), y0, y1.max(y0 + 1e-9));
+            frame.cofactor = cof.max(0.0);
+            frame.titles = Some((app.session.channel_label(&a_ch), app.session.channel_label(&p_ch)));
             frame.draw_axes(ui);
             let (mut tx, mut ty) = (tf(r.annexin_threshold), tf(r.pi_threshold));
             // the two threshold lines can be dragged; percentages are recomputed on all events on release
@@ -971,7 +973,7 @@ impl App {
                 };
                 painter.text(Pos2::new(rect.left() + fx * rect.width(), rect.top() + fy * rect.height()), Align2::CENTER_CENTER, format!("{txt}\n{pct:.1}%"), FontId::proportional(12.0), theme::plot_ink());
             }
-            ui.label(RichText::new(format!("x: {a_ch}   y: {p_ch}   (arcsinh display, {} of {} events drawn)", pts.len(), r.n)).size(11.0).color(theme::muted()));
+            ui.label(RichText::new(format!("x: {a_ch}   y: {p_ch}   (arcsinh display, ticks in data values; {} of {} events drawn)", pts.len(), r.n)).size(11.0).color(theme::muted()));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 phase_card(ui, "Live", q.live, G1, None);
@@ -1049,11 +1051,16 @@ pub(super) struct Frame {
     pub(super) y0: f64,
     pub(super) y1: f64,
     pub(super) x_ticks: bool,
+    /// The arcsinh cofactor the axes are drawn in (0 = linear): tick labels then show data values, not arcsinh
+    /// numbers (FR-19).
+    pub(super) cofactor: f64,
+    /// Axis titles (x, y), drawn under the x axis and beside the y axis.
+    pub(super) titles: Option<(String, String)>,
 }
 
 impl Frame {
     pub(super) fn new(outer: Rect, x0: f64, x1: f64, y0: f64, y1: f64) -> Frame {
-        Frame { rect: Rect::from_min_max(Pos2::new(outer.left() + 46.0, outer.top() + 10.0), Pos2::new(outer.right() - 12.0, outer.bottom() - 24.0)), x0, x1, y0, y1, x_ticks: true }
+        Frame { rect: Rect::from_min_max(Pos2::new(outer.left() + 46.0, outer.top() + 10.0), Pos2::new(outer.right() - 12.0, outer.bottom() - 24.0)), x0, x1, y0, y1, x_ticks: true, cofactor: 0.0, titles: None }
     }
     /// The data position of a screen point (the inverse of [`Frame::to_screen`]).
     pub(super) fn to_data(&self, p: Pos2) -> (f64, f64) {
@@ -1070,16 +1077,23 @@ impl Frame {
     pub(super) fn draw_axes(&self, ui: &egui::Ui) {
         let p = ui.painter();
         let grid = Stroke::new(1.0_f32, theme::plot_grid());
+        // ticks in data values: on an arcsinh axis, the value each grid line stands for
+        let value = |t: f64| if self.cofactor > 0.0 { self.cofactor * t.sinh() } else { t };
         for k in 0..=4 {
             let f = k as f32 / 4.0;
             let (y, x) = (self.rect.bottom() - f * self.rect.height(), self.rect.left() + f * self.rect.width());
             p.line_segment([Pos2::new(self.rect.left(), y), Pos2::new(self.rect.right(), y)], grid);
-            p.text(Pos2::new(self.rect.left() - 4.0, y), Align2::RIGHT_CENTER, short(self.y0 + (self.y1 - self.y0) * f as f64), FontId::proportional(10.0), theme::muted());
+            p.text(Pos2::new(self.rect.left() - 4.0, y), Align2::RIGHT_CENTER, short(value(self.y0 + (self.y1 - self.y0) * f as f64)), FontId::proportional(10.0), theme::muted());
             if self.x_ticks {
-                p.text(Pos2::new(x, self.rect.bottom() + 3.0), Align2::CENTER_TOP, short(self.x0 + (self.x1 - self.x0) * f as f64), FontId::proportional(10.0), theme::muted());
+                p.text(Pos2::new(x, self.rect.bottom() + 3.0), Align2::CENTER_TOP, short(value(self.x0 + (self.x1 - self.x0) * f as f64)), FontId::proportional(10.0), theme::muted());
             }
         }
         p.rect_stroke(self.rect, 0.0, Stroke::new(1.0_f32, theme::plot_axis()));
+        if let Some((xt, yt)) = &self.titles {
+            // inside the frame's corners: below the axis the tick labels take all the room there is
+            p.text(Pos2::new(self.rect.right() - 4.0, self.rect.bottom() - 3.0), Align2::RIGHT_BOTTOM, xt, FontId::proportional(11.0), theme::plot_ink());
+            p.text(Pos2::new(self.rect.left() + 4.0, self.rect.top() + 2.0), Align2::LEFT_TOP, yt, FontId::proportional(11.0), theme::plot_ink());
+        }
     }
     pub(super) fn bars(&self, ui: &egui::Ui, x: &[f64], y: &[f64], colour: Color32) {
         let p = ui.painter_at(self.rect);
