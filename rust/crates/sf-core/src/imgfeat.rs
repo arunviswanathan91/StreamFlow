@@ -75,9 +75,71 @@ impl MaskRule {
 pub fn mask(p: &Plane, rule: MaskRule) -> Result<(Vec<bool>, f64), String> {
     let t = match rule {
         MaskRule::Fixed(t) => t,
-        MaskRule::Otsu => threshold(&p.px.iter().map(|&v| v as f64).collect::<Vec<_>>(), ThresholdMethod::Otsu)?,
+        MaskRule::Otsu => {
+            let t = threshold(&p.px.iter().map(|&v| v as f64).collect::<Vec<_>>(), ThresholdMethod::Otsu)?;
+            if separation(p, t) < MIN_SEPARATION {
+                // no object: Otsu always splits, even pure noise (into its two halves)
+                return Ok((vec![false; p.px.len()], t));
+            }
+            t
+        }
     };
     Ok((p.px.iter().map(|&v| (v as f64) > t).collect(), t))
+}
+
+/// The smallest gap between the mean above and the mean below an Otsu threshold, in units of the frame's pixel
+/// noise, for the part above to count as an object. Otsu splits a frame of pure Gaussian noise into its halves, whose
+/// means differ by 2·sqrt(2/π)·σ ≈ 1.6σ; a real object over a noisy background stands far higher (the dimmest cells
+/// in the test frames are 7σ above it). 4σ leaves room on both sides.
+pub const MIN_SEPARATION: f64 = 4.0;
+
+/// The frame's pixel noise σ, from neighbouring pixels: their differences are N(0, 2σ²) wherever the scene is flat,
+/// so the median absolute difference is 0.6745·sqrt(2)·σ (the first-difference estimator, Rice 1984, with the MAD
+/// scale of a normal). Object edges touch few pairs and the median ignores them. 0 for a noise-free frame.
+pub fn noise_sd(p: &Plane) -> f64 {
+    let mut d: Vec<f64> = Vec::with_capacity(p.px.len());
+    for y in 0..p.h {
+        for x in 0..p.w.saturating_sub(1) {
+            let (a, b) = (p.px[y * p.w + x], p.px[y * p.w + x + 1]);
+            if a.is_finite() && b.is_finite() {
+                d.push((a - b).abs() as f64);
+            }
+        }
+    }
+    if d.is_empty() {
+        return 0.0;
+    }
+    crate::stats::median(&d) / (0.674_489_75 * std::f64::consts::SQRT_2)
+}
+
+/// How far the pixels above `t` stand above those at or below it, in noise SDs (infinite on a noise-free frame
+/// with two levels, 0 when nothing is above `t`).
+pub fn separation(p: &Plane, t: f64) -> f64 {
+    let (mut s0, mut n0, mut s1, mut n1) = (0.0, 0usize, 0.0, 0usize);
+    for &v in &p.px {
+        if !v.is_finite() {
+            continue;
+        }
+        if v as f64 > t {
+            s1 += v as f64;
+            n1 += 1;
+        } else {
+            s0 += v as f64;
+            n0 += 1;
+        }
+    }
+    if n0 == 0 || n1 == 0 {
+        return 0.0;
+    }
+    let gap = s1 / n1 as f64 - s0 / n0 as f64;
+    let sd = noise_sd(p);
+    if sd > 0.0 {
+        gap / sd
+    } else if gap > 0.0 {
+        f64::INFINITY
+    } else {
+        0.0
+    }
 }
 
 /// The median of the pixels outside the mask (0 when the mask covers the whole image).
@@ -363,6 +425,12 @@ pub fn feature_names(channels: &[String], spec: &FeatureSpec) -> Vec<String> {
     out
 }
 
+/// Which channels of one event's features (in [`feature_names`] order) have an object, i.e. a non-empty mask.
+pub fn objects(features: &[f64], n_channels: usize, spec: &FeatureSpec) -> Vec<bool> {
+    let per = SHAPE.len() + if spec.texture { HARALICK.len() + ZERNIKE_ORDERS.len() } else { 0 };
+    (0..n_channels).map(|c| features.get(c * per).is_some_and(|a| a.is_finite() && *a > 0.0)).collect()
+}
+
 /// Every feature of one event's image (`planes`: one per channel, all the same size), in [`feature_names`] order.
 pub fn event_features(planes: &[Plane], spec: &FeatureSpec) -> Result<Vec<f64>, String> {
     if let Some(p) = planes.iter().find(|p| p.w != planes[0].w || p.h != planes[0].h) {
@@ -612,5 +680,52 @@ mod tests {
         assert_eq!(nn[0].0, 1, "{nn:?}");
         assert_eq!(nn.len(), 2);
         assert!(nn[0].1 <= nn[1].1);
+    }
+
+    /// Seeded Gaussian noise of SD `sd` added to a plane (Box-Muller).
+    fn noisy(p: &Plane, sd: f64, seed: u64) -> Plane {
+        let mut r = crate::rng::Rng::new(seed);
+        let px = p
+            .px
+            .iter()
+            .map(|&v| {
+                let (u1, u2) = (r.next_f64().max(1e-12), r.next_f64());
+                v + (sd * (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()) as f32
+            })
+            .collect();
+        Plane::new(p.w, p.h, px).unwrap()
+    }
+
+    #[test]
+    fn a_frame_without_contrast_has_no_mask_and_a_dim_cell_keeps_its_own() {
+        let blank = ellipse(80, 80, 40.0, 40.0, 1.0, 1.0, 0.0, 100.0);
+        for seed in 1..=20 {
+            let f = noisy(&blank, 6.0, seed);
+            // the noise estimate recovers the noise
+            assert!((noise_sd(&f) - 6.0).abs() < 0.5, "seed {seed}: {}", noise_sd(&f));
+            // Otsu alone splits pure noise into halves about 1.6 sigma apart; that is no object
+            let t = threshold(&f.px.iter().map(|&v| v as f64).collect::<Vec<_>>(), ThresholdMethod::Otsu).unwrap();
+            let s = separation(&f, t);
+            assert!(s > 1.2 && s < 2.2, "seed {seed}: {s}");
+            let (m, _) = mask(&f, MaskRule::Otsu).unwrap();
+            assert!(m.iter().all(|&x| !x), "seed {seed}: a blank frame has an empty mask");
+            let feats = event_features(&[f.clone()], &FeatureSpec::default()).unwrap();
+            assert_eq!(feats[0], 0.0);
+            assert!(feats[1..].iter().all(|v| v.is_nan()));
+            assert_eq!(objects(&feats, 1, &FeatureSpec::default()), vec![false]);
+        }
+        // a dim cell, 7 sigma over the background (the dimmest test cells): masked, close to its true area
+        let dim = noisy(&ellipse(80, 80, 40.0, 40.0, 12.0, 12.0, 42.0, 100.0), 6.0, 7);
+        let (m, _) = mask(&dim, MaskRule::Otsu).unwrap();
+        let area = m.iter().filter(|&&x| x).count() as f64;
+        let truth = ellipse(80, 80, 40.0, 40.0, 12.0, 12.0, 1.0, 0.0).px.iter().filter(|&&v| v > 0.5).count() as f64;
+        assert!((area - truth).abs() < 0.15 * truth, "{area} vs {truth}");
+        // one small bright spot on noise (40 px of 6400) is an object too
+        let spot = noisy(&ellipse(80, 80, 30.0, 50.0, 3.5, 3.5, 600.0, 100.0), 6.0, 9);
+        let (m, _) = mask(&spot, MaskRule::Otsu).unwrap();
+        let n = m.iter().filter(|&&x| x).count();
+        assert!((30..=50).contains(&n), "{n}");
+        // a fixed level is the user's own: it is not second-guessed
+        assert!(mask(&noisy(&blank, 6.0, 3), MaskRule::Fixed(100.0)).unwrap().0.iter().any(|&x| x));
     }
 }

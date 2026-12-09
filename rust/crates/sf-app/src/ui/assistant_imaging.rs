@@ -157,7 +157,19 @@ impl App {
             let bg = imgfeat::background(p, &m);
             let sh = imgfeat::shape(p, &m, bg);
             let (lo, hi) = p.px.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
-            t.push_str(&format!("  {}: pixels {} to {}; Otsu mask {} px (above {}), background {}, intensity {}\n", names.get(k).cloned().unwrap_or_default(), fmt(lo as f64), fmt(hi as f64), sh.area, fmt(lvl), fmt(bg), fmt(sh.total)));
+            let nm = names.get(k).cloned().unwrap_or_default();
+            if sh.area > 0.0 {
+                t.push_str(&format!("  {nm}: pixels {} to {}; Otsu mask {} px (above {}), background {}, intensity {}\n", fmt(lo as f64), fmt(hi as f64), sh.area, fmt(lvl), fmt(bg), fmt(sh.total)));
+            } else {
+                t.push_str(&format!(
+                    "  {nm}: pixels {} to {}; no object: no contrast above the noise (Otsu's two sides only {:.1} noise SDs apart, under {}; noise SD {}), so no mask and no features\n",
+                    fmt(lo as f64),
+                    fmt(hi as f64),
+                    imgfeat::separation(p, lvl),
+                    imgfeat::MIN_SEPARATION,
+                    fmt(imgfeat::noise_sd(p))
+                ));
+            }
         }
         png_out(t.trim_end().to_string(), w, h, &rgba)
     }
@@ -298,6 +310,12 @@ impl App {
             let full: Vec<String> = names.iter().map(|f| format!("{IMG_PREFIX}{f}")).collect();
             self.session.set_image_features(si, full.clone(), cols.clone())?;
             out.push_str(&format!("Sample {si} {sname}: {} feature channels on {} events with an image{}.\n", full.len(), rows.len(), if bad > 0 { format!("; {bad} image(s) could not be read (first: {})", first.unwrap_or_default()) } else { String::new() }));
+            let objs: Vec<Vec<bool>> = feats.iter().map(|f| imgfeat::objects(f, link.channel_names.len(), &spec)).collect();
+            out.push_str(&format!(
+                "  Events with an object per channel (a mask; frames with no contrast above the noise have none, and their features are empty): {}; no object in any channel: {}.\n",
+                link.channel_names.iter().enumerate().map(|(c, nm)| format!("{nm} {}", objs.iter().filter(|o| o[c]).count())).collect::<Vec<_>>().join(", "),
+                objs.iter().filter(|o| !o.iter().any(|&x| x)).count()
+            ));
             if out.lines().count() < 3 {
                 for (k, nm) in full.iter().enumerate().take(40) {
                     let v: Vec<f64> = cols[k].iter().filter(|x| x.is_finite()).map(|&x| x as f64).collect();
@@ -325,20 +343,24 @@ impl App {
 
     // ---- I7 (classical) --------------------------------------------------------------------------------------
 
-    /// Features of up to `max` seeded-random rows (with images) of a population: `(rows, features)`.
-    fn im_class_rows(&mut self, si: usize, node: NodeId, max: usize, seed: u64, spec: &FeatureSpec) -> R<(Vec<usize>, Vec<Vec<f64>>)> {
+    /// Features of up to `max` seeded-random rows (with images) of a population: `(rows, features, left out)`. An
+    /// image that could not be read, or with no object in any channel (every mask empty), is left out and counted.
+    #[allow(clippy::type_complexity)]
+    fn im_class_rows(&mut self, si: usize, node: NodeId, max: usize, seed: u64, spec: &FeatureSpec) -> R<(Vec<usize>, Vec<Vec<f64>>, usize)> {
         let mut rows = self.im_rows(si, node)?;
         if rows.len() > max {
             let pick = sf_core::rng::Rng::new(seed).choose_sorted(rows.len(), max);
             rows = pick.into_iter().map(|k| rows[k]).collect();
         }
         let link = self.im_link_of(si)?.clone();
+        let nch = link.channel_names.len();
         let (f, _, first) = imaging::features_for(&link, self.session.sample(si), &rows, spec);
-        let keep: Vec<usize> = (0..rows.len()).filter(|&k| f[k].iter().any(|v| v.is_finite())).collect();
+        let keep: Vec<usize> = (0..rows.len()).filter(|&k| imgfeat::objects(&f[k], nch, spec).iter().any(|&o| o)).collect();
         if keep.is_empty() && !rows.is_empty() {
-            return Err(format!("no image of sample {si}'s population could be measured{}", first.map(|e| format!(": {e}")).unwrap_or_default()));
+            return Err(format!("no image of sample {si}'s population has an object to measure{}", first.map(|e| format!(" ({e})")).unwrap_or_default()));
         }
-        Ok((keep.iter().map(|&k| rows[k]).collect(), keep.iter().map(|&k| f[k].clone()).collect()))
+        let left = rows.len() - keep.len();
+        Ok((keep.iter().map(|&k| rows[k]).collect(), keep.iter().map(|&k| f[k].clone()).collect(), left))
     }
 
     fn im_train(&mut self, input: &Json) -> R<String> {
@@ -354,6 +376,7 @@ impl App {
         let mut spec0: Option<FeatureSpec> = None;
         let mut x: Vec<Vec<f64>> = Vec::new();
         let mut y: Vec<usize> = Vec::new();
+        let mut left_out = 0usize;
         for (k, c) in classes.iter().enumerate() {
             let label = c.get("label").and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("each class needs a 'label'")?.to_string();
             let si = self.sample_arg(c)?;
@@ -366,7 +389,8 @@ impl App {
             }
             let spec = self.im_spec(si, input, true)?;
             spec0.get_or_insert(spec.clone());
-            let (_, f) = self.im_class_rows(si, node, max, seed.wrapping_add(k as u64), &spec)?;
+            let (_, f, left) = self.im_class_rows(si, node, max, seed.wrapping_add(k as u64), &spec)?;
+            left_out += left;
             let li = labels.iter().position(|l| *l == label).unwrap_or_else(|| {
                 labels.push(label.clone());
                 labels.len() - 1
@@ -397,6 +421,9 @@ impl App {
         };
         let channels = channels.unwrap();
         let spec = spec0.unwrap();
+        // the channels the training events (nearly) always had an object in
+        let with_obj: Vec<usize> = (0..channels.len()).map(|c| x.iter().filter(|f| imgfeat::objects(f, channels.len(), &spec)[c]).count()).collect();
+        let required: Vec<bool> = with_obj.iter().map(|&k| k as f64 >= 0.95 * x.len() as f64).collect();
         let fnames = imgfeat::feature_names(&channels, &spec);
         let (n, p) = (y.len(), fnames.len());
         let flat: Vec<f64> = x.into_iter().flatten().collect();
@@ -410,7 +437,7 @@ impl App {
             }
         }
         let acc = forest.oob_accuracy(&z, &y);
-        let imp = forest.permutation_importance(&z, &y, 3, seed);
+        let imp = forest.oob_permutation_importance(&z, &y, seed.wrapping_add(0x1A9));
         let mut order: Vec<usize> = (0..p).collect();
         order.sort_by(|&a, &b| imp[b].total_cmp(&imp[a]));
         let mut t = format!(
@@ -431,12 +458,21 @@ impl App {
         for (l, row) in conf.iter().enumerate() {
             t.push_str(&format!("  {:<16}{}\n", labels[l], row.iter().map(|c| format!("{c:>12}")).collect::<String>()));
         }
-        t.push_str("Most useful features (drop in training accuracy when shuffled):\n");
+        t.push_str("Most useful features (mean drop in each tree's out-of-bag accuracy when the feature is shuffled; Breiman 2001):\n");
         for &k in order.iter().take(8) {
             t.push_str(&format!("  {}: {:.3}\n", fnames[k], imp[k]));
         }
+        if left_out > 0 {
+            t.push_str(&format!("Left out of training: {left_out} event(s) whose image could not be read or has no object in any channel (every mask empty).\n"));
+        }
+        let req: Vec<&str> = channels.iter().zip(&required).filter(|(_, &r)| r).map(|(c, _)| c.as_str()).collect();
+        t.push_str(&format!(
+            "Objects per channel in the training events: {}. classify_images leaves unassigned any event without an object in {}.\n",
+            channels.iter().zip(&with_obj).map(|(c, k)| format!("{c} {k} of {n}")).collect::<Vec<_>>().join(", "),
+            if req.is_empty() { "any channel".to_string() } else { req.join(" and ") }
+        ));
         t.push_str("The classifier is kept for this session only (not saved with the workspace). Use classify_images to apply it.");
-        self.session.images.models.insert(name.clone(), ImageModel { classes: labels, channels, spec, feature_names: fnames, forest, means, sds, summary: t.clone() });
+        self.session.images.models.insert(name.clone(), ImageModel { classes: labels, channels, spec, feature_names: fnames, forest, means, sds, required, summary: t.clone() });
         self.status = format!("Image classifier {name} trained.");
         Ok(t)
     }
@@ -450,14 +486,32 @@ impl App {
             return Err(format!("sample {si}'s image channels ({}) are not the classifier's ({})", self.im_link_of(si)?.channel_names.join(", "), model.channels.join(", ")));
         }
         let min_p = num(input, "min_probability").unwrap_or(0.0).clamp(0.0, 1.0);
+        let all = self.session.population_rows(si, node)?;
         let rows = self.im_rows(si, node)?;
         let link = self.im_link_of(si)?.clone();
-        let (feats, bad, _) = imaging::features_for(&link, self.session.sample(si), &rows, &model.spec);
+        let nch = link.channel_names.len();
+        let (feats, _, _) = imaging::features_for(&link, self.session.sample(si), &rows, &model.spec);
         let k = model.classes.len();
         let mut groups: Vec<Vec<u32>> = vec![Vec::new(); k + 1];
         let mut prob_sum = vec![0.0; k];
+        // why an event is left unassigned: no image, image unreadable, no object where the classifier needs one,
+        // below min_probability
+        let mut why = [0usize; 4];
+        let with: std::collections::HashSet<usize> = rows.iter().copied().collect();
+        for &r in all.iter().filter(|r| !with.contains(r)) {
+            groups[k].push(r as u32);
+            why[0] += 1;
+        }
+        let needed = |obj: &[bool]| if model.required.iter().any(|&q| q) { model.required.iter().zip(obj).all(|(q, o)| !q || *o) } else { obj.iter().any(|&o| o) };
         for (&r, f) in rows.iter().zip(&feats) {
             if !f.iter().any(|v| v.is_finite()) {
+                groups[k].push(r as u32);
+                why[1] += 1;
+                continue;
+            }
+            if !needed(&imgfeat::objects(f, nch, &model.spec)) {
+                groups[k].push(r as u32);
+                why[2] += 1;
                 continue;
             }
             let z: Vec<f64> = f.iter().enumerate().map(|(c, v)| if v.is_finite() { (v - model.means[c]) / model.sds[c] } else { 0.0 }).collect();
@@ -468,23 +522,36 @@ impl App {
                 prob_sum[best] += pr[best];
             } else {
                 groups[k].push(r as u32);
+                why[3] += 1;
             }
         }
+        groups[k].sort_unstable();
         let mut named: Vec<(String, Vec<u32>)> = model.classes.iter().enumerate().map(|(c, l)| (format!("{mname}: {l}"), groups[c].clone())).collect();
-        if min_p > 0.0 {
+        if !groups[k].is_empty() {
             named.push((format!("{mname}: unassigned"), groups[k].clone()));
         }
-        let total: usize = named.iter().map(|g| g.1.len()).sum();
+        let classified: usize = groups[..k].iter().map(Vec::len).sum();
         self.session.add_index_populations(si, node, named.clone())?;
-        let mut t = format!("Classified {total} events with an image in sample {si} with \"{mname}\"{}; populations made under the population (one undo step):\n", if min_p > 0.0 { format!(" (a class only when its probability is at least {min_p})") } else { String::new() });
+        let mut t = format!("Classified {classified} of the population's {} events in sample {si} with \"{mname}\"{}; populations made under the population (one undo step):\n", all.len(), if min_p > 0.0 { format!(" (a class only when its probability is at least {min_p})") } else { String::new() });
         for (c, (nm, g)) in named.iter().enumerate() {
-            t.push_str(&format!("  {nm}: {} events ({:.1}%){}\n", g.len(), 100.0 * g.len() as f64 / total.max(1) as f64, if c < k && !g.is_empty() { format!(", mean probability {:.2}", prob_sum[c] / g.len() as f64) } else { String::new() }));
+            t.push_str(&format!("  {nm}: {} events ({:.1}%){}\n", g.len(), 100.0 * g.len() as f64 / all.len().max(1) as f64, if c < k && !g.is_empty() { format!(", mean probability {:.2}", prob_sum[c] / g.len() as f64) } else { String::new() }));
         }
-        if bad > 0 {
-            t.push_str(&format!("{bad} image(s) could not be read and are in no class.\n"));
+        if !groups[k].is_empty() {
+            let req: Vec<&str> = model.channels.iter().zip(&model.required).filter(|(_, &q)| q).map(|(c, _)| c.as_str()).collect();
+            let parts: Vec<String> = [
+                (why[0], "no image".to_string()),
+                (why[1], "image could not be read".to_string()),
+                (why[2], format!("no object (empty mask) in {}", if req.is_empty() { "any channel".to_string() } else { req.join(" or ") })),
+                (why[3], format!("no class reached probability {min_p}")),
+            ]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, w)| format!("{n} {w}"))
+            .collect();
+            t.push_str(&format!("Unassigned, never forced into a class: {}.\n", parts.join("; ")));
         }
         t.push_str("Check some of each class with image_wall before trusting the counts.");
-        self.status = format!("{total} events classified by {mname}.");
+        self.status = format!("{classified} events classified by {mname}.");
         Ok(t)
     }
 
@@ -500,18 +567,22 @@ impl App {
             return Err(format!("No image data: event {row} of sample {si} has no image"));
         }
         let img_cols: Vec<usize> = (0..s.channels.len()).filter(|&c| s.channels[c].starts_with(IMG_PREFIX)).collect();
+        let chans = self.im_link_of(si)?.channel_names.clone();
         let mut pool = self.im_rows(si, node)?;
-        let (how, feats): (String, Vec<Vec<f64>>);
+        let (how, mut feats): (String, Vec<Vec<f64>>);
+        // which image channels have an object (a non-empty mask), per pool event
+        let objs: Vec<Vec<bool>>;
         let mut capped = None;
         if !img_cols.is_empty() && !flag(input, "recompute", false) {
             // the Img- channels already computed: every event of the population, fast
             let s = self.session.sample(si);
             let d = s.channels.len();
-            pool.retain(|&r| img_cols.iter().any(|&c| s.events[r * d + c].is_finite()));
             if !pool.contains(&row) {
                 pool.push(row);
             }
             feats = pool.iter().map(|&r| img_cols.iter().map(|&c| s.events[r * d + c] as f64).collect()).collect();
+            let area: Vec<Option<usize>> = chans.iter().map(|ch| s.channel_index(&format!("{IMG_PREFIX}{ch}-Area"))).collect();
+            objs = pool.iter().map(|&r| area.iter().map(|a| a.is_some_and(|c| s.events[r * d + c].is_finite() && s.events[r * d + c] > 0.0)).collect()).collect();
             how = format!("the {} Img- feature channels already computed", img_cols.len());
         } else {
             if pool.len() > max_pool {
@@ -525,9 +596,21 @@ impl App {
             let spec = self.im_spec(si, input, true)?;
             let link = self.im_link_of(si)?.clone();
             let (f, _, _) = imaging::features_for(&link, self.session.sample(si), &pool, &spec);
+            objs = f.iter().map(|x| imgfeat::objects(x, chans.len(), &spec)).collect();
             feats = f;
             how = format!("shape, texture and Zernike features computed now (mask by {})", spec.rule.label());
         }
+        // only events whose objects are in the same channels as the picked one's: elsewhere their features are
+        // undefined (NaN) and would be compared as if they sat at the average
+        let qi0 = pool.iter().position(|&r| r == row).unwrap();
+        let want = objs[qi0].clone();
+        if !want.iter().any(|&o| o) {
+            return Err(format!("event {row} of sample {si} has no object in any image channel (every mask empty: no contrast above the noise), so there is nothing to match"));
+        }
+        let keep: Vec<usize> = (0..pool.len()).filter(|&q| objs[q] == want).collect();
+        let excluded = pool.len() - keep.len();
+        pool = keep.iter().map(|&q| pool[q]).collect();
+        feats = keep.iter().map(|&q| std::mem::take(&mut feats[q])).collect();
         let p = feats.first().map_or(0, |f| f.len());
         let n = pool.len();
         let flat: Vec<f64> = feats.iter().flatten().copied().collect();
@@ -540,6 +623,10 @@ impl App {
             capped.map(|c| format!(" (a seeded random {n} of its {c} events with an image; raise max_pool or compute_image_features for all)")).unwrap_or_default()
         );
         t.push_str(&near.iter().map(|(q, d)| format!("{} ({d:.2})", pool[*q])).collect::<Vec<_>>().join(", "));
+        if excluded > 0 {
+            let has: Vec<&str> = chans.iter().zip(&want).filter(|(_, &o)| o).map(|(c, _)| c.as_str()).collect();
+            t.push_str(&format!("\nNot compared: {excluded} event(s) whose objects are not in the same channels as event {row}'s ({}): no object where it has one, or one where it has none (empty masks have no features).", has.join(", ")));
+        }
         if let Some(pn) = text(input, "population_name") {
             let mut rows: Vec<u32> = std::iter::once(row as u32).chain(near.iter().map(|(q, _)| pool[*q] as u32)).collect();
             rows.sort_unstable();
@@ -735,6 +822,58 @@ mod tests {
         assert!(!s.is_error && s.png.is_some() && s.text.contains("2 event(s)"), "{}", s.text);
         assert_eq!(app.session.count(0, app.session.tree(0).find(&["Set: fav"]).unwrap()), 2);
         assert!(app.session.to_workspace_json().get("images").and_then(|i| i.get("sets")).and_then(|s| s.get("fav")).is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn blank_frames_have_no_mask_are_never_forced_into_a_class_and_are_not_compared() {
+        let (mut app, d) = app_with_images("blank");
+        // events 3 and 9: frames of background and camera noise only (100 +- 6), every channel
+        let mut r = sf_core::rng::Rng::new(4);
+        let mut noise = || -> Vec<u16> {
+            (0..48 * 48)
+                .map(|_| {
+                    let (u1, u2) = (r.next_f64().max(1e-12), r.next_f64());
+                    (100.0 + 6.0 * (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()).round() as u16
+                })
+                .collect()
+        };
+        for k in [3usize, 9] {
+            let planes = vec![noise(), noise(), noise()];
+            fixture::write_tiff(&d.join("images").join("00000000").join(format!("{:08}.tiff", k + 1)), &planes, 48, 48);
+        }
+        let e = app.run_tool("get_event_image", &j(r#"{"event":3}"#));
+        assert!(!e.is_error && e.text.matches("no object: no contrast above the noise").count() == 3, "{}", e.text);
+        let f = app.run_tool("compute_image_features", &j(r#"{"texture":true}"#));
+        assert!(f.text.contains("Ch1 37, Ch2 37, Ch3 37; no object in any channel: 2"), "{}", f.text);
+        let area = column(&app, "Img-Ch1-Area");
+        let ecc = column(&app, "Img-Ch3-Eccentricity");
+        for k in [3, 9] {
+            assert_eq!(area[k], 0.0, "event {k}: a blank frame has an empty mask, not half the frame");
+            assert!(ecc[k].is_nan());
+        }
+        assert!(!app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Elongated","type":"interval","x_channel":"Img-Ch3-Eccentricity","x_min":0.6,"x_max":1.0}"#)).is_error);
+        assert!(!app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Round","type":"interval","x_channel":"Img-Ch3-Eccentricity","x_min":0.0,"x_max":0.6}"#)).is_error);
+        let t = app.run_tool("train_image_classifier", &j(r#"{"name":"shape","classes":[{"label":"elongated","population":["Elongated"]},{"label":"round","population":["Round"]}],"trees":60,"seed":3}"#));
+        assert!(!t.is_error && t.text.contains("Breiman 2001") && t.text.contains("leaves unassigned any event without an object in Ch1 and Ch2 and Ch3"), "{}", t.text);
+        // the most useful feature is credited (out of bag), not 0.000 as the drop in training accuracy gave
+        let top: f64 = t.text.split("Breiman 2001):\n").nth(1).and_then(|s| s.lines().next()).and_then(|l| l.rsplit(": ").next()).and_then(|v| v.trim().parse().ok()).unwrap();
+        assert!(top > 0.0, "{}", t.text);
+        let c = app.run_tool("classify_images", &j(r#"{"model":"shape"}"#));
+        assert!(!c.is_error, "{}", c.text);
+        let node = |app: &App, n: &str| app.session.tree(0).find(&[n]).unwrap();
+        let un = node(&app, "shape: unassigned");
+        assert_eq!(app.session.population_rows(0, un).unwrap(), vec![3, 7, 9], "{}", c.text);
+        assert!(c.text.contains("1 no image; 2 no object (empty mask) in Ch1 or Ch2 or Ch3"), "{}", c.text);
+        let (el, ro) = (node(&app, "shape: elongated"), node(&app, "shape: round"));
+        assert_eq!(app.session.count(0, el) + app.session.count(0, ro), 37);
+        // find similar: blank frames are never candidates, and a blank frame cannot be matched
+        let s = app.run_tool("find_similar_images", &j(r#"{"event":0,"k":40}"#));
+        let list: Vec<usize> = s.text.lines().nth(1).unwrap().split(", ").map(|x| x.split(' ').next().unwrap().parse().unwrap()).collect();
+        assert!(!list.contains(&3) && !list.contains(&9) && list.len() == 36, "{}", s.text);
+        assert!(s.text.contains("Not compared: 2 event(s)"), "{}", s.text);
+        let q = app.run_tool("find_similar_images", &j(r#"{"event":3}"#));
+        assert!(q.is_error && q.text.contains("no object in any image channel"), "{}", q.text);
         let _ = std::fs::remove_dir_all(&d);
     }
 
