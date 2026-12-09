@@ -488,13 +488,14 @@ impl App {
             ui,
             "Cleaning",
             "run_qc",
-            "Removes the events acquired while the run was unstable, with one of four published methods, each written from its paper and checked against the authors' R package. The charts show the whole run; shaded stretches are where events were removed.",
+            "Removes the events acquired while the run was unstable, with StreamFLOW QC or one of four published methods (each written from its paper and checked against the authors' R package). The charts show the whole run; shaded stretches are where events were removed.",
         );
-        const TIPS: [&str; 4] = [
+        const TIPS: [&str; 5] = [
             "PeacoQC (Emmaneel 2022): per channel, the density peaks of each stretch of events traced over the run; an isolation tree and a MAD test remove stretches that move.",
             "flowAI (Monaco 2016): flow rate (clogs, bursts), signal (keeps the longest stretch with no shift in any channel) and dynamic range.",
             "flowCut (Meskas 2023): short, sharp disturbances in segments of 500 events; cleans only when the file fails its tests.",
             "flowClean (Fletez-Brant 2016): stretches where the mix of marker-high and marker-low cells shifts.",
+            "StreamFLOW QC (StreamFLOW's own): short faults (clogs, bubbles, bursts, laser dips) and lasting ones (a detector's gain changed, an unsteady start) from the rate, the cells' populations, the stream's steadiness and each channel's gain; slow drift is reported, not removed.",
         ];
         ui.horizontal(|ui| {
             ui.label("Method");

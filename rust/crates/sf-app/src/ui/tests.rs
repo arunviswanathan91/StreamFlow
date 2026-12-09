@@ -4017,6 +4017,21 @@ fn snapshots() {
         }
         last.unwrap()
     };
+    if want.iter().any(|w| w == "qcclean") {
+        // the QC screen's Cleaning view on one Treg-exp01 tube (SF_QC_FILE, default the Zombie AF700 tube) with one method
+        // (SF_QC_METHOD, default StreamFLOW QC), for the design demo
+        let choice = app.theme_choice;
+        let mut app = App::new();
+        app.theme_choice = choice;
+        app.load_files(&[dir.join(std::env::var("SF_QC_FILE").unwrap_or_else(|_| "TREG_ZOMBIE AL700_003.fcs".into()))]);
+        app.show_qc_cleaning(&std::env::var("SF_QC_METHOD").unwrap_or_else(|_| "streamflow".into()));
+        let _ = run(&mut app, &mut snap, &mut t, 4);
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("qcclean-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
     if want.iter().any(|w| w == "wizard") {
         let mut all: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "fcs")).collect();
         all.sort();
@@ -6760,6 +6775,44 @@ fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
 }
 
 #[test]
+fn an_agent_saves_the_before_and_after_picture_of_a_qc_cleaning() {
+    // a run of two populations whose CD3 level drops by half for a tenth of the run: StreamFLOW QC removes it, and
+    // the report shows it and names CD3 as the channel the cleaning moved
+    let mut app = App::new();
+    let mut rng = Rng::new(41);
+    let mut ev: Vec<f32> = Vec::new();
+    let n = 40_000;
+    for i in 0..n {
+        let t = 1000.0 * i as f64 / n as f64;
+        let bright = rng.next_f64() < 0.5;
+        let mut cd3 = if bright { 20_000.0 } else { 300.0 } * (0.85 + 0.3 * rng.next_f64());
+        if (500.0..600.0).contains(&t) && bright {
+            cd3 *= 0.5;
+        }
+        ev.extend([(50_000.0 + 8000.0 * rng.next_f64()) as f32, (20_000.0 + 5000.0 * rng.next_f64()) as f32, cd3 as f32, (1000.0 * (0.8 + 0.4 * rng.next_f64())) as f32, t as f32]);
+    }
+    app.session.add_sample(LoadedSample::synthetic("dip.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A", "Time"], vec![262_144.0, 262_144.0, 262_144.0, 262_144.0, 1000.0], ev));
+    let dir = std::env::temp_dir().join(format!("sf-qcrep-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |f: &str| sf_core::json::Json::Str(dir.join(f).display().to_string()).write();
+    let r = app.run_tool("qc_report", &j(&format!(r#"{{"sample":0,"path":{}}}"#, p("qc.png"))));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.png.is_some() && std::fs::read(dir.join("qc.png")).unwrap().starts_with(&[0x89, b'P', b'N', b'G']), "{}", r.text);
+    assert!(r.text.contains("StreamFLOW QC") && r.text.contains("FSC-A x SSC-A") && r.text.contains("Nothing in the workspace changed"), "{}", r.text);
+    let removed: f64 = r.text.split("StreamFLOW QC: ").nth(1).unwrap().split(" %").next().unwrap().parse().unwrap();
+    assert!(removed > 5.0 && removed < 20.0, "about a tenth of the run: {}", r.text);
+    let first = r.text.lines().skip_while(|l| !l.starts_with("Median of each")).nth(1).unwrap_or("");
+    assert!(first.contains("CD3-A"), "CD3 moved most: {}", r.text);
+    assert!(app.session.tree(0).find(&["QC pass"]).is_none(), "a report changes nothing");
+    let pdf = app.run_tool("qc_report", &j(&format!(r#"{{"sample":0,"method":"peacoqc","path":{},"x_channel":"CD3-A","y_channel":"CD4-A"}}"#, p("qc.pdf"))));
+    assert!(!pdf.is_error && pdf.png.is_none(), "{}", pdf.text);
+    assert!(std::fs::read(dir.join("qc.pdf")).unwrap().starts_with(b"%PDF"));
+    assert!(app.run_tool("qc_report", &j(&format!(r#"{{"sample":0,"path":{}}}"#, p("qc.jpg")))).is_error);
+    assert!(app.run_tool("qc_report", &j(&format!(r#"{{"sample":0,"path":{},"x_channel":"CD3-A"}}"#, p("qc.svg")))).is_error, "both channels or neither");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_agent_reads_percent_positive_against_an_fmo_without_a_gate() {
     // sample 0: FMO (CD25 negative only); sample 1: 40% CD25+; sample 2: like the FMO
     let mut app = App::new();
@@ -7344,7 +7397,7 @@ fn run_qc_peacoqc_removes_an_unstable_stretch_and_gates_the_rest() {
     let u = app.run_tool("undo", &j(r#"{"sample":0}"#));
     assert!(!u.is_error && app.node_at(0, &["QC pass".to_string()]).is_err(), "{}", u.text);
     let bad = app.run_tool("run_qc", &j(r#"{"method":"cleanall"}"#));
-    assert!(bad.is_error && bad.text.contains("'score' (default), 'peacoqc', 'flowai', 'flowcut' or 'flowclean'"), "{}", bad.text);
+    assert!(bad.is_error && bad.text.contains("'score' (default), 'streamflow', 'peacoqc', 'flowai', 'flowcut' or 'flowclean'"), "{}", bad.text);
 }
 
 /// run_qc methods flowcut and flowclean: flowCut cleans the sharp burst in one detector and reports its tests;
@@ -8934,10 +8987,20 @@ fn qc_bench_writes_the_apps_cleaning_masks() {
     files.sort();
     let tag = std::env::var("SF_QC_TAG").unwrap_or_else(|_| "SF".into());
     let paper = std::env::var_os("SF_QC_PAPER").is_some();
+    // SF_QC_METHODS=a,b runs only those methods; masks already written are kept (a run that stops can be resumed)
+    let only: Option<Vec<String>> = std::env::var("SF_QC_METHODS").ok().map(|v| v.split(',').map(str::to_string).collect());
     for p in files {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();
+        let todo: Vec<&str> = super::assistant_qc::CLEAN_METHODS
+            .iter()
+            .map(|(m, _)| *m)
+            .filter(|m| only.as_ref().is_none_or(|o| o.iter().any(|x| x == m)) && !dir.join(format!("{name}.{tag}_{m}")).exists())
+            .collect();
+        if todo.is_empty() {
+            continue;
+        }
         let s = LoadedSample::from_fcs(&p).unwrap();
-        for (m, _) in super::assistant_qc::CLEAN_METHODS {
+        for m in todo {
             let t0 = std::time::Instant::now();
             match super::assistant_qc::clean_sample(&s, m, paper) {
                 Ok((keep, detail)) => {

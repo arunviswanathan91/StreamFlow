@@ -51,23 +51,119 @@ pub(crate) fn qc_fluor(s: &crate::sample::LoadedSample) -> Vec<(String, Vec<f64>
 }
 
 /// The cleaning methods `run_qc` offers besides the score, as (method, label).
-pub(crate) const CLEAN_METHODS: [(&str, &str); 4] = [("peacoqc", "PeacoQC"), ("flowai", "flowAI"), ("flowcut", "flowCut"), ("flowclean", "flowClean")];
+pub(crate) const CLEAN_METHODS: [(&str, &str); 5] =
+    [("peacoqc", "PeacoQC"), ("flowai", "flowAI"), ("flowcut", "flowCut"), ("flowclean", "flowClean"), ("streamflow", "StreamFLOW QC")];
+
+/// StreamFLOW QC on one sample: fluorescence as the other methods see it (compensated when the sample is) and the
+/// scatter channels, all through arcsinh(x/150), with the Time channel for the event rate.
+pub(crate) fn streamflow_qc(s: &crate::sample::LoadedSample, kinetic: bool) -> R<sf_core::sfqc::QcResult> {
+    let fl = qc_fluor(s);
+    let nc = s.channels.len();
+    let mut owned: Vec<(String, Vec<f64>, bool)> = fl.into_iter().map(|f| (f.0, f.1, false)).collect();
+    for (c, name) in s.channels.iter().enumerate().take(s.n_base) {
+        if super::assistant_beadqc::is_scatter_or_time(name) && !name.to_ascii_uppercase().contains("TIME") {
+            owned.push((name.clone(), (0..s.n_events).map(|i| (s.events[i * nc + c] as f64 / 150.0).asinh()).collect(), true));
+        }
+    }
+    let aurora = s.keywords.iter().any(|(k, v)| k.trim_start_matches('$').eq_ignore_ascii_case("CYT") && { let v = v.to_ascii_lowercase(); v.contains("aurora") || v.contains("northern lights") });
+    let ch: Vec<sf_core::sfqc::Channel> = owned.iter().map(|o| sf_core::sfqc::Channel { name: &o.0, values: &o.1, scatter: o.2, laser: qc_laser(&o.0, aurora) }).collect();
+    let t = qc_time(s);
+    sf_core::sfqc::clean(t.as_deref(), &ch, &sf_core::sfqc::Options { kinetic, ..Default::default() }).map_err(|e| e.to_string())
+}
+
+/// The one laser line (nm) behind a channel, for StreamFLOW QC's laser-power check; None when it is not one known
+/// laser. Scatter: FSC and SSC come from the 488 nm laser, except a Cytek Aurora's SSC (405 nm; its SSC-B is 488);
+/// StreamFLOW QC pools fluorescence only (a scatter level moves for more reasons than laser power).
+/// Fluorescence: the built-in dye table when the dye is excited by one laser only (PE, read on 488 or 561 nm by
+/// instrument, is left out), else the detector naming of BD and Cytek (laser letter and emission: B530, V450, YG586,
+/// R660, UV395; Aurora raw detectors V1..V16) and a few dye families named by their laser.
+pub(crate) fn qc_laser(name: &str, aurora: bool) -> Option<u32> {
+    let base = name.strip_prefix(crate::sample::COMP_PREFIX).or_else(|| name.strip_prefix("FJComp-")).unwrap_or(name);
+    let u = base.to_ascii_uppercase();
+    if u.starts_with("FSC") || u.starts_with("SSC-B") {
+        return Some(488);
+    }
+    if u.starts_with("SSC") {
+        return Some(if aurora { 405 } else { 488 });
+    }
+    if let Some(f) = crate::panel_check::match_builtin(base) {
+        return (f.lasers.len() == 1).then(|| f.lasers[0]);
+    }
+    for (pre, nm) in [("SUPER BRIGHT", 405), ("CFLUOR V", 405), ("SPARK VIOLET", 405), ("NOVAFLUOR BLUE", 488), ("CFLUOR B", 488), ("SPARK BLUE", 488), ("NOVAFLUOR RED", 640), ("CFLUOR R", 640), ("SPARK NIR", 640), ("LIVE DEAD BLUE", 355), ("CFLUOR UV", 355), ("SPARK UV", 355)] {
+        if u.starts_with(pre) {
+            return Some(nm);
+        }
+    }
+    // detector names: a laser letter, then digits (emission nm, or an Aurora detector number), then -A/-H
+    let stem = u.split('-').next().unwrap_or("");
+    let digits = |s: &str| !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit());
+    for (pre, nm) in [("UV", 355), ("YG", 561), ("V", 405), ("B", 488), ("R", 640)] {
+        if let Some(rest) = stem.strip_prefix(pre) {
+            if digits(rest) {
+                return Some(nm);
+            }
+        }
+    }
+    None
+}
+
+/// What StreamFLOW QC found, in words: removed stretches with their cause, smaller ones only reported, drift,
+/// slow change of the sample and the harm of the cleaning.
+pub(crate) fn streamflow_detail(r: &sf_core::sfqc::QcResult) -> String {
+    let pos = |b: usize| 100.0 * b as f64 / r.n_bins as f64;
+    let gone = r.keep.iter().filter(|k| !**k).count();
+    let mut out = format!("bins of {}, {} features; {:.2} % removed", r.events_per_bin, r.features, 100.0 * gone as f64 / r.keep.len().max(1) as f64);
+    let st = |removed: bool| -> Vec<String> {
+        r.stretches
+            .iter()
+            .filter(|x| x.removed == removed)
+            .map(|x| format!("{:.0}-{:.0} % of the run ({}, {:+.2})", pos(x.first_bin), pos(x.end_bin), x.cause, x.change))
+            .collect()
+    };
+    let (rm, small) = (st(true), st(false));
+    if !rm.is_empty() {
+        out.push_str(&format!("; removed: {}", rm.join(", ")));
+    }
+    if !small.is_empty() {
+        out.push_str(&format!("; detected but too small to remove: {}", small.join(", ")));
+    }
+    if !r.rate_checked {
+        out.push_str("; event rate not judged (no Time channel, or Time does not increase)");
+    }
+    if !r.drift.is_empty() {
+        let d: Vec<String> = r.drift.iter().map(|d| format!("{} {:+.2}", d.what, d.end - d.start)).collect();
+        out.push_str(&format!("; drift kept (start to end): {}", d.join(", ")));
+    }
+    if !r.sample_change.is_empty() {
+        let d: Vec<String> = r.sample_change.iter().map(|d| format!("{} {:.1} -> {:.1} %", d.what, 100.0 * d.start, 100.0 * d.end)).collect();
+        out.push_str(&format!("; the sample changes slowly (settling?): {}", d.join(", ")));
+    }
+    out.push_str(&format!("; harm: population shares move at most {:.2} points", 100.0 * r.harm));
+    out
+}
 
 /// One sample cleaned by `method` with its defaults (the same functions `run_qc` calls): the keep mask and a line
 /// saying what each part removed. `paper` keeps each paper's own rules where StreamFLOW has a variant of them.
 pub(crate) fn clean_sample(s: &crate::sample::LoadedSample, method: &str, paper: bool) -> R<(Vec<bool>, String)> {
     let pct = |k: &[bool]| 100.0 * k.iter().filter(|x| !**x).count() as f64 / k.len().max(1) as f64;
     match method {
+        "streamflow" => streamflow_qc(s, false).map(|r| {
+            let d = streamflow_detail(&r);
+            (r.keep, d)
+        }),
         "peacoqc" => {
-            let vals: Vec<Vec<f64>> = peacoqc_channels(s).into_iter().map(|c| c.1).collect();
+            let chans = peacoqc_channels(s);
+            let vals: Vec<Vec<f64>> = chans.iter().map(|c| c.1.clone()).collect();
             let r = sf_core::peacoqc::clean(&vals, &sf_core::peacoqc::Options::default())?;
+            let splits: Vec<String> = r.it_splits.iter().take(4).map(|(c, g, l, rr)| format!("{} gain {:.2} into {}+{}", chans[*c].0, g, l, rr)).collect();
             let detail = format!(
-                "bins of {}, {} of {} removed ({}{} by the MAD step)",
+                "bins of {}, {} of {} removed ({}{} by the MAD step){}",
                 r.events_per_bin,
                 r.bad_bins.iter().filter(|b| **b).count(),
                 r.bad_bins.len(),
                 r.it_flagged.map_or("isolation tree not run, ".to_string(), |n| format!("{n} by the isolation tree, ")),
-                r.flagged_per_channel.iter().sum::<usize>()
+                r.flagged_per_channel.iter().sum::<usize>(),
+                if splits.is_empty() { String::new() } else { format!("; tree splits: {}", splits.join(", ")) }
             );
             Ok((r.keep, detail))
         }
@@ -214,6 +310,7 @@ impl App {
     pub(super) fn run_qc_tool(&mut self, name: &str, input: &Json) -> Option<ToolOutput> {
         let r = match name {
             "run_qc" => self.q_run(input),
+            "qc_report" => return Some(self.q_report(input).unwrap_or_else(ToolOutput::err)),
             _ => return None,
         };
         Some(r.map(ToolOutput::ok).unwrap_or_else(ToolOutput::err))
@@ -235,6 +332,24 @@ impl App {
         };
         match input.get("method").and_then(Json::as_str).unwrap_or("score") {
             "score" => {}
+            "streamflow" => {
+                let kinetic = input.get("kinetic").and_then(Json::as_bool).unwrap_or(false);
+                let o = sf_core::sfqc::Options::default();
+                let head = format!(
+                    "Acquisition QC, StreamFLOW QC (StreamFLOW's own method, not a published one): bins of equal event count; per bin the event rate, each channel's level and, per population (k-means, re-centred in every bin), its share and its level on every channel; each against a baseline that follows slow drift (running median over {:.0} % of the run). Stretches that differ are found exactly (optimal partitioning; evidence summed so that one feature moving is enough) and removed only when the change matters: rate {:.0} %, a level {:.2} arcsinh units, a share {:.0} % and {:.0} point. Slow drift and a slowly changing sample are reported, not removed{}.\n",
+                    100.0 * o.baseline_span,
+                    100.0 * (o.rate_effect.exp() - 1.0),
+                    o.level_effect,
+                    100.0 * (o.share_effect.exp() - 1.0),
+                    100.0 * o.share_min_abs,
+                    if kinetic { "; kinetic: fluorescence is expected to change, so only the rate and scatter remove events" } else { "" }
+                );
+                return self.q_masked(head, &samples, gate, &name, |s| {
+                    let r = streamflow_qc(s, kinetic)?;
+                    let d = streamflow_detail(&r);
+                    Ok((r.keep, d))
+                });
+            }
             "peacoqc" => return self.q_peacoqc(input, &samples, gate, &name),
             "flowai" => return self.q_flowai(input, &samples, gate, &name, paper),
             "flowcut" => {
@@ -281,7 +396,7 @@ impl App {
                     Ok((c.keep, format!("{} phenotypes, {} changepoint(s), {bad} of {} bins removed", c.phenotypes, c.changepoints.len(), o.bins)))
                 });
             }
-            m => return Err(format!("method '{m}': use 'score' (default), 'peacoqc', 'flowai', 'flowcut' or 'flowclean'")),
+            m => return Err(format!("method '{m}': use 'score' (default), 'streamflow', 'peacoqc', 'flowai', 'flowcut' or 'flowclean'")),
         }
         let mut out = String::from("Acquisition QC, score 0-100 = 100 - % margin/saturated events - % events in flow-rate slices flagged by the generalized ESD test (Rosner 1983) - 5 per channel whose signal drifts 1.2-fold or more over the run (at most 20):\n");
         let mut made = 0;
@@ -341,7 +456,8 @@ impl App {
             ..Default::default()
         };
         let mut out = format!(
-            "Signal-stability cleaning, PeacoQC method (Emmaneel et al. 2022), written from the paper: events in acquisition order cut into half-overlapping bins; per channel each bin's density peaks traced over the run; {}then bins more than {} MADs from a peak's median removed, and good stretches of fewer than {} bins between them. Scatter as recorded, fluorescence arcsinh(x/150).\n",
+            "Signal-stability cleaning, PeacoQC method (Emmaneel et al. 2022), written from the paper: events in acquisition order cut into half-overlapping bins; per channel each bin's density peaks traced over the run (a peak used only when found in at least {:.0} % of the bins); {}then bins more than {} MADs from a peak's median removed, and good stretches of fewer than {} bins between them. Scatter as recorded, fluorescence arcsinh(x/150).\n",
+            100.0 * opt.min_peak_bins,
             if opt.isolation_tree {
                 format!("an isolation tree (splits that cut a peak trajectory's spread by at least {:.0} %, run when there are at least {} bins) keeps its largest group of bins, ", 100.0 * opt.it_limit, opt.it_min_bins)
             } else {
@@ -406,6 +522,62 @@ impl App {
     }
 
     /// Runs `f` on every sample, reports its line and, with `gate`, puts the kept events in the QC pass population.
+    /// The before/after picture of one cleaning: all events, kept, removed (on two channels and over the run) and each
+    /// fluorescence channel's histogram before and after, saved as a file, with the channels whose median moved.
+    /// Nothing in the workspace changes.
+    fn q_report(&mut self, input: &Json) -> R<ToolOutput> {
+        let si = self.sample_arg(input)?;
+        let method = input.get("method").and_then(Json::as_str).unwrap_or("streamflow");
+        let label = CLEAN_METHODS.iter().find(|m| m.0 == method).map(|m| m.1).ok_or_else(|| format!("method '{method}': use one of {}", CLEAN_METHODS.iter().map(|m| m.0).collect::<Vec<_>>().join(", ")))?;
+        let paper = match input.get("rules").and_then(Json::as_str).unwrap_or("streamflow") {
+            "streamflow" => false,
+            "paper" => true,
+            r => return Err(format!("rules '{r}': use 'streamflow' (default) or 'paper'")),
+        };
+        let path = std::path::PathBuf::from(input.get("path").and_then(Json::as_str).ok_or("'path' is required (.png, .svg or .pdf)")?);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "svg" | "pdf") {
+            return Err(format!("the file must end in .png, .svg or .pdf, not '.{ext}'"));
+        }
+        let x = input.get("x_channel").and_then(Json::as_str);
+        let y = input.get("y_channel").and_then(Json::as_str);
+        let axes = match (x, y) {
+            (Some(x), Some(y)) => Some((x, y)),
+            (None, None) => None,
+            _ => return Err("give both x_channel and y_channel, or neither (FSC-A x SSC-A)".into()),
+        };
+        let s = self.session.sample(si);
+        let (keep, detail) = clean_sample(s, method, paper)?;
+        let title = format!("{}: {label}", s.name.trim_end_matches(".fcs"));
+        let ba = crate::qc_compare::before_after(s, &keep, axes, &title, 16)?;
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("qc").to_string();
+        let dpi = 150.0;
+        let bytes = match ext.as_str() {
+            "pdf" => crate::figure::to_pdf(std::slice::from_ref(&ba.figure), &stem),
+            "svg" => crate::figure::to_svg(&ba.figure).into_bytes(),
+            _ => crate::raster::to_png(&crate::raster::rasterize(&ba.figure, dpi, false)?, dpi)?,
+        };
+        std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let n = ba.kept + ba.removed;
+        let mut t = format!(
+            "Saved {} (sample {si} {}, {label}: {:.2} % removed, {} of {} events; plots on {} x {}). {detail}\nNothing in the workspace changed; run_qc with create_gate makes the QC pass population.",
+            path.display(),
+            s.name,
+            100.0 * ba.removed as f64 / n.max(1) as f64,
+            crate::qc_compare::fmt(ba.removed),
+            crate::qc_compare::fmt(n),
+            ba.axes.0,
+            ba.axes.1
+        );
+        let lines = crate::qc_compare::change_lines(&ba.changes, 12);
+        if !lines.is_empty() {
+            t.push_str("\nMedian of each fluorescence channel, before -> after (shift in SDs of the run):\n");
+            t.push_str(&lines.join("\n"));
+        }
+        let png = if ext == "png" && bytes.len() <= super::assistant_export::MAX_PREVIEW_PNG { Some(bytes) } else { None };
+        Ok(ToolOutput { text: t, png, is_error: false, data: None })
+    }
+
     fn q_masked(&mut self, mut out: String, samples: &[usize], gate: bool, name: &str, f: impl Fn(&crate::sample::LoadedSample) -> R<(Vec<bool>, String)>) -> R<String> {
         let mut made = 0;
         for &si in samples {
@@ -579,5 +751,35 @@ impl App {
             out.push_str("Nothing was changed: call again with create_gate true to put the kept events in a population under All Events.\n");
         }
         Ok(out.trim_end().to_string())
+    }
+}
+
+#[cfg(test)]
+mod laser_tests {
+    use super::qc_laser;
+
+    #[test]
+    fn channels_are_mapped_to_the_one_laser_that_excites_them() {
+        // dyes of one laser, from the built-in table, compensated copies included
+        assert_eq!(qc_laser("FITC-A", false), Some(488));
+        assert_eq!(qc_laser("Comp-BV421-A", false), Some(405));
+        assert_eq!(qc_laser("APC-Cy7-A", false), Some(640));
+        assert_eq!(qc_laser("BUV395-A", true), Some(355));
+        // dye families and detector names (BD / Cytek: laser letter, then emission or detector number)
+        assert_eq!(qc_laser("Super Bright 600-A", true), Some(405));
+        assert_eq!(qc_laser("NovaFluor Blue 610-70S-A", true), Some(488));
+        assert_eq!(qc_laser("LIVE DEAD Blue-A", true), Some(355));
+        assert_eq!(qc_laser("B530-A", false), Some(488));
+        assert_eq!(qc_laser("YG586-A", false), Some(561));
+        assert_eq!(qc_laser("V7-A", true), Some(405));
+        // two lasers (PE on 488 or 561 by instrument; Qdots on 355 and 405) or unknown: not pooled
+        assert_eq!(qc_laser("PE-A", false), None);
+        assert_eq!(qc_laser("Qdot 655-A", false), None);
+        assert_eq!(qc_laser("BYG575-A", true), None);
+        assert_eq!(qc_laser("AF-A", true), None);
+        // scatter: 488, an Aurora's SSC 405
+        assert_eq!(qc_laser("FSC-A", false), Some(488));
+        assert_eq!(qc_laser("SSC-A", true), Some(405));
+        assert_eq!(qc_laser("SSC-B-A", true), Some(488));
     }
 }

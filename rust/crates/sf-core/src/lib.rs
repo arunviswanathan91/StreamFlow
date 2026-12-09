@@ -8,6 +8,7 @@ pub mod changepoint;
 pub mod flowai;
 pub mod flowcut;
 pub mod flowclean;
+pub mod sfqc;
 pub mod classify;
 pub mod cluster;
 pub mod coexpr;

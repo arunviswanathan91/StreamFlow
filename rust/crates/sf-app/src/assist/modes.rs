@@ -32,7 +32,7 @@ pub fn kind(name: &str) -> Kind {
         "run_cell_cycle" | "run_proliferation" | "run_apoptosis" | "show_module" | "run_dim_reduction" | "run_clustering" | "cancel_job" | "compare_on_map" | "set_cluster_naming"
         | "classify_samples" | "run_kinetics" | "run_longitudinal" | "open_in_app" | "compare_unmixing" | "add_to_map" | "image_wall" | "train_image_classifier" | "suggest_transform" => Kind::Compute,
         "delete_population" | "new_workspace" | "remove_compensation" => Kind::Destructive,
-        "save_workspace" | "export_statistics" | "save_analysis_log" | "save_certificate" | "save_gating_template" | "export_flowjo_workspace" | "export_map" | "export_plot" | "export_events" | "save_spectral_library" => Kind::Files,
+        "save_workspace" | "export_statistics" | "save_analysis_log" | "save_certificate" | "save_gating_template" | "export_flowjo_workspace" | "export_map" | "export_plot" | "export_events" | "save_spectral_library" | "qc_report" => Kind::Files,
         _ => Kind::Edit,
     }
 }
@@ -94,7 +94,7 @@ impl Mode {
             }
             // reports only: no workspace or template (they would carry the auditor's state as the analysis)
             Mode::Audit => {
-                matches!(kind(name), Kind::Read) || matches!(name, "run_dim_reduction" | "run_clustering" | "compare_on_map" | "cancel_job" | "export_statistics" | "export_plot" | "save_analysis_log")
+                matches!(kind(name), Kind::Read) || matches!(name, "run_dim_reduction" | "run_clustering" | "compare_on_map" | "cancel_job" | "export_statistics" | "export_plot" | "save_analysis_log" | "qc_report")
             }
         }
     }

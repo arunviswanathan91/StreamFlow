@@ -10,6 +10,7 @@ pub mod comp_auto;
 pub mod comp_check;
 pub mod comp_wizard;
 pub mod qc_clean;
+pub mod qc_compare;
 pub mod cross_sample;
 pub mod density;
 pub mod describe;
