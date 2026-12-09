@@ -31,6 +31,9 @@ pub struct NodeMeta {
     /// Original `type` string of an index-set population ("flowjo", "plugin", "embedding"), kept so a
     /// workspace round-trips through the Java app unchanged.
     pub type_hint: Option<String>,
+    /// The settings a population was found with (a JSON text), so it can be found again: a HyperFinder (`HyFi-`)
+    /// gate keeps its search here. Saved as `hyfi`.
+    pub settings: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +155,7 @@ pub fn gates_to_json(tree: &GateTree, meta: &HashMap<NodeId, NodeMeta>) -> Json 
             if let Some(p) = m.parent_pct.filter(|p| p.is_finite()) {
                 r = r.with("parent_pct", Json::Num(p));
             }
+            r = s("hyfi", &m.settings, r);
         }
         out.push(r);
     }
@@ -251,6 +255,7 @@ fn parse_record(j: &Json) -> Result<Rec, String> {
         count: j.get("count").and_then(Json::as_f64).filter(|&c| c >= 0.0 && c.fract() == 0.0).map(|c| c as i64),
         parent_pct: j.get("parent_pct").and_then(Json::as_f64),
         type_hint: None,
+        settings: opt_str(j, "hyfi"),
     };
     let body = match ty {
         "boolean" => Body::Boolean(RawExpr::parse(j.get("expr").ok_or_else(|| format!("'{name}': boolean gate has no expr"))?).map_err(|e| format!("'{name}': {e}"))?),

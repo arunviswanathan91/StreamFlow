@@ -29,6 +29,7 @@ pub mod kinetics;
 pub mod wand;
 pub mod nndescent;
 pub mod gatepath;
+pub mod hyperfinder;
 pub mod miniregex;
 pub mod paramclass;
 pub mod scalerules;
