@@ -180,6 +180,9 @@ pub struct ImageModel {
     /// Means and SDs the features were standardised with.
     pub means: Vec<f64>,
     pub sds: Vec<f64>,
+    /// Image channels that had an object (a non-empty mask) in at least 95% of the training events: an event
+    /// without one there is unlike anything the forest saw and is left unassigned instead of forced into a class.
+    pub required: Vec<bool>,
     pub summary: String,
 }
 
