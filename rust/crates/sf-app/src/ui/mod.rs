@@ -71,6 +71,7 @@ pub mod icons;
 mod shell;
 pub(crate) mod docks;
 mod graph_area;
+mod assistant_imaging;
 mod workspace_file;
 mod workstation;
 mod certificate;

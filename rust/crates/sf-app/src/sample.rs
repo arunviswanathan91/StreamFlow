@@ -328,6 +328,36 @@ impl LoadedSample {
         self.drop_derived(crate::batch_norm::NORM_PREFIX);
     }
 
+    /// Replace the image-feature channels (`Img-...`; `names` carry the prefix) with these columns (`cols[c][event]`).
+    /// Each channel's range is its largest magnitude plus 5%.
+    pub fn set_image_features(&mut self, names: Vec<String>, cols: Vec<Vec<f32>>) -> Result<(), String> {
+        if names.len() != cols.len() || cols.iter().any(|c| c.len() != self.n_events) {
+            return Err("image-feature columns do not match the sample's event count".into());
+        }
+        if let Some(n) = names.iter().find(|n| !n.starts_with(crate::imaging::IMG_PREFIX)) {
+            return Err(format!("{n} is not an image-feature channel name"));
+        }
+        self.drop_derived(crate::imaging::IMG_PREFIX);
+        let ranges = cols
+            .iter()
+            .map(|c| {
+                let top = c.iter().filter(|v| v.is_finite()).fold(0f32, |m, v| m.max(v.abs())) as f64;
+                if top > 0.0 {
+                    top * 1.05
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let k = names.len();
+        self.append_derived(names, vec![String::new(); k], ranges, &cols);
+        Ok(())
+    }
+
+    pub fn clear_image_features(&mut self) {
+        self.drop_derived(crate::imaging::IMG_PREFIX);
+    }
+
     /// Remove every formula channel (`Fx-`).
     pub fn clear_formulas(&mut self) {
         self.drop_derived(crate::formula::FX_PREFIX);

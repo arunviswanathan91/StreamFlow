@@ -151,9 +151,10 @@ impl Folders {
 }
 
 /// Every command that takes a file, for [`rules`] (ALTRA-1: a hand-written list went out of date).
-const FILE_COMMANDS: [&str; 18] = [
+const FILE_COMMANDS: [&str; 20] = [
     "open_files", "open_workspace", "apply_gating_template", "create_sample_group", "verify_certificate", "check_spectral_library", "save_workspace", "export_statistics", "gating_strategy",
     "save_gating_template", "export_flowjo_workspace", "export_map", "export_plot", "summary_plot", "save_analysis_log", "save_certificate", "save_spectral_library", "export_events",
+    "link_images", "image_wall",
 ];
 
 /// The rules that hold whatever the folder settings say (told to agents and shown in the F2 panel): which kinds of
@@ -164,6 +165,7 @@ pub fn rules() -> String {
         let Some(a) = file_arg(t) else { continue };
         kinds.push(match a.access {
             Access::Folder => format!("{t} writes into a folder"),
+            Access::ReadFolder => format!("{t} reads a folder of image files or a {} file", a.exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join("/")),
             _ => format!("{t} {} {}", if a.access == Access::Read { "reads" } else { "writes" }, a.exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join("/")),
         });
     }
@@ -328,6 +330,8 @@ pub enum Access {
     Write,
     /// A folder the command writes files into (it names them itself).
     Folder,
+    /// A folder the command reads files from (link_images), or one file of the listed kinds.
+    ReadFolder,
 }
 
 /// A command's file argument: its key, how it is used, and the kinds of file (extensions) it takes.
@@ -360,6 +364,9 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "save_spectral_library" => ("path", Write, &["sfl"]),
         "check_spectral_library" => ("path", Read, &["sfl"]),
         "export_events" => ("folder", Folder, &[]),
+        // a folder of images (read, never written), or an Amnis .cif file
+        "link_images" => ("path", ReadFolder, &["cif"]),
+        "image_wall" => ("path", Write, &["png"]),
         _ => return None,
     };
     Some(FileArg { key, access, exts })
@@ -501,6 +508,14 @@ pub fn check_command(tool: &str, input: &Json, folders: &Folders, created: &Hash
                 }
                 make_default_dir(p);
                 out.folder = Some(p.clone());
+            }
+        }
+        Access::ReadFolder => {
+            for p in &paths {
+                folders.check(p, false)?;
+                if !p.is_dir() && !rule.exts.contains(&extension(p).as_str()) {
+                    return Err(format!("refused: {tool} reads a folder of images or a {} file, not '{}'", rule.exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", "), p.display()));
+                }
             }
         }
     }
@@ -706,7 +721,7 @@ mod tests {
             }
             if let Some(r) = file_arg(name) {
                 assert!(props.contains_key(r.key), "{name}");
-                if r.access != Access::Read {
+                if !matches!(r.access, Access::Read | Access::ReadFolder) {
                     assert!(props.contains_key("overwrite"), "{name} writes files: its schema should offer overwrite");
                 }
             }

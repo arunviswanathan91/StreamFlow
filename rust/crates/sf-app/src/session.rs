@@ -49,7 +49,7 @@ pub fn short_name(channel: &str) -> String {
 /// The scale a channel is shown on by default: scatter/time linear, fluorescence logicle.
 pub fn default_scale(channel: &str, range: f64) -> ScaleSpec {
     let up = channel.to_ascii_uppercase();
-    if up.starts_with("MAP-") || up.contains("FSC") || up.contains("SSC") || up.contains("TIME") || up.contains("WIDTH") || up.ends_with("-W") || up.ends_with("-H") && up.starts_with("FSC") {
+    if up.starts_with("MAP-") || up.starts_with(&crate::imaging::IMG_PREFIX.to_ascii_uppercase()) || up.contains("FSC") || up.contains("SSC") || up.contains("TIME") || up.contains("WIDTH") || up.ends_with("-W") || up.ends_with("-H") && up.starts_with("FSC") {
         ScaleSpec::Identity
     } else {
         ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 }
@@ -159,6 +159,8 @@ pub struct Session {
     pub spread: Option<Spread>,
     /// The number of the last undo step made on any sample (see `Snap::seq`).
     undo_seq: u64,
+    /// Per-event images linked to the samples, image sets and trained image classifiers (plan I1, I7, I8).
+    pub images: crate::imaging::Images,
 }
 
 /// Spillover spreading coefficients: `values[k * d + j]` is the noise SD detector `k`'s dye adds to detector `j`
@@ -206,7 +208,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0 }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, images: Default::default() }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -262,6 +264,68 @@ impl Session {
     pub fn set_formulas(&mut self, formulas: Vec<crate::formula::Formula>) -> Vec<String> {
         self.formulas = formulas;
         (0..self.samples.len()).flat_map(|i| self.refresh_formulas(i)).collect()
+    }
+
+    /// Attach image-feature channels (`Img-...`, names already prefixed) to sample `i`, replacing earlier ones; gates
+    /// and formula channels on them follow.
+    pub fn set_image_features(&mut self, i: usize, names: Vec<String>, cols: Vec<Vec<f32>>) -> Result<(), String> {
+        self.samples[i].set_image_features(names, cols)?;
+        self.columns_changed(i);
+        Ok(())
+    }
+
+    /// Event `row`'s image of sample `i` (cached; "No image data: ..." when it has none).
+    pub fn event_image(&mut self, i: usize, row: usize) -> Result<std::sync::Arc<crate::imaging::EventImage>, String> {
+        let s = self.samples.get(i).ok_or("no such sample")?;
+        self.images.image(s, row)
+    }
+
+    /// The image links, sets and every sample's `Img-` channels, for the workspace file.
+    fn images_json(&self) -> Json {
+        let mut feats = Json::obj();
+        for s in &self.samples {
+            let cols: Vec<usize> = (0..s.channels.len()).filter(|&c| c >= s.n_base && s.channels[c].starts_with(crate::imaging::IMG_PREFIX)).collect();
+            if cols.is_empty() {
+                continue;
+            }
+            let d = s.channels.len();
+            let list: Vec<Json> = cols.iter().map(|&c| Json::obj().with("name", Json::Str(s.channels[c].clone())).with("f32le", Json::Str(crate::imaging::encode_f32((0..s.n_events).map(|r| s.events[r * d + c]))))).collect();
+            feats = feats.with(&s.name, Json::Arr(list));
+        }
+        self.images.to_json().with("features", feats)
+    }
+
+    /// Restore what [`Session::images_json`] wrote; notes for what could not be.
+    fn read_images_json(&mut self, doc: Option<&Json>) -> Vec<String> {
+        let Some(doc) = doc else {
+            self.images = Default::default();
+            for i in 0..self.samples.len() {
+                self.samples[i].clear_image_features();
+            }
+            return vec![];
+        };
+        let mut notes = self.images.read_json(doc, &self.samples);
+        for i in 0..self.samples.len() {
+            self.samples[i].clear_image_features();
+            let name = self.samples[i].name.clone();
+            let Some(list) = doc.get("features").and_then(|f| f.get(&name)).and_then(Json::as_arr) else { continue };
+            let (mut names, mut cols) = (Vec::new(), Vec::new());
+            for c in list {
+                let col = c.get("f32le").and_then(Json::as_str).and_then(crate::imaging::decode_f32);
+                match (c.get("name").and_then(Json::as_str), col) {
+                    (Some(n), Some(v)) if v.len() == self.samples[i].n_events => {
+                        names.push(n.to_string());
+                        cols.push(v);
+                    }
+                    _ => notes.push(format!("{name}: a saved image-feature channel does not fit this file and was left out")),
+                }
+            }
+            if let Err(e) = self.samples[i].set_image_features(names, cols) {
+                notes.push(format!("{name}: {e}"));
+            }
+            self.touch(i);
+        }
+        notes
     }
 
     /// After a sample's channels change: its formula channels follow, then its gates are re-evaluated.
@@ -1411,7 +1475,7 @@ impl Session {
                 .map(|(p, (dx, dy))| Json::obj().with("population", Json::Arr(p.iter().map(|n| Json::Str(n.clone())).collect())).with("dx", Json::num(*dx as f64)).with("dy", Json::num(*dy as f64)))
                 .collect(),
         );
-        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json())).with("formulas", Json::Arr(self.formulas.iter().map(|f| Json::obj().with("name", Json::Str(f.name.clone())).with("expression", Json::Str(f.expression.clone()))).collect()))
+        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json())).with("formulas", Json::Arr(self.formulas.iter().map(|f| Json::obj().with("name", Json::Str(f.name.clone())).with("expression", Json::Str(f.expression.clone()))).collect())).with("images", self.images_json())
     }
 
     fn gate_stats_json(&self) -> Json {
@@ -1504,6 +1568,8 @@ impl Session {
             },
             _ => self.clear_normalization(),
         }
+        // linked images and the Img- feature channels: before the formulas (which may read them) and the gates
+        notes.extend(self.read_images_json(doc.get("images")));
         // formula channels last: they may read Comp-, Unmix- or Norm- channels; before the gates drawn on them
         let mut fx = Vec::new();
         for f in doc.get("formulas").and_then(Json::as_arr).unwrap_or(&[]) {
