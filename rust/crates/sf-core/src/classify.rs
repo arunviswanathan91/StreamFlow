@@ -263,6 +263,27 @@ impl Forest {
         (seen > 0).then(|| (hit as f64 / seen as f64, seen))
     }
 
+    /// Each training row's out-of-bag class (the vote of the trees that never saw it; `None` when every tree saw it):
+    /// for an honest confusion matrix of the training data.
+    pub fn oob_predictions(&self, x: &[f64], n: usize) -> Vec<Option<usize>> {
+        (0..n)
+            .map(|i| {
+                let row = &x[i * self.p..(i + 1) * self.p];
+                let mut acc = vec![0.0; self.k];
+                let mut votes = 0;
+                for (t, bag) in self.trees.iter().zip(&self.in_bag) {
+                    if !bag[i] {
+                        votes += 1;
+                        for (a, v) in acc.iter_mut().zip(t.proba(row)) {
+                            *a += v;
+                        }
+                    }
+                }
+                (votes > 0).then(|| argmax(&acc))
+            })
+            .collect()
+    }
+
     fn accuracy(&self, x: &[f64], y: &[usize]) -> f64 {
         let n = y.len();
         (0..n).filter(|&i| self.predict(&x[i * self.p..(i + 1) * self.p]) == y[i]).count() as f64 / n as f64
