@@ -8835,3 +8835,87 @@ fn qc_bench_writes_the_apps_cleaning_masks() {
         }
     }
 }
+
+/// Plan I6: `hyperfinder` for agents reproduces a population made of two gates (a rectangle on A/B, then an interval
+/// on C) from All Events, reports training and validation scores, adds HyFi- gates that keep their search, and the
+/// search runs again from the gate to the same result.
+#[test]
+fn an_agent_finds_sortable_hyfi_gates_and_runs_the_saved_search_again() {
+    let mut app = App::new();
+    let mut rng = Rng::new(91);
+    let events: Vec<f32> = (0..8000).flat_map(|_| (0..4).map(|_| (200.0 + 9800.0 * rng.next_f64()) as f32).collect::<Vec<_>>()).collect();
+    app.session.add_sample(LoadedSample::synthetic("hf.fcs", &["A-A", "B-A", "C-A", "D-A"], vec![10_000.0; 4], events));
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    run(&mut app, "create_gate", r#"{"parent":[],"name":"Box","type":"rectangle","x_channel":"A-A","y_channel":"B-A","x_min":3000,"x_max":7000,"y_min":2000,"y_max":6000}"#);
+    run(&mut app, "create_gate", r#"{"parent":["Box"],"name":"Target","type":"interval","x_channel":"C-A","x_min":5000,"x_max":10000}"#);
+    let r = run(&mut app, "hyperfinder", r#"{"target":["Box","Target"],"parent":[],"channels":["A-A","B-A","C-A","D-A"],"seed":3}"#);
+    eprintln!("{}", r.text);
+    assert!(r.text.contains("Nothing was changed"), "{}", r.text);
+    let r = run(&mut app, "hyperfinder", r#"{"target":["Box","Target"],"parent":[],"channels":["A-A","B-A","C-A","D-A"],"seed":3,"apply":true}"#);
+    assert!(r.text.contains("Added HyFi-Target"), "{}", r.text);
+    let t = app.session.tree(0).clone();
+    let all = t.self_and_descendants(GateTree::ROOT).unwrap();
+    let last = all.iter().copied().find(|&n| t.name(n).ok() == Some("HyFi-Target")).expect("the last gate is named HyFi-Target");
+    let target = t.find(&["Box", "Target"]).unwrap();
+    let (got, want) = (app.session.count(0, last) as f64, app.session.count(0, target) as f64);
+    assert!((got - want).abs() / want < 0.05, "HyFi-Target {got} vs Target {want}");
+    assert!(app.session.node_settings(0, last).is_some(), "the last gate keeps its search");
+    let path = t.path(last).unwrap();
+    let rr = run(&mut app, "hyperfinder", &format!(r#"{{"rerun":{}}}"#, sf_core::json::Json::Arr(path.iter().map(|p| sf_core::json::Json::Str(p.clone())).collect()).write()));
+    let body = |s: &str| s.lines().filter(|l| l.contains("F1") || l.contains("F-beta")).map(str::to_string).collect::<Vec<_>>();
+    assert!(!body(&r.text).is_empty(), "{}", r.text);
+    assert_eq!(body(&rr.text), body(&r.text), "the saved search gives the same gates");
+    // FlowJo export carries the gates
+    let (xml, _) = app.session.to_wsp();
+    assert!(xml.contains("HyFi-Target"));
+    assert!(app.run_tool("hyperfinder", &j(r#"{"target":["Nope"]}"#)).is_error);
+    assert!(app.run_tool("hyperfinder", &j(r#"{"rerun":["Box"]}"#)).text.contains("keeps no search"));
+}
+
+/// Plan I4/I5: parameter classes and the file's matrix through the agent tools, and scaling rules (preview, apply,
+/// estimate W) that change nothing until applied.
+#[test]
+fn an_agent_reads_parameter_classes_reunmixes_an_s8_file_and_sets_scaling_rules() {
+    let mut app = App::new();
+    let (path, _) = crate::s8_fixture::write("ui_classes", 2000, 5);
+    app.session.add_sample(LoadedSample::from_fcs(&path).unwrap());
+    crate::s8_fixture::remove(&path);
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    let c = run(&mut app, "parameter_classes", "{}");
+    eprintln!("{}", c.text);
+    assert!(c.text.to_lowercase().contains("unmixed by the instrument"), "{}", c.text);
+    assert!(c.text.contains("Raw detectors are hidden") && c.text.contains("UNMIXING_MATRIX") && c.text.contains("not reproduce"), "{}", c.text);
+    let u = run(&mut app, "reunmix_from_file", "{}");
+    assert!(u.text.contains("3 dyes over 6 detectors"), "{}", u.text);
+    assert!(app.session.sample(0).channels.iter().any(|c| c.starts_with("Unmix-")));
+    // rules: nothing saved in tests; preview and apply take them inline
+    let before = app.session.default_scale_of(0, "UV1-A");
+    let rules = r#"[{"condition":"class","value":"raw_detector","transform":{"kind":"arcsinh","cofactor":150}},{"cytometer":"S8","condition":"regex","value":"::","transform":{"kind":"logicle","w":"auto"}}]"#;
+    let p = run(&mut app, "scale_rules", &format!(r#"{{"action":"preview","rules":{rules}}}"#));
+    assert!(p.text.contains("UV1-A: rule 1 -> arcsinh"), "{}", p.text);
+    assert!(p.text.contains("BV421-A :: CD4-A: rule 2 -> logicle"), "{}", p.text);
+    assert!(p.text.contains("FSC-A: no rule"), "{}", p.text);
+    assert_eq!(app.session.default_scale_of(0, "UV1-A"), before, "preview changes nothing");
+    run(&mut app, "scale_rules", &format!(r#"{{"action":"apply","rules":{rules}}}"#));
+    assert_eq!(app.session.default_scale_of(0, "UV1-A"), ScaleSpec::Arcsinh { cofactor: 150.0 });
+    // saved with the workspace
+    let ws = app.session.to_workspace_json().write();
+    assert!(ws.contains("scale_defaults"));
+    run(&mut app, "scale_rules", r#"{"action":"clear"}"#);
+    assert_eq!(app.session.default_scale_of(0, "UV1-A"), before);
+    let w = run(&mut app, "scale_rules", r#"{"action":"estimate_width","channel":"BV421-A :: CD4-A"}"#);
+    assert!(w.text.contains("logicle W =") && w.text.contains("Nothing changed"), "{}", w.text);
+    run(&mut app, "scale_rules", r#"{"action":"robust_range","on":true}"#);
+    assert!(app.session.robust_range);
+    assert!(app.run_tool("scale_rules", &j(r#"{"action":"set","rules":[{"condition":"regex","value":"(","transform":{"kind":"linear"}}]}"#)).is_error);
+}

@@ -28,7 +28,7 @@ pub fn kind(name: &str) -> Kind {
     match name {
         "get_overview" | "get_gating_tree" | "verify_certificate" | "voltage_walk" | "view_plot" | "channel_summary" | "population_stats" | "job_status" | "wait_for_job" | "describe_clusters" | "view_map" | "get_compensation"
         | "find_single_stain_controls" | "check_compensation" | "check_panel" | "fcs_diagnostics" | "gating_strategy" | "cross_sample_matrix" | "agent_folders" | "screenshot"
-        | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" | "review_gate" | "check_batches" | "compare_composition" | "compare_samples" | "assign_panel" | "find_dyes" | "check_cluster_stability" | "compare_to_control" | "differential_state" | "check_spectral_library" | "fit_dose_response" | "compare_hyperspheres" | "compare_clusters_mixed" | "analyze_titration" | "absolute_counts" | "check_robustness" | "detection_limits" | "bead_qc" | "levey_jennings" | "conditional_markers" => Kind::Read,
+        | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" | "review_gate" | "check_batches" | "compare_composition" | "compare_samples" | "assign_panel" | "find_dyes" | "check_cluster_stability" | "compare_to_control" | "differential_state" | "check_spectral_library" | "fit_dose_response" | "compare_hyperspheres" | "compare_clusters_mixed" | "analyze_titration" | "absolute_counts" | "check_robustness" | "detection_limits" | "bead_qc" | "levey_jennings" | "conditional_markers" | "parameter_classes" => Kind::Read,
         "run_cell_cycle" | "run_proliferation" | "run_apoptosis" | "show_module" | "run_dim_reduction" | "run_clustering" | "cancel_job" | "compare_on_map" | "set_cluster_naming"
         | "classify_samples" | "run_kinetics" | "run_longitudinal" | "open_in_app" | "compare_unmixing" | "add_to_map" => Kind::Compute,
         "delete_population" | "new_workspace" | "remove_compensation" => Kind::Destructive,
@@ -150,7 +150,7 @@ mod tests {
     fn every_command_has_a_deliberate_kind_and_modes_nest() {
         let names = super::super::tools::names();
         // commands that fall through to Edit must be ones that really edit
-        let edits = ["create_gate", "run_qc", "run_pseudotime", "edit_gate", "rename_population", "apply_to_samples", "open_files", "open_workspace", "set_panel", "set_fmo_threshold", "set_marker", "create_boolean", "create_sample_group", "edit_sample_group", "threshold_from_group", "apply_gating_template", "compute_compensation", "apply_compensation", "set_spillover", "approve_clusters", "approve_rules", "map_to_gating", "spectral_unmix", "normalize_batches", "adapt_gate", "create_formula_channel", "auto_gate", "gate_from_cluster", "virtual_fmo", "gating_tree", "undo"];
+        let edits = ["create_gate", "run_qc", "run_pseudotime", "edit_gate", "rename_population", "apply_to_samples", "open_files", "open_workspace", "set_panel", "set_fmo_threshold", "set_marker", "create_boolean", "create_sample_group", "edit_sample_group", "threshold_from_group", "apply_gating_template", "compute_compensation", "apply_compensation", "set_spillover", "approve_clusters", "approve_rules", "map_to_gating", "spectral_unmix", "normalize_batches", "adapt_gate", "create_formula_channel", "auto_gate", "gate_from_cluster", "virtual_fmo", "gating_tree", "undo", "hyperfinder", "reunmix_from_file", "scale_rules"];
         for n in &names {
             if kind(n) == Kind::Edit {
                 assert!(edits.contains(&n.as_str()), "{n} has no kind: add it to modes::kind");

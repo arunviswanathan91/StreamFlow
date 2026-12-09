@@ -47,16 +47,55 @@ pub fn guess_role(sample_name: &str) -> Role {
     Role::Other
 }
 
-/// Detectors to unmix over: fluorescence area channels (no scatter, time, or derived channels).
+/// Detectors to unmix over: fluorescence area channels (no scatter, time, or derived channels), and never an imaging
+/// parameter (`ImgB*`, `-T`) or a parameter the instrument already unmixed (BD FACSDiscover S8 `Fluor-A :: Antigen-A`,
+/// plan I5).
 pub fn spectral_detectors(s: &LoadedSample) -> Vec<String> {
+    use sf_core::paramclass::{classify, ParamClass};
+    let cyt = s.cytometer();
     s.base_channels()
         .iter()
         .filter(|c| {
             let u = c.to_ascii_uppercase();
-            u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
+            u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME") && !matches!(classify(c, &cyt, false), ParamClass::Imaging | ParamClass::HwUnmixed)
         })
         .cloned()
         .collect()
+}
+
+/// A model from the unmixing matrix the file carries (`LoadedSample::acquisition_matrix`): the instrument's own dye
+/// signatures over its raw detectors, each row scaled to peak 1, ready for OLS. Refuses a matrix whose detectors the
+/// file does not have, or with more dyes than detectors.
+pub fn model_from_file_matrix(s: &LoadedSample) -> Result<SpectralModel, String> {
+    let acq = s.acquisition_matrix().ok_or_else(|| format!("{} carries no unmixing matrix (no keyword with UNMIX or SPECTRAL ... MATRIX)", s.name))??;
+    let (f, d) = (acq.fluors.len(), acq.detectors.len());
+    if let Some(miss) = acq.detectors.iter().find(|x| s.channel_index(x).is_none()) {
+        return Err(format!("the matrix in {} names detector '{miss}', which is not a parameter of the file", acq.keyword));
+    }
+    if f > d {
+        return Err(format!("the matrix has {f} dyes over {d} detectors: it cannot be solved"));
+    }
+    let mut m = acq.m.clone();
+    for k in 0..f {
+        let peak = m[k * d..(k + 1) * d].iter().fold(0.0f64, |a, &v| a.max(v.abs()));
+        if peak <= 0.0 {
+            return Err(format!("dye {} has an all-zero signature in the file's matrix", acq.fluors[k]));
+        }
+        for v in &mut m[k * d..(k + 1) * d] {
+            *v /= peak;
+        }
+    }
+    let qc = spectral::signature_qc(&m, f, d);
+    Ok(SpectralModel { detectors: acq.detectors, fluors: acq.fluors, m, qc, infos: vec![], rejected: vec![], af_library: None })
+}
+
+/// Unmix a sample again by OLS from the matrix its file carries (plan I5): the raw detectors are solved for the
+/// instrument's dye signatures and the result is added as `Unmix-` channels beside the instrument's own unmixed
+/// parameters, which stay as BD wrote them (BD's SpectralFX is proprietary and is not reproduced).
+pub fn unmix_from_file_matrix(session: &mut Session, sample: usize) -> Result<(UnmixReport, SpectralModel), String> {
+    let model = model_from_file_matrix(session.sample(sample))?;
+    let rep = unmix_sample(session, sample, &model, Method::Ols, false)?;
+    Ok((rep, model))
 }
 
 #[derive(Debug, Clone)]
@@ -468,6 +507,43 @@ mod tests {
     use sf_core::rng::Rng;
 
     const D: usize = 12;
+
+    /// A synthetic S8 file (plan I5): parameters classed, the raw detectors hidden by default, imaging and
+    /// instrument-unmixed parameters never offered as detectors, and the file's matrix unmixes the raw detectors
+    /// again by OLS back to the amounts put in.
+    #[test]
+    fn an_s8_files_matrix_unmixes_its_raw_detectors_again_and_its_classes_are_right() {
+        use crate::s8_fixture as fx;
+        use sf_core::paramclass::ParamClass as P;
+        let (path, truth) = fx::write("spectral", 3000, 4);
+        let smp = LoadedSample::from_fcs(&path).unwrap();
+        fx::remove(&path);
+        let classes = smp.param_classes();
+        let of = |n: &str| classes[smp.channel_index(n).unwrap()];
+        assert_eq!((of("FSC-A"), of("Time"), of("UV1-A"), of("BV421-A :: CD4-A"), of("ImgBArea-FSC"), of("Eccentricity-T")), (P::Scatter, P::Time, P::RawDetector, P::HwUnmixed, P::Imaging, P::Imaging));
+        assert!(smp.hides_raw_detectors());
+        assert_eq!(spectral_detectors(&smp), fx::DETECTORS.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let acq = smp.acquisition_matrix().unwrap().unwrap();
+        assert_eq!((acq.fluors.len(), acq.detectors.len(), acq.keyword.as_str()), (3, 6, "UNMIXING_MATRIX"));
+        let mut s = Session::new();
+        let i = s.add_sample(smp);
+        let (rep, model) = unmix_from_file_matrix(&mut s, i).unwrap();
+        assert_eq!(model.fluors, fx::DYES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(rep.median_residual < 1000.0, "{}", rep.median_residual);
+        let smp = s.sample(i);
+        let d = smp.channels.len();
+        for (k, dye) in fx::DYES.iter().enumerate() {
+            let c = smp.channel_index(&format!("Unmix-{dye}")).unwrap();
+            let err: Vec<f64> = (0..smp.n_events).map(|e| (smp.events[e * d + c] as f64 - truth[e][k]).abs()).collect();
+            let med = stats::median(&err);
+            assert!(med < 400.0, "{dye}: median error {med}");
+        }
+        // the instrument's own unmixed parameters are untouched
+        assert!(smp.channel_index("BV421-A :: CD4-A").is_some());
+        // a file without a matrix says so
+        let plain = LoadedSample::synthetic("x.fcs", &["UV1-A", "UV2-A"], vec![1.0, 1.0], vec![0.0; 4]);
+        assert!(model_from_file_matrix(&plain).unwrap_err().contains("no unmixing matrix"));
+    }
 
     fn spectra() -> Vec<Vec<f64>> {
         [1.0, 4.0, 7.0, 10.0].iter().map(|&pk| (0..D).map(|j| (-0.5 * ((j as f64 - pk) / 1.4).powi(2)).exp()).collect()).collect()
