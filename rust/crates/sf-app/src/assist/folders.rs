@@ -151,9 +151,9 @@ impl Folders {
 }
 
 /// Every command that takes a file, for [`rules`] (ALTRA-1: a hand-written list went out of date).
-const FILE_COMMANDS: [&str; 18] = [
+const FILE_COMMANDS: [&str; 19] = [
     "open_files", "open_workspace", "apply_gating_template", "create_sample_group", "verify_certificate", "check_spectral_library", "save_workspace", "export_statistics", "gating_strategy",
-    "save_gating_template", "export_flowjo_workspace", "export_map", "export_plot", "summary_plot", "save_analysis_log", "save_certificate", "save_spectral_library", "export_events",
+    "save_gating_template", "export_flowjo_workspace", "export_map", "export_plot", "summary_plot", "save_analysis_log", "save_certificate", "save_spectral_library", "export_events", "qc_report",
 ];
 
 /// The rules that hold whatever the folder settings say (told to agents and shown in the F2 panel): which kinds of
@@ -353,6 +353,7 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "export_flowjo_workspace" => ("path", Write, &["wsp"]),
         "export_map" => ("path", Write, &["csv", "png", "svg", "pdf"]),
         "export_plot" => ("path", Write, &["png", "svg", "pdf"]),
+        "qc_report" => ("path", Write, &["png", "svg", "pdf"]),
         "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv", "pzfx"]),
         "save_analysis_log" => ("path", Write, &["md", "txt"]),
         "save_certificate" => ("path", Write, &["json"]),

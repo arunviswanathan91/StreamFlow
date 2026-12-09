@@ -47,11 +47,16 @@ pub struct Options {
     pub it_limit: f64,
     /// The tree runs only with at least this many bins (fewer bins make its leaves meaningless).
     pub it_min_bins: usize,
+    /// A peak trajectory is used only when its peak is found in at least this fraction of the bins (the R package's
+    /// documented `min_nr_bins_peakdetection`, 10 %). A peak seen in a few bins only is filled with its median in all
+    /// the others: the tree then splits those few bins off at a gain near 1, and with dozens of dyes such sparse peaks
+    /// chipped half of a stable Aurora run away (bins removed: 51 % here, 4 % by R).
+    pub min_peak_bins: f64,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { events_per_bin: None, min_cells: 150, max_bins: 500, mad: 6.0, consecutive_bins: 5, peak_fraction: 1.0 / 3.0, smooth_bins: 4.0, isolation_tree: true, it_limit: 0.6, it_min_bins: 150 }
+        Self { events_per_bin: None, min_cells: 150, max_bins: 500, mad: 6.0, consecutive_bins: 5, peak_fraction: 1.0 / 3.0, smooth_bins: 4.0, isolation_tree: true, it_limit: 0.6, it_min_bins: 150, min_peak_bins: 0.10 }
     }
 }
 
@@ -67,6 +72,8 @@ pub struct Cleaned {
     pub consecutive_removed: usize,
     /// Bins outside the isolation tree's largest leaf; `None` when the tree did not run (switched off, too few bins).
     pub it_flagged: Option<usize>,
+    /// The tree's splits in the order made: (channel index as given, gain, bins left, bins right).
+    pub it_splits: Vec<(usize, f64, usize, usize)>,
 }
 
 impl Cleaned {
@@ -212,12 +219,14 @@ pub fn clean(channels: &[Vec<f64>], opt: &Options) -> Result<Cleaned, String> {
             let left = if r > 0 { 0.5 * (refs[r - 1] + rp) } else { f64::NEG_INFINITY };
             let right = if r + 1 < refs.len() { 0.5 * (refs[r + 1] + rp) } else { f64::INFINITY };
             let traj: Vec<Option<f64>> = bin_peaks.iter().map(|p| p.iter().copied().filter(|&x| x > left && x <= right).min_by(|a, b| (a - rp).abs().total_cmp(&(b - rp).abs()))).collect();
-            if traj.iter().flatten().count() >= 3 {
+            let found = traj.iter().flatten().count();
+            if found >= 3 && found as f64 >= opt.min_peak_bins * n_bins as f64 {
                 trajectories.push((ci, traj));
             }
         }
     }
     // step 4: the isolation tree on every trajectory (a bin missing a peak takes the trajectory's median)
+    let mut it_splits = Vec::new();
     let it_good = if opt.isolation_tree && n_bins >= opt.it_min_bins && !trajectories.is_empty() {
         let filled: Vec<Vec<f64>> = trajectories
             .iter()
@@ -226,7 +235,9 @@ pub fn clean(channels: &[Vec<f64>], opt: &Options) -> Result<Cleaned, String> {
                 t.iter().map(|v| v.unwrap_or(fill)).collect()
             })
             .collect();
-        Some(isolation_tree_good(&filled, n_bins, opt.it_limit))
+        let (good, splits) = isolation_tree_good(&filled, n_bins, opt.it_limit);
+        it_splits = splits.into_iter().map(|(t, g, l, r)| (trajectories[t].0, g, l, r)).collect();
+        Some(good)
     } else {
         None
     };
@@ -275,7 +286,7 @@ pub fn clean(channels: &[Vec<f64>], opt: &Options) -> Result<Cleaned, String> {
             }
         }
     }
-    Ok(Cleaned { keep, events_per_bin: epb, bad_bins: bad, flagged_per_channel: per_channel, consecutive_removed, it_flagged })
+    Ok(Cleaned { keep, events_per_bin: epb, bad_bins: bad, flagged_per_channel: per_channel, consecutive_removed, it_flagged, it_splits })
 }
 
 /// Gaussian smoothing of a series (edges renormalised); `sd` <= 0 returns it unchanged.
@@ -300,17 +311,21 @@ fn smooth_series(v: &[f64], sd: f64) -> Vec<f64> {
         .collect()
 }
 
-/// The bins in the isolation tree's largest leaf (step 4). `traj[t][k]`: trajectory `t` in bin `k`.
-fn isolation_tree_good(traj: &[Vec<f64>], n_bins: usize, limit: f64) -> Vec<bool> {
+/// A node's best split: (gain, trajectory, bins left, bins right).
+type Split = (f64, usize, Vec<usize>, Vec<usize>);
+
+/// The bins in the isolation tree's largest leaf (step 4), and the splits made as (trajectory, gain, bins left, bins
+/// right). `traj[t][k]`: trajectory `t` in bin `k`.
+fn isolation_tree_good(traj: &[Vec<f64>], n_bins: usize, limit: f64) -> (Vec<bool>, Vec<(usize, f64, usize, usize)>) {
     let sdv = |s: f64, q: f64, m: f64| if m < 2.0 { 0.0 } else { ((q - s * s / m).max(0.0) / (m - 1.0)).sqrt() };
     // the best split of one node over every trajectory: (gain, left ids, right ids)
-    let best_split = |ids: &[usize]| -> Option<(f64, Vec<usize>, Vec<usize>)> {
+    let best_split = |ids: &[usize]| -> Option<Split> {
         let n = ids.len();
         if n < 4 {
             return None;
         }
-        let mut best: Option<(f64, Vec<usize>, Vec<usize>)> = None;
-        for t in traj {
+        let mut best: Option<Split> = None;
+        for (ti, t) in traj.iter().enumerate() {
             let mut order = ids.to_vec();
             order.sort_by(|&a, &b| t[a].total_cmp(&t[b]).then(a.cmp(&b)));
             let (s_all, q_all) = order.iter().fold((0.0, 0.0), |(s, q), &k| (s + t[k], q + t[k] * t[k]));
@@ -330,17 +345,19 @@ fn isolation_tree_good(traj: &[Vec<f64>], n_bins: usize, limit: f64) -> Vec<bool
                 let (ml, mr) = (i as f64, (n - i) as f64);
                 let gain = 1.0 - (ml * sdv(ls, lq, ml) + mr * sdv(s_all - ls, q_all - lq, mr)) / (n as f64 * all);
                 if best.as_ref().map_or(true, |b| gain > b.0 + 1e-12) {
-                    best = Some((gain, order[..i].to_vec(), order[i..].to_vec()));
+                    best = Some((gain, ti, order[..i].to_vec(), order[i..].to_vec()));
                 }
             }
         }
         best
     };
     let mut leaves: Vec<Vec<usize>> = Vec::new();
+    let mut splits = Vec::new();
     let mut stack = vec![(0..n_bins).collect::<Vec<usize>>()];
     while let Some(ids) = stack.pop() {
         match best_split(&ids) {
-            Some((gain, l, r)) if gain >= limit => {
+            Some((gain, t, l, r)) if gain >= limit => {
+                splits.push((t, gain, l.len(), r.len()));
                 stack.push(r);
                 stack.push(l);
             }
@@ -353,7 +370,7 @@ fn isolation_tree_good(traj: &[Vec<f64>], n_bins: usize, limit: f64) -> Vec<bool
     for k in big {
         good[k] = true;
     }
-    good
+    (good, splits)
 }
 
 #[cfg(test)]

@@ -345,12 +345,14 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
         fig.push(a);
     }
     fig.push(Item::Rect { x: fr.l, y: fr.t, w: fr.w, h: fr.h, fill: None, stroke: Some(Stroke::new(AXIS, 0.6)) });
-    if spec.legend && spec.layers.len() > 1 {
-        let widest = spec.layers.iter().map(|l| text_width(&l.label, 6.6, false)).fold(0.0f32, f32::max);
-        let (bw, bh) = (widest + 18.0, spec.layers.len() as f32 * 9.0 + 4.0);
+    // a layer without a label (an empty base under coloured overlays) has no legend entry
+    let named: Vec<&PlotLayer> = spec.layers.iter().filter(|l| !l.label.is_empty()).collect();
+    if spec.legend && spec.layers.len() > 1 && !named.is_empty() {
+        let widest = named.iter().map(|l| text_width(&l.label, 6.6, false)).fold(0.0f32, f32::max);
+        let (bw, bh) = (widest + 18.0, named.len() as f32 * 9.0 + 4.0);
         let (bx, by) = (fr.l + fr.w - bw - 4.0, fr.t + 4.0);
         fig.push(Item::Rect { x: bx, y: by, w: bw, h: bh, fill: Some([255, 255, 255, 215]), stroke: Some(Stroke::new([190, 190, 190, 255], 0.4)) });
-        for (i, l) in spec.layers.iter().enumerate() {
+        for (i, l) in named.iter().enumerate() {
             let y = by + 3.0 + i as f32 * 9.0;
             fig.push(Item::Rect { x: bx + 3.0, y: y + 0.5, w: 7.0, h: 5.0, fill: Some(l.color), stroke: None });
             let mut t = Text::new(bx + 13.0, y + 3.0, l.label.clone(), 6.6 * k).align(Align::Left, VAlign::Middle).color(INK);
