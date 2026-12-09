@@ -35,6 +35,8 @@ mod assistant_comp;
 mod assistant_discover;
 mod assistant_export;
 mod assistant_modules;
+mod assistant_scaling;
+mod assistant_hyperfinder;
 pub use assistant_discover::MAX_WAIT_S;
 mod boolean_view;
 mod agent_dock;

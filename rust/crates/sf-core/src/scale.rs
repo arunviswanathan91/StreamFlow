@@ -146,9 +146,109 @@ impl ScaleSpec {
     }
 }
 
+/// The classic 18-bit top of scale, for which 4.5 decades is the usual Logicle M.
+pub const CLASSIC_TOP: f64 = 262_144.0;
+
+/// Logicle decades (M) for a top of scale `t`: the classic 4.5 for an 18-bit range (T = 262,144), one more decade for
+/// each decade of range above it, capped at 7 (wide-range instruments such as the BD FACSDiscover S8 or a Cytek
+/// Aurora at 4,194,304 get 5.70). Never below 4.5.
+pub fn logicle_decades_for_top(t: f64) -> f64 {
+    if !(t > 0.0) || !t.is_finite() {
+        return 4.5;
+    }
+    (4.5 + (t / CLASSIC_TOP).log10()).clamp(4.5, 7.0)
+}
+
+/// What [`logicle_width_from_negatives`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WidthEstimate {
+    /// The width to use, in decades (always valid for `M`: `0 <= W <= M / 2`).
+    pub w: f64,
+    /// The reference negative value `r` (the 5th percentile of the negative values), when there were enough.
+    pub r: Option<f64>,
+    /// How many negative values the estimate was taken over.
+    pub n_negative: usize,
+    /// `None` when `w` is the paper's formula as computed; otherwise why it is not (too few negatives, so the default
+    /// was kept; or the formula's value was clamped to the valid range).
+    pub note: Option<String>,
+}
+
+/// Fewer negative values than this and the 5th percentile is not a measurement: the default width is kept (and said).
+pub const MIN_NEGATIVES: usize = 20;
+
+/// Logicle linear-region width W estimated from the data's negative values, as defined by Parks, Roederer & Moore,
+/// "A new Logicle display method avoids deceptive effects of logarithmic scaling for low signals and compensated
+/// data", Cytometry A 69A:541-551 (2006), doi:10.1002/cyto.a.20258: with `r` the reference negative value (the paper
+/// uses the 5th percentile of the negative data, so that 95% of the negative events fall inside the linear region),
+/// `W = (M - log10(T / |r|)) / 2`. Written from that definition (no code copied).
+///
+/// `values` are raw data values (any order; non-finite ones are ignored), `t` the top of scale, `m` the decades.
+/// With fewer than [`MIN_NEGATIVES`] negative values the paper's estimate has nothing to stand on: `default_w` is
+/// returned with a note (never silently). A result outside `0..=M/2` is clamped, with a note.
+pub fn logicle_width_from_negatives(values: &[f64], t: f64, m: f64, default_w: f64) -> WidthEstimate {
+    let mut neg: Vec<f64> = values.iter().copied().filter(|v| v.is_finite() && *v < 0.0).collect();
+    let n_negative = neg.len();
+    if n_negative < MIN_NEGATIVES {
+        return WidthEstimate { w: default_w.clamp(0.0, m / 2.0), r: None, n_negative, note: Some(format!("only {n_negative} negative value(s) (needs {MIN_NEGATIVES}): the default width {default_w} was kept")) };
+    }
+    neg.sort_by(f64::total_cmp);
+    // the 5th percentile of the negative values: the value 5% of the way from the most negative one (linear
+    // interpolation between order statistics, the usual type-7 definition)
+    let h = 0.05 * (n_negative - 1) as f64;
+    let (lo, frac) = (h.floor() as usize, h - h.floor());
+    let r = neg[lo] + frac * (neg[(lo + 1).min(n_negative - 1)] - neg[lo]);
+    let raw = (m - (t / r.abs()).log10()) / 2.0;
+    let w = raw.clamp(0.0, m / 2.0);
+    let note = if (w - raw).abs() > 1e-12 { Some(format!("the formula gave W = {raw:.3}, outside 0..{:.2} (M/2): clamped to {w:.3}", m / 2.0)) } else { None };
+    WidthEstimate { w, r: Some(r), n_negative, note }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decades_follow_the_top_of_scale_and_stop_at_seven() {
+        assert!((logicle_decades_for_top(262_144.0) - 4.5).abs() < 1e-12);
+        assert!((logicle_decades_for_top(4_194_304.0) - (4.5 + 16f64.log10())).abs() < 1e-12);
+        assert_eq!(logicle_decades_for_top(1e12), 7.0);
+        assert_eq!(logicle_decades_for_top(1024.0), 4.5);
+        assert_eq!(logicle_decades_for_top(f64::NAN), 4.5);
+    }
+
+    #[test]
+    fn the_width_follows_the_papers_formula_from_the_fifth_percentile_of_the_negatives() {
+        // negatives spread uniformly over -1000..0 (step 1): the 5th percentile of them is -950.05
+        let mut v: Vec<f64> = (1..=1000).map(|k| -(k as f64)).collect();
+        v.extend((0..5000).map(|k| k as f64 * 40.0));
+        let e = logicle_width_from_negatives(&v, 262_144.0, 4.5, 0.5);
+        let r = e.r.unwrap();
+        assert!((r - (-950.05)).abs() < 1e-9, "r = {r}");
+        let want = (4.5 - (262_144.0 / 950.05f64).log10()) / 2.0;
+        assert!((e.w - want).abs() < 1e-12 && e.note.is_none(), "{e:?}");
+        assert_eq!(e.n_negative, 1000);
+        // the width it gives builds a valid Logicle that puts r inside the region around zero
+        assert!(ScaleSpec::Logicle { t: 262_144.0, w: e.w, m: 4.5, a: 0.0 }.build().is_ok());
+        // wider negatives need a wider linear region
+        let wide: Vec<f64> = v.iter().map(|x| if *x < 0.0 { x * 10.0 } else { *x }).collect();
+        assert!(logicle_width_from_negatives(&wide, 262_144.0, 4.5, 0.5).w > e.w + 0.4);
+    }
+
+    #[test]
+    fn too_few_negatives_keep_the_default_and_say_so_and_extremes_are_clamped() {
+        let v: Vec<f64> = (0..1000).map(|k| k as f64).chain([-5.0, -3.0]).collect();
+        let e = logicle_width_from_negatives(&v, 262_144.0, 4.5, 0.5);
+        assert_eq!((e.w, e.r), (0.5, None));
+        assert!(e.note.unwrap().contains("only 2 negative"));
+        // tiny negatives: the formula goes below 0
+        let tiny: Vec<f64> = (1..=100).map(|k| -(k as f64) * 1e-3).collect();
+        let e = logicle_width_from_negatives(&tiny, 262_144.0, 4.5, 0.5);
+        assert_eq!(e.w, 0.0);
+        assert!(e.note.unwrap().contains("clamped"));
+        // huge negatives: above M/2
+        let huge: Vec<f64> = (1..=100).map(|k| -(k as f64) * 1e6).collect();
+        assert_eq!(logicle_width_from_negatives(&huge, 262_144.0, 4.5, 0.5).w, 2.25);
+    }
 
     #[test]
     fn every_spec_round_trips_through_text_and_builds_a_working_transform() {

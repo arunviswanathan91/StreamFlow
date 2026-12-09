@@ -19,6 +19,7 @@ pub mod embed;
 pub mod fcs_diag;
 pub mod figure;
 pub mod formula;
+pub mod hyperfinder_app;
 pub mod figure_font;
 pub mod plot_figure;
 pub mod positivity;
@@ -38,6 +39,9 @@ pub mod map_split;
 pub mod office;
 pub mod panel_check;
 pub mod sample;
+#[cfg(test)]
+pub mod s8_fixture;
+pub mod scale_rules;
 pub mod scatter3d;
 pub mod session;
 pub mod spectral_app;

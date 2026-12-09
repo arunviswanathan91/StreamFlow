@@ -557,34 +557,27 @@ impl App {
     /// applied exactly as the graph's own selectors apply them.
     fn axes_editor(&mut self, ui: &mut egui::Ui, id: u64) {
         let Some(w) = self.session.window(id).cloned() else { return };
-        let (channels, ranges) = {
-            let s = self.session.sample(w.sample);
-            (s.channels.clone(), s.ranges.clone())
-        };
-        let labels: Vec<String> = channels.iter().map(|c| self.session.channel_label(c)).collect();
+        let menu = self.param_menu(w.sample);
         let hist = w.kind == PlotKind::Histogram;
         let (mut nx, mut ny, mut xs, mut ys) = (w.x_chan.clone(), w.y_chan.clone(), w.x_scale.clone(), w.y_scale.clone());
         let (mut changed, mut to_hist) = (false, false);
         ui.label(RichText::new("X").color(theme::muted()));
-        changed |= super::graph::axis_controls(ui, ("ix", id), &channels, &labels, &ranges, &mut nx, &mut xs, 230.0, None);
+        changed |= super::graph::axis_controls(ui, ("ix", id), &menu, &mut nx, &mut xs, 230.0, None);
         ui.label(RichText::new(if hist { "Y (a histogram has none; pick a channel for a two-parameter plot)" } else { "Y" }).color(theme::muted()));
         if hist {
             let mut pick = String::new();
             super::theme::combo(("iy_hist", id)).width(230.0).selected_text("Histogram").show_ui(ui, |ui| {
-                for (c, l) in channels.iter().zip(&labels) {
-                    ui.selectable_value(&mut pick, c.clone(), l);
-                }
+                super::graph::channel_list(ui, &mut pick, &menu.channels, &menu.labels);
             });
             if !pick.is_empty() {
-                let r = channels.iter().position(|c| *c == pick).map_or(262_144.0, |i| ranges[i]);
-                ys = crate::session::default_scale(&pick, r);
+                ys = menu.default_scale(&pick);
                 ny = pick;
                 changed = true;
                 let back = self.ws.graphs.get(&id).and_then(|g| g.last_2d).unwrap_or(PlotKind::Pseudocolor);
                 self.set_plot_kind(id, back);
             }
         } else {
-            changed |= super::graph::axis_controls(ui, ("iy", id), &channels, &labels, &ranges, &mut ny, &mut ys, 230.0, Some(&mut to_hist));
+            changed |= super::graph::axis_controls(ui, ("iy", id), &menu, &mut ny, &mut ys, 230.0, Some(&mut to_hist));
         }
         if changed {
             if let Some(win) = self.session.window_mut(id) {

@@ -85,7 +85,8 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(*axis);
                     super::theme::combo(("s3d_ch", k)).width((ui.available_width() - 8.0).clamp(90.0, 170.0)).selected_text(app.session.channel_label(&app.s3d.chans[k])).show_ui(ui, |ui| {
-                        for c in &chans {
+                        let q = super::theme::param_search(ui, ("s3d_ch", k), chans.len(), true);
+                        for c in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str(), &app.session.channel_label(c)])) {
                             ui.selectable_value(&mut app.s3d.chans[k], c.clone(), app.session.channel_label(c));
                         }
                     });

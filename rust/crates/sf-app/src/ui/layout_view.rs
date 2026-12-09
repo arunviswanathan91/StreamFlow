@@ -419,7 +419,8 @@ impl App {
                 ui.label(label);
                 let cur = if which == 0 { self.lay.x_chan.clone() } else { self.lay.y_chan.clone() };
                 super::theme::combo(id).width(130.0).selected_text(cur.clone()).show_ui(ui, |ui| {
-                    for c in &chans {
+                    let q = super::theme::param_search(ui, id, chans.len(), true);
+                    for c in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
                         if ui.selectable_label(*c == cur, c.as_str()).clicked() {
                             if which == 0 {
                                 self.lay.x_chan = c.clone();

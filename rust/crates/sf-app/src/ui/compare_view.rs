@@ -298,7 +298,8 @@ impl App {
                 if Metric::COMMON[app.cmp.metric.min(Metric::COMMON.len() - 1)].needs_channel() {
                     let chans = app.session.sample(0).channels.clone();
                     super::theme::combo("cmp_chan").width(260.0).selected_text(format!("Channel: {}", app.cmp.channel)).show_ui(ui, |ui| {
-                        for c in &chans {
+                        let q = super::theme::param_search(ui, "cmp_chan", chans.len(), true);
+                        for c in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
                             if ui.selectable_label(*c == app.cmp.channel, c.as_str()).clicked() {
                                 app.cmp.channel = c.clone();
                             }
@@ -447,7 +448,8 @@ impl App {
                         ui.label(label);
                         let cur = if which == 0 { app.cmp.k_channel.clone() } else { app.cmp.k_time.clone() };
                         super::theme::combo(id).width(150.0).selected_text(cur.clone()).show_ui(ui, |ui| {
-                            for c in &chans {
+                            let q = super::theme::param_search(ui, id, chans.len(), true);
+                            for c in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
                                 if ui.selectable_label(*c == cur, c.as_str()).clicked() {
                                     if which == 0 {
                                         app.cmp.k_channel = c.clone();

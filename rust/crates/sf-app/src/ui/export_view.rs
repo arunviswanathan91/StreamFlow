@@ -63,9 +63,10 @@ impl App {
                 });
                 let chans: Vec<String> = self.session.samples()[0].channels.iter().filter(|c| { let u = c.to_ascii_uppercase(); !u.starts_with("FSC") && !u.starts_with("SSC") && u != "TIME" }).cloned().collect();
                 ui.label(RichText::new("Channels for the channel statistics").size(12.0).color(theme::muted()));
+                let q = theme::param_search(ui, "csv_chans", chans.len(), false);
                 egui::ScrollArea::vertical().id_salt("csv_chans").max_height(140.0).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        for c in &chans {
+                        for c in chans.iter().filter(|c| theme::param_matches(&q, &[c.as_str(), &self.session.channel_label(c)])) {
                             let mut on = self.export.csv_channels.contains(c);
                             if ui.checkbox(&mut on, self.session.channel_label(c)).changed() {
                                 if on {

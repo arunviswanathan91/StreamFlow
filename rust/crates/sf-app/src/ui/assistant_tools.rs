@@ -7,7 +7,6 @@ use crate::assist::ToolOutput;
 use crate::density::{PlotKind, PlotStyle};
 use crate::layout::{collect, BatchRequest, View};
 use crate::plot_figure::{plot_figure, PlotSpec};
-use crate::session::default_scale;
 use crate::stats_table::{node_stat, Metric};
 use sf_core::json::Json;
 use sf_core::scale::ScaleSpec;
@@ -241,7 +240,7 @@ impl App {
     }
 
     fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_hyperfinder_tool(name, input)).or_else(|| self.run_scaling_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
             return out;
         }
         let r = match name {
@@ -369,9 +368,7 @@ impl App {
     }
 
     pub(super) fn scale_of(&self, sample: usize, chan: &str) -> ScaleSpec {
-        let s = self.session.sample(sample);
-        let range = s.channels.iter().position(|c| c == chan).map_or(262_144.0, |i| s.ranges[i]);
-        default_scale(chan, range)
+        self.session.default_scale_of(sample, chan)
     }
 
     /// How cleanly a 2-D gate's outline separates, on its parent's events: " Outline: clean (0.04)." or "".
@@ -446,12 +443,22 @@ impl App {
             out.push('\n');
         }
         out.push_str(&format!("Channels (sample {s0}; name, marker, scale used for plots and gates):\n"));
+        let classes = self.session.sample(s0).param_classes();
+        let hide_raw = sf_core::paramclass::hide_raw_by_default(&classes);
         for (i, c) in chs.iter().enumerate() {
-            let scale = match default_scale(c, ranges[i]) {
-                ScaleSpec::Identity => "linear",
-                _ => "logicle",
+            let scale = match self.session.default_scale_of(s0, c) {
+                ScaleSpec::Identity => "linear".to_string(),
+                ScaleSpec::Logicle { .. } if !self.session.scale_defaults.contains_key(c) => "logicle".to_string(),
+                other => other.to_text(),
             };
-            out.push_str(&format!("  {c}{} - {scale}, range {}\n", self.session.marker(c).map(|m| format!(" ({m})")).unwrap_or_default(), fmt_val(ranges[i])));
+            use sf_core::paramclass::ParamClass as P;
+            let kind = match classes.get(i) {
+                Some(P::HwUnmixed) => " [unmixed by the instrument (BD), as written]",
+                Some(P::RawDetector) if hide_raw => " [raw detector, hidden from parameter lists]",
+                Some(P::Imaging) => " [imaging]",
+                _ => "",
+            };
+            out.push_str(&format!("  {c}{} - {scale}, range {}{kind}\n", self.session.marker(c).map(|m| format!(" ({m})")).unwrap_or_default(), fmt_val(ranges[i])));
         }
         if !self.session.fmo_all().is_empty() {
             out.push_str("FMO / control thresholds set: ");

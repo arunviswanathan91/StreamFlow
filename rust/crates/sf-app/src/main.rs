@@ -12,11 +12,19 @@ fn main() -> eframe::Result<()> {
     // `streamflow mcp | run | commands | help`: for AI agents and scripts (see sf_app::cli); no window opens
     install_crash_log();
     let argv: Vec<String> = std::env::args().collect();
+    // the user's scaling rules (View > Scaling rules), for every workspace made in this run, headless or not
+    let rules_load = sf_app::scale_rules::load_user_file();
+    if let Err(e) = &rules_load {
+        eprintln!("scaling rules: {e}");
+    }
     if let Some(code) = sf_app::cli::dispatch(&argv) {
         std::process::exit(code);
     }
     let mut app = App::new();
     app.load_export_prefs();
+    if let Err(e) = rules_load {
+        app.set_status(format!("Scaling rules not read: {e}"));
+    }
     let (mut fcs, mut wsp) = (Vec::<PathBuf>::new(), Vec::<PathBuf>::new());
     for arg in std::env::args().skip(1).filter(|a| !a.starts_with("--")) {
         let p = PathBuf::from(&arg);

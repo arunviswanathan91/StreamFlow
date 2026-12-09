@@ -163,6 +163,14 @@ pub struct Session {
     undo_seq: u64,
     /// Per-event images linked to the samples, image sets and trained image classifiers (plan I1, I7, I8).
     pub images: crate::imaging::Images,
+    /// Default scales the scaling rules gave channels of this workspace (plan I4), by channel name; saved with the
+    /// workspace so it reopens the same whatever the rules are by then. A channel not here gets [`default_scale`].
+    pub scale_defaults: BTreeMap<String, ScaleSpec>,
+    /// What applying the rules worked out or assumed (W from the negatives, a rule skipped), for the user to read.
+    pub scale_notes: Vec<String>,
+    /// This workspace's plots open on the robust range (0.1-99.9 % of the events, widened) instead of every event's
+    /// full extent: one far-off event then no longer squeezes the rest. Saved with the workspace.
+    pub robust_range: bool,
 }
 
 /// Spillover spreading coefficients: `values[k * d + j]` is the noise SD detector `k`'s dye adds to detector `j`
@@ -210,7 +218,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, images: Default::default() }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: false }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -224,7 +232,45 @@ impl Session {
         if !self.formulas.is_empty() {
             let _ = self.refresh_formulas(i);
         }
+        // the user's scaling rules decide the default scale of channels this workspace has not seen yet
+        let rules = crate::scale_rules::current();
+        if !rules.is_empty() {
+            let notes = self.apply_scale_rules(&rules, i, true);
+            self.scale_notes.extend(notes);
+        }
         i
+    }
+
+    /// Apply scaling rules to sample `i`'s channels (only those without a decided default when `only_new`): the first
+    /// matching rule gives each its default scale (with W estimated from that sample's values when the rule asks).
+    /// Returns what was worked out, one line per channel.
+    pub fn apply_scale_rules(&mut self, rules: &[sf_core::scalerules::ScaleRule], i: usize, only_new: bool) -> Vec<String> {
+        let s = &self.samples[i];
+        let cyt = s.cytometer();
+        let classes = s.param_classes();
+        let d = s.channels.len();
+        let mut out = Vec::new();
+        for (c, name) in s.channels.iter().enumerate() {
+            if only_new && self.scale_defaults.contains_key(name) {
+                continue;
+            }
+            let values: Vec<f64> = (0..s.n_events).map(|r| s.events[r * d + c] as f64).collect();
+            if let Some(r) = sf_core::scalerules::resolve(rules, name, &cyt, classes[c], s.ranges[c], Some(&values)) {
+                out.push(format!("{name}: rule {} -> {}{}", r.rule + 1, r.spec.to_text(), if r.notes.is_empty() { String::new() } else { format!(" ({})", r.notes.join("; ")) }));
+                self.scale_defaults.insert(name.clone(), r.spec);
+            }
+        }
+        out
+    }
+
+    /// The scale a channel of sample `i` opens on: the one the scaling rules gave this workspace, else the built-in
+    /// [`default_scale`].
+    pub fn default_scale_of(&self, i: usize, channel: &str) -> ScaleSpec {
+        if let Some(s) = self.scale_defaults.get(channel) {
+            return s.clone();
+        }
+        let range = self.samples.get(i).map_or(262_144.0, |s| s.range_of(channel));
+        default_scale(channel, range)
     }
 
     /// A formula's reference as a column of sample `i`: a channel by name (any case), else the channel of that
@@ -423,9 +469,7 @@ impl Session {
             Some(m) => (m.view_x.clone().filter(|c| self.samples[sample].channel_index(c).is_some()).unwrap_or(dx), m.view_y.clone().filter(|c| self.samples[sample].channel_index(c).is_some()).unwrap_or(dy)),
             None => (dx, dy),
         };
-        let s = &self.samples[sample];
-        let rng = |c: &str| s.channel_index(c).map_or(262_144.0, |i| s.ranges[i]);
-        let (x_scale, y_scale) = (default_scale(&x_chan, rng(&x_chan)), default_scale(&y_chan, rng(&y_chan)));
+        let (x_scale, y_scale) = (self.default_scale_of(sample, &x_chan), self.default_scale_of(sample, &y_chan));
         let id = self.next_window;
         self.next_window += 1;
         self.windows.push(GraphWindow { id, sample, node, x_chan, y_chan, x_scale, y_scale, tool: Tool::Pointer, drawing: Drawing::default(), status: String::new(), kind: PlotKind::Pseudocolor });
@@ -754,6 +798,19 @@ impl Session {
     }
 
     // ---- gate operations from the right-click menus ------------------------------------------------
+
+    /// The settings a population was found with (a HyperFinder `HyFi-` gate's search), if any.
+    pub fn node_settings(&self, sample: usize, node: NodeId) -> Option<String> {
+        self.states.get(sample)?.meta.get(&node).and_then(|m| m.settings.clone())
+    }
+
+    /// Keep the settings a population was found with on it (saved with the workspace). Part of the step that made it:
+    /// no undo step of its own.
+    pub fn set_node_settings(&mut self, sample: usize, node: NodeId, settings: Option<String>) {
+        if let Some(st) = self.states.get_mut(sample) {
+            st.meta.entry(node).or_default().settings = settings;
+        }
+    }
 
     /// The gate of a population, if it is a real gate (not the root, a Boolean or a quadrant sector).
     pub fn gate_of(&self, sample: usize, node: NodeId) -> Option<sf_gating::Gate> {
@@ -1490,6 +1547,8 @@ impl Session {
                 .collect(),
         );
         Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json())).with("formulas", Json::Arr(self.formulas.iter().map(|f| Json::obj().with("name", Json::Str(f.name.clone())).with("expression", Json::Str(f.expression.clone()))).collect())).with("images", self.images_json())
+            .with("scale_defaults", Json::Obj(self.scale_defaults.iter().map(|(c, s)| (c.clone(), Json::Str(s.to_text()))).collect()))
+            .with("robust_range", Json::Bool(self.robust_range))
     }
 
     fn gate_stats_json(&self) -> Json {
@@ -1605,6 +1664,18 @@ impl Session {
             }
         }
         self.read_gate_stats(doc);
+        self.scale_defaults.clear();
+        if let Some(Json::Obj(sd)) = doc.get("scale_defaults") {
+            for (ch, t) in sd {
+                match t.as_str().map(ScaleSpec::parse) {
+                    Some(Ok((spec, _))) => {
+                        self.scale_defaults.insert(ch.clone(), spec);
+                    }
+                    _ => warnings.push(format!("the saved default scale of {ch} could not be read")),
+                }
+            }
+        }
+        self.robust_range = doc.get("robust_range").and_then(Json::as_bool).unwrap_or(false);
         self.label_offsets.clear();
         for l in doc.get("label_offsets").and_then(Json::as_arr).unwrap_or(&[]) {
             let path: Vec<String> = l.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default();

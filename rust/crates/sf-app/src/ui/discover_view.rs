@@ -556,7 +556,8 @@ impl App {
                 ui.horizontal(|ui| {
                     let shown = if d.channel.is_empty() { "choose the channel…".to_string() } else { self.session.channel_label(&d.channel) };
                     super::theme::combo("disc_dead_chan").width(150.0).selected_text(shown).show_ui(ui, |ui| {
-                        for ch in &chans {
+                        let q = super::theme::param_search(ui, "disc_dead_chan", chans.len(), true);
+                        for ch in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str(), &self.session.channel_label(c)])) {
                             ui.selectable_value(&mut d.channel, ch.clone(), self.session.channel_label(ch));
                         }
                     });
@@ -572,8 +573,9 @@ impl App {
             }
         }
         theme::section(ui, "Markers");
+        let q = theme::param_search(ui, "disc_feats", self.disc.features.len(), false);
         egui::ScrollArea::vertical().id_salt("disc_feats").max_height(150.0).show(ui, |ui| {
-            for (c, on) in self.disc.features.iter_mut() {
+            for (c, on) in self.disc.features.iter_mut().filter(|(c, _)| theme::param_matches(&q, &[c.as_str()])) {
                 ui.checkbox(on, c.as_str());
             }
         });
@@ -833,7 +835,8 @@ impl App {
                         r.clauses.remove(ci);
                     }
                     ui.menu_button("+ marker", |ui| {
-                        for f in &feats {
+                        let q = theme::param_search(ui, "rule_marker", feats.len(), true);
+                        for f in feats.iter().filter(|f| theme::param_matches(&q, &[f.as_str(), &label_of(f)])) {
                             if ui.button(label_of(f)).on_hover_text(f.as_str()).clicked() {
                                 r.clauses.push((f.clone(), true));
                                 ui.close_menu();
@@ -977,7 +980,8 @@ impl App {
             let shown = self.disc.by_group_marker.and_then(|j| feats.get(j)).map_or("All markers".to_string(), |f| short_name(f));
             super::theme::combo("bg_marker").width(160.0).selected_text(shown).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.disc.by_group_marker, None, "All markers");
-                for (j, f) in feats.iter().enumerate() {
+                let q = super::theme::param_search(ui, "bg_marker", feats.len(), true);
+                for (j, f) in feats.iter().enumerate().filter(|(_, f)| super::theme::param_matches(&q, &[f.as_str(), &short_name(f)])) {
                     ui.selectable_value(&mut self.disc.by_group_marker, Some(j), short_name(f));
                 }
             });
@@ -1602,7 +1606,8 @@ impl App {
             if self.disc.emb.as_ref().is_some_and(|e| e.quality.is_some()) {
                 ui.selectable_value(&mut next, ColorBy::Reliability, "Neighbourhood reliability").on_hover_text("How many of each event's nearest neighbours in the marker data are also its neighbours on the map (red: an island or a placement the data do not support)");
             }
-            for (j, f) in feats.iter().enumerate() {
+            let q = theme::param_search(ui, "color_marker", feats.len(), true);
+            for (j, f) in feats.iter().enumerate().filter(|(_, f)| theme::param_matches(&q, &[f.as_str(), &short_name(f)])) {
                 ui.selectable_value(&mut next, ColorBy::Marker(j), format!("Marker: {}", short_name(f)));
             }
         });

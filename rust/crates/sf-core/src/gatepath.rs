@@ -69,7 +69,7 @@ fn median(v: &mut [f64]) -> f64 {
 }
 
 /// The hull of the target points after dropping the outermost `trim` share (robust distance from the median).
-fn trimmed_hull(pts: &[(f64, f64)], trim: f64) -> Vec<(f64, f64)> {
+pub fn trimmed_hull(pts: &[(f64, f64)], trim: f64) -> Vec<(f64, f64)> {
     if pts.len() < 3 {
         return vec![];
     }

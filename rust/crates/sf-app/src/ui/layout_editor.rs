@@ -361,7 +361,8 @@ impl App {
                 ui.label(label);
                 let cur = if which == 0 { shown(&t.x_chan, "FSC-A") } else { shown(&t.y_chan, "SSC-A") };
                 super::theme::combo(id_s).width(150.0).selected_text(cur.clone()).show_ui(ui, |ui| {
-                    for c in &chans {
+                    let q = super::theme::param_search(ui, "layout_chan", chans.len(), true);
+                    for c in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
                         if ui.selectable_label(*c == cur, c.as_str()).clicked() {
                             if which == 0 {
                                 t.x_chan = c.clone();

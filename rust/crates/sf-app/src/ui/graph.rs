@@ -192,10 +192,12 @@ fn scale_name(s: &ScaleSpec) -> &'static str {
 
 /// The channel list of an axis menu, in sections so derived channels are easy to find: unmixed (spectral), then
 /// compensated, then the measured channels. Headings appear only when a section is not the only one.
-/// `labels[i]` is what is shown for `channels[i]` (the channel with its marker).
+/// `labels[i]` is what is shown for `channels[i]` (the channel with its marker). A search box above the list keeps
+/// only the parameters whose name or label holds every word typed (plan I4); the list scrolls under it.
 pub(super) fn channel_list(ui: &mut egui::Ui, chan: &mut String, channels: &[String], labels: &[String]) {
     let shown_as = |c: &String| channels.iter().position(|x| x == c).and_then(|i| labels.get(i)).cloned().unwrap_or_else(|| c.clone());
     use crate::sample::{COMP_PREFIX, MAP_PREFIX, UNMIX_PREFIX};
+    let query = theme::param_search(ui, "channels", channels.len(), true);
     let sections: [(&str, Vec<&String>); 4] = [
         ("Map (t-SNE / UMAP)", channels.iter().filter(|c| c.starts_with(MAP_PREFIX)).collect()),
         ("Unmixed", channels.iter().filter(|c| c.starts_with(UNMIX_PREFIX)).collect()),
@@ -203,39 +205,73 @@ pub(super) fn channel_list(ui: &mut egui::Ui, chan: &mut String, channels: &[Str
         ("Measured", channels.iter().filter(|c| !c.starts_with(UNMIX_PREFIX) && !c.starts_with(COMP_PREFIX) && !c.starts_with(MAP_PREFIX)).collect()),
     ];
     let shown = sections.iter().filter(|(_, v)| !v.is_empty()).count();
-    for (title, list) in &sections {
-        if list.is_empty() {
-            continue;
+    let mut any = false;
+    egui::ScrollArea::vertical().max_height(360.0).id_salt("chan_list").show(ui, |ui| {
+        for (title, list) in &sections {
+            let hits: Vec<&&String> = list.iter().filter(|c| theme::param_matches(&query, &[c.as_str(), &shown_as(c)])).collect();
+            if hits.is_empty() {
+                continue;
+            }
+            any = true;
+            if shown > 1 {
+                ui.label(RichText::new(format!("{title}  ({})", list.len())).size(10.5).strong().color(if *title != "Measured" && *title != "Compensated" { theme::accent() } else { theme::muted() }));
+            }
+            for c in hits {
+                ui.selectable_value(chan, (*c).clone(), shown_as(c));
+            }
         }
-        if shown > 1 {
-            ui.label(RichText::new(format!("{title}  ({})", list.len())).size(10.5).strong().color(if *title != "Measured" && *title != "Compensated" { theme::accent() } else { theme::muted() }));
+        if !any {
+            ui.label(RichText::new("No parameter matches.").color(theme::muted()));
         }
-        for c in list {
-            ui.selectable_value(chan, (*c).clone(), shown_as(c));
+    });
+}
+
+/// What a parameter picker lists for one sample: channels, their labels (with markers), ranges and the workspace's
+/// default scales (plan I4).
+pub(super) struct ParamMenu {
+    pub channels: Vec<String>,
+    pub labels: Vec<String>,
+    pub ranges: Vec<f64>,
+    pub defaults: std::collections::BTreeMap<String, ScaleSpec>,
+}
+
+impl ParamMenu {
+    /// The scale a channel opens on: the workspace's (scaling rules), else the built-in default.
+    pub fn default_scale(&self, chan: &str) -> ScaleSpec {
+        if let Some(s) = self.defaults.get(chan) {
+            return s.clone();
         }
+        let r = self.channels.iter().position(|c| c == chan).map_or(262_144.0, |i| self.ranges[i]);
+        default_scale(chan, r)
+    }
+}
+
+impl App {
+    /// The parameter menu of sample `si`.
+    pub(super) fn param_menu(&self, si: usize) -> ParamMenu {
+        let s = self.session.sample(si);
+        ParamMenu { labels: s.channels.iter().map(|c| self.session.channel_label(c)).collect(), channels: s.channels.clone(), ranges: s.ranges.clone(), defaults: self.session.scale_defaults.clone() }
     }
 }
 
 /// Channel + scale pickers for one axis. Returns true when anything changed.
 /// `histogram`, when given, adds a "Histogram" entry above the channels and is set when it is picked.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[String], labels: &[String], ranges: &[f64], chan: &mut String, scale: &mut ScaleSpec, width: f32, histogram: Option<&mut bool>) -> bool {
+pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), menu: &ParamMenu, chan: &mut String, scale: &mut ScaleSpec, width: f32, histogram: Option<&mut bool>) -> bool {
+    let (channels, labels, ranges) = (&menu.channels, &menu.labels, &menu.ranges);
     let (before_c, before_s) = (chan.clone(), scale.clone());
     let shown = channels.iter().position(|c| c == chan).and_then(|i| labels.get(i)).cloned().unwrap_or_else(|| chan.clone());
     super::theme::combo((id, "chan")).width(width).truncate().selected_text(shown).show_ui(ui, |ui| {
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            if let Some(h) = histogram {
-                if ui.selectable_label(false, "Histogram").on_hover_text("Show the X channel alone, as a histogram").clicked() {
-                    *h = true;
-                }
-                ui.separator();
+        if let Some(h) = histogram {
+            if ui.selectable_label(false, "Histogram").on_hover_text("Show the X channel alone, as a histogram").clicked() {
+                *h = true;
             }
-            channel_list(ui, chan, channels, labels)
-        });
+            ui.separator();
+        }
+        channel_list(ui, chan, channels, labels)
     });
     if *chan != before_c {
-        let r = channels.iter().position(|c| c == chan).map_or(262_144.0, |i| ranges[i]);
-        *scale = default_scale(chan, r);
+        *scale = menu.default_scale(chan);
     }
     let range = channels.iter().position(|c| c == chan).map_or(262_144.0, |i| ranges[i]);
     ui.horizontal(|ui| {
@@ -512,13 +548,10 @@ impl App {
         }
         let at = chans.iter().position(|c| *c == w.x_chan).map_or(0, |i| (i + 1) % chans.len());
         let (cx, cy) = (chans[at].clone(), chans[(at + 1) % chans.len()].clone());
-        let (xr, yr) = {
-            let s = self.session.sample(w.sample);
-            (s.range_of(&cx), s.range_of(&cy))
-        };
+        let (xs, ys) = (self.session.default_scale_of(w.sample, &cx), self.session.default_scale_of(w.sample, &cy));
         if let Some(win) = self.session.window_mut(id) {
-            win.x_scale = crate::session::default_scale(&cx, xr);
-            win.y_scale = crate::session::default_scale(&cy, yr);
+            win.x_scale = xs;
+            win.y_scale = ys;
             win.x_chan = cx.clone();
             win.y_chan = cy.clone();
             win.kind = PlotKind::Pseudocolor;
@@ -897,12 +930,9 @@ impl App {
 
     fn graph_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, axis_selectors: bool) {
         let Some(w) = self.session.window(id).cloned() else { return };
-        let (channels, ranges) = {
-            let s = self.session.sample(w.sample);
-            (s.channels.clone(), s.ranges.clone())
-        };
+        let menu = self.param_menu(w.sample);
+        let (channels, ranges, labels) = (&menu.channels, &menu.ranges, &menu.labels);
         let hist = w.kind == PlotKind::Histogram;
-        let labels: Vec<String> = channels.iter().map(|c| self.session.channel_label(c)).collect();
         if !hist {
             if let Some(g) = self.ws.graphs.get_mut(&id) {
                 g.last_2d = Some(w.kind);
@@ -920,21 +950,18 @@ impl App {
             if hist {
                 let mut pick = String::new();
                 super::theme::combo(("y", id, "chan_hist")).width(116.0).selected_text("Histogram").show_ui(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        let _ = ui.selectable_label(true, "Histogram");
-                        ui.separator();
-                        channel_list(ui, &mut pick, &channels, &labels);
-                    });
+                    let _ = ui.selectable_label(true, "Histogram");
+                    ui.separator();
+                    channel_list(ui, &mut pick, channels, labels);
                 });
                 if !pick.is_empty() {
-                    let r = channels.iter().position(|c| *c == pick).map_or(262_144.0, |i| ranges[i]);
-                    ys = default_scale(&pick, r);
+                    ys = menu.default_scale(&pick);
                     ny = pick;
                     to_2d = true;
                     changed = true;
                 }
             } else {
-                changed |= axis_controls(ui, ("y", id), &channels, &labels, &ranges, &mut ny, &mut ys, 116.0, Some(&mut to_hist));
+                changed |= axis_controls(ui, ("y", id), &menu, &mut ny, &mut ys, 116.0, Some(&mut to_hist));
             }
         });
         // ---- X axis row
@@ -943,16 +970,15 @@ impl App {
                 ui.label(RichText::new("X axis").size(11.0).strong().color(theme::muted()));
                 let x_shown = channels.iter().position(|c| *c == nx).map_or_else(|| nx.clone(), |i| labels[i].clone());
                 super::theme::combo(("x", id, "chan")).width(190.0).truncate().selected_text(x_shown).show_ui(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| channel_list(ui, &mut nx, &channels, &labels));
+                    channel_list(ui, &mut nx, channels, labels);
                 });
                 if nx != w.x_chan {
-                    let r = channels.iter().position(|c| *c == nx).map_or(262_144.0, |i| ranges[i]);
-                    xs = default_scale(&nx, r);
+                    xs = menu.default_scale(&nx);
                     changed = true;
                 }
                 // reuse the compact scale picker for X (its channel combo above is the primary one)
                 let mut dummy = nx.clone();
-                let c2 = axis_controls_scale_only(ui, ("x", id), &mut dummy, &mut xs, &ranges, &channels);
+                let c2 = axis_controls_scale_only(ui, ("x", id), &mut dummy, &mut xs, ranges, channels);
                 changed |= c2;
             });
         });
@@ -2016,6 +2042,10 @@ impl App {
     }
 
     fn fit_range(&mut self, id: u64, w: &GraphWindow) -> Option<Range> {
+        // auto range per workspace (plan I4, opt-in): a few events far beyond the rest no longer squeeze the plot
+        if self.session.robust_range {
+            return self.session.auto_range(id);
+        }
         let pts = self.session.window_points(id).ok()?;
         let finite: Vec<&(f64, f64)> = pts.iter().filter(|p| p.0.is_finite() && p.1.is_finite()).collect();
         if finite.is_empty() {
