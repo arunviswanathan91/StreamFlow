@@ -186,8 +186,25 @@ impl Fcs {
                 }
             }
         }
+        // FCS 3.2's $PnDATATYPE keyword: a parameter may store its values as I, F or D whatever $DATATYPE
+        // says, so one file can hold integer detector channels beside a float Time or a double index
+        let kinds: Vec<String> = (1..=n_params).map(|i| text.get(&format!("$P{i}DATATYPE")).map(|s| s.trim().to_uppercase()).unwrap_or_else(|| dtype.clone())).collect();
+        let mixed = kinds.iter().any(|k| *k != dtype);
+        let mixed_widths: Option<Vec<usize>> = mixed.then(|| kinds.iter().zip(&params).map(|(k, p)| match k.as_str() {
+            "F" => 4,
+            "D" => 8,
+            "I" => (p.bits as usize).div_ceil(8),
+            _ => 0,
+        }).collect());
+        if let Some(w) = &mixed_widths {
+            if let Some(j) = kinds.iter().zip(w).position(|(k, &x)| ![1, 2, 4, 8].contains(&x) || !["I", "F", "D"].contains(&k.as_str())) {
+                return bad(format!("$P{}DATATYPE '{}' with $P{}B {} is not a width that can be read", j + 1, kinds[j], j + 1, params[j].bits));
+            }
+        }
         // bytes per event, where the data type fixes it
-        let row: Option<usize> = match dtype.as_str() {
+        let row: Option<usize> = match (&mixed_widths, dtype.as_str()) {
+            (Some(w), _) => Some(w.iter().sum()),
+            (None, d) => match d {
             "F" => n_params.checked_mul(4),
             "D" => n_params.checked_mul(8),
             "I" => {
@@ -195,6 +212,7 @@ impl Fcs {
                 w.iter().all(|x| [1, 2, 4].contains(x)).then(|| w.iter().sum())
             }
             _ => None,
+            },
         }
         .filter(|&r| r > 0);
         let flen = b.len();
@@ -253,11 +271,15 @@ impl Fcs {
         };
         let mut events = Vec::with_capacity(total);
 
+        if let Some(w) = &mixed_widths {
+            read_mixed(data, &params, &kinds, w, n_events, big, &mut events)?;
+        } else {
         match dtype.as_str() {
             "F" => read_floats::<4>(data, total, big, &mut events, |a| f32::from_le_bytes(a))?,
             "D" => read_floats::<8>(data, total, big, &mut events, |a| f64::from_le_bytes(a) as f32)?,
             "I" => read_ints(data, &params, n_events, big, &mut events)?,
             other => return bad(format!("unsupported $DATATYPE '{other}'")),
+        }
         }
         // Time in seconds: stored ticks x $TIMESTEP, for the parameter named "Time" (any case), as FlowKit finds it
         if let Some(step) = text.get("$TIMESTEP").and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0 && *s != 1.0) {
@@ -268,9 +290,13 @@ impl Fcs {
             }
         }
         // log-amplified integer channels back to linear values
-        if dtype == "I" {
+        if kinds.iter().any(|k| k == "I") {
             let np = params.len();
             for (j, p) in params.iter_mut().enumerate() {
+                // only integer channels are log-encoded; a float or double channel is already linear
+                if kinds[j] != "I" {
+                    continue;
+                }
                 let mut f = p.exponent.split(',').map(|v| v.trim().parse::<f64>().ok());
                 if let (Some(Some(decades)), Some(Some(log0))) = (f.next(), f.next()) {
                     if decades > 0.0 && p.range > 0.0 && decades.is_finite() {
@@ -310,6 +336,34 @@ fn read_floats<const N: usize>(
             a.reverse();
         }
         out.push(conv(a));
+    }
+    Ok(())
+}
+
+/// FCS 3.2 mixed data types: each parameter read by its own `$PnDATATYPE` (I with its `$PnB` width and `$PnR` mask,
+/// F as float32, D as float64), all in the file's byte order.
+fn read_mixed(data: &[u8], params: &[Param], kinds: &[String], widths: &[usize], n_events: usize, big: bool, out: &mut Vec<f32>) -> Result<(), FcsError> {
+    let row: usize = widths.iter().sum();
+    if data.len() < row * n_events {
+        return bad(format!("DATA segment holds {} bytes, need {}", data.len(), row * n_events));
+    }
+    let masks: Vec<u64> = params.iter().map(|p| if p.range as u64 > 1 { (p.range as u64).checked_next_power_of_two().map_or(u64::MAX, |p2| p2 - 1) } else { u64::MAX }).collect();
+    let mut pos = 0;
+    for _ in 0..n_events {
+        for j in 0..params.len() {
+            let w = widths[j];
+            // the field as a little-endian byte array
+            let mut le = [0u8; 8];
+            for k in 0..w {
+                le[k] = data[pos + if big { w - 1 - k } else { k }];
+            }
+            pos += w;
+            out.push(match kinds[j].as_str() {
+                "F" => f32::from_le_bytes([le[0], le[1], le[2], le[3]]),
+                "D" => f64::from_le_bytes(le) as f32,
+                _ => (u64::from_le_bytes(le) & masks[j]) as f32,
+            });
+        }
     }
     Ok(())
 }
@@ -496,6 +550,80 @@ mod tests {
         let again = Fcs::parse(&crate::write::to_bytes(&f.params, &f.events, &[("$TIMESTEP".to_string(), "2".to_string())]).unwrap()).unwrap();
         assert_eq!(again.column("Time").unwrap(), vec![200.0, 500.0, 800.0]);
         assert!(!again.text.contains_key("$TIMESTEP"));
+    }
+
+    /// An FCS 3.2 file whose parameters each have `(bits, $PnDATATYPE or None, $PnE)`.
+    fn make_32(dtype: &str, byteord: &str, params: &[(u32, Option<&str>, &str)], data: Vec<u8>, tot: usize) -> Vec<u8> {
+        let d = b'/';
+        let mut t: Vec<u8> = vec![d];
+        let mut kv = |k: &str, v: &str| {
+            t.extend(k.as_bytes());
+            t.push(d);
+            t.extend(v.as_bytes());
+            t.push(d);
+        };
+        kv("$BYTEORD", byteord);
+        kv("$DATATYPE", dtype);
+        kv("$MODE", "L");
+        kv("$PAR", &params.len().to_string());
+        kv("$TOT", &tot.to_string());
+        for (i, (bits, kind, e)) in params.iter().enumerate() {
+            let p = i + 1;
+            kv(&format!("$P{p}N"), &format!("CH{p}"));
+            kv(&format!("$P{p}B"), &bits.to_string());
+            kv(&format!("$P{p}R"), "1024");
+            kv(&format!("$P{p}E"), e);
+            if let Some(k) = kind {
+                kv(&format!("$P{p}DATATYPE"), k);
+            }
+        }
+        let t0 = 256usize;
+        let t1 = t0 + t.len() - 1;
+        let (d0, d1) = (t1 + 1, t1 + data.len());
+        let mut out = format!("FCS3.2    {t0:8}{t1:8}{d0:8}{d1:8}{:8}{:8}", 0, 0).into_bytes();
+        out.resize(t0, b' ');
+        out.extend(t);
+        out.extend(data);
+        out
+    }
+
+    #[test]
+    fn fcs_3_2_mixed_data_types_read_each_parameter_by_its_own_type() {
+        // CH1: 16-bit integer ($DATATYPE I), CH2: float ($P2DATATYPE F), CH3: double ($P3DATATYPE D), CH4: a 4-decade
+        // log integer; two events, little endian
+        let params = [(16, None, "0,0"), (32, Some("F"), "0,0"), (64, Some("d"), "0,0"), (16, None, "4,1")];
+        let mut data = Vec::new();
+        for (a, b, c, l) in [(7u16, 1.5f32, -2.25f64, 0u16), (1023, 1e6, 123456.75, 512)] {
+            data.extend(a.to_le_bytes());
+            data.extend(b.to_le_bytes());
+            data.extend(c.to_le_bytes());
+            data.extend(l.to_le_bytes());
+        }
+        let f = Fcs::parse(&make_32("I", "1,2,3,4", &params, data.clone(), 2)).unwrap();
+        assert_eq!(f.column("CH1").unwrap(), vec![7.0, 1023.0]);
+        assert_eq!(f.column("CH2").unwrap(), vec![1.5, 1e6]);
+        assert_eq!(f.column("CH3").unwrap(), vec![-2.25, 123456.75]);
+        let c4 = f.column("CH4").unwrap();
+        assert!((c4[0] - 1.0).abs() < 1e-6 && (c4[1] - 100.0).abs() < 1e-3, "the integer log channel is decoded: {c4:?}");
+        // the same values big endian
+        let mut be = Vec::new();
+        for (a, b, c, l) in [(7u16, 1.5f32, -2.25f64, 0u16), (1023, 1e6, 123456.75, 512)] {
+            be.extend(a.to_be_bytes());
+            be.extend(b.to_be_bytes());
+            be.extend(c.to_be_bytes());
+            be.extend(l.to_be_bytes());
+        }
+        let g = Fcs::parse(&make_32("I", "4,3,2,1", &params, be, 2)).unwrap();
+        assert_eq!(g.events, f.events);
+        // a float channel's $PnE is never decoded, and an unreadable type is refused, not guessed
+        let flt = [(32, Some("F"), "4,1"), (16, Some("I"), "0,0")];
+        let d2: Vec<u8> = 100.0f32.to_le_bytes().into_iter().chain(5u16.to_le_bytes()).collect();
+        let h = Fcs::parse(&make_32("F", "1,2,3,4", &flt, d2.clone(), 1)).unwrap();
+        assert_eq!(h.events, vec![100.0, 5.0]);
+        let e = Fcs::parse(&make_32("F", "1,2,3,4", &[(32, Some("F"), "0,0"), (16, Some("A"), "0,0")], d2, 1)).unwrap_err();
+        assert!(e.to_string().contains("$P2DATATYPE 'A'"), "{e}");
+        // without $PnDATATYPE a file reads exactly as before
+        assert_eq!(Fcs::parse(&make("F", "1,2,3,4", 32, 1024, 2.5f32.to_le_bytes().to_vec(), 1, 1)).unwrap().events, vec![2.5]);
     }
 
     #[test]
