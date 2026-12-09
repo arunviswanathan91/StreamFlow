@@ -947,7 +947,7 @@ Physically impossible coefficient(s), likely a control on the wrong detector, a 
             text.push_str(&format!("Picture: {x} (x) against {y} (y), left uncompensated, right compensated. Spillover {x} into {y} = {:.2} %, {y} into {x} = {:.2} %. After good compensation the single-stained population lies flat (horizontal), not tilted up (under) or down (over).", 100.0 * m.spill[xi * n + yi], 100.0 * m.spill[yi * n + xi]));
         }
         self.status = format!("AI agent checked the compensation of sample {si}.");
-        Ok(ToolOutput { text, png, is_error: false })
+        Ok(ToolOutput { text, png, is_error: false, data: None })
     }
 
     /// Two plots side by side on the same logicle axes: raw and compensated.

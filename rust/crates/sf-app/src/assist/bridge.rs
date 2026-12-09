@@ -179,6 +179,9 @@ fn answer(out: &ToolOutput) -> String {
     if let Some(b) = png {
         doc = doc.with("png", Json::Str(b));
     }
+    if let Some(d) = &out.data {
+        doc = doc.with("data", d.clone());
+    }
     doc.write()
 }
 
@@ -222,8 +225,12 @@ fn serve(conn: TcpStream, hub: &Hub, token: &str) {
             let input = req.get("input").cloned().unwrap_or_else(Json::obj);
             let given = req.get("proof").and_then(Json::as_str).unwrap_or("");
             match req.get("tool").and_then(Json::as_str) {
-                // the mode is shown in the window's Activity tab only; it is enforced in the agent's MCP process
-                Some(tool) if same(given, &request_proof(token, &sn, &cn, tool, &input.write())) => hub.call_in(tool, input, req.get("mode").and_then(Json::as_str).and_then(super::modes::Mode::parse)),
+                // the mode is enforced in the agent's MCP process (the window shows it, and holds a propose session's
+                // changes for the user); the client name goes in the Analysis Log
+                Some(tool) if same(given, &request_proof(token, &sn, &cn, tool, &input.write())) => {
+                    let client = req.get("client").and_then(Json::as_str).map(|c| c.chars().take(120).collect::<String>());
+                    hub.call_from(tool, input, req.get("mode").and_then(Json::as_str).and_then(super::modes::Mode::parse), client)
+                }
                 Some(_) => ToolOutput::err("refused: the request was not signed with this StreamFLOW's key (or was changed on the way)"),
                 None => ToolOutput::err("bad request: no tool"),
             }
@@ -240,6 +247,8 @@ pub struct Reply {
     pub text: String,
     pub png_b64: Option<String>,
     pub is_error: bool,
+    /// The answer as numbers ([`super::ToolOutput::data`]), for MCP's `structuredContent`.
+    pub data: Option<Json>,
 }
 
 /// Why a command did not come back.
@@ -273,6 +282,8 @@ pub struct Client {
     pub token_override: Option<String>,
     /// The session mode this MCP server enforces, told to the window so its Activity tab can show it.
     pub mode: Option<super::modes::Mode>,
+    /// The agent's MCP client as it named itself, for the window's Analysis Log.
+    pub client_info: Option<String>,
 }
 
 const NOT_OPEN: &str = "StreamFLOW is not open (or its assistant link is switched off)";
@@ -302,7 +313,7 @@ impl Client {
     /// app is reachable right now.
     pub fn connect(dir: Option<std::path::PathBuf>) -> Result<Client, String> {
         let dir = dir.or_else(user_dir).ok_or("no user folder")?;
-        let c = Client { dir, pin: None, token_override: None, mode: None };
+        let c = Client { dir, pin: None, token_override: None, mode: None, client_info: None };
         c.published().map_err(|e| e.to_string())?;
         Ok(c)
     }
@@ -382,6 +393,10 @@ impl Client {
             Some(m) => req.with("mode", Json::Str(m.label().to_string())),
             None => req,
         };
+        let req = match &self.client_info {
+            Some(c) => req.with("client", Json::Str(c.clone())),
+            None => req,
+        };
         writeln!(w, "{}", req.write()).map_err(|e| LinkError::NotReached(format!("lost the link before sending: {e}")))?;
         let _ = r.get_ref().set_read_timeout(None); // a command may take minutes (a large map)
         let line = read_line(&mut r, MAX_REPLY).ok_or(LinkError::Lost("StreamFLOW closed the link before answering (or the answer was too long)".into()))?;
@@ -390,6 +405,7 @@ impl Client {
             text: doc.get("text").and_then(Json::as_str).unwrap_or("").to_string(),
             png_b64: doc.get("png").and_then(Json::as_str).map(str::to_string),
             is_error: doc.get("is_error").and_then(Json::as_bool).unwrap_or(true),
+            data: doc.get("data").filter(|d| matches!(d, Json::Obj(_))).cloned(),
         })
     }
 }

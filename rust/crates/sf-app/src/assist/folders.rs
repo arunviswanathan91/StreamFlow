@@ -151,10 +151,10 @@ impl Folders {
 }
 
 /// Every command that takes a file, for [`rules`] (ALTRA-1: a hand-written list went out of date).
-const FILE_COMMANDS: [&str; 20] = [
+const FILE_COMMANDS: [&str; 22] = [
     "open_files", "open_workspace", "apply_gating_template", "create_sample_group", "verify_certificate", "check_spectral_library", "save_workspace", "export_statistics", "gating_strategy",
-    "save_gating_template", "export_flowjo_workspace", "export_map", "export_plot", "summary_plot", "save_analysis_log", "save_certificate", "save_spectral_library", "export_events",
-    "link_images", "image_wall",
+    "save_gating_template", "export_flowjo_workspace", "export_map", "export_plot", "summary_plot", "save_analysis_log", "save_certificate", "save_spectral_library", "export_events", "read_analysis_steps",
+    "link_images", "image_wall", "replay_analysis",
 ];
 
 /// The rules that hold whatever the folder settings say (told to agents and shown in the F2 panel): which kinds of
@@ -363,6 +363,7 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "verify_certificate" => ("path", Read, &["json"]),
         "save_spectral_library" => ("path", Write, &["sfl"]),
         "check_spectral_library" => ("path", Read, &["sfl"]),
+        "read_analysis_steps" | "replay_analysis" => ("path", Read, &["md", "txt", "sfw"]),
         "export_events" => ("folder", Folder, &[]),
         // a folder of images (read, never written), or an Amnis .cif file
         "link_images" => ("path", ReadFolder, &["cif"]),

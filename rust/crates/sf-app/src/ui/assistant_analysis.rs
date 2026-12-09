@@ -590,7 +590,7 @@ impl App {
             std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             out.push_str(&format!("Saved {}.\n", path.display()));
         }
-        Ok(ToolOutput { text: out.trim_end().to_string(), png: Some(png), is_error: false })
+        Ok(ToolOutput { text: out.trim_end().to_string(), png: Some(png), is_error: false, data: None })
     }
 
     fn a_group(&mut self, input: &Json) -> R<String> {

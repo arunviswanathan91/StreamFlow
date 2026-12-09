@@ -28,7 +28,7 @@ pub fn kind(name: &str) -> Kind {
     match name {
         "get_overview" | "get_gating_tree" | "verify_certificate" | "voltage_walk" | "view_plot" | "channel_summary" | "population_stats" | "job_status" | "wait_for_job" | "describe_clusters" | "view_map" | "get_compensation"
         | "find_single_stain_controls" | "check_compensation" | "check_panel" | "fcs_diagnostics" | "gating_strategy" | "cross_sample_matrix" | "agent_folders" | "screenshot"
-        | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" | "review_gate" | "check_batches" | "compare_composition" | "compare_samples" | "assign_panel" | "find_dyes" | "check_cluster_stability" | "compare_to_control" | "differential_state" | "check_spectral_library" | "fit_dose_response" | "compare_hyperspheres" | "compare_clusters_mixed" | "analyze_titration" | "absolute_counts" | "check_robustness" | "detection_limits" | "bead_qc" | "levey_jennings" | "conditional_markers" | "get_event_image" | "plate_map" | "parameter_classes" => Kind::Read,
+        | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" | "review_gate" | "check_batches" | "compare_composition" | "compare_samples" | "assign_panel" | "find_dyes" | "check_cluster_stability" | "compare_to_control" | "differential_state" | "check_spectral_library" | "fit_dose_response" | "compare_hyperspheres" | "compare_clusters_mixed" | "analyze_titration" | "absolute_counts" | "check_robustness" | "detection_limits" | "bead_qc" | "levey_jennings" | "conditional_markers" | "get_event_image" | "plate_map" | "parameter_classes" | "read_analysis_steps" | "inspect_marker_coexpression" | "detect_rare_populations" | "compare_gate_candidates" => Kind::Read,
         "run_cell_cycle" | "run_proliferation" | "run_apoptosis" | "show_module" | "run_dim_reduction" | "run_clustering" | "cancel_job" | "compare_on_map" | "set_cluster_naming"
         | "classify_samples" | "run_kinetics" | "run_longitudinal" | "open_in_app" | "compare_unmixing" | "add_to_map" | "image_wall" | "train_image_classifier" | "suggest_transform" => Kind::Compute,
         "delete_population" | "new_workspace" | "remove_compensation" => Kind::Destructive,
@@ -50,6 +50,15 @@ pub enum Mode {
     Reproducible,
     /// Review an analysis independently: look, recompute and test, and write reports, but change nothing.
     Audit,
+    /// Ask before each change: every command that changes the analysis waits in the window as a proposal until the
+    /// user accepts it (it then runs) or rejects it (nothing happens). Needs the window.
+    Propose,
+}
+
+/// Whether a command waits for the user's decision when changes are proposals: what changes the analysis or
+/// removes work. Reading, computing maps and writing reports go ahead.
+pub fn held(name: &str) -> bool {
+    matches!(kind(name), Kind::Edit | Kind::Destructive)
 }
 
 impl Mode {
@@ -59,6 +68,7 @@ impl Mode {
             "targeted" => Some(Mode::Targeted),
             "reproducible" | "replay" => Some(Mode::Reproducible),
             "audit" => Some(Mode::Audit),
+            "propose" | "ask" => Some(Mode::Propose),
             _ => None,
         }
     }
@@ -69,16 +79,18 @@ impl Mode {
             Mode::Targeted => "targeted",
             Mode::Reproducible => "reproducible",
             Mode::Audit => "audit",
+            Mode::Propose => "propose",
         }
     }
 
     /// Whether this mode lets a session run `name`.
     pub fn allows(self, name: &str) -> bool {
         match self {
-            Mode::Exploratory => true,
+            // every command, but the changes wait for the user (see [`held`])
+            Mode::Exploratory | Mode::Propose => true,
             Mode::Targeted => kind(name) != Kind::Destructive,
             Mode::Reproducible => {
-                matches!(kind(name), Kind::Read | Kind::Files) || matches!(name, "open_files" | "open_workspace" | "apply_gating_template" | "new_workspace")
+                matches!(kind(name), Kind::Read | Kind::Files) || matches!(name, "open_files" | "open_workspace" | "apply_gating_template" | "new_workspace" | "replay_analysis")
             }
             // reports only: no workspace or template (they would carry the auditor's state as the analysis)
             Mode::Audit => {
@@ -94,9 +106,13 @@ impl Mode {
             Mode::Targeted => "This session is in TARGETED mode: answer the user's specific question. You may gate, compute and save, but commands that remove work (delete_population, new_workspace, remove_compensation) are not available.",
             Mode::Reproducible => "This session is in REPRODUCIBLE mode: apply an approved workflow exactly. Open the data, apply the saved gating template (apply_gating_template), then read and export the results. Creating or editing gates, compensation and markers is not available: if the template does not fit the data, report that instead of adjusting anything.",
             Mode::Audit => "This session is in AUDIT mode: review the analysis independently. You can look at every plot, statistic and gate, recompute maps, clusters and tests, and write reports (export_statistics, export_plot, save_analysis_log), but nothing that changes the analysis is available. Report what you find: gates that sit on the wrong population or cut through a population, tests that treat events as replicates, unsupported claims, maps whose quality does not support their reading.",
+            Mode::Propose => PROPOSE_WORDS,
         }
     }
 }
+
+/// What an agent is told when its changes are proposals (by its session's mode or by the user's switch in the window).
+pub const PROPOSE_WORDS: &str = "This session is in PROPOSE mode (ask before each change): every command that changes the analysis (gates, markers, compensation, groups, deletions) waits in the StreamFLOW window as a proposal until the user accepts or rejects it, and your call returns when they decide: with the command's own answer if accepted, or as an error saying it was rejected (with the user's reason when they gave one). A rejection changes nothing; ask the user in your chat what they want instead of trying variations. Looking, computing maps and clusters, and saving reports are not held. Make one change per call and say in your chat what each proposal is for, so the user can judge it.";
 
 /// "create_gate" -> "Create gate".
 pub fn title(name: &str) -> String {
@@ -150,7 +166,7 @@ mod tests {
     fn every_command_has_a_deliberate_kind_and_modes_nest() {
         let names = super::super::tools::names();
         // commands that fall through to Edit must be ones that really edit
-        let edits = ["create_gate", "run_qc", "run_pseudotime", "edit_gate", "rename_population", "apply_to_samples", "open_files", "open_workspace", "set_panel", "set_fmo_threshold", "set_marker", "create_boolean", "create_sample_group", "edit_sample_group", "threshold_from_group", "apply_gating_template", "compute_compensation", "apply_compensation", "set_spillover", "approve_clusters", "approve_rules", "map_to_gating", "spectral_unmix", "normalize_batches", "adapt_gate", "create_formula_channel", "auto_gate", "gate_from_cluster", "virtual_fmo", "gating_tree", "undo", "link_images", "compute_image_features", "classify_images", "find_similar_images", "image_set", "hyperfinder", "reunmix_from_file", "scale_rules"];
+        let edits = ["create_gate", "run_qc", "run_pseudotime", "edit_gate", "rename_population", "apply_to_samples", "open_files", "open_workspace", "set_panel", "set_fmo_threshold", "set_marker", "create_boolean", "create_sample_group", "edit_sample_group", "threshold_from_group", "apply_gating_template", "compute_compensation", "apply_compensation", "set_spillover", "approve_clusters", "approve_rules", "map_to_gating", "spectral_unmix", "normalize_batches", "adapt_gate", "create_formula_channel", "auto_gate", "gate_from_cluster", "virtual_fmo", "gating_tree", "undo", "link_images", "compute_image_features", "classify_images", "find_similar_images", "image_set", "hyperfinder", "reunmix_from_file", "scale_rules", "replay_analysis"];
         for n in &names {
             if kind(n) == Kind::Edit {
                 assert!(edits.contains(&n.as_str()), "{n} has no kind: add it to modes::kind");
@@ -159,7 +175,7 @@ mod tests {
         for n in &names {
             // audit and reproducible never edit or remove anything; targeted never removes
             assert!(!Mode::Audit.allows(n) || !matches!(kind(n), Kind::Edit | Kind::Destructive), "{n}");
-            assert!(!Mode::Reproducible.allows(n) || kind(n) != Kind::Edit || n == "open_files" || n == "open_workspace" || n == "apply_gating_template", "{n}");
+            assert!(!Mode::Reproducible.allows(n) || kind(n) != Kind::Edit || n == "open_files" || n == "open_workspace" || n == "apply_gating_template" || n == "replay_analysis", "{n}");
             assert!(!Mode::Targeted.allows(n) || kind(n) != Kind::Destructive, "{n}");
             assert!(Mode::Exploratory.allows(n));
         }

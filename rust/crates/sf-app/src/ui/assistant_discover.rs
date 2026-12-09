@@ -100,7 +100,11 @@ impl App {
             "run_dim_reduction" => self.d_embed(input).map(ToolOutput::ok),
             "run_clustering" => self.d_cluster(input).map(ToolOutput::ok),
             "add_to_map" => self.d_add_to_map(input).map(ToolOutput::ok),
-            "job_status" => Ok(ToolOutput::ok(self.d_status())),
+            "job_status" => {
+                let s = self.d_status();
+                let state = if s.starts_with("running") { "running" } else { "done" };
+                Ok(ToolOutput::ok(s.clone()).with_data(Json::obj().with("state", Json::Str(state.into())).with("text", Json::Str(s))))
+            }
             "wait_for_job" => Ok(ToolOutput::ok(self.d_wait(input))),
             "cancel_job" => Ok(ToolOutput::ok(match self.disc_cancel_jobs() {
                 Some(j) => format!("Stopped waiting for {j}. Its result will be ignored."),
@@ -224,8 +228,10 @@ impl App {
             "densmap" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Densmap),
             "pacmap" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Pacmap),
             "localmap" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Localmap),
+            "trimap" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Trimap),
+            "embedsom" => (self.disc.umap, self.disc.variant) = (true, MapVariant::EmbedSom),
             "tsne" | "t-sne" => (self.disc.umap, self.disc.variant) = (false, MapVariant::Standard),
-            m => return Err(format!("method must be umap, densmap, pacmap, localmap or tsne, not '{m}'")),
+            m => return Err(format!("method must be umap, densmap, pacmap, localmap, trimap, embedsom or tsne, not '{m}'")),
         }
         if let Some(v) = num(input, "n_neighbors") {
             self.disc.n_neighbors = (v as usize).clamp(2, 200);
@@ -251,6 +257,8 @@ impl App {
             (true, MapVariant::Densmap) => format!("densMAP (n_neighbors {}, min_dist {}, density weight 2)", self.disc.n_neighbors, self.disc.min_dist),
             (true, MapVariant::Pacmap) => "PaCMAP".to_string(),
             (true, MapVariant::Localmap) => "LocalMAP".to_string(),
+            (true, MapVariant::Trimap) => "TriMap (12 inliers x 4 outliers + 3 random triplets per event, 400 steps)".to_string(),
+            (true, MapVariant::EmbedSom) => "EmbedSOM (events placed between the positions of their 20 nearest nodes of a self-organizing map)".to_string(),
         };
         Ok(format!("Started {m} on {}. It runs in the background: call wait_for_job (repeat while it says running), then describe_clusters / view_map.", self.d_pool_text()))
     }
@@ -266,16 +274,17 @@ impl App {
                 "phenograph" | "louvain" => ClusterMethod::PhenoGraph,
                 "leiden" | "phenographleiden" => ClusterMethod::Leiden,
                 "hdbscan" => ClusterMethod::Hdbscan,
+                "xshift" => ClusterMethod::XShift,
                 "kmeans" => ClusterMethod::KMeans,
                 "bayesian" | "gmm" | "dpgmm" => ClusterMethod::Bayesian,
                 "flowgrid" => ClusterMethod::FlowGrid,
-                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, bayesian, flowgrid or hdbscan, not '{m}'")),
+                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, bayesian, flowgrid, hdbscan or xshift, not '{m}'")),
             };
         }
         match input.get("k") {
             Some(v) if v.as_str() == Some("auto") => {
                 if self.disc.cluster_method != ClusterMethod::FlowSom {
-                    return Err("k \"auto\" is for flowsom (phenograph, leiden, hdbscan and flowgrid find their own number; give kmeans and bayesian a number)".into());
+                    return Err("k \"auto\" is for flowsom (phenograph, leiden, hdbscan, xshift and flowgrid find their own number; give kmeans and bayesian a number)".into());
                 }
                 self.disc.k_auto = true;
             }
@@ -552,7 +561,7 @@ impl App {
                 t.push_str(&format!(" {s} of the pooled population in the {} pooled sample(s).", inp.request.samples.len()));
             }
         }
-        Ok(ToolOutput { text: t, png: Some(png), is_error: false })
+        Ok(ToolOutput { text: t, png: Some(png), is_error: false, data: None })
     }
 
     /// How clusters are named, the marker thresholds positivity is judged by, and rules (named marker combinations).
@@ -661,9 +670,110 @@ impl App {
                 }
                 let fig = self.single_map_figure(560).ok_or("nothing to draw")?;
                 let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 110.0, false)?, 110.0)?;
-                Ok(ToolOutput { text: t, png: Some(png), is_error: false })
+                Ok(ToolOutput { text: t, png: Some(png), is_error: false, data: None })
             }
-            o => Err(format!("test must be cross_entropy, inside_clusters or changed_regions, not '{o}'")),
+            "trex" => {
+                // T-REX (Barone et al. 2021): equal numbers of events from the two groups, the share of each event's
+                // 60 nearest map neighbours from the second, regions of great change (<= 5% or >= 95%)
+                let labels = self.compare_labels(Partition::Group)?;
+                let find = |key: &str| -> R<usize> {
+                    let want = text(input, key).ok_or(format!("trex needs '{key}' (a sample group name; groups: {})", labels.names.join(", ")))?;
+                    labels.names.iter().position(|n| n == want).ok_or(format!("no sample group '{want}' among the pooled events; groups: {}", labels.names.join(", ")))
+                };
+                let (a, b) = (find("group_a")?, find("group_b")?);
+                if a == b {
+                    return Err("group_a and group_b must differ".into());
+                }
+                let emb = self.disc.emb.clone().unwrap();
+                let (ia, ib): (Vec<usize>, Vec<usize>) = {
+                    let side = |g: usize| (0..labels.label.len()).filter(|&i| labels.label[i] == Some(g)).collect::<Vec<_>>();
+                    (side(a), side(b))
+                };
+                let m = ia.len().min(ib.len());
+                if m < 30 {
+                    return Err(format!("too few pooled events to compare ({} and {})", ia.len(), ib.len()));
+                }
+                let seed = num(input, "seed").map_or(1, |v| v as u64);
+                let mut rng = sf_core::rng::Rng::new(seed);
+                let pick = |v: &[usize], rng: &mut sf_core::rng::Rng| -> Vec<usize> { if v.len() > m { rng.choose_sorted(v.len(), m).into_iter().map(|i| v[i]).collect() } else { v.to_vec() } };
+                let rows: Vec<usize> = pick(&ia, &mut rng).into_iter().chain(pick(&ib, &mut rng)).collect();
+                let second: Vec<bool> = (0..rows.len()).map(|r| r >= m).collect();
+                let xy: Vec<f64> = rows.iter().flat_map(|&i| [emb.xy[i * 2], emb.xy[i * 2 + 1]]).collect();
+                let k = num(input, "k").map_or(60, |v| (v as usize).clamp(5, 500)).min(rows.len());
+                let span = {
+                    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+                    for p in xy.chunks(2) {
+                        for c in 0..2 {
+                            lo[c] = lo[c].min(p[c]);
+                            hi[c] = hi[c].max(p[c]);
+                        }
+                    }
+                    (hi[0] - lo[0]).max(hi[1] - lo[1])
+                };
+                let eps = num(input, "eps").unwrap_or(0.01 * span);
+                let min_region = num(input, "min_events").map_or(10, |v| (v as usize).max(1));
+                let r = sf_core::trex::trex(&xy, &second, k, eps, min_region)?;
+                let (na, nb) = (labels.names[a].clone(), labels.names[b].clone());
+                let counts: Vec<usize> = (0..5u8).map(|bn| r.bin.iter().filter(|&&x| x == bn).count()).collect();
+                let feats = &emb.input.request.features;
+                let d = feats.len();
+                let mut t = format!(
+                    "T-REX (Barone et al. 2021) between {na} and {nb}: {m} events from each (seeded, seed {seed}), on the {} map; for every event the share of its {k} nearest map neighbours (itself included) that come from {nb}.\nDegree of change {:.2}% (events in the [0,5] and [95,100] bins), direction {:+.2} (+1 = all of it more {nb}, -1 = all more {na}).\nBins (% from {nb}): {}.\n",
+                    emb.input.request.method.label(),
+                    r.degree,
+                    r.direction,
+                    sf_core::trex::BIN_LABELS.iter().zip(&counts).map(|(l, c)| format!("{l} {c}")).collect::<Vec<_>>().join(", ")
+                );
+                // what sets each region apart: marker medians against all events compared, in robust SD
+                let med = |v: &mut Vec<f64>| -> f64 {
+                    v.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                    if v.is_empty() { f64::NAN } else if v.len() % 2 == 1 { v[v.len() / 2] } else { (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0 }
+                };
+                let mut regions = Vec::new();
+                t.push_str(&format!("Regions of great change (single linkage at {eps:.3} map units, at least {min_region} events): {}{}\n", r.regions.len(), if r.scattered > 0 { format!("; {} outer-bin events lie scattered in smaller groups", r.scattered) } else { String::new() }));
+                for (q, reg) in r.regions.iter().enumerate() {
+                    let mut shifts = Vec::new();
+                    for j in 0..d {
+                        let mut inside: Vec<f64> = reg.events.iter().map(|&e| emb.input.feats[rows[e] * d + j]).collect();
+                        let mut all: Vec<f64> = rows.iter().map(|&i| emb.input.feats[i * d + j]).collect();
+                        let (mi, ma) = (med(&mut inside), med(&mut all));
+                        let mut dev: Vec<f64> = all.iter().map(|v| (v - ma).abs()).collect();
+                        let sd = (1.4826 * med(&mut dev)).max(1e-9);
+                        shifts.push((j, (mi - ma) / sd));
+                    }
+                    shifts.sort_by(|x, y| y.1.abs().partial_cmp(&x.1.abs()).unwrap_or(std::cmp::Ordering::Equal));
+                    let marker = |j: usize| self.session.marker(&feats[j]).unwrap_or_else(|| feats[j].clone());
+                    let pheno: Vec<String> = shifts.iter().filter(|s| s.1.abs() >= 1.0).take(5).map(|s| format!("{}{} ({:+.1} SD)", marker(s.0), if s.1 > 0.0 { "high" } else { "low" }, s.1)).collect();
+                    t.push_str(&format!(
+                        "- region {}: {} events, more {} (mean {:.0}% from {nb}); differs by {}\n",
+                        q + 1,
+                        reg.events.len(),
+                        if reg.expanded { &nb } else { &na },
+                        reg.mean_change,
+                        if pheno.is_empty() { "no marker by 1 SD or more".to_string() } else { pheno.join(", ") }
+                    ));
+                    regions.push(
+                        Json::obj()
+                            .with("events", Json::num(reg.events.len() as f64))
+                            .with("more_in", Json::Str(if reg.expanded { nb.clone() } else { na.clone() }))
+                            .with("mean_change", Json::num(reg.mean_change))
+                            .with("markers", Json::Arr(shifts.iter().map(|s| Json::obj().with("marker", Json::Str(marker(s.0))).with("shift_sd", Json::num(s.1))).collect())),
+                    );
+                }
+                t.push_str("Events are the replicates here: T-REX finds where the two groups differ on the map, not whether the difference holds across donors (compare samples or groups with population_stats for that).");
+                let data = Json::obj()
+                    .with("group_a", Json::Str(na))
+                    .with("group_b", Json::Str(nb))
+                    .with("events_per_group", Json::num(m as f64))
+                    .with("k", Json::num(k as f64))
+                    .with("eps", Json::num(eps))
+                    .with("degree_pct", Json::num(r.degree))
+                    .with("direction", Json::num(r.direction))
+                    .with("bins", Json::Arr(sf_core::trex::BIN_LABELS.iter().zip(&counts).map(|(l, c)| Json::obj().with("bin", Json::Str(l.to_string())).with("events", Json::num(*c as f64))).collect()))
+                    .with("regions", Json::Arr(regions));
+                Ok(ToolOutput::ok(t).with_data(data))
+            }
+            o => Err(format!("test must be cross_entropy, inside_clusters, changed_regions or trex, not '{o}'")),
         }
     }
 

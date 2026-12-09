@@ -57,6 +57,6 @@ impl App {
         for note in &map.notes {
             t.push_str(&format!("Note: {note}\n"));
         }
-        Ok(ToolOutput { text: t.trim_end().to_string(), png: Some(png), is_error: false })
+        Ok(ToolOutput { text: t.trim_end().to_string(), png: Some(png), is_error: false, data: None })
     }
 }

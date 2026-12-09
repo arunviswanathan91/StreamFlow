@@ -41,7 +41,7 @@ fn colour(t: &str) -> Option<[u8; 3]> {
 }
 
 fn png_out(text: String, w: usize, h: usize, rgba: &[u8]) -> R<ToolOutput> {
-    Ok(ToolOutput { text, png: Some(imaging::png_bytes(w, h, rgba)?), is_error: false })
+    Ok(ToolOutput { text, png: Some(imaging::png_bytes(w, h, rgba)?), is_error: false, data: None })
 }
 
 fn fmt(v: f64) -> String {

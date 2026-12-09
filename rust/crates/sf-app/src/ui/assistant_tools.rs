@@ -229,7 +229,18 @@ impl App {
             let args = if args.chars().count() > 160 { format!("{}…", args.chars().take(160).collect::<String>()) } else { args };
             let first = out.text.lines().next().unwrap_or("").chars().take(160).collect::<String>();
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) % 86_400;
-            self.journal.push((format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60), format!("Agent · {name} {args} → {}{first}", if out.is_error { "ERROR: " } else { "" })));
+            // which AI app ran it, as its MCP client named itself (clientInfo)
+            let who = match &self.ai.client {
+                Some(c) => {
+                    if !self.ai.clients.contains(c) {
+                        self.ai.clients.push(c.clone());
+                    }
+                    format!("Agent ({c})")
+                }
+                None => "Agent".to_string(),
+            };
+            self.record_step(name, &checked.input, &out);
+            self.journal.push((format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60), format!("{who} · {name} {args} → {}{first}", if out.is_error { "ERROR: " } else { "" })));
         }
         for (p, existed) in checked.writes.iter().zip(existed) {
             if p.is_file() && (!out.is_error || !existed) {
@@ -240,12 +251,15 @@ impl App {
     }
 
     fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
+        if let Some(out) = self.run_investigate_tool(name, input) {
+            return out;
+        }
         if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_hyperfinder_tool(name, input)).or_else(|| self.run_scaling_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
             return out;
         }
         let r = match name {
-            "get_overview" => self.t_overview().map(ToolOutput::ok),
-            "get_gating_tree" => self.t_tree(input).map(ToolOutput::ok),
+            "get_overview" => self.t_overview().map(|t| ToolOutput::ok(t).with_data(self.overview_data())),
+            "get_gating_tree" => self.t_tree(input).and_then(|t| Ok(ToolOutput::ok(t).with_data(self.tree_data(input)?))),
             "view_plot" => self.t_view(input),
             "channel_summary" => self.t_channels(input).map(ToolOutput::ok),
             "create_gate" => self.t_create(input).map(ToolOutput::ok),
@@ -253,7 +267,7 @@ impl App {
             "rename_population" => self.t_rename(input).map(ToolOutput::ok),
             "delete_population" => self.t_delete(input).map(ToolOutput::ok),
             "apply_to_samples" => self.t_apply(input).map(ToolOutput::ok),
-            "population_stats" => self.t_stats(input).map(ToolOutput::ok),
+            "population_stats" => self.t_stats(input),
             "review_gate" => self.t_review_gate(input).map(ToolOutput::ok),
             "open_in_app" => self.t_open(input).map(ToolOutput::ok),
             "undo" => self.t_undo(input).map(ToolOutput::ok),
@@ -266,6 +280,8 @@ impl App {
             "threshold_from_group" => self.t_threshold_group(input).map(ToolOutput::ok),
             "set_panel" => self.t_set_panel(input).map(ToolOutput::ok),
             "save_analysis_log" => self.t_save_log(input).map(ToolOutput::ok),
+            "read_analysis_steps" => self.t_read_steps(input),
+            "replay_analysis" => self.t_replay(input),
             "new_workspace" => self.t_new_workspace(input).map(ToolOutput::ok),
             "create_boolean" => self.t_boolean(input).map(ToolOutput::ok),
             "fcs_diagnostics" => self.sample_arg(input).map(|si| ToolOutput::ok(crate::fcs_diag::report_among(self.session.samples(), si))),
@@ -588,7 +604,7 @@ impl App {
         t.push_str(&gates);
         t.push_str(&shared_note);
         self.status = format!("AI agent looked at sample {si} {} ({x}{})", path_text(&path), y.map(|y| format!(" × {y}")).unwrap_or_default());
-        Ok(ToolOutput { text: t, png: Some(png), is_error: false })
+        Ok(ToolOutput { text: t, png: Some(png), is_error: false, data: None })
     }
 
     fn t_channels(&mut self, input: &Json) -> R<String> {
@@ -749,8 +765,61 @@ impl App {
         })
     }
 
-    fn t_stats(&mut self, input: &Json) -> R<String> {
+    /// The samples as numbers (structuredContent of get_overview).
+    fn overview_data(&self) -> Json {
+        let samples = (0..self.session.samples().len())
+            .map(|i| {
+                let s = self.session.sample(i);
+                let groups = self.session.groups_of(i).into_iter().filter(|g| g != crate::session::ALL_SAMPLES).map(Json::Str).collect();
+                Json::obj()
+                    .with("index", Json::num(i as f64))
+                    .with("name", Json::Str(s.name.clone()))
+                    .with("events", Json::num(s.n_events as f64))
+                    .with("compensated", Json::Bool(s.comp.is_some()))
+                    .with("unmixed", Json::Bool(s.unmixed))
+                    .with("groups", Json::Arr(groups))
+            })
+            .collect();
+        Json::obj().with("samples", Json::Arr(samples))
+    }
+
+    /// Every population of a sample as numbers (structuredContent of get_gating_tree): path, events, % of parent.
+    fn tree_data(&mut self, input: &Json) -> R<Json> {
+        let si = self.sample_arg(input)?;
+        let nodes = self.session.tree(si).self_and_descendants(GateTree::ROOT).map_err(|e| e.to_string())?;
+        let mut pops = Vec::new();
+        for n in nodes.into_iter().filter(|&n| n != GateTree::ROOT) {
+            let path = self.session.tree(si).path(n).map_err(|e| e.to_string())?;
+            let gate = match self.session.tree(si).kind(n) {
+                Ok(NodeKind::Gate(g)) => describe_gate(g),
+                Ok(_) => "boolean combination".into(),
+                Err(_) => String::new(),
+            };
+            let (c, pct) = self.pct_of_parent(si, n);
+            pops.push(Json::obj().with("path", Json::Arr(path.into_iter().map(Json::Str).collect())).with("events", Json::num(c as f64)).with("pct_parent", Json::num(pct)).with("gate", Json::Str(gate)));
+        }
+        Ok(Json::obj().with("sample", Json::num(si as f64)).with("events", Json::num(self.session.sample(si).n_events as f64)).with("populations", Json::Arr(pops)))
+    }
+
+    fn t_stats(&mut self, input: &Json) -> R<ToolOutput> {
         let t = self.stats_rows(input)?;
+        // the table as numbers too: undefined values are null, a population a sample lacks is "absent"
+        let rows = t
+            .rows
+            .iter()
+            .map(|(sample, pop, cells)| {
+                let mut values = Json::obj();
+                for (h, c) in t.header.iter().zip(cells) {
+                    values = values.with(h, match c {
+                        StatCell::Absent => Json::Str("absent".into()),
+                        StatCell::Undefined => Json::Null,
+                        StatCell::Value(v) => Json::num(*v),
+                    });
+                }
+                Json::obj().with("sample", Json::Str(sample.clone())).with("population", Json::Str(pop.clone())).with("values", values)
+            })
+            .collect();
+        let data = Json::obj().with("columns", Json::Arr(t.header.iter().cloned().map(Json::Str).collect())).with("rows", Json::Arr(rows));
         let mut out = format!("sample\tpopulation\t{}\n", t.header.join("\t"));
         for (sample, pop, cells) in &t.rows {
             let cells: Vec<String> = cells
@@ -765,7 +834,7 @@ impl App {
                 .collect();
             out.push_str(&format!("{sample}\t{pop}\t{}\n", cells.join("\t")));
         }
-        Ok(out.trim_end().to_string())
+        Ok(ToolOutput::ok(out.trim_end()).with_data(data))
     }
 
     /// The numbers behind `population_stats` / `export_statistics`, unformatted.
@@ -1816,6 +1885,9 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
     fn t_save_log(&mut self, input: &Json) -> R<String> {
         let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.md or .txt)")?);
         let mut doc = String::from("StreamFLOW analysis log\n=======================\n\n");
+        if !self.ai.clients.is_empty() {
+            doc.push_str(&format!("AI agents in this session (as their MCP clients named themselves): {}\n\n", self.ai.clients.join(", ")));
+        }
         let methods = self.methods_text();
         doc.push_str(&methods);
         doc.push_str(&crate::methods_refs::miflowcyt_checklist(&self.session, &methods));
@@ -1825,6 +1897,7 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
                 doc.push_str(&format!("  {l}\n"));
             }
         }
+        doc.push_str(&self.steps_log_block());
         std::fs::write(&path, &doc).map_err(|e| format!("could not write {}: {e}", path.display()))?;
         Ok(format!("Saved the analysis log ({} steps) to {}.", self.journal.len(), path.display()))
     }
@@ -1898,7 +1971,7 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
         if let Some(p) = text_path(input) {
             text.push_str(&self.save_strategy_for_agent(si, &p)?);
         }
-        Ok(ToolOutput { text: text.trim_end().to_string(), png: Some(png), is_error: false })
+        Ok(ToolOutput { text: text.trim_end().to_string(), png: Some(png), is_error: false, data: None })
     }
 
     fn t_undo(&mut self, input: &Json) -> R<String> {

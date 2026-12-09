@@ -153,7 +153,7 @@ impl App {
         if preview.is_none() {
             t.push_str(" (view_plot shows the same plot)");
         }
-        Ok(ToolOutput { text: t, png: preview, is_error: false })
+        Ok(ToolOutput { text: t, png: preview, is_error: false, data: None })
     }
 
     /// A population's events as data files: FCS (the original channels and keywords, ready for FlowJo or another tool)
