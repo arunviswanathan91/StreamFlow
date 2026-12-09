@@ -347,6 +347,37 @@ pub fn combo(id_salt: impl std::hash::Hash) -> egui::ComboBox {
     egui::ComboBox::from_id_salt(id_salt).truncate()
 }
 
+/// Lists of parameters longer than this get a search box (plan I4).
+pub const SEARCH_FROM: usize = 9;
+
+/// The search box at the top of a list of parameters (channels, markers, detectors): with 78 detectors and dozens of
+/// image features a picker is unusable without one. Shown once the list has [`SEARCH_FROM`] entries or more; returns
+/// the query, trimmed and lower-cased (empty = show everything). `focus` (for a drop-down that just opened) puts the
+/// cursor in it when nothing else has the keyboard, so typing filters at once. The query is kept per list (`salt`).
+pub fn param_search(ui: &mut Ui, salt: impl std::hash::Hash, n_items: usize, focus: bool) -> String {
+    if n_items < SEARCH_FROM {
+        return String::new();
+    }
+    let id = ui.id().with(("param_search", salt));
+    let mut q: String = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
+    let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Search parameters").desired_width(ui.available_width().clamp(120.0, 260.0)));
+    if focus && ui.memory(|m| m.focused().is_none()) {
+        r.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(id, q.clone()));
+    q.trim().to_lowercase()
+}
+
+/// Does a parameter (its channel name, marker label, ...) match a [`param_search`] query? Every word of the query
+/// must appear in one of the texts (any case).
+pub fn param_matches(query: &str, texts: &[&str]) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let hay: Vec<String> = texts.iter().map(|t| t.to_lowercase()).collect();
+    query.split_whitespace().all(|w| hay.iter().any(|h| h.contains(w)))
+}
+
 /// `text` shortened in the MIDDLE to fit `max_w` points ("batch1_PBMC…live_bcells"): sample names differ at their
 /// ends, so both are kept. Unchanged when it fits.
 pub fn elide_middle(ui: &Ui, text: &str, font: &egui::FontId, max_w: f32) -> String {

@@ -161,13 +161,15 @@ impl App {
             }
             theme::caption(ui, "Type the marker measured on each channel. It is shown as  channel :: marker  on axes, in menus and on exports, for every sample, and is saved with the workspace. Compensated channels share the name.");
             ui.add_space(4.0);
+            let q = theme::param_search(ui, "marker_grid", channels.len(), false);
+            let visible: Vec<String> = channels.iter().filter(|c| theme::param_matches(&q, &[c.as_str(), &self.session.marker(c).unwrap_or_default()])).cloned().collect();
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 egui::Grid::new("marker_grid").num_columns(3).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
                     ui.label(RichText::new("Channel").strong().color(theme::muted()));
                     ui.label(RichText::new("Marker").strong().color(theme::muted()));
                     ui.label("");
                     ui.end_row();
-                    for c in &channels {
+                    for c in &visible {
                         ui.label(c);
                         let typed = self.session.marker_override(c).is_some();
                         let mut text = self.session.marker(c).unwrap_or_default();
@@ -641,7 +643,8 @@ impl App {
 
 fn axis_pick(ui: &mut egui::Ui, id: &str, channels: &[String], value: &mut String) {
     super::theme::combo(id).width(110.0).selected_text(value.clone()).show_ui(ui, |ui| {
-        for c in channels {
+        let q = super::theme::param_search(ui, id, channels.len(), true);
+        for c in channels.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
             ui.selectable_value(value, c.clone(), c);
         }
     });

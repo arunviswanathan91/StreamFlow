@@ -203,7 +203,8 @@ impl App {
                                 if ui.selectable_label(app.comp.controls[i].is_none(), "—").clicked() {
                                     app.comp.controls[i] = None;
                                 }
-                                for d in &dets {
+                                let q = super::theme::param_search(ui, ("ctrl", i), dets.len(), true);
+                                for d in dets.iter().filter(|d| super::theme::param_matches(&q, &[d.as_str()])) {
                                     if ui.selectable_label(app.comp.controls[i].as_deref() == Some(d.as_str()), d).clicked() {
                                         app.comp.controls[i] = Some(d.clone());
                                     }

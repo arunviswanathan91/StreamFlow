@@ -382,7 +382,8 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Channel");
             theme::combo(id).width(170.0).selected_text(cur.clone()).show_ui(ui, |ui| {
-                for c in chans {
+                let q = theme::param_search(ui, id, chans.len(), true);
+                for c in chans.into_iter().filter(|c| theme::param_matches(&q, &[c.as_str()])) {
                     if ui.selectable_label(*cur == c, c.as_str()).clicked() {
                         *cur = c;
                     }

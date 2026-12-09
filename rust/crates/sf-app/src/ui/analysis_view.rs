@@ -695,7 +695,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(label);
                 super::theme::combo(id.to_string()).width(170.0).selected_text(cur.clone()).show_ui(ui, |ui| {
-                    for c in &chans {
+                    let q = super::theme::param_search(ui, id, chans.len(), true);
+                    for c in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
                         if ui.selectable_label(c == cur, c.as_str()).clicked() {
                             *cur = c.clone();
                         }

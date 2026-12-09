@@ -907,7 +907,8 @@ impl App {
                 }
                 ui.add_enabled_ui(STAT_CHOICES[mi].needs_channel(), |ui| {
                     super::theme::combo("gs_chan").width(200.0).selected_text(ch.clone()).show_ui(ui, |ui| {
-                        for c in &channels {
+                        let q = super::theme::param_search(ui, "gs_chan", channels.len(), true);
+                        for c in channels.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
                             ui.selectable_value(&mut ch, c.clone(), c);
                         }
                     });

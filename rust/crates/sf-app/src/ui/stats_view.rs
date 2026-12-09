@@ -104,15 +104,17 @@ impl App {
                     app.stats.channel = channels.first().cloned().unwrap_or_default();
                 }
                 super::theme::combo("stats_chan").width(220.0).selected_text(app.session.channel_label(&app.stats.channel)).show_ui(ui, |ui| {
-                    for c in &channels {
+                    let q = super::theme::param_search(ui, "stats_chan", channels.len(), true);
+                    for c in channels.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str(), &app.session.channel_label(c)])) {
                         ui.selectable_value(&mut app.stats.channel, c.clone(), app.session.channel_label(c));
                     }
                 });
                 let n_more = app.stats.more_channels.len();
                 egui::CollapsingHeader::new(if n_more > 0 { format!("More channels ({n_more})") } else { "More channels".to_string() }).id_salt("stats_more").show(ui, |ui| {
                     theme::caption(ui, "Every channel statistic is also given for each channel ticked here, in one table.");
+                    let q = super::theme::param_search(ui, "stats_more", channels.len(), false);
                     egui::ScrollArea::vertical().id_salt("stats_more_list").max_height(160.0).show(ui, |ui| {
-                        for c in channels.iter().filter(|c| **c != app.stats.channel) {
+                        for c in channels.iter().filter(|c| **c != app.stats.channel && super::theme::param_matches(&q, &[c.as_str(), &app.session.channel_label(c)])) {
                             let mut on = app.stats.more_channels.contains(c);
                             if ui.checkbox(&mut on, app.session.channel_label(c)).changed() {
                                 if on {
@@ -140,7 +142,8 @@ impl App {
                         ui.label("Correlation with");
                         let shown = if app.stats.vs.is_empty() { "choose…".to_string() } else { app.session.channel_label(&app.stats.vs) };
                         super::theme::combo("stats_vs").width(140.0).selected_text(shown).show_ui(ui, |ui| {
-                            for c in &channels {
+                            let q = super::theme::param_search(ui, "stats_vs", channels.len(), true);
+                            for c in channels.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str(), &app.session.channel_label(c)])) {
                                 ui.selectable_value(&mut app.stats.vs, c.clone(), app.session.channel_label(c));
                             }
                         });
