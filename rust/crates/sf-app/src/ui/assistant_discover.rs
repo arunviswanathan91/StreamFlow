@@ -100,7 +100,11 @@ impl App {
             "run_dim_reduction" => self.d_embed(input).map(ToolOutput::ok),
             "run_clustering" => self.d_cluster(input).map(ToolOutput::ok),
             "add_to_map" => self.d_add_to_map(input).map(ToolOutput::ok),
-            "job_status" => Ok(ToolOutput::ok(self.d_status())),
+            "job_status" => {
+                let s = self.d_status();
+                let state = if s.starts_with("running") { "running" } else { "done" };
+                Ok(ToolOutput::ok(s.clone()).with_data(Json::obj().with("state", Json::Str(state.into())).with("text", Json::Str(s))))
+            }
             "wait_for_job" => Ok(ToolOutput::ok(self.d_wait(input))),
             "cancel_job" => Ok(ToolOutput::ok(match self.disc_cancel_jobs() {
                 Some(j) => format!("Stopped waiting for {j}. Its result will be ignored."),
@@ -545,7 +549,7 @@ impl App {
         if !legend.is_empty() {
             t.push_str(&format!(" Legend: {}.", legend.iter().map(|(n, c)| format!("{n} (#{:02X}{:02X}{:02X})", c[0], c[1], c[2])).collect::<Vec<_>>().join(", ")));
         }
-        Ok(ToolOutput { text: t, png: Some(png), is_error: false })
+        Ok(ToolOutput { text: t, png: Some(png), is_error: false, data: None })
     }
 
     /// How clusters are named, the marker thresholds positivity is judged by, and rules (named marker combinations).
@@ -654,7 +658,7 @@ impl App {
                 }
                 let fig = self.single_map_figure(560).ok_or("nothing to draw")?;
                 let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 110.0, false)?, 110.0)?;
-                Ok(ToolOutput { text: t, png: Some(png), is_error: false })
+                Ok(ToolOutput { text: t, png: Some(png), is_error: false, data: None })
             }
             o => Err(format!("test must be cross_entropy, inside_clusters or changed_regions, not '{o}'")),
         }

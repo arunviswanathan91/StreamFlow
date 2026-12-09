@@ -58,6 +58,12 @@ pub struct State {
     /// The commands come from `streamflow run`, typed by the user in a terminal, not from an agent: its file paths are
     /// the user's own (relative paths, any folder, replacing results of an earlier run).
     pub script: bool,
+    /// The MCP client of the command being run, as it named itself ("claude-code 2.1.3"), when it said.
+    pub client: Option<String>,
+    /// Every MCP client that ran a command in this session, in order of first use (for the Analysis Log).
+    pub clients: Vec<String>,
+    /// Every agent command with its full arguments, for replay_analysis (saved in the log and the workspace).
+    pub steps: Vec<crate::assist::replay::Step>,
 }
 
 struct AppRow {
@@ -78,7 +84,7 @@ fn scan_apps() -> Vec<AppRow> {
 impl Default for State {
     fn default() -> Self {
         let (hub, inbox) = channel();
-        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None, headless: false, job_note: None, folders: None, created: Default::default(), default_folders: None, script: false }
+        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None, headless: false, job_note: None, folders: None, created: Default::default(), default_folders: None, script: false, client: None, clients: Vec::new(), steps: Vec::new() }
     }
 }
 
@@ -176,7 +182,7 @@ impl App {
             match image {
                 Some(img) => {
                     let _ = reply.send(match screenshot_png(&img) {
-                        Ok(png) => ToolOutput { text: format!("The StreamFLOW window, {}×{} pixels.", img.width(), img.height()), png: Some(png), is_error: false },
+                        Ok(png) => ToolOutput { text: format!("The StreamFLOW window, {}×{} pixels.", img.width(), img.height()), png: Some(png), is_error: false, data: None },
                         Err(e) => ToolOutput::err(e),
                     });
                 }
@@ -205,6 +211,17 @@ impl App {
             if req.mode.is_some() {
                 self.agent.mode = req.mode;
             }
+            // the agent's MCP server asking what became of a proposal (it can read or withdraw one, never accept)
+            if req.tool == crate::assist::PROPOSAL_REQUEST {
+                let _ = req.reply.send(self.proposal_request(&req.input));
+                continue;
+            }
+            // ask before each change: held for the user, answered at once with the proposal's number
+            if let Some(held) = self.maybe_hold(&req.tool, &req.input, req.mode, req.client.clone()) {
+                let _ = req.reply.send(held);
+                continue;
+            }
+            self.ai.client = req.client.clone();
             let seq = self.session.undo_seq();
             let step = Some(self.agent.next_step());
             let out = crate::jobs::with_origin(step, || self.run_tool(&req.tool, &req.input));

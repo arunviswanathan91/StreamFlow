@@ -8,17 +8,30 @@
 //! Claude Desktop (`claude_desktop_config.json`):
 //! `{"mcpServers": {"streamflow": {"command": "C:\\...\\streamflow.exe", "args": ["mcp"]}}}`
 //! Claude Code: `claude mcp add streamflow -- "C:\...\streamflow.exe" mcp`
+//!
+//! Besides answering, the server speaks the protocol's utilities: a call that carries `_meta.progressToken` gets
+//! `notifications/progress` while it waits (for a map or clustering job, for the user to accept a proposal, for the
+//! steps of a replayed analysis), `notifications/cancelled` stops such a wait (and drops a request not yet started,
+//! with no answer, as the protocol asks), and an answer that is a table or a list also comes as `structuredContent`
+//! once the client has negotiated protocol 2025-06-18. The client's `clientInfo` is passed to the app, which writes it
+//! in the Analysis Log beside every step.
 
 use super::bridge::{Client, LinkError, Reply};
 use super::WhenClosed;
 pub use super::modes::Mode;
 use super::tools::{mcp_tools_for, GUIDE};
 use sf_core::json::Json;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Protocol versions this server speaks, newest first; a client asking for another gets the newest.
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// The first protocol version with `structuredContent` in tool results.
+const STRUCTURED_FROM: &str = "2025-06-18";
 
 fn result(id: &Json, r: Json) -> Json {
     Json::obj().with("jsonrpc", Json::Str("2.0".into())).with("id", id.clone()).with("result", r)
@@ -28,20 +41,122 @@ fn error(id: &Json, code: f64, message: &str) -> Json {
     Json::obj().with("jsonrpc", Json::Str("2.0".into())).with("id", id.clone()).with("error", Json::obj().with("code", Json::num(code)).with("message", Json::Str(message.into())))
 }
 
+/// One MCP session: how it was started and what the client said in `initialize`.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub headless: bool,
+    pub mode: Mode,
+    /// The protocol version agreed in `initialize` (the newest we speak until then).
+    pub protocol: &'static str,
+    /// The client as it named itself (`clientInfo` name and version).
+    pub client: Option<String>,
+}
+
+impl Session {
+    pub fn new(headless: bool, mode: Mode) -> Session {
+        Session { headless, mode, protocol: PROTOCOLS[0], client: None }
+    }
+}
+
+/// `clientInfo` as one short line: "claude-code 2.1.3". Control characters are dropped and the length capped, since
+/// the name is shown in the window and written into the Analysis Log.
+pub fn client_line(info: &Json) -> Option<String> {
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_string();
+    let name = clean(info.get("title").or_else(|| info.get("name")).and_then(Json::as_str)?);
+    if name.is_empty() {
+        return None;
+    }
+    Some(match info.get("version").and_then(Json::as_str).map(clean).filter(|v| !v.is_empty()) {
+        Some(v) => format!("{name} {v}"),
+        None => name,
+    })
+}
+
+/// What a running command can do besides answer: tell the client how far it got, and learn whether the client
+/// cancelled it.
+pub struct Ctx<'a> {
+    /// The client of this session ([`client_line`]), passed on to the app.
+    pub client: Option<String>,
+    pub mode: Mode,
+    pub headless: bool,
+    token: Option<Json>,
+    last: f64,
+    notify: &'a mut dyn FnMut(&Json),
+    cancelled: &'a mut dyn FnMut() -> bool,
+}
+
+impl<'a> Ctx<'a> {
+    /// Send `notifications/progress` when the client asked for it (a `progressToken`). Progress must grow from one
+    /// notification to the next; a value that does not is not sent.
+    pub fn progress(&mut self, progress: f64, total: Option<f64>, message: &str) {
+        let Some(token) = &self.token else { return };
+        if !(progress > self.last) || !progress.is_finite() {
+            return;
+        }
+        self.last = progress;
+        let mut p = Json::obj().with("progressToken", token.clone()).with("progress", Json::num(progress));
+        if let Some(t) = total {
+            p = p.with("total", Json::num(t));
+        }
+        if !message.is_empty() {
+            p = p.with("message", Json::Str(message.chars().take(300).collect()));
+        }
+        (self.notify)(&Json::obj().with("jsonrpc", Json::Str("2.0".into())).with("method", Json::Str("notifications/progress".into())).with("params", p));
+    }
+
+    /// The client sent `notifications/cancelled` for this request.
+    pub fn cancelled(&mut self) -> bool {
+        (self.cancelled)()
+    }
+
+    /// Wait `d`, looking for a cancellation every tenth of a second; true when cancelled.
+    pub fn sleep(&mut self, d: Duration) -> bool {
+        let t0 = Instant::now();
+        while t0.elapsed() < d {
+            if self.cancelled() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100).min(d));
+        }
+        self.cancelled()
+    }
+
+    /// A context that reports nowhere and is never cancelled (tests, scripts).
+    pub fn quiet<R>(client: Option<String>, f: impl FnOnce(&mut Ctx) -> R) -> R {
+        let (mut n, mut c) = (|_: &Json| {}, || false);
+        f(&mut Ctx { client, mode: Mode::Exploratory, headless: true, token: None, last: f64::NEG_INFINITY, notify: &mut n, cancelled: &mut c })
+    }
+}
+
+/// How the server runs a command: by name, with its arguments, in a context.
+pub type CallFn<'a> = dyn FnMut(&str, &Json, &mut Ctx) -> Result<Reply, String> + 'a;
+
+/// The words an agent gets when the client cancelled its wait (the client does not show them; the log does).
+pub const CANCELLED: &str = "cancelled by the client";
+
 /// Answer one JSON-RPC message; `None` for notifications. `call` runs a command.
-pub fn handle(msg: &Json, headless: bool, call: &mut dyn FnMut(&str, &Json) -> Result<Reply, String>) -> Option<Json> {
+pub fn handle(msg: &Json, headless: bool, call: &mut CallFn) -> Option<Json> {
     handle_in(msg, headless, Mode::Exploratory, call)
 }
 
 /// [`handle`] for a session in an autonomy `mode`: commands outside it are neither listed nor run.
-pub fn handle_in(msg: &Json, headless: bool, session_mode: Mode, call: &mut dyn FnMut(&str, &Json) -> Result<Reply, String>) -> Option<Json> {
+pub fn handle_in(msg: &Json, headless: bool, session_mode: Mode, call: &mut CallFn) -> Option<Json> {
+    handle_session(msg, &mut Session::new(headless, session_mode), call, &mut |_| {}, &mut || false)
+}
+
+/// Answer one JSON-RPC message of `session`; `notify` sends notifications (progress) while a command runs and
+/// `cancelled` says whether the client has cancelled this request meanwhile.
+pub fn handle_session(msg: &Json, session: &mut Session, call: &mut CallFn, notify: &mut dyn FnMut(&Json), cancelled: &mut dyn FnMut() -> bool) -> Option<Json> {
     let id = msg.get("id")?.clone(); // no id: a notification (initialized, cancelled, ...), nothing to answer
     let method = msg.get("method").and_then(Json::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(Json::obj);
+    let (headless, session_mode) = (session.headless, session.mode);
     Some(match method {
         "initialize" => {
             let asked = params.get("protocolVersion").and_then(Json::as_str).unwrap_or(PROTOCOLS[0]);
             let version = PROTOCOLS.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOLS[0]);
+            session.protocol = version;
+            session.client = params.get("clientInfo").and_then(client_line);
             let mode = if headless {
                 "This is a headless session: there is no window; load data with open_files or open_workspace and save with save_workspace."
             } else {
@@ -51,8 +166,8 @@ pub fn handle_in(msg: &Json, headless: bool, session_mode: Mode, call: &mut dyn 
                 &id,
                 Json::obj()
                     .with("protocolVersion", Json::Str(version.into()))
-                    .with("capabilities", Json::obj().with("tools", Json::obj()))
-                    .with("serverInfo", Json::obj().with("name", Json::Str("streamflow".into())).with("version", Json::Str(env!("CARGO_PKG_VERSION").into())))
+                    .with("capabilities", Json::obj().with("tools", Json::obj().with("listChanged", Json::Bool(false))))
+                    .with("serverInfo", Json::obj().with("name", Json::Str("streamflow".into())).with("title", Json::Str("StreamFLOW".into())).with("version", Json::Str(env!("CARGO_PKG_VERSION").into())))
                     .with("instructions", Json::Str(format!("{GUIDE}\n{mode}{}{}", if session_mode == Mode::Exploratory { "" } else { "\n" }, session_mode.instructions()))),
             )
         }
@@ -62,15 +177,27 @@ pub fn handle_in(msg: &Json, headless: bool, session_mode: Mode, call: &mut dyn 
             let Some(name) = params.get("name").and_then(Json::as_str) else { return Some(error(&id, -32602.0, "tools/call needs a name")) };
             let args = params.get("arguments").cloned().unwrap_or_else(Json::obj);
             let text_result = |t: String| result(&id, Json::obj().with("content", Json::Arr(vec![Json::obj().with("type", Json::Str("text".into())).with("text", Json::Str(t))])).with("isError", Json::Bool(true)));
+            let schema = super::tools::schema(name);
+            if schema.is_none() {
+                return Some(text_result(format!("unknown command '{name}'; tools/list lists the commands")));
+            }
             if !session_mode.allows(name) {
                 return Some(text_result(format!("{name} is not available in this {} session. {}", session_mode.label(), session_mode.instructions())));
             }
-            let schema = super::tools::schema(name);
             if let Some(problem) = super::modes::check_arguments(name, schema.as_ref(), &args) {
                 return Some(text_result(problem));
             }
             let unknown = super::modes::unknown_arguments(schema.as_ref(), &args);
-            let (content, is_error) = match call(name, &args) {
+            let token = params.get("_meta").and_then(|m| m.get("progressToken")).filter(|t| matches!(t, Json::Str(_) | Json::Num(_))).cloned();
+            let mut ctx = Ctx { client: session.client.clone(), mode: session_mode, headless, token, last: f64::NEG_INFINITY, notify, cancelled };
+            let answer = match name {
+                // waiting happens here, in the server, so the window keeps drawing and the client hears progress
+                "wait_for_job" => wait_for_job(&args, call, &mut ctx),
+                // a replay waits for each step's job and reports each step as progress
+                "replay_analysis" => super::replay::replay_tool(&args, call, &mut ctx),
+                _ => call(name, &args, &mut ctx),
+            };
+            let (content, is_error, data) = match answer {
                 Ok(r) => {
                     let mut text = r.text;
                     if !unknown.is_empty() {
@@ -80,36 +207,133 @@ pub fn handle_in(msg: &Json, headless: bool, session_mode: Mode, call: &mut dyn 
                     if let Some(png) = r.png_b64 {
                         c.push(Json::obj().with("type", Json::Str("image".into())).with("data", Json::Str(png)).with("mimeType", Json::Str("image/png".into())));
                     }
-                    (c, r.is_error)
+                    (c, r.is_error, r.data)
                 }
-                Err(e) => (vec![Json::obj().with("type", Json::Str("text".into())).with("text", Json::Str(e))], true),
+                Err(e) => (vec![Json::obj().with("type", Json::Str("text".into())).with("text", Json::Str(e))], true, None),
             };
-            result(&id, Json::obj().with("content", Json::Arr(content)).with("isError", Json::Bool(is_error)))
+            let mut res = Json::obj().with("content", Json::Arr(content)).with("isError", Json::Bool(is_error));
+            if let Some(d) = data.filter(|d| matches!(d, Json::Obj(_))) {
+                if session.protocol >= STRUCTURED_FROM {
+                    res = res.with("structuredContent", d);
+                }
+            }
+            result(&id, res)
         }
         _ => error(&id, -32601.0, &format!("unknown method '{method}'")),
     })
 }
 
-/// Serve MCP on stdin/stdout until stdin closes.
-pub fn serve(headless: bool, mode: Mode, call: &mut dyn FnMut(&str, &Json) -> Result<Reply, String>) {
-    let stdin = std::io::stdin();
-    let mut out = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
+/// `wait_for_job`: ask `job_status` until the job is done or `max_seconds` pass, telling the client how long it has
+/// run (a map job has no fraction done, so progress is seconds, with no total).
+fn wait_for_job(args: &Json, call: &mut CallFn, ctx: &mut Ctx) -> Result<Reply, String> {
+    let max = args.get("max_seconds").and_then(Json::as_f64).unwrap_or(crate::ui::MAX_WAIT_S).clamp(0.0, crate::ui::MAX_WAIT_S);
+    // without a window the job runs in this process: look often; with one, once a second is enough
+    let every = Duration::from_millis(if ctx.headless { 200 } else { 1000 });
+    let t0 = Instant::now();
+    loop {
+        let r = call("job_status", &Json::obj(), ctx)?;
+        let secs = t0.elapsed().as_secs_f64();
+        if r.is_error || !r.text.starts_with("running") || secs >= max {
+            return Ok(r);
         }
-        let reply = match Json::parse(line.trim()) {
-            Ok(msg) => handle_in(&msg, headless, mode, call),
-            Err(e) => Some(error(&Json::Null, -32700.0, &format!("parse error: {e}"))),
+        ctx.progress(secs.max(0.001), None, r.text.lines().next().unwrap_or(""));
+        if ctx.sleep(every) {
+            return Err(format!("wait_for_job {CANCELLED}; the job itself was left running (job_status, cancel_job)"));
+        }
+    }
+}
+
+/// Is this message `notifications/cancelled`? Its request id, if so.
+fn cancelled_id(msg: &Json) -> Option<Json> {
+    (msg.get("method").and_then(Json::as_str) == Some("notifications/cancelled") && msg.get("id").is_none()).then(|| msg.get("params").and_then(|p| p.get("requestId")).cloned()).flatten()
+}
+
+/// Serve the messages arriving on `lines` (one JSON-RPC message each) until it closes; `send` writes one message.
+/// Requests are answered one at a time, in order. While one runs, the next lines are read so that a cancellation
+/// reaches it; a request cancelled before it started is dropped, and a cancelled one gets no answer.
+pub fn serve_on(lines: &mpsc::Receiver<String>, send: &mut dyn FnMut(&Json), session: &mut Session, call: &mut CallFn) {
+    let queue: RefCell<VecDeque<Result<Json, String>>> = RefCell::new(VecDeque::new());
+    let gone: RefCell<Vec<Json>> = RefCell::new(Vec::new()); // ids cancelled while running or before their turn
+    let take = |line: String| {
+        if line.trim().is_empty() {
+            return;
+        }
+        match Json::parse(line.trim()) {
+            Ok(m) => match cancelled_id(&m) {
+                Some(id) => {
+                    let mut q = queue.borrow_mut();
+                    let before = q.len();
+                    q.retain(|x| !matches!(x, Ok(r) if r.get("id") == Some(&id)));
+                    if q.len() == before {
+                        gone.borrow_mut().push(id);
+                    }
+                }
+                None => queue.borrow_mut().push_back(Ok(m)),
+            },
+            Err(e) => queue.borrow_mut().push_back(Err(format!("parse error: {e}"))),
+        }
+    };
+    loop {
+        let next = queue.borrow_mut().pop_front();
+        let msg = match next {
+            Some(Ok(m)) => m,
+            Some(Err(e)) => {
+                send(&error(&Json::Null, -32700.0, &e));
+                continue;
+            }
+            None => match lines.recv() {
+                Ok(l) => {
+                    take(l);
+                    continue;
+                }
+                Err(_) => break,
+            },
         };
+        let id = msg.get("id").cloned();
+        let mut poll = || {
+            while let Ok(l) = lines.try_recv() {
+                take(l);
+            }
+            id.as_ref().is_some_and(|i| gone.borrow().contains(i))
+        };
+        let reply = handle_session(&msg, session, call, send, &mut poll);
         if let Some(r) = reply {
-            if writeln!(out, "{}", r.write()).and_then(|_| out.flush()).is_err() {
-                break;
+            let was_cancelled = {
+                let mut g = gone.borrow_mut();
+                let n = g.len();
+                g.retain(|x| Some(x) != id.as_ref());
+                g.len() != n
+            };
+            // the protocol: no answer to a cancelled request (the client has stopped waiting for it)
+            if !was_cancelled {
+                send(&r);
             }
         }
     }
 }
+
+/// Serve MCP on stdin/stdout until stdin closes.
+pub fn serve(headless: bool, mode: Mode, call: &mut CallFn) {
+    let (tx, rx) = mpsc::channel();
+    // stdin is read on its own thread so a cancellation can arrive while a command runs
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut out = std::io::stdout();
+    let mut broken = false;
+    let mut send = |m: &Json| {
+        if !broken && writeln!(out, "{}", m.write()).and_then(|_| out.flush()).is_err() {
+            broken = true;
+        }
+    };
+    serve_on(&rx, &mut send, &mut Session::new(headless, mode), call);
+}
+
 
 /// Start StreamFLOW the way Explorer would (on Windows, Explorer itself starts it): it is not a child of the MCP
 /// client, so a client that closes and kills its process tree (Claude Code does on Windows) leaves the window open, and
@@ -146,13 +370,18 @@ fn wait_for_app() -> Result<(), String> {
 
 /// `streamflow mcp`: serve, forwarding every command to the open window. When none is open, `when` decides: start
 /// one, run `headless` (a windowless app in this process, for the rest of the session), or refuse.
-pub fn run_bridged(when: WhenClosed, mode: Mode, headless: &mut dyn FnMut(&str, &Json) -> Reply) {
+pub fn run_bridged(when: WhenClosed, mode: Mode, headless: &mut dyn FnMut(&str, &Json, Option<&str>) -> Reply) {
     let mut windowless = false;
     // the window this session works in (MR07-4)
     let mut pin: Option<super::bridge::Pin> = None;
-    let mut call = |name: &str, args: &Json| -> Result<Reply, String> {
+    let mut call = |name: &str, args: &Json, ctx: &mut Ctx| -> Result<Reply, String> {
+        // a proposal needs someone to decide it: without a window nobody can
+        let no_window = |n: &str| (mode == Mode::Propose && super::modes::held(n)).then(|| format!("{n} was not run: this session asks the user before each change, and there is no StreamFLOW window to ask in. Open StreamFLOW, or tell the user in your chat what you would change."));
         if windowless {
-            return Ok(headless(name, args));
+            if let Some(e) = no_window(name) {
+                return Err(e);
+            }
+            return Ok(headless(name, args, ctx.client.as_deref()));
         }
         let mut launched = false;
         loop {
@@ -171,7 +400,10 @@ pub fn run_bridged(when: WhenClosed, mode: Mode, headless: &mut dyn FnMut(&str, 
                         }
                         WhenClosed::Headless => {
                             windowless = true;
-                            let mut r = headless(name, args);
+                            if let Some(e) = no_window(name) {
+                                return Err(e);
+                            }
+                            let mut r = headless(name, args, ctx.client.as_deref());
                             r.text = format!("(No StreamFLOW window is open, so this session works without one: load data with open_files or open_workspace and save with save_workspace.)\n{}", r.text);
                             return Ok(r);
                         }
@@ -180,6 +412,7 @@ pub fn run_bridged(when: WhenClosed, mode: Mode, headless: &mut dyn FnMut(&str, 
                 }
             };
             client.mode = Some(mode);
+            client.client_info = ctx.client.clone();
             client.pin = pin.take();
             let result = client.call(name, args);
             pin = client.pin.take();
@@ -202,22 +435,52 @@ pub fn run_bridged(when: WhenClosed, mode: Mode, headless: &mut dyn FnMut(&str, 
             };
         }
     };
-    // wait_for_job waits HERE, asking the window every second, so the window keeps drawing meanwhile
-    let mut call = |name: &str, args: &Json| -> Result<Reply, String> {
-        if name != "wait_for_job" {
-            return call(name, args);
+    // a change held as a proposal (by this session's mode or by the user's switch in the window): wait here for the
+    // user's decision, asking the window, so the agent's call returns with the outcome
+    let mut call = |name: &str, args: &Json, ctx: &mut Ctx| -> Result<Reply, String> {
+        let first = call(name, args, ctx)?;
+        if pending_proposal(&first).is_none() {
+            return Ok(first);
         }
-        let max = args.get("max_seconds").and_then(Json::as_f64).unwrap_or(crate::ui::MAX_WAIT_S).clamp(0.0, crate::ui::MAX_WAIT_S);
-        let t0 = Instant::now();
-        loop {
-            let r = call("job_status", &Json::obj())?;
-            if r.is_error || !r.text.starts_with("running") || t0.elapsed().as_secs_f64() >= max {
-                return Ok(r);
-            }
-            std::thread::sleep(Duration::from_millis(1000));
-        }
+        let who = ctx.client.clone();
+        let mut poll = |a: &Json| Ctx::quiet(who.clone(), |q| call(super::PROPOSAL_REQUEST, a, q));
+        await_proposal(first, &mut poll, ctx, PROPOSAL_WAIT, Duration::from_millis(500))
     };
     serve(false, mode, &mut call);
+}
+
+/// How long an agent's call waits for the user to decide on a proposal before it is withdrawn.
+pub const PROPOSAL_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// The number of a proposal still waiting for the user, when `r` is the window's answer that a change was held.
+pub fn pending_proposal(r: &Reply) -> Option<f64> {
+    let d = r.data.as_ref()?;
+    (d.get("state").and_then(Json::as_str) == Some("pending")).then(|| d.get("proposal").and_then(Json::as_f64)).flatten()
+}
+
+/// Wait for the user's decision on the proposal `first` announces, asking `poll` (the window's `__proposal`) every
+/// `every` and telling the client it waits; a cancelled call or one that waited `limit` withdraws the proposal.
+pub fn await_proposal(first: Reply, poll: &mut dyn FnMut(&Json) -> Result<Reply, String>, ctx: &mut Ctx, limit: Duration, every: Duration) -> Result<Reply, String> {
+    let Some(id) = pending_proposal(&first) else { return Ok(first) };
+    let ask = |withdraw: bool| Json::obj().with("proposal", Json::num(id)).with("withdraw", Json::Bool(withdraw));
+    let t0 = Instant::now();
+    loop {
+        ctx.progress(t0.elapsed().as_secs_f64().max(0.001), None, &format!("waiting for the user to accept or reject proposal {id} in the StreamFLOW window"));
+        let cancelled = ctx.sleep(every);
+        let out_of_time = t0.elapsed() >= limit;
+        let r = poll(&ask(cancelled || out_of_time))?;
+        let state = r.data.as_ref().and_then(|d| d.get("state")).and_then(Json::as_str).unwrap_or("").to_string();
+        if cancelled {
+            return Err(format!("{CANCELLED}: proposal {id} was withdrawn{}", if state == "accepted" { " too late: the user had already accepted it" } else { "" }));
+        }
+        match state.as_str() {
+            "pending" => continue,
+            "withdrawn" if out_of_time => {
+                return Err(format!("The user did not decide on proposal {id} within {} minutes, so it was withdrawn; nothing was changed. Ask the user in your chat.", limit.as_secs() / 60));
+            }
+            _ => return Ok(r),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -231,9 +494,9 @@ mod tests {
     #[test]
     fn it_speaks_the_mcp_handshake_lists_tools_and_forwards_calls() {
         let mut calls = Vec::new();
-        let mut call = |n: &str, a: &Json| {
+        let mut call = |n: &str, a: &Json, _: &mut Ctx| {
             calls.push((n.to_string(), a.write()));
-            Ok(Reply { text: "12 events".into(), png_b64: Some("AQID".into()), is_error: false })
+            Ok(Reply { text: "12 events".into(), png_b64: Some("AQID".into()), is_error: false, data: None })
         };
         let init = handle(&msg(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#), false, &mut call).unwrap();
         let r = init.get("result").unwrap();
@@ -261,9 +524,9 @@ mod tests {
     #[test]
     fn an_audit_session_lists_and_runs_only_what_changes_nothing() {
         let mut calls = Vec::new();
-        let mut call = |name: &str, _a: &Json| -> Result<Reply, String> {
+        let mut call = |name: &str, _a: &Json, _: &mut Ctx| -> Result<Reply, String> {
             calls.push(name.to_string());
-            Ok(Reply { text: "ok".into(), png_b64: None, is_error: false })
+            Ok(Reply { text: "ok".into(), png_b64: None, is_error: false, data: None })
         };
         let init = handle_in(&msg(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#), false, Mode::Audit, &mut call).unwrap();
         let r = init.get("result").unwrap();
@@ -286,8 +549,135 @@ mod tests {
 
     #[test]
     fn a_failed_link_is_a_tool_error_not_a_protocol_error() {
-        let mut call = |_: &str, _: &Json| Err::<Reply, String>("StreamFLOW is not open".into());
+        let mut call = |_: &str, _: &Json, _: &mut Ctx| Err::<Reply, String>("StreamFLOW is not open".into());
         let res = handle(&msg(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"undo","arguments":{}}}"#), false, &mut call).unwrap();
         assert_eq!(res.get("result").unwrap().get("isError").and_then(Json::as_bool), Some(true));
+        // a name that is not a command never reaches the app (nor any internal command of the window)
+        let res = handle(&msg(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"__proposal","arguments":{}}}"#), false, &mut call).unwrap();
+        assert!(format!("{res:?}").contains("unknown command '__proposal'"));
+    }
+
+    fn reply(text: &str, data: &str) -> Reply {
+        Reply { text: text.into(), png_b64: None, is_error: false, data: Json::parse(data).ok() }
+    }
+
+    #[test]
+    fn a_held_change_waits_for_the_user_and_a_cancelled_or_late_one_is_withdrawn() {
+        let held = reply("Held for the user: proposal 3", r#"{"proposal":3,"state":"pending"}"#);
+        // the user accepts on the third look
+        let mut asked = Vec::new();
+        let mut poll = |a: &Json| {
+            asked.push(a.write());
+            Ok(if asked.len() < 3 { reply("waiting", r#"{"proposal":3,"state":"pending"}"#) } else { reply("The user accepted proposal 3; it ran:\nCells: 812 events", r#"{"proposal":3,"state":"accepted"}"#) })
+        };
+        let r = Ctx::quiet(None, |c| await_proposal(held.clone(), &mut poll, c, Duration::from_secs(60), Duration::from_millis(1))).unwrap();
+        assert!(r.text.contains("812 events"));
+        assert!(asked.iter().all(|a| a.contains("\"withdraw\":false")), "{asked:?}");
+        // no decision within the limit: withdrawn, and the agent is told nothing changed
+        let mut poll = |a: &Json| Ok(if a.write().contains("\"withdraw\":true") { reply("withdrawn", r#"{"proposal":3,"state":"withdrawn"}"#) } else { reply("waiting", r#"{"proposal":3,"state":"pending"}"#) });
+        let e = Ctx::quiet(None, |c| await_proposal(held.clone(), &mut poll, c, Duration::from_millis(30), Duration::from_millis(5))).unwrap_err();
+        assert!(e.contains("did not decide") && e.contains("nothing was changed"), "{e}");
+        // an answer that is not a proposal passes through untouched
+        let plain = reply("Cells: 812 events", r#"{"populations":[]}"#);
+        assert_eq!(Ctx::quiet(None, |c| await_proposal(plain, &mut |_: &Json| unreachable!(), c, Duration::from_secs(1), Duration::from_millis(1))).unwrap().text, "Cells: 812 events");
+        // a cancelled call withdraws its proposal
+        let mut withdrew = false;
+        let mut poll = |a: &Json| {
+            withdrew |= a.write().contains("\"withdraw\":true");
+            Ok(reply("withdrawn", r#"{"proposal":3,"state":"withdrawn"}"#))
+        };
+        let (mut n, mut c) = (|_: &Json| {}, || true);
+        let mut ctx = Ctx { client: None, mode: Mode::Propose, headless: false, token: None, last: f64::NEG_INFINITY, notify: &mut n, cancelled: &mut c };
+        assert!(await_proposal(held, &mut poll, &mut ctx, Duration::from_secs(60), Duration::from_millis(1)).unwrap_err().contains(CANCELLED));
+        assert!(withdrew);
+        // propose mode: every command is listed (the changes wait), and only changes are held
+        assert!(Mode::Propose.allows("create_gate") && Mode::parse("ask") == Some(Mode::Propose));
+        assert!(super::super::modes::held("create_gate") && super::super::modes::held("delete_population") && !super::super::modes::held("view_plot") && !super::super::modes::held("run_clustering"));
+    }
+
+    /// Feed `lines` to a session and collect what it sends.
+    fn run_session(lines: &[&str], protocol_session: &mut Session, call: &mut CallFn) -> Vec<Json> {
+        let (tx, rx) = mpsc::channel();
+        for l in lines {
+            tx.send(l.to_string()).unwrap();
+        }
+        drop(tx);
+        let mut sent = Vec::new();
+        serve_on(&rx, &mut |m| sent.push(m.clone()), protocol_session, call);
+        sent
+    }
+
+    #[test]
+    fn tables_come_as_structured_content_from_protocol_2025_06_18_and_the_client_is_passed_on() {
+        let mut clients = Vec::new();
+        let mut call = |_: &str, _: &Json, ctx: &mut Ctx| {
+            clients.push(ctx.client.clone());
+            Ok(Reply { text: "2 samples".into(), png_b64: None, is_error: false, data: Some(Json::parse(r#"{"samples":[{"index":0},{"index":1}]}"#).unwrap()) })
+        };
+        let mut s = Session::new(false, Mode::Exploratory);
+        let sent = run_session(
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","version":"2.1.3\u0007"}}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_overview","arguments":{}}}"#,
+            ],
+            &mut s,
+            &mut call,
+        );
+        let r = sent[1].get("result").unwrap();
+        assert_eq!(r.get("structuredContent").and_then(|d| d.get("samples")).and_then(Json::as_arr).map(|a| a.len()), Some(2));
+        assert_eq!(r.get("content").and_then(Json::as_arr).unwrap()[0].get("text").and_then(Json::as_str), Some("2 samples"), "the text stays the answer");
+        assert_eq!(s.client.as_deref(), Some("claude-code 2.1.3"), "control characters dropped");
+        // an older protocol has no structuredContent
+        let mut old = Session::new(false, Mode::Exploratory);
+        let sent = run_session(
+            &[r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"cursor"}}}"#, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_overview","arguments":{}}}"#],
+            &mut old,
+            &mut call,
+        );
+        assert!(sent[1].get("result").unwrap().get("structuredContent").is_none());
+        drop(call);
+        assert_eq!(clients, vec![Some("claude-code 2.1.3".to_string()), Some("cursor".to_string())]);
+    }
+
+    #[test]
+    fn waiting_for_a_job_reports_progress_and_a_cancelled_wait_gets_no_answer() {
+        let polls = std::cell::Cell::new(0);
+        let called = RefCell::new(Vec::<String>::new());
+        let mut call = |name: &str, _: &Json, _: &mut Ctx| {
+            called.borrow_mut().push(name.to_string());
+            if name == "job_status" {
+                polls.set(polls.get() + 1);
+                let running = polls.get() <= 3;
+                return Ok(Reply { text: if running { "running: UMAP 2s".into() } else { "done. Map: UMAP".into() }, png_b64: None, is_error: false, data: None });
+            }
+            Ok(Reply { text: "ok".into(), png_b64: None, is_error: false, data: None })
+        };
+        let mut s = Session::new(true, Mode::Exploratory);
+        let sent = run_session(&[r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wait_for_job","arguments":{},"_meta":{"progressToken":"tok"}}}"#], &mut s, &mut call);
+        let progress: Vec<&Json> = sent.iter().filter(|m| m.get("method").and_then(Json::as_str) == Some("notifications/progress")).collect();
+        assert_eq!(progress.len(), 3, "one notification per running poll: {sent:?}");
+        assert!(progress.iter().all(|p| p.get("params").and_then(|q| q.get("progressToken")).and_then(Json::as_str) == Some("tok")));
+        let values: Vec<f64> = progress.iter().filter_map(|p| p.get("params").and_then(|q| q.get("progress")).and_then(Json::as_f64)).collect();
+        assert!(values.windows(2).all(|w| w[1] > w[0]), "progress grows: {values:?}");
+        let last = sent.last().unwrap();
+        assert_eq!(last.get("id"), Some(&Json::num(4.0)));
+        assert!(format!("{last:?}").contains("done. Map: UMAP"));
+        // never done: the client cancels the wait; a request queued behind it and cancelled is never run
+        polls.set(-1000);
+        called.borrow_mut().clear();
+        let sent = run_session(
+            &[
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait_for_job","arguments":{}}}"#,
+                r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_overview","arguments":{}}}"#,
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":6,"reason":"user stopped"}}"#,
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5,"reason":"user stopped"}}"#,
+                r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+            ],
+            &mut s,
+            &mut call,
+        );
+        let ids: Vec<Option<&Json>> = sent.iter().map(|m| m.get("id")).collect();
+        assert_eq!(ids, vec![Some(&Json::num(7.0))], "only the ping is answered: {sent:?}");
+        assert!(called.borrow().iter().all(|c| c == "job_status"), "the cancelled get_overview never ran: {called:?}");
     }
 }

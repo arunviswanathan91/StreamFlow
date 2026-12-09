@@ -36,6 +36,8 @@ mod assistant_modules;
 pub use assistant_discover::MAX_WAIT_S;
 mod boolean_view;
 mod agent_dock;
+mod proposals;
+mod assistant_replay;
 mod assistant_tools;
 mod assistant_view;
 mod activity;
@@ -239,6 +241,8 @@ pub struct App {
     pub ai: assistant_view::State,
     /// The agent's Activity and Jobs tabs.
     pub agent: agent_dock::State,
+    /// Agent changes waiting for the user to accept or reject (plan E9).
+    pub proposals: proposals::State,
     /// Gate > Boolean population dialog.
     pub(crate) bool_dlg: boolean_view::State,
 }
@@ -303,6 +307,7 @@ impl App {
             capture: None,
             ai: assistant_view::State::default(),
             agent: agent_dock::State::default(),
+            proposals: proposals::State::default(),
             bool_dlg: boolean_view::State::default(),
         }
     }
@@ -407,7 +412,7 @@ impl App {
     /// Everything a workspace file holds: samples, gates, compensation, FMO levels and the layout.
     pub fn workspace_document(&mut self) -> Json {
         let journal = Json::Arr(self.journal.iter().map(|(t, m)| Json::Arr(vec![Json::Str(t.clone()), Json::Str(m.clone())])).collect());
-        self.workspace_content().with("journal", journal)
+        self.workspace_content().with("journal", journal).with("agent_steps", self.steps_json())
     }
 
     /// The workspace without its analysis log: what "unsaved changes" compares (saving is itself logged, so the log
@@ -491,6 +496,8 @@ impl App {
                 })
                 .collect();
         }
+        // the agent steps (replay_analysis)
+        self.restore_steps(&j);
         Ok(notes)
     }
 

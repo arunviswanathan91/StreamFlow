@@ -7624,6 +7624,102 @@ fn the_agent_badge_opens_activity_and_says_the_session_mode() {
 }
 
 #[test]
+fn an_agents_analysis_replays_on_other_data_from_its_saved_log() {
+    use sf_core::json::Json;
+    let mut app = app_with_sample();
+    app.ai.client = Some("test-agent 1.0".into());
+    agent_call(&mut app, "create_gate", CELLS);
+    agent_call(&mut app, "set_marker", r#"{"channel":"CD3-A","marker":"CD3"}"#);
+    agent_call(&mut app, "create_gate", r#"{"sample":0,"parent":["Cells"],"name":"CD3+","type":"interval","x_channel":"CD3","x_min":10000,"x_max":20000}"#);
+    agent_call(&mut app, "population_stats", r#"{"populations":[["Cells"]],"metrics":["count"]}"#);
+    assert!(agent_call(&mut app, "create_gate", r#"{"parent":["Nope"],"name":"X","type":"interval","x_channel":"CD3","x_min":0,"x_max":1}"#).is_error);
+    let dir = std::env::temp_dir().join(format!("sf-replay-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("run1.md");
+    let path = Json::Str(log.display().to_string()).write();
+    let saved = agent_call(&mut app, "save_analysis_log", &format!(r#"{{"path":{path}}}"#));
+    assert!(!saved.is_error, "{}", saved.text);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains(crate::assist::replay::FENCE) && text.contains("AI agents in this session (as their MCP clients named themselves): test-agent 1.0"), "{text}");
+    let listed = app.run_tool("read_analysis_steps", &j(&format!(r#"{{"path":{path}}}"#)));
+    let steps = listed.data.as_ref().and_then(|d| d.get("steps")).and_then(Json::as_arr).map(|a| a.len());
+    assert_eq!(steps, Some(5), "every agent call but the log itself: {}", listed.text);
+    assert_eq!(app.workspace_document().get("agent_steps").and_then(Json::as_arr).map(|a| a.len()), Some(5), "the workspace keeps them too");
+    // other data (another seed), replayed headless as `streamflow run --steps run1.md` does
+    let mut other = App::new();
+    let mut rng = Rng::new(9);
+    let events = (0..2500).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (rng.next_f64() * 20_000.0 - 500.0) as f32, (rng.next_f64() * 20_000.0 - 500.0) as f32]).collect();
+    other.session.add_sample(LoadedSample::synthetic("u.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    let cmds = crate::cli::parse_run(&[format!("--steps"), log.display().to_string()]).unwrap().1;
+    let (out, code) = crate::cli::run_commands(&mut other, &cmds, None, None);
+    assert_eq!(code, 0, "{out}");
+    assert!(other.session.tree(0).find(&["Cells", "CD3+"]).is_some(), "the gates are made again on the new sample, the marker named first: {out}");
+    assert_eq!(other.session.marker("CD3-A").map(|m| m.to_string()), Some("CD3".to_string()));
+    assert!(out.contains("3 ran, 0 failed, 2 skipped") && out.contains("skipped: it failed when it was first run") && out.contains("then: ") && out.contains("now: "), "{out}");
+    // a replay with 'files' needs an empty workspace (sample numbers count from the first file)
+    let again = other.run_tool("replay_analysis", &j(&format!(r#"{{"path":{path},"files":["C:/x.fcs"]}}"#)));
+    assert!(again.is_error && again.text.contains("empty workspace"), "{}", again.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ask_before_each_change_holds_an_agents_changes_until_the_user_decides() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let dir = std::env::temp_dir().join(format!("sf-propose-{}", crate::assist::bridge::new_token()));
+    let server = crate::assist::bridge::Server::start_in(app.ai.hub(), Some(dir.clone())).unwrap();
+    // the session asks before each change: the gate is held, a look is not
+    let d2 = dir.clone();
+    let agent = std::thread::spawn(move || {
+        let mut c = crate::assist::bridge::Client::connect(Some(d2)).unwrap();
+        c.mode = Some(crate::assist::modes::Mode::Propose);
+        c.client_info = Some("test-agent 1.0".into());
+        let held = c.call("create_gate", &j(CELLS)).unwrap();
+        let look = c.call("get_overview", &j("{}")).unwrap();
+        (held, look)
+    });
+    while !agent.is_finished() {
+        frame(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let (held, look) = agent.join().unwrap();
+    assert_eq!(crate::assist::mcp::pending_proposal(&held), Some(1.0), "{}", held.text);
+    assert!(!look.is_error && look.data.is_some(), "a look goes ahead, with its numbers: {}", look.text);
+    assert!(app.session.tree(0).find(&["Cells"]).is_none(), "nothing changed before the user decided");
+    assert_eq!(app.pending_proposals(), 1);
+    // the agent's server asks; the user accepts; the next ask returns the command's own answer
+    let status = app.proposal_request(&j(r#"{"proposal":1}"#));
+    assert_eq!(status.data.as_ref().and_then(|d| d.get("state")).and_then(sf_core::json::Json::as_str), Some("pending"));
+    assert!(app.decide_proposal(1, true));
+    assert!(app.session.tree(0).find(&["Cells"]).is_some() && app.session.can_undo(0), "accepted: run, one undo step");
+    let done = app.proposal_request(&j(r#"{"proposal":1}"#));
+    assert!(!done.is_error && done.text.contains("accepted") && done.text.contains("Cells"), "{}", done.text);
+    assert!(!app.decide_proposal(1, false), "decided once");
+    // the user's own switch holds changes from any session; a rejection carries the reason and changes nothing
+    app.set_ask_first(true);
+    let held = app.maybe_hold("delete_population", &j(r#"{"population":["Cells"]}"#), None, Some("test-agent 1.0".into())).expect("held by the user's switch");
+    assert!(held.text.contains("proposal 2"));
+    app.proposals.list.iter_mut().find(|p| p.id == 2).unwrap().reason = "keep the cells gate".into();
+    assert!(app.decide_proposal(2, false));
+    assert!(app.session.tree(0).find(&["Cells"]).is_some(), "rejected: nothing removed");
+    let no = app.proposal_request(&j(r#"{"proposal":2}"#));
+    assert!(no.is_error && no.text.contains("rejected") && no.text.contains("keep the cells gate"), "{}", no.text);
+    // a pending proposal the agent withdraws can no longer be accepted
+    app.maybe_hold("rename_population", &j(r#"{"population":["Cells"],"new_name":"X"}"#), None, None).unwrap();
+    assert!(app.proposal_request(&j(r#"{"proposal":3,"withdraw":true}"#)).text.contains("withdrawn"));
+    assert!(!app.decide_proposal(3, true) && app.session.tree(0).find(&["X"]).is_none());
+    // both decisions and the agent's name are in the Analysis Log
+    let log: Vec<&str> = app.journal.iter().map(|(_, m)| m.as_str()).collect();
+    assert!(log.iter().any(|m| m.starts_with("User accepted proposal 1 from the AI agent (test-agent 1.0)")), "{log:?}");
+    assert!(log.iter().any(|m| m.starts_with("Agent (test-agent 1.0) · create_gate")), "{log:?}");
+    assert!(log.iter().any(|m| m.starts_with("User rejected proposal 2") && m.contains("keep the cells gate")), "{log:?}");
+    app.set_ask_first(false);
+    assert!(app.maybe_hold("create_gate", &j(CELLS), None, None).is_none(), "switched off: applied at once");
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_session_mode_and_steps_arrive_over_the_local_link() {
     let ctx = egui::Context::default();
     let mut app = app_with_sample();

@@ -118,6 +118,7 @@ fn mode_tip(m: Mode) -> &'static str {
         Mode::Targeted => "Targeted: the agent may gate, compute and save, but never remove work or start over.",
         Mode::Reproducible => "Reproducible: the agent may open data, apply saved templates, read results and export them. No new gates or edits.",
         Mode::Audit => "Audit: the agent may look, recompute, test and write reports, but change nothing.",
+        Mode::Propose => "Propose: every change the agent asks for waits for you to accept or reject it.",
     }
 }
 
