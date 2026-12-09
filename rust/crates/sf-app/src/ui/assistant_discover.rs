@@ -545,6 +545,13 @@ impl App {
         if !legend.is_empty() {
             t.push_str(&format!(" Legend: {}.", legend.iter().map(|(n, c)| format!("{n} (#{:02X}{:02X}{:02X})", c[0], c[1], c[2])).collect::<Vec<_>>().join(", ")));
         }
+        // say when the map is a subset of the population (differentiator #21)
+        let input = self.disc.emb.as_ref().map(|e| e.input.clone());
+        if let Some(inp) = input {
+            if let Some(s) = super::banner::subsample_text(inp.n(), self.pooled_total(&inp.request)) {
+                t.push_str(&format!(" {s} of the pooled population in the {} pooled sample(s).", inp.request.samples.len()));
+            }
+        }
         Ok(ToolOutput { text: t, png: Some(png), is_error: false })
     }
 

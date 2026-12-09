@@ -5,6 +5,7 @@
 //! `logicle:262144,0.5,4.5,0`, ...) used in saved workspaces.
 
 use crate::flowjo::{Biex, WspLog};
+use crate::hyperlog::Hyperlog;
 use crate::logicle::Logicle;
 use crate::transforms::{Arcsinh, Transform};
 
@@ -19,6 +20,8 @@ pub enum ScaleSpec {
     Log { offset: f64, decades: f64 },
     Biex { neg: f64, width: f64, pos: f64, max: f64 },
     Logicle { t: f64, w: f64, m: f64, a: f64 },
+    /// Bagwell's hyperlog in the Gating-ML 2.0 parameters ([`crate::hyperlog`]).
+    Hyperlog { t: f64, w: f64, m: f64, a: f64 },
 }
 
 /// `(x - min) / (max - min)`.
@@ -78,6 +81,7 @@ impl ScaleSpec {
             ScaleSpec::Log { offset, decades } => Box::new(WspLog::new(offset, decades)?),
             ScaleSpec::Biex { neg, width, pos, max } => Box::new(Biex::new(neg, width, pos, max)?),
             ScaleSpec::Logicle { t, w, m, a } => Box::new(Logicle::new(t, w, m, a)?),
+            ScaleSpec::Hyperlog { t, w, m, a } => Box::new(Hyperlog::new(t, w, m, a)?),
         })
     }
 
@@ -90,6 +94,7 @@ impl ScaleSpec {
             ScaleSpec::Log { offset, decades } => format!("log:{offset},{decades}"),
             ScaleSpec::Biex { neg, width, pos, max } => format!("biex:{neg},{width},{pos},{max}"),
             ScaleSpec::Logicle { t, w, m, a } => format!("logicle:{t},{w},{m},{a}"),
+            ScaleSpec::Hyperlog { t, w, m, a } => format!("hyperlog:{t},{w},{m},{a}"),
         }
     }
 
@@ -131,6 +136,10 @@ impl ScaleSpec {
                 let v = nums(a, 4)?;
                 (ScaleSpec::Logicle { t: v[0], w: v[1], m: v[2], a: v[3] }, false)
             }
+            ("hyperlog", Some(a)) => {
+                let v = nums(a, 4)?;
+                (ScaleSpec::Hyperlog { t: v[0], w: v[1], m: v[2], a: v[3] }, false)
+            }
             ("logicle", None) => (ScaleSpec::Logicle { t: 262144.0, w: 0.5, m: 4.5, a: 0.0 }, true), // FlowJo/flowutils defaults
             _ => return Err(format!("unknown scale '{s}'")),
         })
@@ -150,6 +159,7 @@ mod tests {
             ScaleSpec::Log { offset: 1.0, decades: 4.0 },
             ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.41854, max: 262144.0 },
             ScaleSpec::Logicle { t: 262144.0, w: 0.5, m: 4.5, a: 0.0 },
+            ScaleSpec::Hyperlog { t: 262144.0, w: 0.5, m: 4.5, a: 0.0 },
         ];
         for s in specs {
             let (back, assumed) = ScaleSpec::parse(&s.to_text()).unwrap();

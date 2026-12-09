@@ -1,6 +1,7 @@
 //! GatingML 2.0 import (plan E10) against FlowKit: FlowKit wrote `data/gatingml_import_flowkit.xml` (gates on flin,
-//! flog, fasinh with A = 1, logicle; rectangles, open intervals, polygons, tilted ellipses, Booleans, a gate under a
-//! polygon) and counted it on the real fixture with its own engine. Imported here, every count must be the same.
+//! flog, fasinh with A = 1, logicle, hyperlog with A = 0 and 0.5; rectangles, open intervals, polygons, tilted
+//! ellipses, Booleans, a gate under a polygon) and counted it on the real fixture with its own engine. Imported here,
+//! every count must be the same.
 //! (Regenerate with `rust/tools/gen_gatingml_import_reference.py`.)
 
 use sf_fcs::Fcs;
@@ -17,7 +18,7 @@ fn flowkits_gatingml_imports_and_gives_flowkits_counts() {
     assert!(imp.notes.is_empty(), "{:?}", imp.notes);
     let t = &imp.tree;
     let nodes = t.self_and_descendants(GateTree::ROOT).unwrap();
-    assert_eq!(nodes.len(), 13, "12 populations and All Events");
+    assert_eq!(nodes.len(), 15, "14 populations and All Events");
     // the hierarchy is FlowKit's
     let by_name = |n: &str| nodes.iter().copied().find(|&k| t.name(k).ok() == Some(n)).unwrap();
     assert_eq!(t.path(by_name("APC_BV711_hiFSC")).unwrap(), ["Cells", "APC_BV711", "APC_BV711_hiFSC"]);
@@ -49,7 +50,7 @@ fn flowkits_gatingml_imports_and_gives_flowkits_counts() {
 #[test]
 fn what_cannot_be_read_exactly_is_left_out_and_named() {
     let xml = r#"<gating:Gating-ML xmlns:gating="g" xmlns:transforms="t" xmlns:data-type="d">
-      <transforms:transformation transforms:id="hl"><transforms:hyperlog transforms:T="1000" transforms:W="1" transforms:M="4" transforms:A="0"/></transforms:transformation>
+      <transforms:transformation transforms:id="hl"><transforms:fratio transforms:A="1" transforms:B="0" transforms:C="0"/></transforms:transformation>
       <gating:RectangleGate gating:id="A"><gating:dimension gating:min="1" gating:max="5"><data-type:fcs-dimension data-type:name="FSC-A"/></gating:dimension></gating:RectangleGate>
       <gating:RectangleGate gating:id="H" gating:parent_id="A"><gating:dimension gating:transformation-ref="hl" gating:min="0.1"><data-type:fcs-dimension data-type:name="FL1"/></gating:dimension></gating:RectangleGate>
       <gating:RectangleGate gating:id="UnderH" gating:parent_id="H"><gating:dimension gating:min="1"><data-type:fcs-dimension data-type:name="FL2"/></gating:dimension></gating:RectangleGate>
@@ -61,7 +62,7 @@ fn what_cannot_be_read_exactly_is_left_out_and_named() {
     let names: Vec<&str> = imp.tree.self_and_descendants(GateTree::ROOT).unwrap().into_iter().skip(1).map(|k| imp.tree.name(k).unwrap()).collect();
     assert_eq!(names, ["A", "C"]);
     let joined = imp.notes.join(" | ");
-    for want in ["'H' left out: the hyperlog transformation is not supported", "'UnderH' left out: it is below 'H'", "'M' left out: compensation by the matrix 'matrix1'", "'B' left out: it combines 'H'"] {
+    for want in ["'H' left out: the fratio transformation is not supported", "'UnderH' left out: it is below 'H'", "'M' left out: compensation by the matrix 'matrix1'", "'B' left out: it combines 'H'"] {
         assert!(joined.contains(want), "{want} not in {joined}");
     }
     // the file's own compensation reads the Comp- channel

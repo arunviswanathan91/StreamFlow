@@ -66,6 +66,12 @@ fn type_name(g: &Gate, meta: Option<&NodeMeta>) -> String {
         GateKind::Quadrant(Quad::Q2) => "q2".into(),
         GateKind::Quadrant(Quad::Q3) => "q3".into(),
         GateKind::Quadrant(Quad::Q4) => "q4".into(),
+        GateKind::CurlyQuad(Quad::Q1) => "cq1".into(),
+        GateKind::CurlyQuad(Quad::Q2) => "cq2".into(),
+        GateKind::CurlyQuad(Quad::Q3) => "cq3".into(),
+        GateKind::CurlyQuad(Quad::Q4) => "cq4".into(),
+        GateKind::Percentile { .. } => "percentile".into(),
+        GateKind::Tethered { .. } => "tethered".into(),
         GateKind::Indexed(_) => meta.and_then(|m| m.type_hint.clone()).unwrap_or_else(|| "flowjo".into()),
     }
 }
@@ -127,6 +133,11 @@ pub fn gates_to_json(tree: &GateTree, meta: &HashMap<NodeId, NodeMeta>) -> Json 
                 }
                 if !g.y_scale.is_identity() {
                     r = r.with("y_scale", Json::Str(g.y_scale.to_text()));
+                }
+                match g.kind {
+                    GateKind::Percentile { lo, hi } => r = r.with("pct_low", Json::num(lo)).with("pct_high", Json::num(hi)),
+                    GateKind::Tethered { pct, factor } => r = r.with("tether_pct", Json::num(pct)).with("tether_factor", Json::num(factor)),
+                    _ => {}
                 }
                 if matches!(g.kind, GateKind::Rectangle | GateKind::Interval) {
                     let e = if g.edges == EdgeRule::HalfOpen { "half_open" } else { "inclusive" };
@@ -277,6 +288,12 @@ fn parse_record(j: &Json) -> Result<Rec, String> {
                 "q2" => GateKind::Quadrant(Quad::Q2),
                 "q3" => GateKind::Quadrant(Quad::Q3),
                 "q4" => GateKind::Quadrant(Quad::Q4),
+                "cq1" => GateKind::CurlyQuad(Quad::Q1),
+                "cq2" => GateKind::CurlyQuad(Quad::Q2),
+                "cq3" => GateKind::CurlyQuad(Quad::Q3),
+                "cq4" => GateKind::CurlyQuad(Quad::Q4),
+                "percentile" => GateKind::Percentile { lo: j.get("pct_low").and_then(Json::as_f64).unwrap_or(f64::NAN), hi: j.get("pct_high").and_then(Json::as_f64).unwrap_or(f64::NAN) },
+                "tethered" => GateKind::Tethered { pct: j.get("tether_pct").and_then(Json::as_f64).unwrap_or(f64::NAN), factor: j.get("tether_factor").and_then(Json::as_f64).unwrap_or(f64::NAN) },
                 other => return Err(format!("'{name}': unknown gate type '{other}'")),
             };
             let xs = f64s(j.get("xs")).ok_or_else(|| format!("'{name}': xs must be an array of numbers"))?;

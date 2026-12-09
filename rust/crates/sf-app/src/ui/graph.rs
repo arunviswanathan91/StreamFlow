@@ -161,11 +161,30 @@ fn hash_of<T: std::hash::Hash>(t: T) -> u64 {
     h.finish()
 }
 
+/// The Hyperlog parameters, kept inside the Gating-ML 2.0 limits (0 < W <= M/2, -W <= A <= M - 2W).
+fn hyperlog_params(ui: &mut egui::Ui, t: &mut f64, w: &mut f64, m: &mut f64, a: &mut f64) {
+    ui.label("Top of scale (T)");
+    ui.add(egui::DragValue::new(t).speed(100.0).range(1.0..=1.0e9));
+    ui.label("Linear width (W, decades)");
+    ui.add(egui::DragValue::new(w).speed(0.01).range(0.01..=2.0));
+    ui.label("Decades (M)");
+    ui.add(egui::DragValue::new(m).speed(0.05).range(1.0..=8.0));
+    ui.label("Extra negative (A)");
+    ui.add(egui::DragValue::new(a).speed(0.05).range(0.0..=3.0));
+    if 2.0 * *w > *m {
+        *w = *m / 2.0;
+    }
+    if *a > *m - 2.0 * *w {
+        *a = *m - 2.0 * *w;
+    }
+}
+
 fn scale_name(s: &ScaleSpec) -> &'static str {
     match s {
         ScaleSpec::Identity | ScaleSpec::Linear { .. } => "Linear",
         ScaleSpec::Arcsinh { .. } => "Arcsinh",
         ScaleSpec::Logicle { .. } => "Logicle",
+        ScaleSpec::Hyperlog { .. } => "Hyperlog",
         ScaleSpec::Biex { .. } => "Biex",
         ScaleSpec::Log { .. } => "Log",
     }
@@ -229,6 +248,9 @@ pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[Stri
             }
             if ui.selectable_label(matches!(scale, ScaleSpec::Logicle { .. }), "Logicle").clicked() {
                 *scale = ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 };
+                }
+                if ui.selectable_label(matches!(scale, ScaleSpec::Hyperlog { .. }), "Hyperlog").on_hover_text("Bagwell's hyperlog (Gating-ML 2.0): linear near zero, logarithmic at the top, like Logicle with a linear instead of an exponential term near zero").clicked() {
+                    *scale = ScaleSpec::Hyperlog { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 };
             }
             if ui.selectable_label(matches!(scale, ScaleSpec::Biex { .. }), "Biex").on_hover_text("FlowJo's biexponential (width basis -10, 4.42 positive decades)").clicked() {
                 *scale = ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: range.max(262_144.0) };
@@ -267,6 +289,7 @@ pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[Stri
                     ui.label("Lowest value shown");
                     ui.add(egui::DragValue::new(offset).speed(0.1).range(1e-6..=1.0e6));
                 }
+                ScaleSpec::Hyperlog { t, w, m, a } => hyperlog_params(ui, t, w, m, a),
                 ScaleSpec::Logicle { t, w, m, a } => {
                     ui.label("Top of scale (T)");
                     ui.add(egui::DragValue::new(t).speed(100.0).range(1.0..=1.0e9));
@@ -2234,6 +2257,9 @@ pub(super) fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan
         }
         if ui.selectable_label(matches!(scale, ScaleSpec::Logicle { .. }), "Logicle").clicked() {
             *scale = ScaleSpec::Logicle { t: range, w: 0.5, m: 4.5, a: 0.0 };
+            }
+            if ui.selectable_label(matches!(scale, ScaleSpec::Hyperlog { .. }), "Hyperlog").clicked() {
+                *scale = ScaleSpec::Hyperlog { t: range, w: 0.5, m: 4.5, a: 0.0 };
         }
         if ui.selectable_label(matches!(scale, ScaleSpec::Biex { .. }), "Biex").clicked() {
             *scale = ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: range };
@@ -2265,6 +2291,7 @@ pub(super) fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan
                 ui.label("Lowest value shown");
                 ui.add(egui::DragValue::new(offset).speed(0.1).range(1e-6..=1.0e6));
             }
+            ScaleSpec::Hyperlog { t, w, m, a } => hyperlog_params(ui, t, w, m, a),
             ScaleSpec::Logicle { t, w, m, a } => {
                 ui.label("Top of scale (T)");
                 ui.add(egui::DragValue::new(t).speed(100.0).range(1.0..=1.0e9));
@@ -2407,7 +2434,26 @@ fn draw_gate(p: &egui::Painter, map: &Mapper, g: &Gate, stroke: Stroke, hist: bo
             p.rect_stroke(r, 0.0, stroke);
             Some(r.left_top())
         }
-        GateKind::Interval => {
+        GateKind::CurlyQuad(q) => {
+            let c = map.to_screen((g.xs[0], g.ys[0]));
+            let (r, t) = (map.rect, stroke);
+            // straight below and left of the centre; the arms above and to the right bend with sqrt(signal)
+            p.line_segment([c, Pos2::new(c.x, r.bottom())], t);
+            p.line_segment([Pos2::new(r.left(), c.y), c], t);
+            if let Some((up, right)) = g.curly_arms(map.range.x1, map.range.y1, 64) {
+                for arm in [up, right] {
+                    p.add(egui::Shape::line(arm.iter().map(|&q| map.to_screen(q)).collect(), t));
+                }
+            }
+            use sf_gating::Quad;
+            Some(match q {
+                Quad::Q1 => Pos2::new(r.right() - 60.0, r.top() + 26.0),
+                Quad::Q2 => Pos2::new(r.left() + 6.0, r.top() + 26.0),
+                Quad::Q3 => Pos2::new(r.left() + 6.0, r.bottom() - 4.0),
+                Quad::Q4 => Pos2::new(r.right() - 60.0, r.bottom() - 4.0),
+            })
+        }
+        GateKind::Interval | GateKind::Percentile { .. } | GateKind::Tethered { .. } => {
             let (a, b) = (map.to_screen((lo(&g.xs), map.range.y0)), map.to_screen((hi(&g.xs), map.range.y1)));
             if fill || hist {
                 p.rect_filled(Rect::from_min_max(Pos2::new(a.x, map.rect.top()), Pos2::new(b.x, map.rect.bottom())), 0.0, tint);

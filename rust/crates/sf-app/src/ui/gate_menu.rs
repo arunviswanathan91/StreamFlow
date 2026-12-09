@@ -74,6 +74,9 @@ fn gate_type_name(g: &Gate) -> &'static str {
         GateKind::Ellipse => "Ellipse",
         GateKind::Polygon => "Polygon",
         GateKind::Quadrant(_) => "Quadrant",
+        GateKind::CurlyQuad(_) => "Curly quad",
+        GateKind::Percentile { .. } => "Percentile range",
+        GateKind::Tethered { .. } => "Tethered range",
         GateKind::Indexed(_) => "Event list",
     }
 }
@@ -331,6 +334,14 @@ impl App {
                 ui.close_menu();
                 self.gate_copy(si, node);
             }
+            if ui
+                .add_enabled(gate.is_some(), egui::Button::new("Clone to same-named gates"))
+                .on_hover_text("Give every other gate of this name, type and channels in this sample (e.g. the same gate under CD4+ and under CD8+) this gate's shape")
+                .clicked()
+            {
+                ui.close_menu();
+                self.gate_clone_same_named(si, node);
+            }
             ui.menu_button("Apply gate → group", |ui| self.apply_group_menu(ui, si, node));
             if let Some(o) = self.session.gate_owner(si, node) {
                 ui.separator();
@@ -426,7 +437,13 @@ impl App {
                 ui.close_menu();
                 self.axis_action(id, x, d);
             }
+            ui.separator();
+            if ui.button("Suggest scales from the data").on_hover_text("Logicle width from the negative tail (Parks 2006), log for all-positive data, linear for scatter and time; display only").clicked() {
+                ui.close_menu();
+                self.status = self.suggest_axes(id);
+            }
         });
+        ui.menu_button("Gate tools", |ui| self.gate_tools_menu(ui, id));
         let fmo_set = self.session.fmo(&w.x_chan).is_some() || (!hist && self.session.fmo(&w.y_chan).is_some());
         if ui.button(if fmo_set { "Clear FMO" } else { "Set FMO from this population" }).clicked() {
             ui.close_menu();

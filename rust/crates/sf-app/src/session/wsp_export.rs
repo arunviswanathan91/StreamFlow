@@ -126,7 +126,7 @@ fn transform_xml(chan: &str, s: &ScaleSpec, range: f64) -> String {
         ScaleSpec::Linear { min, max } => format!("<transforms:linear transforms:minRange=\"{}\" transforms:maxRange=\"{}\">{p}</transforms:linear>", num(*min), num(*max)),
         ScaleSpec::Log { offset, decades } => format!("<transforms:log transforms:offset=\"{}\" transforms:decades=\"{}\">{p}</transforms:log>", num(*offset), num(*decades)),
         ScaleSpec::Biex { neg, width, pos, max } => format!("<transforms:biex transforms:length=\"256\" transforms:maxRange=\"{}\" transforms:neg=\"{}\" transforms:width=\"{}\" transforms:pos=\"{}\">{p}</transforms:biex>", num(*max), num(*neg), num(*width), num(*pos)),
-        ScaleSpec::Logicle { .. } | ScaleSpec::Arcsinh { .. } => transform_xml(chan, &flowjo_biex(range), range),
+        ScaleSpec::Logicle { .. } | ScaleSpec::Hyperlog { .. } | ScaleSpec::Arcsinh { .. } => transform_xml(chan, &flowjo_biex(range), range),
     }
 }
 
@@ -134,7 +134,7 @@ fn transform_xml(chan: &str, s: &ScaleSpec, range: f64) -> String {
 fn declared(s: &ScaleSpec, range: f64) -> ScaleSpec {
     match s {
         ScaleSpec::Identity => ScaleSpec::Linear { min: 0.0, max: range.max(1.0) },
-        ScaleSpec::Logicle { .. } | ScaleSpec::Arcsinh { .. } => flowjo_biex(range),
+        ScaleSpec::Logicle { .. } | ScaleSpec::Hyperlog { .. } | ScaleSpec::Arcsinh { .. } => flowjo_biex(range),
         other => other.clone(),
     }
 }
@@ -194,7 +194,10 @@ fn gate_xml(g: &Gate, axes: &BTreeMap<String, ScaleSpec>) -> Result<String, Stri
         Ok(format!("<gating:PolygonGate gating:eventsInside=\"{inside}\" quadID=\"-1\" gateResolution=\"256\">{}{}{v}</gating:PolygonGate>", dim(&g.x_chan, None, None), dim(y, None, None)))
     };
     match &g.kind {
-        GateKind::Interval => Ok(rect(dim(&g.x_chan, Some(rawx(mn(&g.xs))), Some(rawx(mx(&g.xs)))))),
+        // a percentile or tethered gate is written at the edges it has on this sample (FlowJo recomputes its own kinds;
+        // this keeps the population exactly as counted here)
+        GateKind::Interval | GateKind::Percentile { .. } | GateKind::Tethered { .. } => Ok(rect(dim(&g.x_chan, Some(rawx(mn(&g.xs))), Some(rawx(mx(&g.xs)))))),
+        GateKind::CurlyQuad(_) => Err("a curly quad is not written to FlowJo workspaces yet".into()),
         GateKind::Rectangle => {
             let y = g.y_chan.as_deref().ok_or("rectangle without a y channel")?;
             Ok(rect(format!("{}{}", dim(&g.x_chan, Some(rawx(mn(&g.xs))), Some(rawx(mx(&g.xs)))), dim(y, Some(rawy(mn(&g.ys))), Some(rawy(mx(&g.ys)))))))

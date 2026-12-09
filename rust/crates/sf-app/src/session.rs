@@ -22,11 +22,13 @@ use std::path::Path;
 
 pub use crate::sample::LoadedSample;
 
+mod gate_tools;
 mod groups;
 mod naming;
 pub mod legacy_log;
 pub mod template;
 pub mod wsp_export;
+pub use gate_tools::CurlyMade;
 pub use groups::{Applied, DrawTarget, GateOwner, Group, GroupDelete, ALL_SAMPLES};
 
 /// A short display name for a channel: `Comp-BV421-A` -> `BV421`, `FITC-A` -> `FITC`.
@@ -308,6 +310,18 @@ impl Session {
             let ev = self.states[sample].tree.evaluate(&view).map_err(|e| e.to_string())?;
             for w in &ev.warnings {
                 self.log.push(format!("{}: {} — {}", self.samples[sample].name, w.name, w.message));
+            }
+            // percentile and tethered gates: keep the edges they have on this sample's parent in the gate, so it is
+            // drawn, hit-tested and exported where it really is (not a change of the gating: no version bump)
+            for (node, b) in ev.bounds.iter().enumerate() {
+                let Some((lo, hi)) = *b else { continue };
+                if let Ok(sf_gating::NodeKind::Gate(g)) = self.states[sample].tree.kind(node) {
+                    if g.xs != [lo, hi] {
+                        let mut g = g.clone();
+                        g.xs = vec![lo, hi];
+                        let _ = self.states[sample].tree.set_gate(node, g);
+                    }
+                }
             }
             let v = self.states[sample].version;
             self.states[sample].cache = Some((v, ev));

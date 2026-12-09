@@ -73,6 +73,22 @@ pub enum GateKind {
     Ellipse,
     Polygon,
     Quadrant(Quad),
+    /// FlowJo's "curly quad": a quadrant whose arms above and to the right of the centre bend with the photon-counting
+    /// error of the other detector, `p2 = a * sqrt(p1) + b` (FlowJo documentation, "Curly Quad"). `xs = [cx, kx]`,
+    /// `ys = [cy, ky]`: the centre on the gate's scales, and the curliness of the upper arm (`kx`: how far right the
+    /// x-split moves per unit of sqrt(y), in raw data units) and of the right arm (`ky`). The arms below and left
+    /// of the centre stay straight. Membership is decided in raw data units ([`curly_sides`]).
+    CurlyQuad(Quad),
+    /// FlowJo's percentile range gate on one channel (FlowJo documentation, "Manual gates": bounds given "by
+    /// percentile"): from the `lo`-th to the `hi`-th percentile (type 7) of the PARENT population's values, half-open,
+    /// `hi = 100` taking the brightest event too. Recomputed on every sample and whenever the parent changes, as
+    /// FlowJo's non-control percentile gate "re-sizes" on each file. `xs` holds the bounds last found (display space),
+    /// for drawing and hit-testing only.
+    Percentile { lo: f64, hi: f64 },
+    /// FlowJo's tethered (anchored) range gate (documentation, "Tethered gates"): the lower edge is `factor` times the
+    /// parent's `pct`-th percentile (raw data units: FlowJo's offset is a multiplier), the upper edge open; recomputed
+    /// per sample. `xs` as for `Percentile`.
+    Tethered { pct: f64, factor: f64 },
     Indexed(Vec<u32>),
 }
 
@@ -154,10 +170,19 @@ impl Gate {
             GateKind::Quadrant(_) if xs.is_empty() || ys.is_empty() || !(xs.len() == 1 || xs.len() == 5) || xs.len() != ys.len() => {
                 return invalid("a quadrant needs 1 (legacy) or 5 (spider) matching points")
             }
+            GateKind::CurlyQuad(_) if xs.len() != 2 || ys.len() != 2 || xs[1] < 0.0 || ys[1] < 0.0 => {
+                return invalid("a curly quad needs its centre and two curliness values of 0 or more ([cx, kx], [cy, ky])")
+            }
+            GateKind::Percentile { lo, hi } if !(*lo >= 0.0 && lo < hi && *hi <= 100.0) || xs.len() != 2 => {
+                return invalid(format!("a percentile gate needs 0 <= low < high <= 100 (got {lo} .. {hi}) and its two current bounds"))
+            }
+            GateKind::Tethered { pct, factor } if !(*pct >= 0.0 && *pct <= 100.0 && factor.is_finite() && *factor > 0.0) || xs.len() != 2 => {
+                return invalid(format!("a tethered gate needs a percentile 0..100 and a multiplier above 0 (got {pct}, {factor}) and its two current bounds"))
+            }
             GateKind::Indexed(_) => {}
             _ => {}
         }
-        if !matches!(kind, GateKind::Interval | GateKind::Indexed(_)) && y_chan.is_none() {
+        if !matches!(kind, GateKind::Interval | GateKind::Indexed(_) | GateKind::Percentile { .. } | GateKind::Tethered { .. }) && y_chan.is_none() {
             return invalid("a two-parameter gate needs a y channel");
         }
         Ok(Gate { kind, x_chan: x_chan.to_string(), y_chan: y_chan.map(str::to_string), xs, ys, angle: 0.0, invert: false, edges: EdgeRule::default(), x_scale: ScaleSpec::Identity, y_scale: ScaleSpec::Identity })
@@ -215,6 +240,8 @@ impl Gate {
         match &self.kind {
             GateKind::Rectangle => self.in_range(x, &self.xs) && self.in_range(y, &self.ys),
             GateKind::Interval => self.in_range(x, &self.xs),
+            // the bounds last found on the parent; the tree recomputes them ([`Gate::mask_within`])
+            GateKind::Percentile { .. } | GateKind::Tethered { .. } => x >= min(&self.xs) && x < max(&self.xs),
             GateKind::Ellipse => {
                 let (cx, cy) = ((min(&self.xs) + max(&self.xs)) / 2.0, (min(&self.ys) + max(&self.ys)) / 2.0);
                 let (rx, ry) = ((max(&self.xs) - min(&self.xs)) / 2.0, (max(&self.ys) - min(&self.ys)) / 2.0);
@@ -232,6 +259,12 @@ impl Gate {
             }
             GateKind::Polygon => point_in_polygon(&self.xs, &self.ys, x, y),
             GateKind::Quadrant(q) => in_quadrant(*q, &self.xs, &self.ys, x, y),
+            GateKind::CurlyQuad(q) => {
+                // display coordinates back to raw data, where the arms are defined
+                let (Ok(tx), Ok(ty)) = (self.x_scale.build(), self.y_scale.build()) else { return false };
+                let (rcx, rcy) = (tx.inverse(self.xs[0]), ty.inverse(self.ys[0]));
+                quad_of(*q, curly_sides(tx.inverse(x), ty.inverse(y), rcx, rcy, self.xs[1], self.ys[1]))
+            }
             GateKind::Indexed(_) => false,
         }
     }
@@ -267,6 +300,17 @@ impl Gate {
         };
         let tx = if self.x_scale.is_identity() { None } else { Some(self.x_scale.build().map_err(|e| GateError::Invalid(format!("x axis scale: {e}")))?) };
         let ty = if self.y_scale.is_identity() { None } else { Some(self.y_scale.build().map_err(|e| GateError::Invalid(format!("y axis scale: {e}")))?) };
+        if let (GateKind::CurlyQuad(q), Some(yc)) = (&self.kind, yc) {
+            // the arms live in raw data units: test the raw values against the raw centre
+            let rcx = tx.as_ref().map_or(self.xs[0], |t| t.inverse(self.xs[0]));
+            let rcy = ty.as_ref().map_or(self.ys[0], |t| t.inverse(self.ys[0]));
+            let (kx, ky) = (self.xs[1], self.ys[1]);
+            return Ok(Mask::from_fn(n, |r| {
+                let (x, y) = (view.get(r, xc), view.get(r, yc));
+                let inside = x.is_finite() && y.is_finite() && quad_of(*q, curly_sides(x, y, rcx, rcy, kx, ky));
+                inside ^ self.invert
+            }));
+        }
         Ok(Mask::from_fn(n, |r| {
             let x = view.get(r, xc);
             let x = tx.as_ref().map_or(x, |t| t.forward(x));
@@ -288,6 +332,148 @@ fn point_in_polygon(xs: &[f64], ys: &[f64], x: f64, y: f64) -> bool {
         j = i;
     }
     inside
+}
+
+/// Which sides of a curly quad's arms a raw point lies on: `(x positive, y positive)`.
+///
+/// The split on x for an event of brightness `y` is `cx` below the centre and `cx + kx (sqrt(y) - sqrt(cy))` above
+/// it (the photon-counting spread of the y detector widens the x-negative population as y brightens); the split on y
+/// is the same with the axes swapped. Square roots of negative values count as 0. Each point gets exactly one pair,
+/// so the four populations never overlap and miss nothing (NaN aside). Edges belong to the positive side, as for
+/// the straight quadrant.
+pub fn curly_sides(x: f64, y: f64, cx: f64, cy: f64, kx: f64, ky: f64) -> (bool, bool) {
+    let sq = |v: f64| v.max(0.0).sqrt();
+    let x_split = if y > cy { cx + kx * (sq(y) - sq(cy)) } else { cx };
+    let y_split = if x > cx { cy + ky * (sq(x) - sq(cx)) } else { cy };
+    (x >= x_split, y >= y_split)
+}
+
+fn quad_of(q: Quad, (xp, yp): (bool, bool)) -> bool {
+    match q {
+        Quad::Q1 => xp && yp,
+        Quad::Q2 => !xp && yp,
+        Quad::Q3 => !xp && !yp,
+        Quad::Q4 => xp && !yp,
+    }
+}
+
+/// Type-7 percentile of sorted values (the project's percentile, as `sf_core::stats`).
+fn pct_sorted(s: &[f64], p: f64) -> f64 {
+    let h = (s.len() - 1) as f64 * p / 100.0;
+    let (lo, f) = (h.floor() as usize, h - h.floor());
+    if lo + 1 < s.len() {
+        s[lo] + f * (s[lo + 1] - s[lo])
+    } else {
+        s[lo]
+    }
+}
+
+/// Open edges of dynamic gates in display space: finite (gates must be) and beyond any data, as the bisector's.
+const OPEN: f64 = 1e300;
+
+impl Gate {
+    /// Whether the gate's edges are recomputed from its parent's events (percentile and tethered gates).
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self.kind, GateKind::Percentile { .. } | GateKind::Tethered { .. })
+    }
+
+    /// A percentile gate (see [`GateKind::Percentile`]) with the bounds it has on `parent_raw` (the parent's raw values).
+    pub fn percentile(x_chan: &str, lo: f64, hi: f64, scale: ScaleSpec, parent_raw: &[f64]) -> Result<Gate, GateError> {
+        let mut g = Gate::new(GateKind::Percentile { lo, hi }, x_chan, None, vec![-OPEN, OPEN], vec![])?.with_scales(scale, ScaleSpec::Identity);
+        g.refresh_bounds(parent_raw)?;
+        Ok(g)
+    }
+
+    /// A tethered gate (see [`GateKind::Tethered`]) with the bounds it has on `parent_raw`.
+    pub fn tethered(x_chan: &str, pct: f64, factor: f64, scale: ScaleSpec, parent_raw: &[f64]) -> Result<Gate, GateError> {
+        let mut g = Gate::new(GateKind::Tethered { pct, factor }, x_chan, None, vec![-OPEN, OPEN], vec![])?.with_scales(scale, ScaleSpec::Identity);
+        g.refresh_bounds(parent_raw)?;
+        Ok(g)
+    }
+
+    /// A dynamic gate's edges in RAW units for a parent with these values (NaN ignored); `None` for other gates or
+    /// an empty parent. Half-open `[lo, hi)`; an open edge is infinite.
+    pub fn dynamic_bounds_raw(&self, parent_raw: &[f64]) -> Option<(f64, f64)> {
+        let mut v: Vec<f64> = parent_raw.iter().copied().filter(|x| x.is_finite()).collect();
+        if v.is_empty() || !self.is_dynamic() {
+            return None;
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        Some(match self.kind {
+            GateKind::Percentile { lo, hi } => (if lo <= 0.0 { f64::NEG_INFINITY } else { pct_sorted(&v, lo) }, if hi >= 100.0 { f64::INFINITY } else { pct_sorted(&v, hi) }),
+            GateKind::Tethered { pct, factor } => (factor * pct_sorted(&v, pct), f64::INFINITY),
+            _ => unreachable!(),
+        })
+    }
+
+    /// Raw bounds to the gate's display space (open edges to the finite stand-in).
+    fn display_bounds(&self, (lo, hi): (f64, f64)) -> Result<(f64, f64), GateError> {
+        let t = self.x_scale.build().map_err(|e| GateError::Invalid(format!("x axis scale: {e}")))?;
+        let f = |v: f64, open: f64| if v.is_infinite() { open } else { t.forward(v).clamp(-OPEN, OPEN) };
+        Ok((f(lo, -OPEN), f(hi, OPEN)))
+    }
+
+    /// Store the bounds a dynamic gate has on this parent (for drawing and hit-testing).
+    pub fn refresh_bounds(&mut self, parent_raw: &[f64]) -> Result<(), GateError> {
+        if let Some(b) = self.dynamic_bounds_raw(parent_raw) {
+            let (lo, hi) = self.display_bounds(b)?;
+            self.xs = vec![lo, hi];
+        }
+        Ok(())
+    }
+
+    /// Membership within a parent population: dynamic gates take their edges from the parent's events, every other
+    /// gate is [`Gate::mask`]. Returns the dynamic gate's display bounds too.
+    pub fn mask_within(&self, view: &EventView, parent: &Mask) -> Result<(Mask, Option<(f64, f64)>), GateError> {
+        if !self.is_dynamic() {
+            return Ok((self.mask(view)?, None));
+        }
+        let n = view.n_events();
+        let xc = view.col(&self.x_chan).ok_or_else(|| GateError::MissingChannel(self.x_chan.clone()))?;
+        let vals: Vec<f64> = (0..n).filter(|&r| parent.get(r)).map(|r| view.get(r, xc)).collect();
+        let Some((lo, hi)) = self.dynamic_bounds_raw(&vals) else {
+            return Ok((if self.invert { Mask::ones(n) } else { Mask::zeros(n) }, None));
+        };
+        let shown = self.display_bounds((lo, hi))?;
+        Ok((Mask::from_fn(n, |r| {
+            let x = view.get(r, xc);
+            (x >= lo && x < hi) ^ self.invert
+        }), Some(shown)))
+    }
+
+    /// A curly quad (see [`GateKind::CurlyQuad`]): centre `(cx, cy)` on the given scales, curliness in raw units.
+    #[allow(clippy::too_many_arguments)]
+    pub fn curly_quad(x_chan: &str, y_chan: &str, q: Quad, cx: f64, cy: f64, kx: f64, ky: f64, x_scale: ScaleSpec, y_scale: ScaleSpec) -> Result<Gate, GateError> {
+        Ok(Gate::new(GateKind::CurlyQuad(q), x_chan, Some(y_chan), vec![cx, kx], vec![cy, ky])?.with_scales(x_scale, y_scale))
+    }
+
+    /// A curly quad's two curved arms in its own display coordinates, for drawing: the upper arm from the centre up
+    /// to `y_top` and the right arm from the centre out to `x_right` (both display values), `steps` points each.
+    pub fn curly_arms(&self, x_right: f64, y_top: f64, steps: usize) -> Option<(Vec<(f64, f64)>, Vec<(f64, f64)>)> {
+        if !matches!(self.kind, GateKind::CurlyQuad(_)) {
+            return None;
+        }
+        let (tx, ty) = (self.x_scale.build().ok()?, self.y_scale.build().ok()?);
+        let (cx, cy) = (self.xs[0], self.ys[0]);
+        let (rcx, rcy) = (tx.inverse(cx), ty.inverse(cy));
+        let sq = |v: f64| v.max(0.0).sqrt();
+        let steps = steps.max(2);
+        let up = (0..steps)
+            .map(|i| {
+                let d = cy + (y_top - cy) * i as f64 / (steps - 1) as f64;
+                let ry = ty.inverse(d);
+                (tx.forward(rcx + self.xs[1] * (sq(ry) - sq(rcy))), d)
+            })
+            .collect();
+        let right = (0..steps)
+            .map(|i| {
+                let d = cx + (x_right - cx) * i as f64 / (steps - 1) as f64;
+                let rx = tx.inverse(d);
+                (d, ty.forward(rcy + self.ys[1] * (sq(rx) - sq(rcx))))
+            })
+            .collect();
+        Some((up, right))
+    }
 }
 
 fn in_quadrant(q: Quad, xs: &[f64], ys: &[f64], x: f64, y: f64) -> bool {

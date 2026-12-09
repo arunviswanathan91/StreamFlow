@@ -162,7 +162,8 @@ impl App {
                 painter.line_segment([a, b], Stroke::new(1.5_f32, Color32::from_gray(90)));
                 painter.text(b, Align2::CENTER_CENTER, &labels[k], FontId::proportional(12.0), Color32::from_gray(40));
             }
-            ui.label(RichText::new(format!("{} of {} events drawn", cl.pts.len(), cl.total)).size(11.0).color(theme::muted()));
+            let drawn = super::banner::subsample_text(cl.pts.len(), cl.total).unwrap_or_else(|| format!("All {} events drawn", cl.pts.len()));
+            ui.label(RichText::new(drawn).size(11.0).color(theme::muted()));
         });
     }
 }

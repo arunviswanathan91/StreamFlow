@@ -20,6 +20,8 @@ gs.add_transform("asinh", fk.transforms.AsinhTransform(param_t=262144, param_m=4
 gs.add_transform("asinh_a1", fk.transforms.AsinhTransform(param_t=262144, param_m=4.5, param_a=1))
 gs.add_transform("log", fk.transforms.LogTransform(param_t=262144, param_m=4.5))
 gs.add_transform("lin_apc", fk.transforms.LinearTransform(param_t=10000, param_a=500))
+gs.add_transform("hyperlog", fk.transforms.HyperlogTransform(param_t=262144, param_w=0.5, param_m=4.5, param_a=0))
+gs.add_transform("hyperlog_a", fk.transforms.HyperlogTransform(param_t=262144, param_w=1.0, param_m=4.5, param_a=0.5))
 D = fk.Dimension
 root = ("root",)
 cells = ("root", "Cells")
@@ -43,6 +45,10 @@ gs.add_gate(fk.gates.EllipsoidGate("Blob", [D("FSC-A", transformation_ref="lin_s
 # tilted ellipse on logicle axes
 gs.add_gate(fk.gates.EllipsoidGate("BlobLogicle", [D("Alexa Fluor 700-A", transformation_ref="logicle"), D("BV711-A", transformation_ref="logicle")],
                                    coordinates=[0.6, 0.35], covariance_matrix=[[0.01, 0.004], [0.004, 0.006]], distance_square=1.5), gate_path=cells)
+# hyperlog (Bagwell 2005, Gating-ML 2.0): an interval with a negative lower edge, and a polygon on two hyperlog axes
+gs.add_gate(fk.gates.RectangleGate("AF700hyper", [D("Alexa Fluor 700-A", transformation_ref="hyperlog", range_min=0.05, range_max=0.6)]), gate_path=cells)
+gs.add_gate(fk.gates.PolygonGate("Hyper_poly", [D("APC-A", transformation_ref="hyperlog_a"), D("BV711-A", transformation_ref="hyperlog")],
+                                 [(0.15, 0.05), (0.60, 0.10), (0.65, 0.55), (0.20, 0.50)]), gate_path=cells)
 # Booleans under Cells
 ref = lambda name, comp=False: {"ref": name, "path": cells, "complement": comp}
 gs.add_gate(fk.gates.BooleanGate("AF700_not_Blob", "and", [ref("AF700pos"), ref("Blob", True)]), gate_path=cells)

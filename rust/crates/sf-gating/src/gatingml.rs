@@ -90,6 +90,8 @@ fn gate_xml(out: &mut String, id: &str, parent: Option<&str>, g: &Gate) -> Resul
             return Ok(());
         }
         GateKind::Quadrant(_) => return Err("quadrant gates have no exact GatingML form here".into()),
+        GateKind::CurlyQuad(_) => return Err("curly quadrants have no GatingML form".into()),
+        GateKind::Percentile { .. } | GateKind::Tethered { .. } => return Err("percentile and tethered gates move with each sample's data and have no GatingML form".into()),
         GateKind::Indexed(_) => return Err("index-set populations are not geometric gates".into()),
     }
     out.push_str(if matches!(g.kind, GateKind::Rectangle | GateKind::Interval) { "</gating:RectangleGate>\n" } else { unreachable!() });

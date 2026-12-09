@@ -22,6 +22,7 @@ pub mod formula;
 pub mod figure_font;
 pub mod plot_figure;
 pub mod positivity;
+pub mod plate;
 pub mod raster;
 pub mod gate_edit;
 pub mod gate_quality;

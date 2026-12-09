@@ -973,7 +973,7 @@ impl App {
                 };
                 painter.text(Pos2::new(rect.left() + fx * rect.width(), rect.top() + fy * rect.height()), Align2::CENTER_CENTER, format!("{txt}\n{pct:.1}%"), FontId::proportional(12.0), theme::plot_ink());
             }
-            ui.label(RichText::new(format!("x: {a_ch}   y: {p_ch}   (arcsinh display, ticks in data values; {} of {} events drawn)", pts.len(), r.n)).size(11.0).color(theme::muted()));
+            ui.label(RichText::new(format!("x: {a_ch}   y: {p_ch}   (arcsinh display, ticks in data values; {})", super::banner::subsample_text(pts.len(), r.n).unwrap_or_else(|| format!("all {} events drawn", pts.len())))).size(11.0).color(theme::muted()));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 phase_card(ui, "Live", q.live, G1, None);

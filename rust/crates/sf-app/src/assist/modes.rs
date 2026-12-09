@@ -28,9 +28,9 @@ pub fn kind(name: &str) -> Kind {
     match name {
         "get_overview" | "get_gating_tree" | "verify_certificate" | "voltage_walk" | "view_plot" | "channel_summary" | "population_stats" | "job_status" | "wait_for_job" | "describe_clusters" | "view_map" | "get_compensation"
         | "find_single_stain_controls" | "check_compensation" | "check_panel" | "fcs_diagnostics" | "gating_strategy" | "cross_sample_matrix" | "agent_folders" | "screenshot"
-        | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" | "review_gate" | "check_batches" | "compare_composition" | "compare_samples" | "assign_panel" | "find_dyes" | "check_cluster_stability" | "compare_to_control" | "differential_state" | "check_spectral_library" | "fit_dose_response" | "compare_hyperspheres" | "compare_clusters_mixed" | "analyze_titration" | "absolute_counts" | "check_robustness" | "detection_limits" | "bead_qc" | "levey_jennings" | "conditional_markers" => Kind::Read,
+        | "compare_groups" | "screen_populations" | "summary_plot" | "estimate_spillover" | "review_gate" | "check_batches" | "compare_composition" | "compare_samples" | "assign_panel" | "find_dyes" | "check_cluster_stability" | "compare_to_control" | "differential_state" | "check_spectral_library" | "fit_dose_response" | "compare_hyperspheres" | "compare_clusters_mixed" | "analyze_titration" | "absolute_counts" | "check_robustness" | "detection_limits" | "bead_qc" | "levey_jennings" | "conditional_markers" | "plate_map" => Kind::Read,
         "run_cell_cycle" | "run_proliferation" | "run_apoptosis" | "show_module" | "run_dim_reduction" | "run_clustering" | "cancel_job" | "compare_on_map" | "set_cluster_naming"
-        | "classify_samples" | "run_kinetics" | "run_longitudinal" | "open_in_app" | "compare_unmixing" | "add_to_map" => Kind::Compute,
+        | "classify_samples" | "run_kinetics" | "run_longitudinal" | "open_in_app" | "compare_unmixing" | "add_to_map" | "suggest_transform" => Kind::Compute,
         "delete_population" | "new_workspace" | "remove_compensation" => Kind::Destructive,
         "save_workspace" | "export_statistics" | "save_analysis_log" | "save_certificate" | "save_gating_template" | "export_flowjo_workspace" | "export_map" | "export_plot" | "export_events" | "save_spectral_library" => Kind::Files,
         _ => Kind::Edit,
