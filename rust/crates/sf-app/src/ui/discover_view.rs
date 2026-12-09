@@ -1790,7 +1790,7 @@ impl App {
             painter.image(t.id(), plot, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
         painter.rect_stroke(plot, 0.0, Stroke::new(1.0_f32, Color32::from_gray(150)));
-        painter.text(Pos2::new(plot.left() + 6.0, plot.top() + 4.0), Align2::LEFT_TOP, format!("{} · {} events", emb.input.request.method.label(), n), FontId::proportional(11.0), Color32::from_gray(60));
+        painter.text(Pos2::new(plot.left() + 6.0, plot.top() + 4.0), Align2::LEFT_TOP, self.map_label(&emb.input), FontId::proportional(11.0), Color32::from_gray(60));
         // zoom / pan
         let hov = resp.hover_pos().filter(|p| plot.contains(*p));
         if let Some(p) = hov {

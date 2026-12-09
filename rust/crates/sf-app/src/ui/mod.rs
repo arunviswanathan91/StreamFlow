@@ -20,6 +20,8 @@ mod assistant_input;
 mod assistant_formula;
 mod assistant_multiverse;
 mod assistant_wand;
+mod assistant_transform;
+mod assistant_plate;
 mod assistant_gatepath;
 mod assistant_ep17;
 mod assistant_vfmo;
@@ -53,6 +55,8 @@ mod positivity_view;
 mod qc_view;
 mod layout_editor;
 mod gate_menu;
+mod gate_tools_menu;
+mod banner;
 mod group_export;
 mod plot_export;
 mod plot_style_ui;
@@ -763,6 +767,9 @@ impl App {
                             sf_gating::GateKind::Ellipse => "ellipse",
                             sf_gating::GateKind::Interval => "interval",
                             sf_gating::GateKind::Quadrant(_) => "quadrant",
+                            sf_gating::GateKind::CurlyQuad(_) => "curly quadrant",
+                            sf_gating::GateKind::Percentile { .. } => "percentile range",
+                            sf_gating::GateKind::Tethered { .. } => "tethered range",
                             sf_gating::GateKind::Indexed(_) => "event set (cluster, subsample or import)",
                         };
                         match &g.y_chan {

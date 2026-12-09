@@ -18,6 +18,12 @@
   <transforms:transformation transforms:id="lin_apc">
     <transforms:flin transforms:T="10000" transforms:A="500"/>
   </transforms:transformation>
+  <transforms:transformation transforms:id="hyperlog">
+    <transforms:hyperlog transforms:T="262144" transforms:W="0.5" transforms:M="4.5" transforms:A="0"/>
+  </transforms:transformation>
+  <transforms:transformation transforms:id="hyperlog_a">
+    <transforms:hyperlog transforms:T="262144" transforms:W="1.0" transforms:M="4.5" transforms:A="0.5"/>
+  </transforms:transformation>
   <gating:RectangleGate gating:id="Cells">
     <gating:dimension gating:compensation-ref="uncompensated" gating:min="20000.0" gating:max="200000.0">
       <data-type:fcs-dimension data-type:name="FSC-A"/>
@@ -140,6 +146,35 @@
     </gating:covarianceMatrix>
     <gating:distanceSquare data-type:value="1.5"/>
   </gating:EllipsoidGate>
+  <gating:RectangleGate gating:id="AF700hyper" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="hyperlog" gating:min="0.05" gating:max="0.6">
+      <data-type:fcs-dimension data-type:name="Alexa Fluor 700-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+  <gating:PolygonGate gating:id="Hyper_poly" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="hyperlog_a">
+      <data-type:fcs-dimension data-type:name="APC-A"/>
+    </gating:dimension>
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="hyperlog">
+      <data-type:fcs-dimension data-type:name="BV711-A"/>
+    </gating:dimension>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.15"/>
+      <gating:coordinate data-type:value="0.05"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.6"/>
+      <gating:coordinate data-type:value="0.1"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.65"/>
+      <gating:coordinate data-type:value="0.55"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.2"/>
+      <gating:coordinate data-type:value="0.5"/>
+    </gating:vertex>
+  </gating:PolygonGate>
   <gating:BooleanGate gating:id="AF700_not_Blob" gating:parent_id="Cells">
     <gating:and>
       <gating:gateReference gating:ref="AF700pos"/>

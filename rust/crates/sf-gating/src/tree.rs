@@ -121,6 +121,8 @@ pub struct Evaluation {
     /// Percent of all events (NaN when there are no events).
     pub total_pct: Vec<f64>,
     pub warnings: Vec<Warning>,
+    /// For percentile and tethered gates: the edges found on this evaluation's parent, in the gate's display space.
+    pub bounds: Vec<Option<(f64, f64)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -401,6 +403,7 @@ impl GateTree {
         let mut masks: Vec<Option<Mask>> = vec![None; bound];
         let mut state = vec![0u8; bound]; // 0 new, 1 on the DFS path, 2 done
         let mut warnings = Vec::new();
+        let mut bounds: Vec<Option<(f64, f64)>> = vec![None; bound];
 
         for start in (0..bound).filter(|&i| self.nodes[i].alive) {
             let mut stack = vec![start];
@@ -431,8 +434,11 @@ impl GateTree {
                 };
                 let own = match &node.kind {
                     NodeKind::Root => Mask::ones(n),
-                    NodeKind::Gate(g) => match g.mask(view) {
-                        Ok(m) => m,
+                    NodeKind::Gate(g) => match g.mask_within(view, &parent_mask) {
+                        Ok((m, b)) => {
+                            bounds[id] = b;
+                            m
+                        }
                         Err(e) => {
                             warnings.push(Warning { node: id, name: node.name.clone(), message: e.to_string() });
                             Mask::zeros(n)
@@ -464,7 +470,7 @@ impl GateTree {
             })
             .collect();
         let total_pct = (0..bound).map(|i| if self.nodes[i].alive { pct(counts[i], n) } else { f64::NAN }).collect();
-        Ok(Evaluation { masks, counts, parent_pct, total_pct, warnings })
+        Ok(Evaluation { masks, counts, parent_pct, total_pct, warnings, bounds })
     }
 }
 

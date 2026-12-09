@@ -7228,7 +7228,7 @@ fn a_gatingml_strategy_from_flowkit_applies_with_flowkits_counts() {
     app.set_headless();
     app.load_files(&[fcs]);
     let out = app.run_tool("apply_gating_template", &j(&format!(r#"{{"path":{}}}"#, Json::Str(xml.display().to_string()).write())));
-    assert!(!out.is_error && out.text.contains("12 population(s) added") && !out.text.contains("skipped"), "{}", out.text);
+    assert!(!out.is_error && out.text.contains("14 population(s) added") && !out.text.contains("skipped"), "{}", out.text);
     let t = app.session.tree(0).clone();
     for l in counts.lines().skip(1).filter(|l| !l.trim().is_empty()) {
         let (name, want) = l.rsplit_once(' ').unwrap();
@@ -8834,4 +8834,89 @@ fn qc_bench_writes_the_apps_cleaning_masks() {
             }
         }
     }
+}
+
+/// Four clusters (CD3 low/high x CD4 low/high, 1,000 events each) with a negative tail on both channels.
+fn app_with_clusters() -> App {
+    let mut app = App::new();
+    let mut rng = Rng::new(11);
+    let mut n = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let mut ev = Vec::new();
+    for (mx, my) in [(0.0, 0.0), (20_000.0, 0.0), (0.0, 20_000.0), (20_000.0, 20_000.0)] {
+        for _ in 0..1000 {
+            let x: f64 = mx + n() * (150.0 + 0.1 * mx);
+            let y: f64 = my + n() * (150.0 + 0.1 * my);
+            ev.extend([100_000.0 + 5000.0 * n(), 50_000.0 + 5000.0 * n(), x, y].map(|v| v as f32));
+        }
+    }
+    app.session.add_sample(LoadedSample::synthetic("c.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], ev));
+    app
+}
+
+#[test]
+fn the_agent_makes_flowjo_gate_tools_and_suggests_transforms() {
+    let mut app = app_with_clusters();
+    // gates on peaks: two peaks on CD3, every event in one of them
+    let p = app.run_tool("create_gate", &j(r#"{"parent":[],"type":"peaks","x_channel":"CD3-A"}"#));
+    assert!(!p.is_error && p.text.contains("2 peak(s)") && p.text.matches("Created").count() == 2, "{}", p.text);
+    let t = app.session.tree(0);
+    let (a, b) = (t.find(&["CD3 peak 1"]).unwrap(), t.find(&["CD3 peak 2"]).unwrap());
+    assert_eq!((app.session.count(0, a), app.session.count(0, b)), (2000, 2000));
+    // automatic curly quadrant: four sectors, each holding one cluster
+    let q = app.run_tool("create_gate", &j(r#"{"parent":[],"type":"auto_quadrant","x_channel":"CD3-A","y_channel":"CD4-A","curly":true}"#));
+    assert!(!q.is_error && q.text.contains("Crosshair at the valleys") && q.text.contains("Curliness fitted"), "{}", q.text);
+    for name in ["CD3+ CD4+", "CD3- CD4+", "CD3- CD4-", "CD3+ CD4-"] {
+        let k = app.session.tree(0).find(&[name]).unwrap_or_else(|| panic!("{name}"));
+        assert!(matches!(app.session.gate_of(0, k).unwrap().kind, GateKind::CurlyQuad(_)));
+        assert_eq!(app.session.count(0, k), 1000, "{name}");
+    }
+    // straighten it through edit_gate: the four move together
+    let e = app.run_tool("edit_gate", &j(r#"{"population":["CD3+ CD4+"],"curliness_x":0,"curliness_y":0}"#));
+    assert!(!e.is_error && e.text.matches("→").count() == 4, "{}", e.text);
+    // percentile and tethered range gates report their edges and follow the parent
+    let pc = app.run_tool("create_gate", &j(r#"{"parent":["CD3 peak 2"],"name":"Top","type":"percentile","x_channel":"CD4-A","low_percentile":75,"high_percentile":100}"#));
+    assert!(!pc.is_error && pc.text.contains("Edges on this sample") && pc.text.contains("500 events"), "{}", pc.text);
+    let pc1 = app.run_tool("create_gate", &j(r#"{"parent":["CD3 peak 1"],"name":"Top","type":"percentile","x_channel":"CD4-A","low_percentile":50,"high_percentile":100}"#));
+    assert!(!pc1.is_error && pc1.text.contains("1,000 events"), "{}", pc1.text);
+    let th = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Bright","type":"tethered","x_channel":"CD4-A","percentile":50,"factor":1}"#));
+    assert!(!th.is_error && th.text.contains("2,000 events"), "{}", th.text);
+    let ed = app.run_tool("edit_gate", &j(r#"{"population":["CD3 peak 1","Top"],"low_percentile":75}"#));
+    assert!(!ed.is_error && ed.text.contains("1,000 → 500"), "{}", ed.text);
+    // clone: the "Top" under peak 2 already has this rule, so nothing changes; after another edit it follows
+    let cl = app.run_tool("edit_gate", &j(r#"{"population":["CD3 peak 1","Top"],"clone_same_named":true}"#));
+    assert!(!cl.is_error && cl.text.contains("nothing changed"), "{}", cl.text);
+    let ed2 = app.run_tool("edit_gate", &j(r#"{"population":["CD3 peak 1","Top"],"low_percentile":90}"#));
+    assert!(!ed2.is_error, "{}", ed2.text);
+    let cl2 = app.run_tool("edit_gate", &j(r#"{"population":["CD3 peak 1","Top"],"clone_same_named":true}"#));
+    assert!(!cl2.is_error && cl2.text.contains("onto 1 same-named"), "{}", cl2.text);
+    let top2 = app.session.tree(0).find(&["CD3 peak 2", "Top"]).unwrap();
+    assert_eq!(app.session.count(0, top2), 200);
+    // the transform suggestion: linear for scatter, logicle for the fluorescence with its negative tail
+    let s = app.run_tool("suggest_transform", &j(r#"{"population":[],"channels":["FSC-A","CD3-A"]}"#));
+    // known truth: the negatives are half of a normal of SD 150, so r ~ -1.96 x 150 and W = (4.5 - log10(262144/r))/2 ~ 0.77
+    assert!(!s.is_error && s.text.contains("FSC-A: linear") && s.text.contains("CD3-A: logicle (T 262144, W 0.770, M 4.500, A 0.000)") && s.text.contains("Nothing was changed"), "{}", s.text);
+    assert!(s.text.contains("as Hyperlog"), "{}", s.text);
+    let bad = app.run_tool("create_gate", &j(r#"{"parent":[],"type":"peaks","x_channel":"FSC-A"}"#));
+    assert!(bad.is_error && bad.text.contains("Too few peaks"), "{}", bad.text);
+}
+
+#[test]
+fn the_agent_sees_the_samples_as_their_plate_with_a_value_per_well() {
+    let mut app = App::new();
+    let none = app.run_tool("plate_map", &j("{}"));
+    assert!(none.is_error);
+    for (name, n) in [("Specimen_001_A1_A01_001.fcs", 400usize), ("Specimen_001_A2_A02_002.fcs", 200), ("Specimen_001_H12_H12_096.fcs", 100), ("beads.fcs", 50)] {
+        let ev: Vec<f32> = (0..n).flat_map(|i| [i as f32, 1.0]).collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A"], vec![1024.0; 2], ev));
+    }
+    let out = app.run_tool("plate_map", &j(r#"{"metric":"count"}"#));
+    assert!(!out.is_error && out.png.is_some(), "{}", out.text);
+    assert!(out.text.starts_with("96-well plate, 3 sample(s) placed"), "{}", out.text);
+    assert!(out.text.contains("\nA\t400\t200\t.\t") && out.text.contains("Note: beads.fcs: no well"), "{}", out.text);
+    let med = app.run_tool("plate_map", &j(r#"{"metric":"median","channel":"FSC-A"}"#));
+    assert!(!med.is_error && med.text.contains("\nA\t200\t99.50\t"), "{}", med.text);
+    assert!(app.run_tool("plate_map", &j(r#"{"metric":"median"}"#)).is_error, "median needs a channel");
 }

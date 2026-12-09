@@ -211,6 +211,44 @@ impl LayoutDoc {
         }
     }
 
+    // ---- snapping ------------------------------------------------------------------------------------------------
+
+    /// Where tile `id` lands when dragged to `(x, y)` (its top-left, page points): each axis snaps when one of the
+    /// tile's edges or its centre comes within `tol` of a page edge, the page centre, or an edge or centre of another
+    /// tile, as slide editors do. Returns the position (kept on the page) and the guides to draw (the lines snapped
+    /// to). Snapping uses the unsnapped drag position, so a tile can always be pulled past a guide.
+    pub fn snap_tile(&self, id: u32, x: f32, y: f32, tol: f32) -> ((f32, f32), Vec<Guide>) {
+        let Some(t) = self.tile(id) else { return ((x, y), vec![]) };
+        let p = self.page();
+        let others: Vec<&Tile> = self.tiles.iter().filter(|o| o.id != id).collect();
+        let xs: Vec<f32> = [0.0, p.width / 2.0, p.width].into_iter().chain(others.iter().flat_map(|o| [o.x, o.x + o.w / 2.0, o.x + o.w])).collect();
+        let ys: Vec<f32> = [0.0, p.height / 2.0, p.height].into_iter().chain(others.iter().flat_map(|o| [o.y, o.y + o.h / 2.0, o.y + o.h])).collect();
+        // the best line for one axis: (shift to apply, line), nearest first
+        let best = |start: f32, size: f32, lines: &[f32]| -> Option<(f32, f32)> {
+            let mut out: Option<(f32, f32)> = None;
+            for edge in [start, start + size / 2.0, start + size] {
+                for &l in lines {
+                    let d = l - edge;
+                    if d.abs() <= tol && out.map_or(true, |(s, _)| d.abs() < s.abs()) {
+                        out = Some((d, l));
+                    }
+                }
+            }
+            out
+        };
+        let mut guides = Vec::new();
+        let (mut nx, mut ny) = (x, y);
+        if let Some((d, l)) = best(x, t.w, &xs) {
+            nx += d;
+            guides.push(Guide { vertical: true, at: l });
+        }
+        if let Some((d, l)) = best(y, t.h, &ys) {
+            ny += d;
+            guides.push(Guide { vertical: false, at: l });
+        }
+        ((nx.clamp(0.0, (p.width - t.w).max(0.0)), ny.clamp(0.0, (p.height - t.h).max(0.0))), guides)
+    }
+
     // ---- JSON ------------------------------------------------------------------------------------------------
 
     pub fn to_json(&self) -> Json {
@@ -261,6 +299,101 @@ impl LayoutDoc {
         let max_id = doc.tiles.iter().map(|t| t.id).chain(doc.texts.iter().map(|t| t.id)).max().unwrap_or(0);
         doc.next_id = (j.get("next_id").and_then(Json::as_f64).unwrap_or(0.0) as u32).max(max_id + 1);
         Ok(doc)
+    }
+}
+
+/// A snapping guide: a vertical line at page x = `at`, or a horizontal one at page y = `at`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Guide {
+    pub vertical: bool,
+    pub at: f32,
+}
+
+/// The editor's undo history: whole-document snapshots. `observe` is called once per frame with the document and
+/// whether the user is between gestures (no drag held, no text field being typed in); a change becomes ONE step when
+/// it settles, so a drag or a typed title is one undo step, not one per frame or per letter.
+#[derive(Debug, Clone, Default)]
+pub struct LayoutHistory {
+    undo: Vec<LayoutDoc>,
+    redo: Vec<LayoutDoc>,
+    /// The document as of the last settled state.
+    settled: Option<LayoutDoc>,
+}
+
+pub const LAYOUT_HISTORY: usize = 100;
+
+impl LayoutHistory {
+    pub fn observe(&mut self, doc: &LayoutDoc, between_gestures: bool) {
+        if !between_gestures {
+            return;
+        }
+        match &self.settled {
+            None => self.settled = Some(doc.clone()),
+            Some(s) if s != doc => {
+                self.undo.push(s.clone());
+                if self.undo.len() > LAYOUT_HISTORY {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+                self.settled = Some(doc.clone());
+            }
+            Some(_) => {}
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Put the previous document back; false when there is nothing to undo.
+    pub fn undo(&mut self, doc: &mut LayoutDoc) -> bool {
+        let Some(prev) = self.undo.pop() else { return false };
+        self.redo.push(std::mem::replace(doc, prev.clone()));
+        self.settled = Some(prev);
+        true
+    }
+
+    pub fn redo(&mut self, doc: &mut LayoutDoc) -> bool {
+        let Some(next) = self.redo.pop() else { return false };
+        self.undo.push(std::mem::replace(doc, next.clone()));
+        self.settled = Some(next);
+        true
+    }
+}
+
+/// Named layouts kept in the workspace (`"layouts"`: a list of layout documents, each with its name). Optional:
+/// a workspace without the key has none, and an unreadable entry is reported and skipped, never fatal.
+pub fn layouts_to_json(layouts: &[LayoutDoc]) -> Json {
+    Json::Arr(layouts.iter().map(LayoutDoc::to_json).collect())
+}
+
+pub fn layouts_from_json(j: Option<&Json>) -> (Vec<LayoutDoc>, Vec<String>) {
+    let (mut out, mut notes) = (Vec::new(), Vec::new());
+    for (i, l) in j.and_then(Json::as_arr).unwrap_or(&[]).iter().enumerate() {
+        match LayoutDoc::from_json(l) {
+            Ok(d) => out.push(d),
+            Err(e) => notes.push(format!("saved layout {} could not be read and was skipped: {e}", i + 1)),
+        }
+    }
+    (out, notes)
+}
+
+/// Keep `doc` in the named list under its name: replaces a layout of the same name (case-insensitive), else adds it.
+/// Returns whether one was replaced.
+pub fn store_named(layouts: &mut Vec<LayoutDoc>, doc: &LayoutDoc) -> bool {
+    match layouts.iter_mut().find(|l| l.name.eq_ignore_ascii_case(&doc.name)) {
+        Some(l) => {
+            *l = doc.clone();
+            true
+        }
+        None => {
+            layouts.push(doc.clone());
+            false
+        }
     }
 }
 
@@ -537,5 +670,75 @@ mod tests {
         assert_eq!(d.tile_at((700.0, 500.0)), None);
         assert!(d.remove_tile(a) && !d.remove_tile(a));
         assert_eq!(d.tile_at((180.0, 180.0)), Some(b));
+    }
+
+    #[test]
+    fn a_dragged_tile_snaps_to_edges_and_centres_and_names_its_guides() {
+        // letter landscape: 792 x 612
+        let mut d = LayoutDoc::new("snap");
+        let a = d.add_tile((150.0, 150.0), 200.0, 200.0); // x 50..250, y 50..250
+        let b = d.add_tile((600.0, 450.0), 100.0, 100.0);
+        // b's left edge 3 pt right of a's right edge: snaps flush, a vertical guide at 250
+        let ((x, y), g) = d.snap_tile(b, 253.0, 400.0, 4.0);
+        assert_eq!((x, y), (250.0, 400.0));
+        assert_eq!(g, vec![Guide { vertical: true, at: 250.0 }]);
+        // centre to the page centre (396, 306) on both axes
+        let ((x, y), g) = d.snap_tile(b, 344.0, 258.0, 4.0);
+        assert_eq!((x, y), (346.0, 256.0));
+        assert_eq!(g.len(), 2);
+        // out of reach: no snap, no guide; and always kept on the page
+        assert_eq!(d.snap_tile(b, 500.0, 400.0, 4.0), ((500.0, 400.0), vec![]));
+        assert_eq!(d.snap_tile(a, -30.0, 900.0, 4.0).0, (0.0, 412.0));
+    }
+
+    #[test]
+    fn layout_history_makes_one_step_per_settled_change_and_redoes() {
+        let mut d = LayoutDoc::new("h");
+        let mut h = LayoutHistory::default();
+        h.observe(&d, true);
+        let id = d.add_tile((200.0, 200.0), 200.0, 200.0);
+        h.observe(&d, true);
+        // a drag over several frames: one step when it settles
+        for _ in 0..5 {
+            d.move_tile(id, 10.0, 0.0);
+            h.observe(&d, false);
+        }
+        h.observe(&d, true);
+        assert_eq!(d.tile(id).unwrap().x, 150.0);
+        assert!(h.undo(&mut d));
+        assert_eq!(d.tile(id).unwrap().x, 100.0, "the whole drag is one step");
+        assert!(h.undo(&mut d));
+        assert!(d.tiles.is_empty());
+        assert!(!h.undo(&mut d) && h.can_redo());
+        h.observe(&d, true);
+        assert!(h.redo(&mut d) && h.redo(&mut d));
+        assert_eq!(d.tile(id).unwrap().x, 150.0);
+        // a new change after undo drops the redo branch
+        assert!(h.undo(&mut d));
+        d.add_text((10.0, 10.0), "x");
+        h.observe(&d, true);
+        assert!(!h.can_redo());
+    }
+
+    #[test]
+    fn named_layouts_round_trip_and_replace_by_name() {
+        let mut list = Vec::new();
+        let mut a = doc();
+        assert!(!store_named(&mut list, &a));
+        a.landscape = false;
+        let mut b = LayoutDoc::new("Panel 2");
+        b.add_text((5.0, 5.0), "[KEYWORD:$DATE]");
+        assert!(!store_named(&mut list, &b));
+        a.name = "panel 1".into();
+        assert!(store_named(&mut list, &a), "same name, other case: replaced");
+        assert_eq!(list.len(), 2);
+        let (back, notes) = layouts_from_json(Some(&layouts_to_json(&list)));
+        assert!(notes.is_empty());
+        assert_eq!(back, list);
+        // missing key: none; a bad entry is skipped with a note
+        assert_eq!(layouts_from_json(None).0.len(), 0);
+        let bad = Json::Arr(vec![Json::num(3.0), b.to_json()]);
+        let (one, notes) = layouts_from_json(Some(&bad));
+        assert_eq!((one.len(), notes.len()), (1, 1));
     }
 }

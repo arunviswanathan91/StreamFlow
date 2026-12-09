@@ -137,6 +137,19 @@ pub(crate) fn fmt_val(v: f64) -> String {
     }
 }
 
+/// How a curly quadrant was bent, for a reply.
+fn curly_note(m: &crate::session::CurlyMade) -> String {
+    match m.fitted {
+        Some((sx, sy)) => format!(
+            "Curliness fitted from the data: {} (upper arm, from {sx} slices) and {} (right arm, from {sy} slices): the arms follow the spread of the negatives as the other marker brightens{}. Change with edit_gate curliness_x / curliness_y (0 = straight).",
+            fmt_val(m.kx),
+            fmt_val(m.ky),
+            if sx < 2 || sy < 2 { "; an arm with fewer than 2 usable slices stays straight" } else { "" }
+        ),
+        None => format!("Curliness {} (upper arm) and {} (right arm), as given.", fmt_val(m.kx), fmt_val(m.ky)),
+    }
+}
+
 fn describe_gate(g: &Gate) -> String {
     // a set of events (an approved cluster or rule, a subsample, an imported list) has no axes: say what it is
     if let GateKind::Indexed(rows) = &g.kind {
@@ -149,6 +162,9 @@ fn describe_gate(g: &Gate) -> String {
         GateKind::Ellipse => "ellipse",
         GateKind::Polygon => "polygon",
         GateKind::Quadrant(_) => "quadrant",
+        GateKind::CurlyQuad(_) => "curly quadrant",
+        GateKind::Percentile { .. } => "percentile range",
+        GateKind::Tethered { .. } => "tethered range",
         GateKind::Indexed(_) => "event list",
     };
     let axes = match &g.y_chan {
@@ -225,7 +241,7 @@ impl App {
     }
 
     fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
             return out;
         }
         let r = match name {
@@ -888,8 +904,8 @@ impl App {
         let saved = std::mem::replace(&mut self.session.draw_target, crate::session::DrawTarget::ThisSample);
         let made = self.create_nodes(si, parent, &parent_path, &kind, &x, y.as_deref(), input);
         self.session.draw_target = saved;
-        let made = made?;
-        let mut out = String::new();
+        let (made, note) = made?;
+        let mut out = note.map(|n| format!("{n}\n")).unwrap_or_default();
         for &n in &made {
             let (c, pct) = self.pct_of_parent(si, n);
             let name = self.session.tree(si).name(n).unwrap_or("?").to_string();
@@ -914,8 +930,10 @@ impl App {
 
     /// The populations one create_gate call makes, in its own sample.
     #[allow(clippy::too_many_arguments)]
-    fn create_nodes(&mut self, si: usize, parent: NodeId, parent_path: &[String], kind: &str, x: &str, y: Option<&str>, input: &Json) -> R<Vec<NodeId>> {
-        Ok(if kind == "bisector" {
+    fn create_nodes(&mut self, si: usize, parent: NodeId, parent_path: &[String], kind: &str, x: &str, y: Option<&str>, input: &Json) -> R<(Vec<NodeId>, Option<String>)> {
+        // what the reply adds about how the gate was placed (fitted curliness, peaks, percentile edges)
+        let mut note: Option<String> = None;
+        let ids = if kind == "bisector" {
             let xs = self.scale_of(si, x);
             let cx = xs.build()?.forward(need(input, "x")?);
             self.session.add_bisector(si, parent, x, &xs, cx)?
@@ -924,6 +942,52 @@ impl App {
             let (xs, ys) = (self.scale_of(si, x), self.scale_of(si, yc));
             let (cx, cy) = (xs.build()?.forward(need(input, "x")?), ys.build()?.forward(need(input, "y")?));
             self.session.add_quadrants(si, parent, (x, &xs), (yc, &ys), cx, cy)?
+        } else if kind == "curly_quadrant" {
+            let yc = y.ok_or("a curly quadrant needs 'y_channel'")?;
+            let (xs, ys) = (self.scale_of(si, x), self.scale_of(si, yc));
+            let (cx, cy) = (xs.build()?.forward(need(input, "x")?), ys.build()?.forward(need(input, "y")?));
+            let made = self.session.add_curly_quads(si, parent, (x, &xs), (yc, &ys), cx, cy, num(input, "curliness_x"), num(input, "curliness_y"))?;
+            note = Some(curly_note(&made));
+            made.nodes
+        } else if kind == "auto_quadrant" {
+            let yc = y.ok_or("an automatic quadrant needs 'y_channel'")?;
+            let (xs, ys) = (self.scale_of(si, x), self.scale_of(si, yc));
+            let curly = input.get("curly").and_then(Json::as_bool).unwrap_or(false);
+            let (ids, (dx, dy), made) = self.session.auto_quadrant(si, parent, (x, &xs), (yc, &ys), curly)?;
+            note = Some(format!("Crosshair at the valleys: {x} = {}, {yc} = {}.{}", fmt_val(dx), fmt_val(dy), made.as_ref().map(curly_note).map(|n| format!(" {n}")).unwrap_or_default()));
+            ids
+        } else if kind == "merged_quadrant" {
+            let pair = input.get("bisectors").and_then(Json::as_arr).filter(|a| a.len() == 2).ok_or("a merged quadrant needs 'bisectors': [[path of a half of the x bisector], [path of a half of the y bisector]]")?;
+            let mut nodes = Vec::new();
+            for p in pair {
+                let path: Vec<String> = p.as_arr().ok_or("each bisector is a population path (a list of names)")?.iter().filter_map(|s| s.as_str().map(str::to_string)).collect();
+                nodes.push(self.node_at(si, &path)?);
+            }
+            let curly = input.get("curly").and_then(Json::as_bool).unwrap_or(false);
+            let (ids, made) = self.session.merge_bisectors(si, nodes[0], nodes[1], curly)?;
+            if let Some(m) = made {
+                note = Some(curly_note(&m));
+            }
+            ids
+        } else if kind == "peaks" {
+            let xs = self.scale_of(si, x);
+            let max = num(input, "max_peaks").unwrap_or(8.0).clamp(2.0, 32.0) as usize;
+            let (ids, peaks) = self.session.add_peak_gates(si, parent, x, &xs, max)?;
+            note = Some(format!("{} peak(s) at {} (data values); gates meet at the valleys between them and hold every event.", peaks.len(), peaks.iter().map(|&p| fmt_val(p)).collect::<Vec<_>>().join(", ")));
+            ids
+        } else if kind == "percentile" || kind == "tethered" {
+            let name = text(input, "name").ok_or("'name' is required")?.to_string();
+            let xs = self.scale_of(si, x);
+            let id = if kind == "percentile" {
+                self.session.add_percentile_gate(si, parent, x, &xs, num(input, "low_percentile").unwrap_or(0.0), num(input, "high_percentile").unwrap_or(100.0), &name)?
+            } else {
+                self.session.add_tethered_gate(si, parent, x, &xs, need(input, "percentile")?, num(input, "factor").unwrap_or(1.0), &name)?
+            };
+            let g = self.session.gate_of(si, id).ok_or("the gate is gone")?;
+            let t = g.x_scale.build()?;
+            let edge = |v: f64| if v.abs() >= 1e250 { "open".to_string() } else { fmt_val(t.inverse(v)) };
+            note = Some(format!("Edges on this sample: {} to {} (data values); they are recomputed from the parent on every sample it is applied to.", edge(g.xs[0]), edge(g.xs[1])));
+            vec![id]
         } else {
             let name = text(input, "name").ok_or("'name' is required")?.to_string();
             let taken = self.session.tree(si).children(parent).map(|c| c.iter().any(|&k| self.session.tree(si).name(k).ok() == Some(name.as_str()))).unwrap_or(false);
@@ -932,7 +996,53 @@ impl App {
             }
             let gate = self.gate_from(si, kind, x, y, input)?;
             vec![self.session.paste_gate(si, parent, gate, &name)?]
-        })
+        };
+        Ok((ids, note))
+    }
+
+    /// A curly quad moves by its centre (`x`, `y`, data values) and re-bends by `curliness_x` / `curliness_y`; its
+    /// four populations change together (one undo step). Other samples' copies are left as they are.
+    fn edit_curly(&mut self, si: usize, node: NodeId, path: &[String], old: &Gate, input: &Json) -> R<String> {
+        let (tx, ty) = (old.x_scale.build()?, old.y_scale.build()?);
+        let (cx, cy) = (num(input, "x").map(|v| tx.forward(v)), num(input, "y").map(|v| ty.forward(v)));
+        let (kx, ky) = (num(input, "curliness_x"), num(input, "curliness_y"));
+        if [cx, cy, kx, ky].iter().all(Option::is_none) {
+            return Err("a curly quadrant is changed by its centre 'x', 'y' (data values) and/or 'curliness_x', 'curliness_y' (0 = straight)".into());
+        }
+        let set = self.session.curly_set(si, node);
+        let before: Vec<usize> = set.iter().map(|&k| self.session.count(si, k)).collect();
+        self.session.edit_curly_quads(si, node, cx, cy, kx, ky)?;
+        let now = self.session.gate_of(si, node).ok_or("the curly quadrant is gone")?;
+        let parent = path[..path.len().saturating_sub(1)].to_vec();
+        let mut out = format!("Changed the curly quadrant under \"{}\" on sample {si}: centre {} = {}, {} = {}; curliness {} (upper arm), {} (right arm).\n", path_text(&parent), old.x_chan, fmt_val(tx.inverse(now.xs[0])), old.y_chan.clone().unwrap_or_default(), fmt_val(ty.inverse(now.ys[0])), fmt_val(now.xs[1]), fmt_val(now.ys[1]));
+        for (&k, b) in set.iter().zip(before) {
+            let name = self.session.tree(si).name(k).unwrap_or("?").to_string();
+            let (_, pct) = self.pct_of_parent(si, k);
+            out.push_str(&format!("  \"{name}\": {} → {} events ({pct:.2}% of parent)\n", fmt_count(b), fmt_count(self.session.count(si, k))));
+        }
+        self.status = format!("AI agent changed a curly quadrant under '{}' on sample {si}. Ctrl+Z to undo.", path_text(&parent));
+        Ok(out.trim_end().to_string())
+    }
+
+    /// A percentile gate takes new `low_percentile` / `high_percentile`; a tethered gate a new `percentile` / `factor`.
+    fn edit_dynamic(&mut self, si: usize, node: NodeId, path: &[String], old: &Gate, input: &Json) -> R<String> {
+        let mut g = old.clone();
+        g.kind = match old.kind {
+            GateKind::Percentile { lo, hi } => GateKind::Percentile { lo: num(input, "low_percentile").unwrap_or(lo), hi: num(input, "high_percentile").unwrap_or(hi) },
+            GateKind::Tethered { pct, factor } => GateKind::Tethered { pct: num(input, "percentile").unwrap_or(pct), factor: num(input, "factor").unwrap_or(factor) },
+            _ => unreachable!(),
+        };
+        if g.kind == old.kind {
+            return Err("give the new 'low_percentile' / 'high_percentile' (percentile gate) or 'percentile' / 'factor' (tethered gate)".into());
+        }
+        let before = self.session.count(si, node);
+        let after = self.session.edit_gate(si, node, g)?;
+        let (_, pct) = self.pct_of_parent(si, node);
+        let now = self.session.gate_of(si, node).ok_or("the gate is gone")?;
+        let t = now.x_scale.build()?;
+        let edge = |v: f64| if v.abs() >= 1e250 { "open".to_string() } else { fmt_val(t.inverse(v)) };
+        self.status = format!("AI agent changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(path));
+        Ok(format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent); edges here {} to {} (data values).", path_text(path), fmt_count(before), fmt_count(after), edge(now.xs[0]), edge(now.xs[1])))
     }
 
     fn t_edit(&mut self, input: &Json) -> R<String> {
@@ -940,12 +1050,34 @@ impl App {
         let path = path_arg(input, "population")?;
         let node = self.node_at(si, &path)?;
         let old = self.session.gate_of(si, node).ok_or("that population has no gate to edit (All Events or a boolean)")?;
+        if input.get("clone_same_named").and_then(Json::as_bool) == Some(true) {
+            let geometry = ["x", "y", "x_min", "x_max", "y_min", "y_max", "vertices", "angle_degrees", "curliness_x", "curliness_y", "low_percentile", "high_percentile", "percentile", "factor"];
+            if geometry.iter().any(|k| input.get(k).is_some()) {
+                return Err("clone_same_named copies the gate as it is now: call edit_gate once to change it, then again with only clone_same_named".into());
+            }
+            let changed = self.session.sync_same_named(si, node)?;
+            if changed.is_empty() {
+                return Ok(format!("No other gate named \"{}\" with the same type and channels differs from it in sample {si}; nothing changed.", path.last().map_or("", String::as_str)));
+            }
+            let lines: Vec<String> = changed
+                .iter()
+                .map(|&k| {
+                    let p = self.session.tree(si).path(k).unwrap_or_default();
+                    let (c, pct) = self.pct_of_parent(si, k);
+                    format!("  {}: {} events ({pct:.2}% of parent)", path_text(&p), fmt_count(c))
+                })
+                .collect();
+            self.status = format!("AI agent cloned '{}' onto {} same-named gate(s) on sample {si}. Ctrl+Z to undo.", path_text(&path), changed.len());
+            return Ok(format!("Cloned \"{}\" onto {} same-named gate(s) in sample {si} (one undo step):\n{}", path_text(&path), changed.len(), lines.join("\n")));
+        }
         let kind = match old.kind {
             GateKind::Rectangle => "rectangle",
             GateKind::Interval => "interval",
             GateKind::Ellipse => "ellipse",
             GateKind::Polygon => "polygon",
             GateKind::Quadrant(_) => return self.edit_quadrant(si, node, &path, &old, input),
+            GateKind::CurlyQuad(_) => return self.edit_curly(si, node, &path, &old, input),
+            GateKind::Percentile { .. } | GateKind::Tethered { .. } => return self.edit_dynamic(si, node, &path, &old, input),
             GateKind::Indexed(_) => return Err("an event-list population has no geometry to edit".into()),
         };
         let mut g = self.gate_from(si, kind, &old.x_chan.clone(), old.y_chan.clone().as_deref(), input)?;
@@ -1618,6 +1750,9 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
                             sf_gating::GateKind::Ellipse => "ellipse".to_string(),
                             sf_gating::GateKind::Polygon => "polygon".to_string(),
                             sf_gating::GateKind::Quadrant(_) => "quadrant".to_string(),
+                            sf_gating::GateKind::CurlyQuad(_) => "curly quadrant".to_string(),
+                            sf_gating::GateKind::Percentile { lo, hi } => format!("percentile range {lo}-{hi}"),
+                            sf_gating::GateKind::Tethered { pct, factor } => format!("tethered range {factor} x P{pct}"),
                             sf_gating::GateKind::Indexed(_) => "event list (clusters, rules)".to_string(),
                         },
                         g.x_chan.clone(),

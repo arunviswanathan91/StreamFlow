@@ -8,7 +8,8 @@
 //!   their transformation. Every GatingML transformation is increasing, so `min <= f(x) < max` is
 //!   `f^-1(min) <= x < f^-1(max)`: the gate keeps its half-open edges and selects the same events.
 //! * **Polygon and ellipsoid gates** keep their transformation as the gate's scale: `flin` is a linear scale,
-//!   `logicle` the logicle scale, `flog` the log scale, and `fasinh` an arcsinh scale whose coordinates are mapped
+//!   `logicle` the logicle scale, `hyperlog` the hyperlog scale (`sf_core::hyperlog`), `flog` the log scale, and
+//!   `fasinh` an arcsinh scale whose coordinates are mapped
 //!   by the affine step between the two (an affine map keeps straight edges straight and ellipses elliptical, so
 //!   this is exact). `flog` differs from GatingML only below `T * 10^-M` (the log scale holds there at its floor;
 //!   GatingML's log is undefined at and below zero), where a gate rarely reaches.
@@ -16,7 +17,7 @@
 //! * `compensation-ref="uncompensated"` reads the channel as it is; `"FCS"` reads the compensated channel (the
 //!   file's own `$SPILLOVER`), named with `comp_prefix`.
 //!
-//! Anything else (hyperlog, ratio and other derived dimensions, quadrant gates, compensation by a matrix defined
+//! Anything else (ratio and other derived dimensions, quadrant gates, compensation by a matrix defined
 //! in the file, gates of more than two dimensions) is not approximated: the gate, and what lies below it, is left
 //! out and named in the notes.
 
@@ -38,6 +39,7 @@ enum Tf {
     Flog { t: f64, m: f64 },
     Fasinh { t: f64, m: f64, a: f64 },
     Logicle { t: f64, w: f64, m: f64, a: f64 },
+    Hyperlog { t: f64, w: f64, m: f64, a: f64 },
 }
 
 const LN10: f64 = std::f64::consts::LN_10;
@@ -52,6 +54,7 @@ impl Tf {
             Tf::Flog { t, m } => t * 10f64.powf((y - 1.0) * m),
             Tf::Fasinh { t, m, a } => t / (m * LN10).sinh() * (y * (m + a) * LN10 - a * LN10).sinh(),
             Tf::Logicle { t, w, m, a } => ScaleSpec::Logicle { t, w, m, a }.build()?.inverse(y),
+            Tf::Hyperlog { t, w, m, a } => ScaleSpec::Hyperlog { t, w, m, a }.build()?.inverse(y),
         })
     }
 
@@ -65,6 +68,7 @@ impl Tf {
             // (asinh(x sinh(M ln10) / T) + A ln10) / ((M + A) ln10) = s asinh(x / c) + o
             Tf::Fasinh { t, m, a } => (ScaleSpec::Arcsinh { cofactor: t / (m * LN10).sinh() }, 1.0 / ((m + a) * LN10), a / (m + a)),
             Tf::Logicle { t, w, m, a } => (ScaleSpec::Logicle { t, w, m, a }, 1.0, 0.0),
+            Tf::Hyperlog { t, w, m, a } => (ScaleSpec::Hyperlog { t, w, m, a }, 1.0, 0.0),
         }
     }
 }
@@ -80,6 +84,7 @@ fn transform_of(e: &Element) -> Result<Tf, String> {
         "flog" => Tf::Flog { t: need("T")?, m: need("M")? },
         "fasinh" => Tf::Fasinh { t: need("T")?, m: need("M")?, a: need("A")? },
         "logicle" => Tf::Logicle { t: need("T")?, w: need("W")?, m: need("M")?, a: need("A")? },
+        "hyperlog" => Tf::Hyperlog { t: need("T")?, w: need("W")?, m: need("M")?, a: need("A")? },
         other => return Err(format!("the {other} transformation is not supported")),
     };
     // the inverses divide by these
@@ -87,7 +92,7 @@ fn transform_of(e: &Element) -> Result<Tf, String> {
         Tf::Flin { t, a } => t + a != 0.0,
         Tf::Flog { t, m } => t > 0.0 && m > 0.0,
         Tf::Fasinh { t, m, a } => t > 0.0 && m > 0.0 && m + a > 0.0,
-        Tf::Logicle { .. } => tf.scale().0.build().is_ok(),
+        Tf::Logicle { .. } | Tf::Hyperlog { .. } => tf.scale().0.build().is_ok(),
     };
     if !ok {
         return Err(format!("{} transformation with parameters out of range", e.name));

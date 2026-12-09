@@ -453,7 +453,25 @@ fn gate_items(g: &Gate, fr: &Frame, hist: bool) -> (Vec<Item>, Option<(f32, f32)
             let (y0, y1) = (fr.gy(hi(&g.ys)), fr.gy(lo(&g.ys)));
             (vec![line((fr.l, y0), (fr.l + fr.w, y0), GATE, 1.0), line((fr.l, y1), (fr.l + fr.w, y1), GATE, 1.0)], Some((fr.l + 2.0, y0)))
         }
-        GateKind::Interval => {
+        GateKind::CurlyQuad(q) => {
+            let (x, y) = (fr.gx(g.xs[0]), fr.gy(g.ys[0]));
+            let (r, b) = (fr.l + fr.w, fr.t + fr.h);
+            // straight below and left of the centre, curved above and to the right
+            let mut v = vec![line((x, y), (x, b), GATE, 1.0), line((fr.l, y), (x, y), GATE, 1.0)];
+            if let Some((up, right)) = g.curly_arms(fr.range.x1, fr.range.y1, 64) {
+                for arm in [up, right] {
+                    v.push(Item::Poly { pts: arm.iter().map(|&(a, c)| (fr.gx(a), fr.gy(c))).collect(), closed: false, fill: None, stroke: st() });
+                }
+            }
+            let corner = match q {
+                sf_gating::Quad::Q1 => (r, fr.t),
+                sf_gating::Quad::Q2 => (fr.l, fr.t),
+                sf_gating::Quad::Q3 => (fr.l, b),
+                sf_gating::Quad::Q4 => (r, b),
+            };
+            (v, Some(corner))
+        }
+        GateKind::Interval | GateKind::Percentile { .. } | GateKind::Tethered { .. } => {
             let (x0, x1) = (fr.gx(lo(&g.xs)), fr.gx(hi(&g.xs)));
             // which ends lie inside the view: a bisector's halves each run off one side, and shading both made the
             // whole histogram pink and put both names on the cut (ALTRA-18)
