@@ -41,11 +41,13 @@ pub struct State {
     pub batch: Vec<Figure>,
     pub preview: Option<usize>,
     batch_textures: Vec<Vec<TextureHandle>>,
+    /// Undo history of the document (Ctrl+Z / Ctrl+Y while the editor is shown).
+    pub history: crate::layout_doc::LayoutHistory,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { doc: LayoutDoc::new("Layout"), selected: None, fig: None, textures: vec![], canvas: None, sample_rows: vec![], drag: None, ctx_tile: None, notes: vec![], batch: vec![], preview: None, batch_textures: vec![] }
+        State { doc: LayoutDoc::new("Layout"), selected: None, fig: None, textures: vec![], canvas: None, sample_rows: vec![], drag: None, ctx_tile: None, notes: vec![], batch: vec![], preview: None, batch_textures: vec![], history: Default::default() }
     }
 }
 
@@ -329,7 +331,7 @@ impl App {
                 ui.checkbox(&mut t.bold, "Bold");
                 ui.checkbox(&mut t.italic, "Italic");
             });
-            theme::caption(ui, "Tokens: [File_Name] [Keyword] [Group_Size] [Population] [Page] [Pages]");
+            theme::caption(ui, "Tokens: [File_Name] [Keyword] [Group_Size] [Population] [Page] [Pages] [KEYWORD:name] (any FCS keyword, e.g. [KEYWORD:$DATE])");
         }
     }
 
@@ -569,6 +571,30 @@ impl App {
         });
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !ctx.wants_keyboard_input() {
             self.editor_delete_selected();
+        }
+        // undo / redo of the document: one step per settled change (a whole drag, a whole typed title)
+        let typing = ctx.wants_keyboard_input();
+        self.lay.ed.history.observe(&self.lay.ed.doc, self.lay.ed.drag.is_none() && !typing);
+        if !typing && self.lay.ed.drag.is_none() {
+            let (undo, redo) = ctx.input_mut(|i| {
+                let z = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+                let y = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+                (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z), y || z)
+            });
+            let ed = &mut self.lay.ed;
+            let done = if undo { ed.history.undo(&mut ed.doc) } else if redo { ed.history.redo(&mut ed.doc) } else { false };
+            if done {
+                // a selection of something the step removed would point at nothing
+                let keep = match ed.selected {
+                    Some(Sel::Tile(id)) => ed.doc.tile(id).is_some(),
+                    Some(Sel::Text(id)) => ed.doc.texts.iter().any(|t| t.id == id),
+                    None => true,
+                };
+                if !keep {
+                    ed.selected = None;
+                }
+                self.status = format!("Layout: {}.", if undo { "undone" } else { "redone" });
+            }
         }
         if self.lay.ed.doc.tiles.is_empty() && self.lay.ed.doc.texts.is_empty() {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Drag a sample from the list onto the page", egui::FontId::proportional(15.0), Color32::from_gray(150));
