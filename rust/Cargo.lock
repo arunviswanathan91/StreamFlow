@@ -2809,6 +2809,7 @@ dependencies = [
  "sf-core",
  "sf-fcs",
  "sf-gating",
+ "tiff",
  "winresource",
 ]
 

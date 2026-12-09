@@ -20,6 +20,7 @@ sf-gating = { path = "../sf-gating" }
 eframe = "0.29"
 rfd = "0.15"
 png = "0.18"
+tiff = "0.11"
 ab_glyph = "0.2"
 miniz_oxide = "0.8"
 getrandom = "0.2"
