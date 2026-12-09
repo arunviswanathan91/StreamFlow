@@ -272,6 +272,8 @@ pub enum MapVariant {
     Densmap,
     Pacmap,
     Localmap,
+    Trimap,
+    EmbedSom,
 }
 
 /// Default markers: unmixed channels if the sample has them, else compensated, else raw fluorescence.
@@ -385,6 +387,8 @@ impl App {
                 (true, MapVariant::Densmap) => Method::Densmap { n_neighbors: self.disc.n_neighbors, min_dist: self.disc.min_dist },
                 (true, MapVariant::Pacmap) => Method::Pacmap { local: false },
                 (true, MapVariant::Localmap) => Method::Pacmap { local: true },
+                (true, MapVariant::Trimap) => Method::Trimap,
+                (true, MapVariant::EmbedSom) => Method::EmbedSom,
             },
             seed: self.disc.seed,
             clean: self.disc.clean.clone(),
@@ -601,7 +605,9 @@ impl App {
                     }
                 }
             });
-            if self.disc.umap && matches!(self.disc.variant, MapVariant::Pacmap | MapVariant::Localmap) {
+            if self.disc.umap && matches!(self.disc.variant, MapVariant::Trimap | MapVariant::EmbedSom) {
+                theme::caption(ui, "TriMap and EmbedSOM choose their own neighbours");
+            } else if self.disc.umap && matches!(self.disc.variant, MapVariant::Pacmap | MapVariant::Localmap) {
                 theme::caption(ui, "PaCMAP chooses its own neighbours (10 up to 10 000 events)");
             } else if self.disc.umap {
                 ui.horizontal(|ui| {

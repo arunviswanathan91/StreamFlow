@@ -5188,6 +5188,16 @@ fn an_agent_compares_groups_on_the_map_gates_on_it_and_approves_under_the_pooled
     assert!(ch.png.is_some() && ch.text.contains("dominated by Treated") && ch.text.contains("% B-dominated"), "{}", ch.text);
     assert!(run(&mut app, "view_map", r#"{"color_by":"changed"}"#).text.contains("mostly Treated"), "the legend names the bands");
     assert!(app.run_tool("compare_on_map", &j(r#"{"test":"changed_regions","group_a":"Control","group_b":"Nobody"}"#)).is_error);
+    // T-REX: equal seeded subsamples, the bins, degree and direction, and the same answer from the same seed
+    let tx = run(&mut app, "compare_on_map", r#"{"test":"trex","group_a":"Control","group_b":"Treated","k":30,"seed":3}"#);
+    let d = tx.data.as_ref().expect("trex data");
+    let per = d.get("events_per_group").and_then(|v| v.as_f64()).unwrap();
+    assert!(per >= 30.0 && tx.text.contains("T-REX") && tx.text.contains("Degree of change") && tx.text.contains("[0,5]"), "{}", tx.text);
+    let bins: f64 = d.get("bins").and_then(Json::as_arr).unwrap().iter().map(|b| b.get("events").and_then(|v| v.as_f64()).unwrap()).sum();
+    assert_eq!(bins, 2.0 * per, "every subsampled event is in one bin");
+    let again = run(&mut app, "compare_on_map", r#"{"test":"trex","group_a":"Control","group_b":"Treated","k":30,"seed":3}"#);
+    assert_eq!(again.text, tx.text, "seeded");
+    assert!(app.run_tool("compare_on_map", &j(r#"{"test":"trex","group_a":"Control","group_b":"Control"}"#)).is_error);
 
     // groups tested inside each cluster
     run(&mut app, "compare_on_map", r#"{"test":"inside_clusters"}"#);
@@ -5206,6 +5216,15 @@ fn an_agent_compares_groups_on_the_map_gates_on_it_and_approves_under_the_pooled
     for s in 0..4 {
         let n = app.session.count(s, app.session.tree(s).find(&["Cells", "Map events", "Everywhere"]).unwrap());
         assert_eq!(n, 300, "sample {s}: every pooled event of the sample is on the map");
+    }
+    // TriMap and EmbedSOM maps on the same pooled events
+    for m in ["trimap", "embedsom"] {
+        let started = run(&mut app, "run_dim_reduction", &format!(r#"{{"population":["Cells"],"markers":["CD3","CD4"],"events_per_sample":300,"method":"{m}","seed":2}}"#));
+        assert!(started.text.contains(if m == "trimap" { "TriMap" } else { "EmbedSOM" }), "{}", started.text);
+        let w = run(&mut app, "wait_for_job", "{}");
+        assert!(w.text.starts_with("done"), "{m}: {}", w.text);
+        let e = app.disc.emb.as_ref().unwrap();
+        assert!(e.xy.iter().all(|v| v.is_finite()) && e.xy.len() == 2 * e.input.rows.len() && e.input.rows.len() == 1200, "{m}");
     }
 }
 
@@ -8930,4 +8949,121 @@ fn qc_bench_writes_the_apps_cleaning_masks() {
             }
         }
     }
+}
+
+/// CD3/CD4/CD8/CD56 events: T cells (CD3+) are CD4+ or CD8+, never both; NK cells (CD3- CD56+); a rare CD3+ CD4+ CD8+
+/// population of `rare` events; and the rest negative. Values in raw units, logicle-separated.
+fn lineage_app(rare: usize) -> App {
+    fn g(r: &mut Rng) -> f64 {
+        let (u, v) = (r.next_f64().max(1e-300), r.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    }
+    fn push(ev: &mut Vec<f32>, r: &mut Rng, cd3: bool, cd4: bool, cd8: bool, cd56: bool) {
+        let val = |on: bool, m: f64, r: &mut Rng| if on { (m * (1.0 + 0.15 * g(r))) as f32 } else { (150.0 * g(r)) as f32 };
+        ev.extend([(60_000.0 + 5000.0 * g(r)) as f32, (20_000.0 + 3000.0 * g(r)) as f32]);
+        let a = val(cd3, 20_000.0, r);
+        let b = val(cd4, 8_000.0, r);
+        let c = val(cd8, 30_000.0, r);
+        let d = val(cd56, 12_000.0, r);
+        ev.extend([a, b, c, d]);
+    }
+    let mut app = App::new();
+    let mut r = Rng::new(21);
+    let mut ev: Vec<f32> = Vec::new();
+    for (count, cd3, cd4, cd8, cd56) in [(1200, true, true, false, false), (700, true, false, true, false), (500, false, false, false, true), (600, false, false, false, false), (rare, true, true, true, false)] {
+        for _ in 0..count {
+            push(&mut ev, &mut r, cd3, cd4, cd8, cd56);
+        }
+    }
+    app.session.add_sample(LoadedSample::synthetic("lin.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A", "CD8-A", "CD56-A"], vec![262_144.0; 6], ev));
+    for (c, m) in [("CD3-A", "CD3"), ("CD4-A", "CD4"), ("CD8-A", "CD8"), ("CD56-A", "CD56")] {
+        assert!(!app.run_tool("set_marker", &j(&format!(r#"{{"channel":"{c}","marker":"{m}"}}"#))).is_error);
+    }
+    app
+}
+
+#[test]
+fn coexpression_finds_exclusive_and_linked_markers_and_the_combinations_independence_misses() {
+    use sf_core::json::Json;
+    let mut app = lineage_app(30);
+    let out = app.run_tool("inspect_marker_coexpression", &j(r#"{"population":[],"markers":["CD3","CD4","CD8","CD56"]}"#));
+    assert!(!out.is_error, "{}", out.text);
+    let d = out.data.clone().expect("numbers too");
+    // every marker's valley sits between its populations: the shares positive are known
+    let pct = |m: &str| d.get("markers").and_then(Json::as_arr).unwrap().iter().find(|x| x.get("marker").and_then(Json::as_str) == Some(m)).and_then(|x| x.get("pct_positive")).and_then(Json::as_f64).unwrap();
+    let n = 3030.0;
+    assert!((pct("CD3") - 100.0 * 1930.0 / n).abs() < 0.5, "CD3 {}", pct("CD3"));
+    assert!((pct("CD4") - 100.0 * 1230.0 / n).abs() < 0.5, "CD4 {}", pct("CD4"));
+    assert!((pct("CD56") - 100.0 * 500.0 / n).abs() < 0.5);
+    let pair = |a: &str, b: &str| d.get("pairs").and_then(Json::as_arr).unwrap().iter().find(|p| p.get("a").and_then(Json::as_str) == Some(a) && p.get("b").and_then(Json::as_str) == Some(b)).cloned().unwrap();
+    let phi = |a: &str, b: &str| pair(a, b).get("phi").and_then(Json::as_f64).unwrap();
+    assert!(phi("CD3", "CD56") < -0.3, "NK cells are CD3-: {}", phi("CD3", "CD56"));
+    assert!(phi("CD3", "CD4") > 0.3);
+    assert_eq!(pair("CD4", "CD8").get("pp").and_then(Json::as_f64), Some(30.0), "the 30 double positives");
+    // CD4 and CD8 exclude each other, so independence predicts many more double positives than the 30 there are
+    let names = |key: &str| -> Vec<String> { d.get(key).and_then(Json::as_arr).unwrap().iter().filter_map(|c| c.get("phenotype").and_then(Json::as_str).map(String::from)).collect() };
+    assert!(names("depleted").iter().any(|p| p == "CD3+ CD4+ CD8+ CD56-"), "{:?}", names("depleted"));
+    assert!(names("enriched").iter().any(|p| p == "CD3- CD4- CD8- CD56+") && names("enriched").iter().any(|p| p == "CD3+ CD4+ CD8- CD56-"), "{:?}", names("enriched"));
+    assert!(out.text.contains("exclusive") && out.text.contains("Independence is rarely the biology"), "{}", out.text);
+    // a given threshold wins
+    let given = app.run_tool("inspect_marker_coexpression", &j(r#"{"population":[],"markers":["CD3","CD4"],"thresholds":{"CD4":1000000}}"#));
+    assert!(given.text.contains("CD4 (CD4-A): threshold 1000000, given -> 0.00% positive"), "{}", given.text);
+    assert!(app.run_tool("inspect_marker_coexpression", &j(r#"{"population":[],"markers":["CD3"]}"#)).is_error);
+}
+
+#[test]
+fn rare_populations_are_found_with_their_count_interval_and_what_sets_them_apart() {
+    use sf_core::json::Json;
+    let mut app = lineage_app(30);
+    let out = app.run_tool("detect_rare_populations", &j(r#"{"population":[],"markers":["CD3","CD4","CD8","CD56"]}"#));
+    assert!(!out.is_error, "{}", out.text);
+    let d = out.data.clone().unwrap();
+    let rare = d.get("rare").and_then(Json::as_arr).unwrap();
+    assert_eq!(rare.len(), 1, "{}", out.text);
+    let r = &rare[0];
+    let events = r.get("events").and_then(Json::as_f64).unwrap();
+    assert!((28.0..=32.0).contains(&events), "{}", out.text);
+    let ci = r.get("pct_ci").and_then(Json::as_arr).unwrap();
+    let pct = r.get("pct").and_then(Json::as_f64).unwrap();
+    assert!(ci[0].as_f64().unwrap() < pct && pct < ci[1].as_f64().unwrap());
+    assert!(r.get("neighbour_purity").and_then(Json::as_f64).unwrap() > 0.8, "an island: {}", out.text);
+    assert!(out.text.contains("CD8high") || out.text.contains("CD4high"), "{}", out.text);
+    assert_eq!(d.get("method").and_then(|m| m.get("actual")).and_then(Json::as_str), Some("xshift"));
+    assert_eq!(d.get("analysed_events").and_then(Json::as_f64), Some(3030.0));
+    // a seeded sample when capped, and the same answer twice
+    let capped = app.run_tool("detect_rare_populations", &j(r#"{"population":[],"markers":["CD3","CD4","CD8","CD56"],"max_events":1000,"min_events":5}"#));
+    assert_eq!(capped.data.as_ref().and_then(|d| d.get("analysed_events")).and_then(Json::as_f64), Some(1000.0), "{}", capped.text);
+    assert!(capped.text.contains("a seeded sample of"), "{}", capped.text);
+    assert_eq!(app.run_tool("detect_rare_populations", &j(r#"{"population":[],"markers":["CD3","CD4","CD8","CD56"],"max_events":1000,"min_events":5}"#)).text, capped.text);
+    // without the rare cells there is none
+    let mut clean = lineage_app(0);
+    let none = clean.run_tool("detect_rare_populations", &j(r#"{"population":[],"markers":["CD3","CD4","CD8","CD56"]}"#));
+    assert_eq!(none.data.as_ref().and_then(|d| d.get("rare")).and_then(Json::as_arr).map(|a| a.len()), Some(0), "{}", none.text);
+}
+
+#[test]
+fn gate_candidates_are_compared_by_count_edge_and_overlap() {
+    use sf_core::json::Json;
+    let mut app = lineage_app(0);
+    // a CD3 gate in the empty valley and one cutting through the positives
+    let valley = r#"{"sample":0,"parent":[],"name":"T valley","type":"interval","x_channel":"CD3-A","x_min":3000,"x_max":262144}"#;
+    let tight = r#"{"sample":0,"parent":[],"name":"T tight","type":"interval","x_channel":"CD3-A","x_min":20000,"x_max":262144}"#;
+    assert!(!app.run_tool("create_gate", &j(valley)).is_error && !app.run_tool("create_gate", &j(tight)).is_error);
+    let out = app.run_tool("compare_gate_candidates", &j(r#"{"candidates":[["T valley"],["T tight"]]}"#));
+    assert!(!out.is_error, "{}", out.text);
+    let d = out.data.clone().unwrap();
+    let cands = d.get("candidates").and_then(Json::as_arr).unwrap();
+    let ev = |i: usize| cands[i].get("events").and_then(Json::as_f64).unwrap();
+    assert_eq!(ev(0), 1900.0);
+    assert!(ev(1) > 700.0 && ev(1) < 1300.0, "about half the positives: {}", ev(1));
+    let sens = |i: usize| cands[i].get("edge_sensitivity_pct").and_then(Json::as_f64).unwrap();
+    assert!(sens(0) < 0.5 && sens(1) > 2.0, "{} {}", sens(0), sens(1));
+    assert_eq!(d.get("steadiest").and_then(Json::as_f64), Some(0.0));
+    let pair = &d.get("pairs").and_then(Json::as_arr).unwrap()[0];
+    let jac = pair.get("jaccard").and_then(Json::as_f64).unwrap();
+    assert!((jac - ev(1) / ev(0)).abs() < 1e-9, "the tight gate lies inside the other: {jac}");
+    assert_eq!(pair.get("only_b").and_then(Json::as_f64), Some(0.0));
+    assert!(out.text.contains("Steadiest edge: T valley") && out.text.contains("more than the counting error"), "{}", out.text);
+    assert!(app.run_tool("compare_gate_candidates", &j(r#"{"candidates":[["T valley"]]}"#)).is_error);
+    assert!(app.run_tool("compare_gate_candidates", &j(r#"{"candidates":[["T valley"],[]]}"#)).is_error);
 }

@@ -29,6 +29,12 @@ pub enum Method {
     /// PaCMAP (Wang et al. 2021, JMLR): near, mid-near and far pairs keep both the local and the global layout;
     /// `local` = LocalMAP (Wang et al. 2024), which sharpens the boundaries between neighbouring clusters.
     Pacmap { local: bool },
+    /// TriMap (Amid & Warmuth 2019, `sf_core::trimap`): triplets "i is nearer j than k", weighted by how clearly they
+    /// hold; keeps the global layout between populations.
+    Trimap,
+    /// EmbedSOM (Kratochvíl et al. 2019, `sf_core::embedsom`): a 10 x 10 self-organizing map, every event placed
+    /// between the map positions of its nearest nodes; fast on many events.
+    EmbedSom,
 }
 
 impl Method {
@@ -39,6 +45,8 @@ impl Method {
             Method::Densmap { .. } => "densMAP",
             Method::Pacmap { local: false } => "PaCMAP",
             Method::Pacmap { local: true } => "LocalMAP",
+            Method::Trimap => "TriMap",
+            Method::EmbedSom => "EmbedSOM",
         }
     }
 }
@@ -312,7 +320,7 @@ pub fn build_input(session: &mut Session, req: &EmbedRequest) -> Result<EmbedInp
     if rows.len() < 50 {
         return Err(format!("only {} usable events: too few to embed", rows.len()));
     }
-    if matches!(req.method, Method::Umap { .. } | Method::Densmap { .. }) && rows.len() > sf_core::nndescent::EXACT_UP_TO {
+    if matches!(req.method, Method::Umap { .. } | Method::Densmap { .. } | Method::Trimap) && rows.len() > sf_core::nndescent::EXACT_UP_TO {
         notes.push(format!("the map's neighbour graph uses {} ({} events)", sf_core::nndescent::knn_method(rows.len()), rows.len()));
     }
     Ok(EmbedInput { rows, feats, request: req.clone(), notes })
@@ -332,6 +340,12 @@ pub fn run_embedding(input: &EmbedInput) -> Result<Vec<f64>, String> {
         Method::Pacmap { local } => {
             let base = if *local { sf_core::pacmap::PacmapParams::localmap() } else { sf_core::pacmap::PacmapParams::default() };
             sf_core::pacmap::pacmap(&input.feats, n, d, &sf_core::pacmap::PacmapParams { seed: input.request.seed, ..base })
+        }
+        Method::Trimap => sf_core::trimap::trimap(&input.feats, n, d, &sf_core::trimap::TrimapParams { seed: input.request.seed, ..Default::default() }).map(|r| r.embedding),
+        Method::EmbedSom => {
+            // the SOM grid FlowSOM uses (10 x 10 from 2000 events); positions are in grid units
+            let grid = if n >= 2000 { 10 } else { 6 };
+            sf_core::embedsom::embedsom(&input.feats, n, d, grid, grid, 10, input.request.seed, &Default::default()).map(|e| e.embedding)
         }
     }
 }
@@ -448,13 +462,23 @@ pub enum ClusterMethod {
     /// HDBSCAN* (Campello et al. 2013, `sf_core::hdbscan`): clusters of any shape and density, with the events in
     /// no dense region left unclustered; each event gets a membership strength.
     Hdbscan,
+    /// X-Shift (Samusik et al. 2016, `sf_core::xshift`): k-nearest-neighbour density, events joined uphill to density
+    /// maxima, neighbours without a density valley merged; K chosen at the switch point of the cluster-count curve.
+    XShift,
 }
 
 /// HDBSCAN's exact minimum spanning tree costs O(n^2): above this many pooled events it is refused, not approximated.
 pub const HDBSCAN_MAX_EVENTS: usize = 20_000;
 
+/// X-Shift runs once per K tried and checks density valleys over every event: above this many pooled events it is
+/// refused, not approximated.
+pub const XSHIFT_MAX_EVENTS: usize = 20_000;
+
+/// The K values X-Shift tries (descending), the switch point of the cluster counts picks one (Samusik et al. 2016).
+pub const XSHIFT_KS: [usize; 7] = [80, 60, 45, 35, 25, 18, 12];
+
 impl ClusterMethod {
-    pub const ALL: [ClusterMethod; 7] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::Leiden, ClusterMethod::KMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid, ClusterMethod::Hdbscan];
+    pub const ALL: [ClusterMethod; 8] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::Leiden, ClusterMethod::KMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid, ClusterMethod::Hdbscan, ClusterMethod::XShift];
     pub fn label(self) -> &'static str {
         match self {
             ClusterMethod::FlowSom => "FlowSOM",
@@ -464,11 +488,12 @@ impl ClusterMethod {
             ClusterMethod::FlowGrid => "FlowGrid",
             ClusterMethod::Leiden => "PhenoGraph (Leiden)",
             ClusterMethod::Hdbscan => "HDBSCAN",
+            ClusterMethod::XShift => "X-Shift",
         }
     }
     /// PhenoGraph and FlowGrid choose their own number of clusters (Bayesian uses k as a guide: up to 2k).
     pub fn uses_k(self) -> bool {
-        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid | ClusterMethod::Leiden | ClusterMethod::Hdbscan)
+        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid | ClusterMethod::Leiden | ClusterMethod::Hdbscan | ClusterMethod::XShift)
     }
 }
 
@@ -830,6 +855,24 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             let inside: Vec<f64> = r.labels.iter().zip(&r.probabilities).filter(|(l, _)| l.is_some()).map(|(_, p)| *p).collect();
             notes.push(format!("median membership strength of clustered events {:.2} (1 = in the cluster's densest part)", sf_core::stats::median(&inside)));
             (r.labels.iter().map(|l| l.map(|l| rank[l as usize])).collect(), r.n_clusters, None)
+        }
+        ClusterMethod::XShift => {
+            if n > XSHIFT_MAX_EVENTS {
+                return Err(format!("X-Shift runs once per K and checks density valleys over every event: beyond {XSHIFT_MAX_EVENTS} events ({n} pooled) pool fewer events per sample, or use flowsom, leiden or flowgrid"));
+            }
+            // Euclidean on the clustering values (the paper used angular distance on mass cytometry)
+            let p = sf_core::xshift::Params { metric: sf_core::xshift::Metric::Euclidean, ..Default::default() };
+            let (r, curve) = sf_core::xshift::auto_k(&x, n, d, &XSHIFT_KS, &p)?;
+            notes.push(format!(
+                "K = {} chosen at the switch point of the cluster counts (K: clusters {}); Euclidean distance on the clustering values (the paper used angular distance on mass cytometry); Z = {} neighbours for a density maximum; {} candidate maxima, {} merged for want of a density valley and {} closer than Mahalanobis 2.0",
+                r.k,
+                curve.iter().map(|(k, c)| format!("{k}: {c}")).collect::<Vec<_>>().join(", "),
+                r.z,
+                r.candidates,
+                r.merged_valley,
+                r.merged_mahalanobis
+            ));
+            (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, None)
         }
         ClusterMethod::Bayesian => {
             // the old engine's model (2k components, reg_covar 1e-4); five k-means starts, the best lower bound kept
@@ -1611,7 +1654,7 @@ mod tests {
             let res = cluster(&input, &ClusterRequest { method, k: 4, scale: Scale::ZScore, seed: 3 }).unwrap();
             assert_eq!((res.requested, res.actual), (method, method), "no silent substitution");
             let (l, tr): (Vec<usize>, Vec<usize>) = res.labels.iter().zip(&t).filter_map(|(l, t)| l.map(|l| (l, *t))).unzip();
-            if matches!(method, ClusterMethod::PhenoGraph | ClusterMethod::Leiden) {
+            if matches!(method, ClusterMethod::PhenoGraph | ClusterMethod::Leiden | ClusterMethod::XShift) {
                 // it picks its own cluster count and may split a phenotype into sub-clusters, so ARI against 4 classes is
                 // the wrong yardstick: what matters is that no cluster mixes phenotypes (purity)
                 let mut best = std::collections::HashMap::<(usize, usize), usize>::new();
