@@ -8882,7 +8882,7 @@ fn the_agent_makes_flowjo_gate_tools_and_suggests_transforms() {
     let pc1 = app.run_tool("create_gate", &j(r#"{"parent":["CD3 peak 1"],"name":"Top","type":"percentile","x_channel":"CD4-A","low_percentile":50,"high_percentile":100}"#));
     assert!(!pc1.is_error && pc1.text.contains("1,000 events"), "{}", pc1.text);
     let th = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Bright","type":"tethered","x_channel":"CD4-A","percentile":50,"factor":1}"#));
-    assert!(!th.is_error && th.text.contains("2,000 events"), "{}", th.text);
+    assert!(!th.is_error && th.text.contains("2,000 events") && !th.text.contains("at or below zero"), "{}", th.text);
     let ed = app.run_tool("edit_gate", &j(r#"{"population":["CD3 peak 1","Top"],"low_percentile":75}"#));
     assert!(!ed.is_error && ed.text.contains("1,000 → 500"), "{}", ed.text);
     // clone: the "Top" under peak 2 already has this rule, so nothing changes; after another edit it follows
@@ -9003,4 +9003,17 @@ fn an_agent_reads_parameter_classes_reunmixes_an_s8_file_and_sets_scaling_rules(
     run(&mut app, "scale_rules", r#"{"action":"robust_range","on":true}"#);
     assert!(app.session.robust_range);
     assert!(app.run_tool("scale_rules", &j(r#"{"action":"set","rules":[{"condition":"regex","value":"(","transform":{"kind":"linear"}}]}"#)).is_error);
+}
+
+/// A tethered gate tied to a percentile at or below zero says the factor moves its edge the wrong way: 2 x a median
+/// of -30 is -60, below the median (uncompensated BV421 on a real Treg tube had a median of -31.6).
+#[test]
+fn a_tethered_gate_on_a_negative_median_warns_that_the_factor_goes_the_wrong_way() {
+    let mut app = App::new();
+    let ev: Vec<f32> = (0..1000).flat_map(|i| [1000.0 + i as f32, -80.0 + 0.1 * i as f32]).collect();
+    app.session.add_sample(LoadedSample::synthetic("neg.fcs", &["FSC-A", "BV421-A"], vec![262144.0; 2], ev));
+    let t = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Above 2x","type":"tethered","x_channel":"BV421-A","percentile":50,"factor":2}"#));
+    assert!(!t.is_error && t.text.contains("at or below zero") && t.text.contains("lies below it"), "{}", t.text);
+    let k = app.session.tree(0).find(&["Above 2x"]).unwrap();
+    assert!(app.session.count(0, k) > 500, "the edge fell below the median, so more than half stay in");
 }

@@ -993,7 +993,18 @@ impl App {
             let g = self.session.gate_of(si, id).ok_or("the gate is gone")?;
             let t = g.x_scale.build()?;
             let edge = |v: f64| if v.abs() >= 1e250 { "open".to_string() } else { fmt_val(t.inverse(v)) };
-            note = Some(format!("Edges on this sample: {} to {} (data values); they are recomputed from the parent on every sample it is applied to.", edge(g.xs[0]), edge(g.xs[1])));
+            let mut n = format!("Edges on this sample: {} to {} (data values); they are recomputed from the parent on every sample it is applied to.", edge(g.xs[0]), edge(g.xs[1]));
+            // a factor times a percentile at or below zero moves the edge the wrong way: 2 x a median of -31.6 is -63.2,
+            // below the median, and the gate keeps more than half the events, not fewer (uncompensated BV421 on a
+            // Treg tube, 2026-12-10)
+            if kind == "tethered" {
+                let factor = num(input, "factor").unwrap_or(1.0);
+                let lo = g.xs[0];
+                if lo.abs() < 1e250 && factor != 1.0 && t.inverse(lo) <= 0.0 {
+                    n.push_str(&format!(" Note: the parent's P{} on this sample is at or below zero, so {factor} x it lies {} it, not {}; a tethered gate is meant for a percentile above zero (compensate first, or tie it to a higher percentile).", fmt_val(num(input, "percentile").unwrap_or(50.0)), if factor > 1.0 { "below" } else { "above" }, if factor > 1.0 { "above" } else { "below" }));
+                }
+            }
+            note = Some(n);
             vec![id]
         } else {
             let name = text(input, "name").ok_or("'name' is required")?.to_string();

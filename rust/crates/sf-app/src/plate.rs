@@ -57,7 +57,9 @@ pub fn parse_well(s: &str) -> Option<(usize, usize)> {
     (1..=24).contains(&c).then_some(((r as u8 - b'A') as usize, c - 1))
 }
 
-/// The well of a sample: keyword first, then the last well-shaped token of the file name.
+/// The well of a sample: keyword first, then the last well-shaped token of the file name. In a name only a
+/// zero-padded well (A01, H12) counts: an unpadded one ("G1" of a tube named "G1-1", "P3" of "FOX P3 BV421") is far
+/// more often a group or a marker than a well, and BD's plate names carry the padded form ("_A1_A01_") anyway.
 pub fn well_of(name: &str, keywords: &std::collections::HashMap<String, String>) -> Option<(usize, usize)> {
     for key in ["$WELLID", "WELLID", "WELL ID", "WELL_ID", "WELL"] {
         if let Some(v) = keywords.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v) {
@@ -67,7 +69,7 @@ pub fn well_of(name: &str, keywords: &std::collections::HashMap<String, String>)
         }
     }
     let stem = name.trim_end_matches(".fcs").trim_end_matches(".FCS");
-    stem.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| t.len() >= 2 && t.len() <= 3).filter_map(parse_well).last()
+    stem.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| t.len() == 3 && t.as_bytes()[1].is_ascii_digit()).filter_map(parse_well).last()
 }
 
 /// The value of `metric` for population `path` of sample `si`.
@@ -228,6 +230,11 @@ mod tests {
         assert_eq!(well_of("Specimen_001_B3_B03_017.fcs", &none), Some((1, 2)));
         assert_eq!(well_of("plate1 H12.fcs", &none), Some((7, 11)));
         assert_eq!(well_of("unstained.fcs", &none), None);
+        // tubes, not a plate (Treg-exp01): group names and marker names are not wells
+        assert_eq!(well_of("TREG_G1-1_014.fcs", &none), None, "G1 is the group");
+        assert_eq!(well_of("TREG_G2-4_019.fcs", &none), None);
+        assert_eq!(well_of("TREG_FOX P3 BV421_004.fcs", &none), None, "P3 is FoxP3");
+        assert_eq!(well_of("TREG_G1-1_014_C01.fcs", &none), Some((2, 0)), "a padded well still counts");
         let kw: HashMap<String, String> = [("$WELLID".to_string(), "C07".to_string())].into_iter().collect();
         assert_eq!(well_of("Specimen_001_A1_A01_001.fcs", &kw), Some((2, 6)), "the keyword wins over the name");
     }
