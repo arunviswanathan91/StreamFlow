@@ -92,7 +92,7 @@ impl App {
         if multi > 0 {
             notes.push(format!("{multi} well(s) hold more than one sorted event{}", if ci.is_some() { " (the plate shows their median)" } else { "" }));
         }
-        let map = PlateMap { rows: ix.rows, cols: ix.cols, wells, notes: vec![] };
+        let map = PlateMap { rows: ix.rows, cols: ix.cols, wells, notes: vec![], unplaced: vec![], shared: vec![], missing: vec![], names: Default::default() };
         Ok((ix, map, notes, inside))
     }
 
@@ -166,7 +166,7 @@ impl App {
         }
         let label = color.as_deref().map(|c| self.session.channel_label(c)).unwrap_or_else(|| "sorted events per well".into());
         let fmt = |v: f64| if color.is_some() { fmt_val(v) } else { format!("{v:.0}") };
-        let fig = map.figure(&format!("Sample {si} index sort — {label}"), fmt);
+        let fig = map.figure(&format!("Sample {si} index sort — {label}"), fmt, false);
         let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 110.0, false)?, 110.0)?;
         t.push_str(&format!("Picture: the plate, one sorted cell per well, coloured by {label} ('.' in the plate table = no sorted event).\n"));
         t.push_str(&map.to_text(fmt));

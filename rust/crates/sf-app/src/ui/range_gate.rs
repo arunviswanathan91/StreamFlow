@@ -112,7 +112,7 @@ impl App {
         let parent_count = self.session.count(d.sample, d.parent);
         let channels: Vec<String> = self.session.sample(d.sample).channels.clone();
         let labels: Vec<String> = channels.iter().map(|c| self.session.channel_label(c)).collect();
-        let (mut open, mut make) = (true, false);
+        let (mut open, mut make, mut cancel) = (true, false, false);
         egui::Window::new("Range gate from percentiles").id(egui::Id::new("range_gate_dlg")).open(&mut open).collapsible(false).resizable(false).default_width(440.0).show(ctx, |ui| {
             egui::Grid::new("range_gate_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label(RichText::new("Population").color(theme::muted()));
@@ -199,7 +199,7 @@ impl App {
                     make = true;
                 }
                 if ui.button("Cancel").clicked() {
-                    open = false;
+                    cancel = true;
                 }
             });
         });
@@ -217,6 +217,9 @@ impl App {
                 }
                 Err(e) => self.status = e,
             }
+        }
+        if cancel {
+            open = false;
         }
         if open {
             self.range_dlg = Some(d);
