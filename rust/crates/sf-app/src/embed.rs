@@ -465,7 +465,19 @@ pub enum ClusterMethod {
     /// X-Shift (Samusik et al. 2016, `sf_core::xshift`): k-nearest-neighbour density, events joined uphill to density
     /// maxima, neighbours without a density valley merged; K chosen at the switch point of the cluster-count curve.
     XShift,
+    /// flowPeaks (Ge and Sealfon 2012, `sf_core::flowpeaks`): k-means with a large K (Freedman-Diaconis), a smoothed
+    /// Gaussian mixture density from those clusters, and clusters merged along the density's peaks.
+    FlowPeaks,
+    /// immunoClust's cell-event stage (after Sörensen et al. 2015, `sf_core::immunoclust`): a t-mixture on a fitted
+    /// asinh scale, clusters split while the ICL improves.
+    ImmunoClust,
 }
+
+/// flowPeaks' k-means with hundreds of centres and its density climb: above this many pooled events it is refused.
+pub const FLOWPEAKS_MAX_EVENTS: usize = 50_000;
+
+/// immunoClust refits a full t-mixture after every split: above this many pooled events it is refused.
+pub const IMMUNOCLUST_MAX_EVENTS: usize = 20_000;
 
 /// HDBSCAN's exact minimum spanning tree costs O(n^2): above this many pooled events it is refused, not approximated.
 pub const HDBSCAN_MAX_EVENTS: usize = 20_000;
@@ -489,12 +501,17 @@ impl ClusterMethod {
             ClusterMethod::Leiden => "PhenoGraph (Leiden)",
             ClusterMethod::Hdbscan => "HDBSCAN",
             ClusterMethod::XShift => "X-Shift",
+            ClusterMethod::FlowPeaks => "flowPeaks",
+            ClusterMethod::ImmunoClust => "immunoClust",
         }
     }
     /// PhenoGraph and FlowGrid choose their own number of clusters (Bayesian uses k as a guide: up to 2k).
     pub fn uses_k(self) -> bool {
-        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid | ClusterMethod::Leiden | ClusterMethod::Hdbscan | ClusterMethod::XShift)
+        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid | ClusterMethod::Leiden | ClusterMethod::Hdbscan | ClusterMethod::XShift | ClusterMethod::FlowPeaks | ClusterMethod::ImmunoClust)
     }
+    /// Methods agents can run (`run_clustering`) that the Dim. Reduction screen's list does not offer yet: their
+    /// screen controls wait for an approved demo.
+    pub const AGENT_ONLY: [ClusterMethod; 2] = [ClusterMethod::FlowPeaks, ClusterMethod::ImmunoClust];
 }
 
 #[derive(Debug, Clone)]
@@ -516,6 +533,8 @@ pub enum Placer {
     /// `points` is a thinned, evenly spread set of pooled events in the scaled space with their labels (`None` =
     /// noise / unclustered, which can win the vote).
     Knn { points: Vec<f64>, labels: Vec<Option<usize>>, k: usize },
+    /// The nearest of many k-means centres (`m x d`, scaled space), then that centre's merged cluster (flowPeaks).
+    Grouped { centres: Vec<f64>, group: Vec<usize> },
 }
 
 /// What is needed to assign NEW events (the whole file) to the clusters.
@@ -535,6 +554,7 @@ impl ClusterModel {
             Placer::FlowSom(_) => "each event goes to the metacluster of its nearest SOM node (the trained FlowSOM map)".into(),
             Placer::Centroids { .. } => "each event goes to the nearest cluster centre".into(),
             Placer::Knn { k, labels, .. } => format!("each event takes the majority cluster of its {k} nearest pooled events (of {} kept as reference; ties to the nearest)", labels.len()),
+            Placer::Grouped { group, .. } => format!("each event goes to its nearest of the {} k-means centres and takes that centre's merged cluster (flowPeaks)", group.len()),
         }
     }
 
@@ -552,6 +572,15 @@ impl ClusterModel {
                         return None;
                     }
                     (0..*k).map(|c| (c, row.iter().zip(&centres[c * d..(c + 1) * d]).map(|(a, b)| (a - b) * (a - b)).sum::<f64>())).min_by(|a, b| a.1.total_cmp(&b.1)).map(|t| t.0)
+                })
+                .collect()),
+            Placer::Grouped { centres, group } => Ok((0..n)
+                .map(|i| {
+                    let row = &z[i * d..(i + 1) * d];
+                    if !row.iter().all(|v| v.is_finite()) {
+                        return None;
+                    }
+                    (0..group.len()).map(|c| (c, row.iter().zip(&centres[c * d..(c + 1) * d]).map(|(a, b)| (a - b) * (a - b)).sum::<f64>())).min_by(|a, b| a.1.total_cmp(&b.1)).map(|t| group[t.0])
                 })
                 .collect()),
             Placer::Knn { points, labels, k } => {
@@ -874,6 +903,53 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             ));
             (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, None)
         }
+        ClusterMethod::FlowPeaks => {
+            if n > FLOWPEAKS_MAX_EVENTS {
+                return Err(format!("flowPeaks runs k-means with hundreds of centres and climbs its density from each: beyond {FLOWPEAKS_MAX_EVENTS} events ({n} pooled) pool fewer events per sample, or use flowsom"));
+            }
+            let p = sf_core::flowpeaks::Params { seed: req.seed, ..Default::default() };
+            let r = sf_core::flowpeaks::flowpeaks(&x, n, d, &p)?;
+            notes.push(format!(
+                "flowPeaks (Ge and Sealfon 2012): k-means with K = {} ({}), a Gaussian mixture density from those clusters (covariances smoothed, h {}, h0 {}), {} density peaks reached from the centres, merged to {} clusters where the density between two peaks is nearly flat (tolerance {})",
+                r.k_used,
+                if r.k_used == r.k_rule { "the Freedman-Diaconis rule".to_string() } else { format!("the Freedman-Diaconis rule asked for {}, capped", r.k_rule) },
+                p.h,
+                p.h0,
+                r.peaks,
+                r.n_clusters,
+                p.tol
+            ));
+            let placer = Placer::Grouped { centres: r.centres.clone(), group: r.group.clone() };
+            (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, Some(ClusterModel { scaler: scaler.clone(), placer }))
+        }
+        ClusterMethod::ImmunoClust => {
+            if n > IMMUNOCLUST_MAX_EVENTS {
+                return Err(format!("immunoClust refits a t-mixture after every split: beyond {IMMUNOCLUST_MAX_EVENTS} events ({n} pooled) pool fewer events per sample, or use flowsom"));
+            }
+            // immunoClust fits its own asinh scale on the data values: undo the pooled transform; scatter stays linear
+            let tf = input.request.transform;
+            let raw: Vec<f64> = input.feats.iter().map(|&v| tf.invert(v)).collect();
+            let fluor: Vec<bool> = input.request.features.iter().map(|c| immunoclust_transformable(c)).collect();
+            let a0 = match tf {
+                FeatureTransform::Arcsinh(c) => 1.0 / c,
+                _ => 0.01,
+            };
+            let p = sf_core::immunoclust::CellParams { a0, seed: req.seed, ..Default::default() };
+            let r = sf_core::immunoclust::cell_cluster(&raw, n, d, &fluor, &p)?;
+            let scales: Vec<String> = input.request.features.iter().zip(&r.a).map(|(c, a)| if *a > 0.0 { format!("{c} cofactor {:.0}", 1.0 / a) } else { format!("{c} linear") }).collect();
+            notes.push(format!(
+                "immunoClust's cell-event stage (after Sörensen et al. 2015): a mixture of t distributions (nu {}) grown from one cluster by splitting while the ICL (bias {}) improved: {} clusters; asinh fitted per channel, as a cofactor 1/a ({}){}",
+                p.nu,
+                p.bias,
+                r.history.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>().join(" -> "),
+                scales.join(", "),
+                if r.removed_small > 0 { format!("; {} cluster(s) under {} events removed", r.removed_small, p.min_events) } else { String::new() }
+            ));
+            if req.scale != Scale::None {
+                notes.push("the scale setting does not apply: immunoClust clusters on its own fitted asinh scale".into());
+            }
+            (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, None)
+        }
         ClusterMethod::Bayesian => {
             // the old engine's model (2k components, reg_covar 1e-4); five k-means starts, the best lower bound kept
             let p = sf_core::bgmm::BgmmParams { n_init: 5, ..sf_core::bgmm::BgmmParams::engine(req.k.max(1), n, req.seed) };
@@ -915,6 +991,12 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
     let medians = discovery::cluster_medians(&flat, okf.len(), d, &okl, k);
     let separation = separation(&x, d, &labels, k, 1500);
     Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation, confidence, notes, request: req.clone(), pac })
+}
+
+/// Whether immunoClust fits an asinh scale for a channel (fluorescence) or leaves it linear (scatter, time).
+pub fn immunoclust_transformable(channel: &str) -> bool {
+    let u = channel.to_ascii_uppercase();
+    !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
 }
 
 // ---- clusters between groups ------------------------------------------------------------------------
@@ -1650,11 +1732,11 @@ mod tests {
         let t: Vec<usize> = input.rows.iter().map(|&(si, r)| truth[si * 1500 + r as usize]).collect();
         let ari_map = adjusted_rand_index(&km.labels, &t);
         assert!(ari_map > 0.95, "the four phenotypes form four islands (ARI {ari_map})");
-        for method in ClusterMethod::ALL {
+        for method in ClusterMethod::ALL.into_iter().chain(ClusterMethod::AGENT_ONLY) {
             let res = cluster(&input, &ClusterRequest { method, k: 4, scale: Scale::ZScore, seed: 3 }).unwrap();
             assert_eq!((res.requested, res.actual), (method, method), "no silent substitution");
             let (l, tr): (Vec<usize>, Vec<usize>) = res.labels.iter().zip(&t).filter_map(|(l, t)| l.map(|l| (l, *t))).unzip();
-            if matches!(method, ClusterMethod::PhenoGraph | ClusterMethod::Leiden | ClusterMethod::XShift) {
+            if matches!(method, ClusterMethod::PhenoGraph | ClusterMethod::Leiden | ClusterMethod::XShift | ClusterMethod::FlowPeaks | ClusterMethod::ImmunoClust) {
                 // it picks its own cluster count and may split a phenotype into sub-clusters, so ARI against 4 classes is
                 // the wrong yardstick: what matters is that no cluster mixes phenotypes (purity)
                 let mut best = std::collections::HashMap::<(usize, usize), usize>::new();
