@@ -102,6 +102,10 @@ impl App {
                         ui.close_menu();
                         self.open_folder(true);
                     }
+                    if item(ui, !self.session.samples().is_empty(), "Link images…", "") {
+                        ui.close_menu();
+                        self.link_images_dialog();
+                    }
                     ui.separator();
                     if item(ui, true, "New workspace", "") {
                         ui.close_menu();

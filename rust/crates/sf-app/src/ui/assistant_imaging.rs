@@ -177,7 +177,7 @@ impl App {
     // ---- I2 --------------------------------------------------------------------------------------------------
 
     /// The rows of a population in the wall's order (only those with an image when asked).
-    fn wall_rows(&mut self, sample: usize, node: NodeId, spec: &WallSpec) -> R<Vec<usize>> {
+    pub(super) fn wall_rows(&mut self, sample: usize, node: NodeId, spec: &WallSpec) -> R<Vec<usize>> {
         let mut rows = self.session.population_rows(sample, node)?;
         let s = self.session.sample(sample);
         let link = self.im_link_of(sample)?;
@@ -191,7 +191,7 @@ impl App {
     /// A page of a population's wall as a picture with event numbers: `(w, h, rgba, events on the page)`. The
     /// display range of each channel is taken over the page's images.
     #[allow(clippy::type_complexity)]
-    fn wall_picture(&mut self, sample: usize, rows: &[usize], spec: &WallSpec) -> (usize, usize, Vec<u8>, Vec<usize>) {
+    pub(super) fn wall_picture(&mut self, sample: usize, rows: &[usize], spec: &WallSpec) -> (usize, usize, Vec<u8>, Vec<usize>) {
         let start = spec.page * spec.per_page();
         let cells: Vec<(usize, Option<std::sync::Arc<imaging::EventImage>>)> = rows.iter().skip(start).take(spec.per_page()).map(|&r| (r, self.session.event_image(sample, r).ok())).collect();
         let imgs: Vec<&imaging::EventImage> = cells.iter().filter_map(|c| c.1.as_deref()).collect();

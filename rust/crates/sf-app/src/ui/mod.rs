@@ -80,6 +80,7 @@ pub mod icons;
 mod shell;
 pub(crate) mod docks;
 mod graph_area;
+pub mod image_wall;
 mod assistant_imaging;
 mod workspace_file;
 mod workstation;
@@ -253,6 +254,8 @@ pub struct App {
     pub proposals: proposals::State,
     /// Gate > Boolean population dialog.
     pub(crate) bool_dlg: boolean_view::State,
+    /// Image Walls, the seeker and the picked event (plan I2).
+    pub img: image_wall::State,
 }
 
 /// A request to save this app's own rendering as a PNG and quit (for documentation and checks); it only ever
@@ -317,6 +320,7 @@ impl App {
             agent: agent_dock::State::default(),
             proposals: proposals::State::default(),
             bool_dlg: boolean_view::State::default(),
+            img: image_wall::State::default(),
         }
     }
 

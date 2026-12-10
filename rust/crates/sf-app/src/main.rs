@@ -360,6 +360,11 @@ fn main() -> eframe::Result<()> {
     if let Some(t) = flag("theme") {
         app.theme_for_this_run(&t);
     }
+    // `--images=<folder>`: link the first sample's per-event images and open its Image Wall beside its plot, the first
+    // event picked; `--image-features` measures them first (Img- parameters) (screenshots)
+    if let Some(dir) = flag("images") {
+        app.demo_images(&dir, args.iter().any(|a| a == "--image-features"));
+    }
     if let Some(p) = flag("screenshot") {
         app.request_screenshot(PathBuf::from(p), 60);
     }
