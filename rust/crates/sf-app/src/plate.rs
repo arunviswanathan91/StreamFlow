@@ -28,6 +28,123 @@ impl PlateMetric {
             PlateMetric::Mean(c) => format!("mean {}", session.channel_label(c)),
         }
     }
+
+    /// The name of the value as a heading: "Event count", "% of parent", "Median FSC-A".
+    pub fn heading(&self, session: &Session) -> String {
+        match self {
+            PlateMetric::Count => "Event count".into(),
+            PlateMetric::Median(c) => format!("Median {}", session.channel_label(c)),
+            PlateMetric::Mean(c) => format!("Mean {}", session.channel_label(c)),
+            _ => self.label(session),
+        }
+    }
+
+    /// A well's value as text: counts and large values with thousands separators ("400,407"), percentages to one
+    /// decimal, small medians and means to two.
+    pub fn format(&self, v: f64) -> String {
+        match self {
+            PlateMetric::Count => group_digits(v, 0),
+            PlateMetric::PercentParent | PlateMetric::PercentTotal => group_digits(v, 1),
+            PlateMetric::Median(_) | PlateMetric::Mean(_) => group_digits(v, if v.abs() >= 100.0 { 0 } else { 2 }),
+        }
+    }
+}
+
+/// The plate's title: what each well shows, then the population ("Event count · All Events").
+pub fn plate_title(heading: &str, path: &[String]) -> String {
+    format!("{heading} · {}", crate::stats_table::pop_label(path))
+}
+
+/// `v` with `decimals` places and a comma between thousands: 400407 -> "400,407", -1234.5 (1) -> "-1,234.5".
+pub fn group_digits(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return "n/a".into();
+    }
+    let s = format!("{:.*}", decimals, v.abs());
+    let (int, frac) = s.split_once('.').map_or((s.as_str(), None), |(a, b)| (a, Some(b)));
+    let mut out = String::new();
+    if v < 0.0 && s.chars().any(|c| c.is_ascii_digit() && c != '0') {
+        out.push('-');
+    }
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Viridis (Smith and van der Walt, matplotlib 2015; CC0): a sequential scale that is perceptually uniform, so equal
+/// steps in value look like equal steps in colour, and that stays ordered in grey and for colour-blind readers. A
+/// rainbow puts most of its visible change in a few narrow bands and leaves wide stretches of values looking alike.
+/// Eleven samples of the scale, interpolated linearly; `t` in `[0, 1]` runs from dark purple to yellow.
+pub fn viridis(t: f64) -> [u8; 3] {
+    const STOPS: [[u8; 3]; 11] = [
+        [0x44, 0x01, 0x54],
+        [0x48, 0x24, 0x75],
+        [0x41, 0x44, 0x87],
+        [0x35, 0x5f, 0x8d],
+        [0x2a, 0x78, 0x8e],
+        [0x21, 0x91, 0x8c],
+        [0x22, 0xa8, 0x84],
+        [0x44, 0xbf, 0x70],
+        [0x7a, 0xd1, 0x51],
+        [0xbd, 0xdf, 0x26],
+        [0xfd, 0xe7, 0x25],
+    ];
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let x = t * (STOPS.len() - 1) as f64;
+    let i = (x.floor() as usize).min(STOPS.len() - 2);
+    let f = x - i as f64;
+    let (a, b) = (STOPS[i], STOPS[i + 1]);
+    [0, 1, 2].map(|k| (a[k] as f64 + f * (b[k] as f64 - a[k] as f64)).round() as u8)
+}
+
+/// Black or white, whichever reads better on `rgb` (for a value printed inside a well).
+pub fn ink_on(rgb: [u8; 3]) -> [u8; 3] {
+    let lum = 0.2126 * rgb[0] as f64 + 0.7152 * rgb[1] as f64 + 0.0722 * rgb[2] as f64;
+    if lum > 128.0 {
+        [0, 0, 0]
+    } else {
+        [255, 255, 255]
+    }
+}
+
+/// Round tick values for a scale from `lo` to `hi` (steps of 1, 2 or 5 times a power of ten, about `target` of
+/// them), with the step. A scale of one value has that one tick.
+pub fn nice_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
+    if !(lo.is_finite() && hi.is_finite()) {
+        return (vec![], 1.0);
+    }
+    if hi <= lo {
+        return (vec![lo], 1.0);
+    }
+    let raw = (hi - lo) / target.max(1) as f64;
+    let mag = 10f64.powf(raw.log10().floor());
+    let step = [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * mag).find(|s| *s >= raw * 0.999).unwrap_or(10.0 * mag);
+    let mut ticks = Vec::new();
+    let mut k = (lo / step).ceil();
+    while k * step <= hi + step * 1e-9 {
+        ticks.push(k * step);
+        k += 1.0;
+    }
+    (ticks, step)
+}
+
+/// A tick value as text: as many decimals as the step needs, thousands separated.
+pub fn fmt_tick(v: f64, step: f64) -> String {
+    let decimals = if step >= 1.0 { 0 } else { (-step.log10()).ceil().max(0.0) as usize };
+    group_digits(v, decimals)
+}
+
+/// The name of well `(row, col)`, zero-padded as plate files name them: "A01", "H12", "P24".
+pub fn well_name(rows_cols: (usize, usize)) -> String {
+    format!("{}{:02}", (b'A' + rows_cols.0 as u8) as char, rows_cols.1 + 1)
 }
 
 /// A plate with a value per well.
@@ -39,6 +156,14 @@ pub struct PlateMap {
     pub wells: Vec<Option<(usize, Option<f64>)>>,
     /// Samples with no well, and other things worth saying.
     pub notes: Vec<String>,
+    /// Samples with no well (no well keyword, no padded well in the name, or a well beyond the plate).
+    pub unplaced: Vec<usize>,
+    /// Wells claimed by more than one sample: `(well index, every sample claiming it)`; the first is shown.
+    pub shared: Vec<(usize, Vec<usize>)>,
+    /// Samples placed but without the population (their well is grey).
+    pub missing: Vec<usize>,
+    /// The name of every sample laid out, by sample index.
+    pub names: std::collections::BTreeMap<usize, String>,
 }
 
 /// `A1`, `a01`, `H 12`, `P-24` -> `(row, col)` from 0.
@@ -100,32 +225,50 @@ fn value(session: &mut Session, si: usize, path: &[String], metric: &PlateMetric
 
 /// Lay the samples on the plate: 96 wells (8 x 12) unless a well beyond H or 12 is seen, then 384 (16 x 24).
 pub fn plate_map(session: &mut Session, samples: &[usize], path: &[String], metric: &PlateMetric) -> PlateMap {
+    plate_map_sized(session, samples, path, metric, false)
+}
+
+/// The same; with `at_least_384` the plate is a 384-well plate even when every well fits on 96.
+pub fn plate_map_sized(session: &mut Session, samples: &[usize], path: &[String], metric: &PlateMetric, at_least_384: bool) -> PlateMap {
     let mut placed: Vec<(usize, (usize, usize))> = Vec::new();
     let mut notes = Vec::new();
+    let mut unplaced = Vec::new();
+    let mut names = std::collections::BTreeMap::new();
     for &si in samples {
         let s = session.sample(si);
+        names.insert(si, s.name.clone());
         match well_of(&s.name, &s.keywords) {
             Some(w) => placed.push((si, w)),
-            None => notes.push(format!("{}: no well ($WELLID keyword or a well like A01 in the name)", s.name)),
+            None => {
+                notes.push(format!("{}: no well ($WELLID keyword or a well like A01 in the name)", s.name));
+                unplaced.push(si);
+            }
         }
     }
-    let big = placed.iter().any(|(_, (r, c))| *r >= 8 || *c >= 12);
+    let big = at_least_384 || placed.iter().any(|(_, (r, c))| *r >= 8 || *c >= 12);
     let (rows, cols) = if big { (16, 24) } else { (8, 12) };
     let mut wells: Vec<Option<(usize, Option<f64>)>> = vec![None; rows * cols];
+    let mut shared: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut missing = Vec::new();
     for (si, (r, c)) in placed {
         let k = r * cols + c;
         if let Some((other, _)) = wells[k] {
             let name = |i: usize| session.sample(i).name.clone();
-            notes.push(format!("{}{}: {} and {} share the well; the first is shown", (b'A' + r as u8) as char, c + 1, name(other), name(si)));
+            notes.push(format!("{}: {} and {} share the well; the first is shown", well_name((r, c)), name(other), name(si)));
+            match shared.iter_mut().find(|(w, _)| *w == k) {
+                Some((_, v)) => v.push(si),
+                None => shared.push((k, vec![other, si])),
+            }
             continue;
         }
         let v = value(session, si, path, metric);
         if v.is_none() {
             notes.push(format!("{}: no population {} (or no events in it)", session.sample(si).name, crate::stats_table::pop_label(path)));
+            missing.push(si);
         }
         wells[k] = Some((si, v));
     }
-    PlateMap { rows, cols, wells, notes }
+    PlateMap { rows, cols, wells, notes, unplaced, shared, missing, names }
 }
 
 impl PlateMap {
@@ -166,46 +309,131 @@ impl PlateMap {
         out
     }
 
-    /// The plate as a figure: a circle per well filled by the pseudocolour scale, with the scale bar beneath.
-    pub fn figure(&self, title: &str, fmt: impl Fn(f64) -> String) -> Figure {
-        let cell = if self.cols > 12 { 18.0 } else { 30.0 };
-        let (left, top) = (24.0, 34.0);
-        let w = left + cell * self.cols as f32 + 12.0;
-        let h = top + cell * self.rows as f32 + 46.0;
-        let mut fig = Figure::new(w, h);
-        fig.push(Item::Text(Text::new(left, 14.0, title, 9.0).align(Align::Left, VAlign::Middle).bold()));
-        let grey = [120, 120, 120, 255];
-        for c in 0..self.cols {
-            fig.push(Item::Text(Text::new(left + cell * (c as f32 + 0.5), top - 8.0, (c + 1).to_string(), 7.0).align(Align::Center, VAlign::Middle).color(grey)));
+    /// Samples placed on the plate.
+    pub fn placed(&self) -> usize {
+        self.wells.iter().flatten().count()
+    }
+
+    /// "96 wells · 21 samples placed", with what could not be placed.
+    pub fn header(&self) -> String {
+        let n = self.placed();
+        let mut h = format!("{} wells · {n} sample{} placed", self.rows * self.cols, if n == 1 { "" } else { "s" });
+        if !self.unplaced.is_empty() {
+            h.push_str(&format!(" · {} with no well", self.unplaced.len()));
         }
+        if !self.shared.is_empty() {
+            h.push_str(&format!(" · {} well{} claimed twice", self.shared.len(), if self.shared.len() == 1 { "" } else { "s" }));
+        }
+        h
+    }
+
+    /// The placement problems as plain sentences, for the list under the plate: wells claimed by more than one
+    /// sample, then samples with no well.
+    pub fn problems(&self) -> Vec<String> {
+        let name = |i: &usize| self.names.get(i).cloned().unwrap_or_else(|| format!("sample {i}"));
+        let mut out: Vec<String> = self
+            .shared
+            .iter()
+            .map(|(k, v)| {
+                let others: Vec<String> = v[1..].iter().map(name).collect();
+                format!("{}: claimed by {} and {}; {} is shown", well_name((k / self.cols, k % self.cols)), name(&v[0]), others.join(" and "), name(&v[0]))
+            })
+            .collect();
+        out.extend(self.unplaced.iter().map(|i| format!("No well: {}", name(i))));
+        out
+    }
+
+    /// The plate as a figure in points: a circle per well filled from the viridis scale (outlined when empty, grey
+    /// when the sample lacks the population), row letters and column numbers, the colour scale beside the plate with
+    /// round ticks, and the placement problems listed under it. With `values`, each well also prints its value when
+    /// the well is wide enough to hold it.
+    pub fn figure(&self, title: &str, fmt: impl Fn(f64) -> String, values: bool) -> Figure {
+        let big = self.cols > 12;
+        let cell: f32 = if big { 20.0 } else { 36.0 };
+        let rad = cell * 0.42;
+        let (left, top) = (30.0, 58.0);
+        let (pw, ph) = (cell * self.cols as f32, cell * self.rows as f32);
+        let grey = [110, 110, 110, 255];
+        let line = [190, 190, 190, 255];
+        let range = self.range();
+        let (ticks, step) = range.map_or((vec![], 1.0), |(a, b)| nice_ticks(a, b, 5));
+        let tick_w = ticks.iter().map(|t| crate::figure::text_width(&fmt_tick(*t, step), 7.5, false)).fold(0.0f32, f32::max);
+        let range_txt = range.map(|(a, b)| if b > a { format!("{} – {}", fmt(a), fmt(b)) } else { fmt(a) });
+        let range_w = range_txt.as_ref().map_or(0.0, |t| crate::figure::text_width(t, 7.0, false));
+        let (bx, bw) = (left + pw + 22.0, 11.0);
+        let problems = self.problems();
+        let shown = problems.len().min(8);
+        let w = (bx + bw + 6.0 + tick_w).max(bx + range_w).max(left + pw) + 14.0;
+        let w = w.max(crate::figure::text_width(title, 11.0, true) + left + 10.0);
+        let w = problems.iter().take(shown).map(|p| crate::figure::text_width(p, 7.5, false) + left).fold(w, f32::max);
+        let below = if problems.is_empty() { 0.0 } else { 22.0 + 11.0 * (shown + usize::from(problems.len() > shown)) as f32 };
+        let h = top + ph + 16.0 + below + 8.0;
+        let mut fig = Figure::new(w, h);
+        fig.push(Item::Text(Text::new(left - 16.0, 18.0, title, 11.0).align(Align::Left, VAlign::Middle).bold()));
+        fig.push(Item::Text(Text::new(left - 16.0, 33.0, self.header(), 8.0).align(Align::Left, VAlign::Middle).color(grey)));
+        // the plate: a light outline round the wells, then the labels and the wells
+        fig.push(Item::Rect { x: left - 4.0, y: top - 4.0, w: pw + 8.0, h: ph + 8.0, fill: None, stroke: Some(Stroke::new(line, 0.6)) });
+        let lab = if big { 6.0 } else { 7.5 };
+        for c in 0..self.cols {
+            fig.push(Item::Text(Text::new(left + cell * (c as f32 + 0.5), top - 11.0, (c + 1).to_string(), lab).align(Align::Center, VAlign::Middle).color(grey)));
+        }
+        let shared: Vec<usize> = self.shared.iter().map(|(k, _)| *k).collect();
         for r in 0..self.rows {
-            fig.push(Item::Text(Text::new(left - 10.0, top + cell * (r as f32 + 0.5), ((b'A' + r as u8) as char).to_string(), 7.0).align(Align::Center, VAlign::Middle).color(grey)));
+            fig.push(Item::Text(Text::new(left - 13.0, top + cell * (r as f32 + 0.5), ((b'A' + r as u8) as char).to_string(), lab).align(Align::Center, VAlign::Middle).color(grey)));
             for c in 0..self.cols {
+                let k = r * self.cols + c;
                 let (cx, cy) = (left + cell * (c as f32 + 0.5), top + cell * (r as f32 + 0.5));
-                let rad = cell * 0.42;
-                let pts: Vec<(f32, f32)> = (0..24).map(|k| {
-                    let a = k as f32 / 24.0 * std::f32::consts::TAU;
+                let pts: Vec<(f32, f32)> = (0..48).map(|i| {
+                    let a = i as f32 / 48.0 * std::f32::consts::TAU;
                     (cx + rad * a.cos(), cy + rad * a.sin())
                 }).collect();
-                let fill = match self.wells[r * self.cols + c] {
-                    None => None,
-                    Some((_, None)) => Some([225, 225, 225, 255]),
-                    Some((_, Some(v))) => {
-                        let [r8, g8, b8] = crate::density::pseudocolor(self.t(v));
-                        Some([r8, g8, b8, 255])
-                    }
+                let (fill, label) = match self.wells[k] {
+                    None => (None, None),
+                    Some((_, None)) => (Some([215, 215, 215]), None),
+                    Some((_, Some(v))) => (Some(viridis(self.t(v))), Some(fmt(v))),
                 };
-                fig.push(Item::Poly { pts, closed: true, fill, stroke: Some(Stroke::new([170, 170, 170, 255], 0.6)) });
+                let stroke = if shared.contains(&k) { Stroke::new([214, 110, 0, 255], 1.6) } else if fill.is_some() { Stroke::new([255, 255, 255, 255], 0.4) } else { Stroke::new(line, 0.7) };
+                fig.push(Item::Poly { pts, closed: true, fill: fill.map(|[a, b, c]| [a, b, c, 255]), stroke: Some(stroke) });
+                if let (true, Some(t), Some(rgb)) = (values, label, fill) {
+                    let size = (cell * 0.2).min(7.0);
+                    if crate::figure::text_width(&t, size, false) <= 2.0 * rad * 0.88 && size >= 4.5 {
+                        let [a, b, c] = ink_on(rgb);
+                        fig.push(Item::Text(Text::new(cx, cy, t, size).align(Align::Center, VAlign::Middle).color([a, b, c, 255])));
+                    }
+                }
             }
         }
-        // the scale bar
-        if let Some((a, b)) = self.range() {
-            let (bx, by, bw) = (left, top + cell * self.rows as f32 + 14.0, cell * self.cols as f32 * 0.6);
-            let px = 64u32;
-            let rgb: Vec<u8> = (0..px).flat_map(|i| crate::density::pseudocolor(i as f64 / (px - 1) as f64)).collect();
-            fig.push(Item::Image { x: bx, y: by, w: bw, h: 8.0, px_w: px, px_h: 1, rgb });
-            fig.push(Item::Text(Text::new(bx, by + 18.0, fmt(a), 7.0).align(Align::Left, VAlign::Middle)));
-            fig.push(Item::Text(Text::new(bx + bw, by + 18.0, fmt(b), 7.0).align(Align::Right, VAlign::Middle)));
+        // the colour scale beside the plate: high at the top, round ticks, the range shown under it
+        if let Some((a, b)) = range {
+            let (by, bh) = (top, ph);
+            let strips = 96;
+            for i in 0..strips {
+                let t = 1.0 - (i as f64 + 0.5) / strips as f64;
+                let [r8, g8, b8] = viridis(t);
+                let y0 = by + bh * i as f32 / strips as f32;
+                fig.push(Item::Rect { x: bx, y: y0, w: bw, h: bh / strips as f32 + 0.35, fill: Some([r8, g8, b8, 255]), stroke: None });
+            }
+            fig.push(Item::Rect { x: bx, y: by, w: bw, h: bh, fill: None, stroke: Some(Stroke::new(line, 0.5)) });
+            for tv in &ticks {
+                let f = if b > a { ((tv - a) / (b - a)) as f32 } else { 0.5 };
+                let y = by + bh * (1.0 - f);
+                fig.push(Item::Line { a: (bx + bw, y), b: (bx + bw + 3.0, y), stroke: Stroke::new(grey, 0.6) });
+                fig.push(Item::Text(Text::new(bx + bw + 5.0, y, fmt_tick(*tv, step), 7.5).align(Align::Left, VAlign::Middle).color([60, 60, 60, 255])));
+            }
+            if let Some(t) = range_txt {
+                fig.push(Item::Text(Text::new(bx, by + bh + 12.0, t, 7.0).align(Align::Left, VAlign::Middle).color(grey)));
+            }
+        }
+        // what could not be placed, listed plainly
+        if !problems.is_empty() {
+            let y0 = top + ph + 26.0;
+            fig.push(Item::Text(Text::new(left - 16.0, y0, "Placement problems", 8.0).align(Align::Left, VAlign::Middle).bold().color([150, 75, 0, 255])));
+            for (i, p) in problems.iter().take(shown).enumerate() {
+                fig.push(Item::Text(Text::new(left - 16.0, y0 + 11.0 * (i + 1) as f32, p.clone(), 7.5).align(Align::Left, VAlign::Middle).color([60, 60, 60, 255])));
+            }
+            if problems.len() > shown {
+                fig.push(Item::Text(Text::new(left - 16.0, y0 + 11.0 * (shown + 1) as f32, format!("and {} more", problems.len() - shown), 7.5).align(Align::Left, VAlign::Middle).color(grey)));
+            }
         }
         fig
     }
@@ -240,6 +468,74 @@ mod tests {
     }
 
     #[test]
+    fn numbers_get_thousands_separators_and_the_scale_is_viridis_with_round_ticks() {
+        assert_eq!(group_digits(400407.0, 0), "400,407");
+        assert_eq!(group_digits(92550.4, 0), "92,550");
+        assert_eq!(group_digits(-1234.5, 1), "-1,234.5");
+        assert_eq!(group_digits(-0.001, 1), "0.0", "no negative zero");
+        assert_eq!(group_digits(999.0, 0), "999");
+        assert_eq!(PlateMetric::Count.format(3266468.0), "3,266,468");
+        assert_eq!(PlateMetric::PercentParent.format(12.345), "12.3");
+        assert_eq!(PlateMetric::Median("FSC-A".into()).format(17024.4), "17,024");
+        assert_eq!(PlateMetric::Median("FSC-A".into()).format(99.5), "99.50");
+        assert_eq!(plate_title("Event count", &[]), "Event count · All Events");
+        assert_eq!(well_name((2, 1)), "C02");
+        // viridis: dark purple to yellow, lightness rising all the way (a rainbow's does not)
+        assert_eq!(viridis(0.0), [0x44, 0x01, 0x54]);
+        assert_eq!(viridis(1.0), [0xfd, 0xe7, 0x25]);
+        assert_eq!(viridis(0.5), [0x21, 0x91, 0x8c]);
+        let lum = |c: [u8; 3]| 0.2126 * c[0] as f64 + 0.7152 * c[1] as f64 + 0.0722 * c[2] as f64;
+        let l: Vec<f64> = (0..=50).map(|i| lum(viridis(i as f64 / 50.0))).collect();
+        assert!(l.windows(2).all(|w| w[1] > w[0]), "{l:?}");
+        assert_eq!(ink_on(viridis(0.0)), [255, 255, 255]);
+        assert_eq!(ink_on(viridis(1.0)), [0, 0, 0]);
+        // ticks: round steps inside the range
+        let (t, step) = nice_ticks(92550.0, 400407.0, 5);
+        assert_eq!((t.clone(), step), (vec![100000.0, 200000.0, 300000.0, 400000.0], 100000.0));
+        assert_eq!(t.iter().map(|v| fmt_tick(*v, step)).collect::<Vec<_>>(), vec!["100,000", "200,000", "300,000", "400,000"]);
+        let (t, step) = nice_ticks(0.12, 0.93, 4);
+        assert_eq!(step, 0.2);
+        assert_eq!(t.iter().map(|v| fmt_tick(*v, step)).collect::<Vec<_>>(), vec!["0.2", "0.4", "0.6", "0.8"]);
+        assert_eq!(nice_ticks(5.0, 5.0, 5).0, vec![5.0]);
+    }
+
+    #[test]
+    fn the_export_picture_has_the_clean_title_separated_numbers_and_no_rainbow() {
+        let mut s = Session::new();
+        for (name, n) in [("p_A01.fcs", 92_550usize), ("p_C02.fcs", 400_407), ("p_D04.fcs", 170_652)] {
+            let ev: Vec<f32> = (0..n).flat_map(|i| [(i % 1000) as f32, 1.0]).collect();
+            s.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A"], vec![1024.0; 2], ev));
+        }
+        let m = plate_map(&mut s, &[0, 1, 2], &[], &PlateMetric::Count);
+        let title = plate_title(&PlateMetric::Count.heading(&s), &[]);
+        let fig = m.figure(&title, |v| PlateMetric::Count.format(v), true);
+        let texts = fig.texts();
+        assert_eq!(texts[0], "Event count · All Events");
+        assert_eq!(texts[1], "96 wells · 3 samples placed");
+        for want in ["100,000", "400,000", "92,550 – 400,407", "400,407"] {
+            assert!(texts.iter().any(|t| t == want), "{want} in {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t.contains("400407") || t.contains('—') || t.contains("(s)")), "{texts:?}");
+        // every coloured well and every strip of the scale is a viridis colour; none is the rainbow's red
+        let fills: Vec<[u8; 4]> = fig.items.iter().filter_map(|i| match i {
+            Item::Poly { fill: Some(f), .. } | Item::Rect { fill: Some(f), .. } => Some(*f),
+            _ => None,
+        }).collect();
+        assert!(fills.contains(&[0x44, 0x01, 0x54, 255]) && fills.contains(&[0xfd, 0xe7, 0x25, 255]), "the lowest well is dark purple, the highest yellow");
+        assert!(!fills.iter().any(|f| f[..3] == crate::density::pseudocolor(1.0)), "no pseudocolour red");
+        assert!(!fig.items.iter().any(|i| matches!(i, Item::Image { .. })), "the scale is vector strips, not a bitmap");
+        // the picture is written as SVG and PNG
+        assert!(sf_core::xml::parse(&crate::figure::to_svg(&fig)).is_ok());
+        let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 110.0, false).unwrap(), 110.0).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        // a 384-well plate when asked, even with every well on 96
+        let big = plate_map_sized(&mut s, &[0, 1, 2], &[], &PlateMetric::Count, true);
+        assert_eq!((big.rows, big.cols, big.wells[24 + 1].map(|w| w.0)), (16, 24, None));
+        assert_eq!(big.wells[2 * 24 + 1].map(|w| w.0), Some(1));
+        assert!(big.header().starts_with("384 wells · 3 samples placed"));
+    }
+
+    #[test]
     fn a_plate_map_puts_each_sample_in_its_well_with_its_value() {
         let mut s = Session::new();
         for (name, n) in [("x_A01.fcs", 100usize), ("x_A02.fcs", 300), ("x_H12.fcs", 50), ("x_A01_again.fcs", 10), ("blank.fcs", 5)] {
@@ -260,8 +556,13 @@ mod tests {
         assert_eq!(med.wells[1], Some((1, Some(149.5))));
         let txt = m.to_text(|v| format!("{v:.0}"));
         assert!(txt.lines().nth(1).unwrap().starts_with("A\t100\t300\t."), "{txt}");
-        let fig = m.figure("Count", |v| format!("{v:.0}"));
-        assert!(fig.texts().contains(&"H".to_string()) && fig.texts().contains(&"300".to_string()));
+        let fig = m.figure("Event count · All Events", |v| PlateMetric::Count.format(v), true);
+        let texts = fig.texts();
+        assert!(texts.contains(&"H".to_string()) && texts.contains(&"300".to_string()), "{texts:?}");
+        assert!(texts.contains(&"96 wells · 3 samples placed · 1 with no well · 1 well claimed twice".to_string()), "{texts:?}");
+        assert_eq!(m.problems(), vec!["A01: claimed by x_A01.fcs and x_A01_again.fcs; x_A01.fcs is shown".to_string(), "No well: blank.fcs".to_string()]);
+        assert!(texts.contains(&"Placement problems".to_string()) && texts.contains(&"No well: blank.fcs".to_string()), "the problems are listed under the plate");
+        assert_eq!((m.unplaced.clone(), m.shared.clone(), m.missing.clone()), (vec![4], vec![(0, vec![0, 3])], vec![]));
         // a well beyond row H makes it a 384-well plate
         s.add_sample(LoadedSample::synthetic("x_P24.fcs", &["FSC-A", "SSC-A"], vec![1024.0; 2], vec![1.0, 1.0]));
         let big = plate_map(&mut s, &[0, 5], &[], &PlateMetric::PercentTotal);
