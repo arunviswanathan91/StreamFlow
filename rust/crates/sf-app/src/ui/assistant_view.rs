@@ -323,6 +323,7 @@ impl App {
             })
             .response
             .on_hover_text("What happens when an AI app sends a command and no StreamFLOW window is open: open one, work on a copy of the data with no window, or answer that StreamFLOW is closed.");
+            ui.horizontal(|ui| self.ask_first_switch(ui));
             ui.separator();
             egui::ScrollArea::vertical().id_salt("agents_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 self.ai_apps_section(ui);

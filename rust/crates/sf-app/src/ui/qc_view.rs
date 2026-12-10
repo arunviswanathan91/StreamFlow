@@ -85,6 +85,10 @@ pub struct State {
     /// part removed, the run's trace).
     pub clean_method: usize,
     pub(crate) cleaned: Option<(usize, usize, R<(Vec<bool>, String, QcTrace)>)>,
+    /// Before and after cleaning: the two channels of the paired plots (empty: forward against side scatter) and the
+    /// last figure as (sample, method, axes, picture and the channels' changes).
+    pub ba_axes: Option<(String, String)>,
+    pub(crate) ba: Option<(usize, usize, Option<(String, String)>, R<(TextureHandle, crate::qc_compare::BeforeAfter)>)>,
 }
 
 impl State {
@@ -568,6 +572,83 @@ impl App {
                 });
             }
         });
+        Self::qc_panel(ui, "Before and after cleaning", "qc_report", |ui| {
+            self.qc_before_after(ui, si, m, &keep);
+        });
+    }
+
+    /// Before and after cleaning: all, kept and removed events on shared axes, the run with the removed events marked,
+    /// each fluorescence channel's histogram before and after, and how far each channel's median moved
+    /// (`crate::qc_compare`, the same figure `qc_report` saves).
+    fn qc_before_after(&mut self, ui: &mut egui::Ui, si: usize, m: usize, keep: &[bool]) {
+        let channels = self.session.sample(si).channels.clone();
+        let current = self.qc.ba_axes.clone().or_else(|| crate::qc_compare::default_axes(self.session.sample(si)));
+        let Some((mut cx, mut cy)) = current.clone() else { return };
+        ui.horizontal(|ui| {
+            for (label, id, v) in [("X", "qc_ba_x", &mut cx), ("Y", "qc_ba_y", &mut cy)] {
+                ui.label(label);
+                theme::combo(id).width(170.0).selected_text(v.clone()).show_ui(ui, |ui| {
+                    for c in &channels {
+                        ui.selectable_value(v, c.clone(), c.as_str());
+                    }
+                });
+            }
+        });
+        if Some((cx.clone(), cy.clone())) != current {
+            self.qc.ba_axes = Some((cx.clone(), cy.clone()));
+        }
+        let want = self.qc.ba_axes.clone();
+        let stale = !matches!(&self.qc.ba, Some((a, b, ax, _)) if *a == si && *b == m && *ax == want);
+        if stale {
+            let s = self.session.sample(si);
+            let title = format!("{} · {} · before and after cleaning", s.name.trim_end_matches(".fcs"), CLEAN_METHODS[m].1);
+            let r = crate::qc_compare::before_after(s, keep, Some((cx.as_str(), cy.as_str())), &title, 12).and_then(|ba| {
+                let pic = crate::raster::rasterize(&ba.figure, 110.0, false)?;
+                let tex = ui.ctx().load_texture(format!("qc-ba-{si}"), egui::ColorImage::from_rgba_unmultiplied([pic.width as usize, pic.height as usize], &pic.rgba), TextureOptions::LINEAR);
+                Ok((tex, ba))
+            });
+            self.qc.ba = Some((si, m, want, r));
+        }
+        match &self.qc.ba.as_ref().unwrap().3 {
+            Ok((tex, ba)) => {
+                let w = ui.available_width().min(900.0);
+                let sz = tex.size_vec2();
+                ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(w, w * sz.y / sz.x.max(1.0))));
+                ui.add_space(4.0);
+                if !ba.changes.is_empty() {
+                    theme::caption(ui, "Each fluorescence channel on its axis scale, largest move first: median before -> after, in robust SDs of all events.");
+                    egui::Grid::new("qc_ba_changes").num_columns(5).striped(true).spacing([18.0, 2.0]).show(ui, |ui| {
+                        for h in ["Channel", "Median before", "Median after", "Move (SD)", "Removed events' median"] {
+                            ui.label(RichText::new(h).color(theme::muted()).size(11.5));
+                        }
+                        ui.end_row();
+                        let mut v: Vec<&crate::qc_compare::ChannelChange> = ba.changes.iter().collect();
+                        v.sort_by(|a, b| b.shift_sd().abs().total_cmp(&a.shift_sd().abs()));
+                        for c in v.into_iter().take(12) {
+                            ui.label(c.channel.as_str());
+                            ui.label(fmt_val(c.median_before));
+                            ui.label(fmt_val(c.median_after));
+                            let t = RichText::new(format!("{:+.2}", c.shift_sd()));
+                            ui.label(if c.shift_sd().abs() >= 0.2 { t.color(theme::warn()) } else { t });
+                            ui.label(if c.median_removed.is_finite() { fmt_val(c.median_removed) } else { "-".into() });
+                            ui.end_row();
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                if ui.button("Save as PDF…").on_hover_text("The figure above as a vector PDF (qc_report saves the same).").clicked() {
+                    let name = format!("{} QC before-after.pdf", self.session.sample(si).name.trim_end_matches(".fcs"));
+                    if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(name).save_file() {
+                        let bytes = crate::figure::to_pdf(std::slice::from_ref(&ba.figure), "QC before and after");
+                        self.status = match std::fs::write(&p, bytes) {
+                            Ok(()) => format!("Saved {}", p.display()),
+                            Err(e) => format!("Could not save {}: {e}", p.display()),
+                        };
+                    }
+                }
+            }
+            Err(e) => theme::caption(ui, e.clone()),
+        }
     }
 
     /// The population picker the bead, Levey-Jennings and detection-limit views share (sample 0's tree).

@@ -243,6 +243,11 @@ impl App {
                         ui.label(RichText::new("Open a population in the Workstation first.").color(theme::muted()));
                         return;
                     };
+                    if ui.button("Range gate from percentiles…").on_hover_text("A range gate on one channel whose edges are percentiles of this population, or a factor times one (2 × median); worked out again on every sample").clicked() {
+                        ui.close_menu();
+                        self.open_range_gate(id);
+                    }
+                    ui.separator();
                     for (t, key) in [(Tool::Pointer, "N"), (Tool::Polygon, "P"), (Tool::Rectangle, "R"), (Tool::Ellipse, "E"), (Tool::Interval, "I"), (Tool::Quadrant, "Q"), (Tool::Bisector, "B"), (Tool::Wand, "W"), (Tool::Lasso, "L")] {
                         let usable = w.kind != PlotKind::Histogram || matches!(t, Tool::Interval | Tool::Pointer | Tool::Bisector | Tool::Wand);
                         let b = egui::Button::new(format!("{}  {}", if w.tool == t { "●" } else { "    " }, t.label())).shortcut_text(key).min_size(Vec2::new(230.0, 0.0));

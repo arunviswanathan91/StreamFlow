@@ -268,11 +268,26 @@ impl App {
                 ui.label(RichText::new(format!("Session mode: {}", m.label())).size(11.5).color(theme::muted()))
                     .on_hover_text(format!("{} Set when the agent's MCP session starts; it cannot be changed here.", mode_tip(m)));
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(6.0);
-                ui.label(RichText::new("Ctrl+Z undoes the last change").size(11.0).color(theme::muted()));
-            });
+            ui.add_space(8.0);
+            self.ask_first_switch(ui);
+            let waiting = self.pending_proposals();
+            if waiting > 0 {
+                theme::pill(ui, theme::Pill::Warn, &format!("{waiting} waiting for you"));
+            }
+            // the hint goes when the row is too narrow for it (the switch and the pill come first)
+            if ui.available_width() > 160.0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Ctrl+Z undoes the last change").size(11.0).color(theme::muted()));
+                });
+            }
         });
+        if self.pending_proposals() > 0 {
+            egui::Frame::group(ui.style()).fill(theme::warn_bg()).show(ui, |ui| {
+                ui.label(RichText::new("Waiting for you").strong());
+                self.proposal_cards(ui, false);
+            });
+        }
         if self.ai.activity.is_empty() {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -629,7 +644,12 @@ impl App {
         let c = egui::pos2(r.rect.left() - 5.0, r.rect.center().y);
         ui.painter().circle_filled(c, 3.5, dot);
         ui.add_space(14.0);
-        if r.clicked() {
+        let waiting = self.pending_proposals();
+        let w = (waiting > 0).then(|| {
+            ui.add(egui::Button::new(RichText::new(format!("{waiting} waiting")).size(11.0).color(theme::warn())).fill(theme::warn_bg()).small())
+                .on_hover_text("An agent's change waits for you to accept or reject it. Show it in the Activity panel")
+        });
+        if r.clicked() || w.is_some_and(|w| w.clicked()) {
             self.open_activity(None);
         }
     }

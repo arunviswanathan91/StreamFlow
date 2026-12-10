@@ -7759,6 +7759,8 @@ fn ask_before_each_change_holds_an_agents_changes_until_the_user_decides() {
     assert!(!look.is_error && look.data.is_some(), "a look goes ahead, with its numbers: {}", look.text);
     assert!(app.session.tree(0).find(&["Cells"]).is_none(), "nothing changed before the user decided");
     assert_eq!(app.pending_proposals(), 1);
+    let text = drawn_text(&frame(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "An AI agent asks to make a change") && text.iter().any(|t| t == "Accept") && text.iter().any(|t| t.contains("test-agent 1.0")), "{text:?}");
     // the agent's server asks; the user accepts; the next ask returns the command's own answer
     let status = app.proposal_request(&j(r#"{"proposal":1}"#));
     assert_eq!(status.data.as_ref().and_then(|d| d.get("state")).and_then(sf_core::json::Json::as_str), Some("pending"));
@@ -7789,6 +7791,69 @@ fn ask_before_each_change_holds_an_agents_changes_until_the_user_decides() {
     assert!(app.maybe_hold("create_gate", &j(CELLS), None, None).is_none(), "switched off: applied at once");
     server.stop();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_range_gate_dialog_shows_the_count_before_the_gate_is_made_refuses_bad_settings_and_warns_on_a_negative_median() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let two = |app: &mut App| {
+        frame(app, &ctx);
+        drawn_text(&frame(app, &ctx))
+    };
+    // top 10 % of CD3-A: the preview counts 300 of 3,000 and the gate made keeps the same events
+    app.range_dlg = Some(super::range_gate::Dlg::new(0, GateTree::ROOT, "CD3-A"));
+    let text = two(&mut app);
+    assert!(text.iter().any(|t| t == "Range gate from percentiles") && text.iter().any(|t| t.starts_with("300 events · 10.00 % of the parent")), "{text:?}");
+    app.range_dlg.as_mut().unwrap().lo = 95.0;
+    app.range_dlg.as_mut().unwrap().hi = 90.0;
+    let text = two(&mut app);
+    assert!(text.iter().any(|t| t == "The From percentile must be below the To percentile."), "{text:?}");
+    app.range_dlg.as_mut().unwrap().hi = 100.0;
+    two(&mut app);
+    let name = app.range_dlg.as_ref().unwrap().name.clone();
+    assert_eq!(name, "CD3 P95-P100");
+    // Make gate, as the button does
+    let d = app.range_dlg.take().unwrap();
+    let scale = app.scale_of(0, "CD3-A");
+    let n = app.session.add_percentile_gate(0, GateTree::ROOT, &d.chan, &scale, d.lo, d.hi, &name).unwrap();
+    assert_eq!(app.session.count(0, n), 150);
+    // a tethered gate on a channel whose median is below zero: the dialog says the edge moved down
+    let mut rng = Rng::new(5);
+    let events = (0..2000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 40.0 - 52.0) as f32]).collect();
+    app.session.add_sample(LoadedSample::synthetic("neg.fcs", &["FSC-A", "BV421-A"], vec![262_144.0; 2], events));
+    let mut d = super::range_gate::Dlg::new(1, GateTree::ROOT, "BV421-A");
+    d.tethered = true;
+    app.range_dlg = Some(d);
+    let text = two(&mut app);
+    assert!(text.iter().any(|t| t.contains("at or below zero moves the edge down")), "{text:?}");
+    assert!(text.iter().any(|t| t == "Make gate"), "{text:?}");
+}
+
+#[test]
+fn a_waiting_change_can_go_to_the_activity_panel_and_its_window_can_be_closed_until_the_next_one() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.set_ask_first(true);
+    app.maybe_hold("create_gate", &j(CELLS), None, Some("test-agent 1.0".into())).expect("held");
+    let two = |app: &mut App| { frame(app, &ctx); drawn_text(&frame(app, &ctx)) };
+    let title = |t: &Vec<String>| t.iter().any(|t| t == "An AI agent asks to make a change");
+    let text = two(&mut app);
+    assert!(title(&text) && text.iter().any(|t| t == "Review in the Activity panel") && text.iter().any(|t| t == "1 waiting"), "{text:?}");
+    // closed with its x: the window goes, the change still waits (badge), until a newer change arrives
+    app.proposals.closed_at = Some(1);
+    let text = two(&mut app);
+    assert!(!title(&text) && text.iter().any(|t| t == "1 waiting"), "{text:?}");
+    app.maybe_hold("rename_population", &j(r#"{"population":["Cells"],"new_name":"X"}"#), None, None).unwrap();
+    assert!(title(&two(&mut app)), "a newer change shows the window again");
+    // "Review in the Activity panel": no window; the cards, with Accept, are in the Activity panel
+    app.proposals.docked = true;
+    app.open_activity(None);
+    let text = two(&mut app);
+    assert!(!title(&text), "docked: no floating window");
+    assert!(text.iter().any(|t| t == "Waiting for you") && text.iter().any(|t| t == "Accept") && text.iter().any(|t| t == "Show as a window"), "{text:?}");
+    assert!(app.decide_proposal(1, true) && app.session.tree(0).find(&["Cells"]).is_some());
+    app.set_ask_first(false);
 }
 
 #[test]

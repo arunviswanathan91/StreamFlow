@@ -40,6 +40,7 @@ mod assistant_scaling;
 mod assistant_hyperfinder;
 pub use assistant_discover::MAX_WAIT_S;
 mod boolean_view;
+mod range_gate;
 mod agent_dock;
 mod proposals;
 mod assistant_replay;
@@ -253,6 +254,8 @@ pub struct App {
     pub proposals: proposals::State,
     /// Gate > Boolean population dialog.
     pub(crate) bool_dlg: boolean_view::State,
+    /// Gate ▸ Range gate from percentiles… while it is open.
+    pub(crate) range_dlg: Option<range_gate::Dlg>,
 }
 
 /// A request to save this app's own rendering as a PNG and quit (for documentation and checks); it only ever
@@ -317,6 +320,7 @@ impl App {
             agent: agent_dock::State::default(),
             proposals: proposals::State::default(),
             bool_dlg: boolean_view::State::default(),
+            range_dlg: None,
         }
     }
 
@@ -560,7 +564,9 @@ impl App {
         }
         self.shortcuts_window(ctx);
         self.assistant_panel(ctx);
+        self.proposals_window(ctx);
         self.boolean_window(ctx);
+        self.range_gate_window(ctx);
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| {
             // screens with no side dock draw no dock at all: their Activity dock comes first
             if docks::sides(self.module).iter().all(|(_, t)| t.is_none()) {

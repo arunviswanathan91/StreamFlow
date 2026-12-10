@@ -54,7 +54,11 @@ impl App {
             }
         });
         ui.separator();
-        // plain entries with FlowJo's common settings; other percentiles and factors through the agent (create_gate)
+        // FlowJo's common settings as plain entries; any other percentile or factor in the dialog
+        if ui.button("Range gate from percentiles…").on_hover_text("Choose the percentiles, or a factor times one, and see the count before the gate is made").clicked() {
+            ui.close_menu();
+            self.open_range_gate(id);
+        }
         if ui.button(format!("Top 10 % of {xw} (percentile gate)")).on_hover_text("From the 90th percentile of this population up; the edge is recomputed for every sample").clicked() {
             ui.close_menu();
             let name = format!("{xw} top 10%");

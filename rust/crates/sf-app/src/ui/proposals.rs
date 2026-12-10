@@ -11,9 +11,10 @@
 //! rejected. Nothing is run before the user accepts; an accepted change is one undo step like any other, and both
 //! decisions go in the Analysis Log with the agent's name.
 
-use super::App;
+use super::{theme, App};
 use crate::assist::modes::Mode;
 use crate::assist::ToolOutput;
+use eframe::egui::{self, RichText};
 use sf_core::json::Json;
 
 /// What became of a proposal.
@@ -65,11 +66,31 @@ pub struct State {
     next: usize,
     /// The user's switch: hold every agent change for review, whatever mode the agent's session runs in.
     pub ask_first: Option<bool>,
+    /// The user moved the proposals into the Activity panel ("Review in the Activity panel"): no floating window.
+    pub docked: bool,
+    /// The floating window was closed with its x: it stays closed until a newer proposal than this one arrives.
+    pub closed_at: Option<usize>,
 }
 
 /// The user's switch as saved in the agent settings (off unless switched on).
 pub fn saved_ask_first() -> bool {
     !cfg!(test) && crate::assist::settings().get("ask_first").and_then(Json::as_bool).unwrap_or(false)
+}
+
+/// A proposal's arguments as short lines a person reads: `name: "CD3+"`, `x_min: 2000`.
+pub fn argument_lines(input: &Json) -> Vec<String> {
+    match input {
+        Json::Obj(m) => m
+            .iter()
+            .map(|(k, v)| {
+                let t = v.write();
+                let t = if t.chars().count() > 90 { format!("{}…", t.chars().take(90).collect::<String>()) } else { t };
+                format!("{k}: {t}")
+            })
+            .collect(),
+        Json::Null => vec![],
+        other => vec![other.write()],
+    }
 }
 
 impl App {
@@ -173,6 +194,123 @@ impl App {
 
     pub fn pending_proposals(&self) -> usize {
         self.proposals.list.iter().filter(|p| p.decision == Decision::Pending).count()
+    }
+
+    /// The window that asks the user, over every screen, while any proposal waits.
+    pub(crate) fn proposals_window(&mut self, ctx: &egui::Context) {
+        let Some(newest) = self.proposals.list.iter().filter(|p| p.decision == Decision::Pending).map(|p| p.id).max() else {
+            return;
+        };
+        if self.proposals.docked || self.proposals.closed_at.is_some_and(|c| c >= newest) {
+            return;
+        }
+        let mut open = true;
+        let screen = ctx.screen_rect();
+        // movable: it starts at the top right of the plot area, and the user drags it wherever it covers nothing
+        egui::Window::new(RichText::new("An AI agent asks to make a change").strong())
+            .id(egui::Id::new("agent_proposals"))
+            .default_pos([screen.right() - 396.0, screen.top() + 64.0])
+            .movable(true)
+            .constrain(true)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .open(&mut open)
+            .show(ctx, |ui| self.proposal_cards(ui, true));
+        if !open {
+            self.proposals.closed_at = Some(newest);
+            self.status = "The agent's change still waits: it is in the Activity panel (the badge shows how many).".into();
+        }
+    }
+
+    /// The waiting proposals with Accept, Reject and a reason, in the floating window (`floating`) or at the top of
+    /// the Activity panel.
+    pub(crate) fn proposal_cards(&mut self, ui: &mut egui::Ui, floating: bool) {
+        let mut decide: Option<(usize, bool)> = None;
+        let mut switch_off = false;
+        let mut dock = None;
+        let ask = self.proposals.ask_first == Some(true);
+        let links = |ui: &mut egui::Ui, dock: &mut Option<bool>, switch_off: &mut bool, ask: bool| {
+            ui.horizontal_wrapped(|ui| {
+                if floating {
+                    if ui.link("Review in the Activity panel").on_hover_text("Close this window and show the waiting changes in the Activity panel").clicked() {
+                        *dock = Some(true);
+                    }
+                } else if ui.link("Show as a window").on_hover_text("Show waiting changes in a window you can move").clicked() {
+                    *dock = Some(false);
+                }
+                if ask && ui.small_button("Stop asking: apply agent changes at once").clicked() {
+                    *switch_off = true;
+                }
+            });
+        };
+        if !floating {
+            links(ui, &mut dock, &mut switch_off, ask);
+        }
+        ui.label(RichText::new("Nothing has changed yet. Accept runs the change (one undo step); Reject tells the agent no, with your reason if you give one.").size(11.0).color(theme::muted()));
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().id_salt(("proposal_cards", floating)).max_height(360.0).show(ui, |ui| {
+            for p in self.proposals.list.iter_mut().filter(|p| p.decision == Decision::Pending) {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("{} · {}", p.id, crate::assist::modes::title(&p.tool))).strong());
+                    theme::pill(ui, if crate::assist::modes::kind(&p.tool) == crate::assist::modes::Kind::Destructive { theme::Pill::Warn } else { theme::Pill::Neutral }, super::agent_dock::kind_label(crate::assist::modes::kind(&p.tool)));
+                    ui.label(RichText::new(format!("{} · {}", p.client.as_deref().unwrap_or("AI agent"), p.time)).size(10.5).color(theme::muted()));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Accept").on_hover_text("Run this change now").clicked() {
+                        decide = Some((p.id, true));
+                    }
+                    if ui.button("Reject").on_hover_text("Tell the agent no; nothing changes").clicked() {
+                        decide = Some((p.id, false));
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut p.reason).hint_text("reason (optional)").desired_width(170.0));
+                });
+                for l in argument_lines(&p.input) {
+                    ui.add(egui::Label::new(RichText::new(l).monospace().size(10.5)).wrap());
+                }
+            }
+        });
+        if floating {
+            ui.separator();
+            links(ui, &mut dock, &mut switch_off, ask);
+        }
+        if let Some((id, accept)) = decide {
+            self.decide_proposal(id, accept);
+        }
+        if switch_off {
+            self.set_ask_first(false);
+        }
+        match dock {
+            Some(true) => {
+                self.proposals.docked = true;
+                self.open_activity(None);
+            }
+            Some(false) => {
+                self.proposals.docked = false;
+                self.proposals.closed_at = None;
+            }
+            None => {}
+        }
+    }
+
+    /// The "Agent changes" switch (Activity tab, F2 panel).
+    pub(crate) fn ask_first_switch(&mut self, ui: &mut egui::Ui) {
+        let on = self.ask_first();
+        let label = if on { "Ask me first" } else { "Apply at once" };
+        let mut pick = None;
+        ui.label(RichText::new("Agent changes").size(11.5));
+        theme::combo("ask_first").selected_text(label).width(120.0).show_ui(ui, |ui| {
+            if ui.selectable_label(!on, "Apply at once").on_hover_text("An agent's gates and edits happen at once; you can undo each one").clicked() {
+                pick = Some(false);
+            }
+            if ui.selectable_label(on, "Ask me first").on_hover_text("Every change an agent asks for waits for you to accept or reject it").clicked() {
+                pick = Some(true);
+            }
+        });
+        if let Some(p) = pick.filter(|&p| p != on) {
+            self.set_ask_first(p);
+        }
     }
 }
 
