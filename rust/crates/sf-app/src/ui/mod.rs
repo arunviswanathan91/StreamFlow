@@ -41,6 +41,7 @@ mod assistant_export;
 mod assistant_modules;
 mod assistant_scaling;
 mod assistant_hyperfinder;
+mod assistant_annotate;
 pub use assistant_discover::MAX_WAIT_S;
 mod boolean_view;
 mod range_gate;

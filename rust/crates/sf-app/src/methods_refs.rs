@@ -26,6 +26,8 @@ pub const REFS: &[Ref] = &[
     Ref { triggers: &["phenograph"], citation: "Levine JH, Simonds EF, Bendall SC, et al. Data-driven phenotypic dissection of AML reveals progenitor-like cells that correlate with prognosis. Cell 2015;162(1):184-97.", doi: Some("10.1016/j.cell.2015.05.047") },
     Ref { triggers: &["leiden"], citation: "Traag VA, Waltman L, van Eck NJ. From Louvain to Leiden: guaranteeing well-connected communities. Sci Rep 2019;9(1):5233.", doi: Some("10.1038/s41598-019-41695-z") },
     Ref { triggers: &["marker enrichment", "mem score", "mem label"], citation: "Diggins KE, Greenplate AR, Leelatian N, Wogsland CE, Irish JM. Characterizing cell subsets using marker enrichment modeling. Nat Methods 2017;14(3):275-278.", doi: Some("10.1038/nmeth.4149") },
+    Ref { triggers: &["gatemeclass", "annotate_cells"], citation: "Caligola S, Giacobazzi L, Canè S, Vella A, Adamo A, Ugel S, Giugno R, Bronte V. GateMeClass: Gate Mining and Classification of cytometry data. Bioinformatics 2024;40(5):btae322.", doi: Some("10.1093/bioinformatics/btae322") },
+    Ref { triggers: &["dafi"], citation: "Lee AJ, Chang I, Burel JG, Lindestam Arlehamn CS, Mandava A, Weiskopf D, Peters B, Sette A, Scheuermann RH, Qian Y. DAFi: A directed recursive data filtering and clustering approach for improving and interpreting data clustering identification of cell populations from polychromatic flow cytometry data. Cytometry A 2018;93(6):597-610.", doi: Some("10.1002/cyto.a.23371") },
     Ref { triggers: &["multiverse", "robustness"], citation: "Steegen S, Tuerlinckx F, Gelman A, Vanpaemel W. Increasing transparency through a multiverse analysis. Perspect Psychol Sci 2016;11(5):702-712.", doi: Some("10.1177/1745691616658637") },
 ];
 
