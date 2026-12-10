@@ -325,6 +325,10 @@ impl App {
                         self.lay.tab = t;
                     }
                 }
+
+                if self.lay.tab == LayTab::Editor {
+                    self.editor_bar(ui);
+                }
             });
         });
         if self.lay.tab == LayTab::Editor {

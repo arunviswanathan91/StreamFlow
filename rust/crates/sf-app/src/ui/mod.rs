@@ -447,6 +447,10 @@ impl App {
         if !self.lay.ed.doc.tiles.is_empty() || !self.lay.ed.doc.texts.is_empty() {
             doc = doc.with("layout", self.lay.ed.doc.to_json());
         }
+        let named = self.named_layouts_for_save();
+        if !named.is_empty() {
+            doc = doc.with("layouts", crate::layout_doc::layouts_to_json(&named));
+        }
         doc
     }
 
@@ -508,6 +512,9 @@ impl App {
                 Err(e) => notes.push(format!("the saved layout could not be read and was ignored: {e}")),
             }
         }
+        let (named, bad) = crate::layout_doc::layouts_from_json(j.get("layouts"));
+        self.lay.ed.named = named;
+        notes.extend(bad);
         // the analysis log of the saved workspace (the methods text is built from it)
         if let Some(entries) = j.get("journal").and_then(Json::as_arr) {
             self.journal = entries
