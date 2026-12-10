@@ -149,7 +149,7 @@ impl App {
 
     /// The sample's raw detector values for the events of `input.population`, as a sample of its own
     /// (`None` when no population is given, or it is All Events).
-    fn gated_copy(&mut self, si: usize, input: &Json) -> R<Option<LoadedSample>> {
+    pub(super) fn gated_copy(&mut self, si: usize, input: &Json) -> R<Option<LoadedSample>> {
         let path: Vec<String> = match input.get("population").and_then(Json::as_arr) {
             Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
             _ => return Ok(None),
@@ -159,7 +159,7 @@ impl App {
 
     /// The unstained tube that sets the positive cut: `unstained` (a sample number, or -1 for none), else the first
     /// sample named unstained with the same detectors as `like`. Gated to the same population as the controls.
-    fn unstained_for(&mut self, input: &Json, like: usize) -> R<Option<(usize, LoadedSample)>> {
+    pub(super) fn unstained_for(&mut self, input: &Json, like: usize) -> R<Option<(usize, LoadedSample)>> {
         let n = self.session.samples().len();
         let si = match input.get("unstained").and_then(Json::as_f64) {
             Some(v) if v < 0.0 => return Ok(None),
@@ -488,6 +488,7 @@ impl App {
         }
         out.push_str(&format!("\n{}", quality_lines(&r.matrix.spill, r.matrix.detectors.len(), &r.matrix.detectors)));
         out.push_str(&self.physics_note(&r.matrix));
+        out.push_str(&self.refcheck_line(input, &controls, &r.matrix));
         out.push_str(" Spillover spreading is measured by methods refined, huber and ols (or see check_compensation).");
         self.status = format!("AI agent computed a {0}×{0} compensation matrix from {1} control(s).", used.len(), controls.len());
         Ok(out)
@@ -578,6 +579,7 @@ impl App {
         if !r.notes.is_empty() {
             out.push_str(&format!("\nNotes: {}", r.notes.join("; ")));
         }
+        out.push_str(&self.refcheck_line(input, controls, &r.matrix));
         self.comp.use_matrix(r.matrix.clone(), r.notes.clone());
         self.comp.for_sample = Some(controls[0].0);
         self.session.spread = Some(crate::session::Spread { detectors: used.clone(), values: r.spread.clone(), source: format!("compute_compensation, {} control(s)", controls.len()) });
@@ -594,6 +596,16 @@ impl App {
         }
         self.status = format!("AI agent computed a {0}×{0} compensation matrix from {1} control(s) ({2}).", used.len(), controls.len(), method.label());
         Ok(out)
+    }
+
+    /// compute_compensation's line on the controls themselves (CompensAID-style reference check).
+    fn refcheck_line(&mut self, input: &Json, controls: &[(usize, String)], m: &CompInfo) -> String {
+        let bad = self.refcheck_summary(input, controls, Some(m));
+        if bad.is_empty() {
+            "\nReference check (CompensAID-style segments): every control's spillover is the same from dim to bright and its negatives match its positives' background.".to_string()
+        } else {
+            format!("\nReference check (CompensAID-style segments) finds {} control(s) that are not good references: {}. Details and pictures: check_compensation_references.", bad.len(), bad.join("; "))
+        }
     }
 
     fn apply_matrix(&mut self, m: &CompInfo, samples: &[usize], mode: Mode) -> String {
@@ -945,6 +957,13 @@ Physically impossible coefficient(s), likely a control on the wrong detector, a 
             let xi = m.detectors.iter().position(|d| *d == x).unwrap();
             let yi = m.detectors.iter().position(|d| *d == y).unwrap();
             text.push_str(&format!("Picture: {x} (x) against {y} (y), left uncompensated, right compensated. Spillover {x} into {y} = {:.2} %, {y} into {x} = {:.2} %. After good compensation the single-stained population lies flat (horizontal), not tilted up (under) or down (over).", 100.0 * m.spill[xi * n + yi], 100.0 * m.spill[yi * n + xi]));
+        }
+        // is the control itself a good reference? (CompensAID-style, see check_compensation_references)
+        if let Some(d) = &stained {
+            let refs = self.refcheck_summary(input, &[(si, d.clone())], Some(&m));
+            if let Some(r) = refs.first() {
+                text.push_str(&format!("\nReference check of this control: {r}. A flat picture cannot fix a bad reference: see check_compensation_references."));
+            }
         }
         self.status = format!("AI agent checked the compensation of sample {si}.");
         Ok(ToolOutput { text, png, is_error: false, data: None })

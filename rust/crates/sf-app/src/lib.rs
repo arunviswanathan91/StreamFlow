@@ -29,6 +29,8 @@ pub mod raster;
 pub mod gate_edit;
 pub mod gate_quality;
 pub mod imaging;
+pub mod index_sort;
+pub mod comp_refcheck;
 pub mod jobs;
 pub mod layout;
 pub mod layout_doc;
