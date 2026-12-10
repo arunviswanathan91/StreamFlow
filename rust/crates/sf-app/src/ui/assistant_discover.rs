@@ -275,16 +275,18 @@ impl App {
                 "leiden" | "phenographleiden" => ClusterMethod::Leiden,
                 "hdbscan" => ClusterMethod::Hdbscan,
                 "xshift" => ClusterMethod::XShift,
+                "flowpeaks" => ClusterMethod::FlowPeaks,
+                "immunoclust" => ClusterMethod::ImmunoClust,
                 "kmeans" => ClusterMethod::KMeans,
                 "bayesian" | "gmm" | "dpgmm" => ClusterMethod::Bayesian,
                 "flowgrid" => ClusterMethod::FlowGrid,
-                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, bayesian, flowgrid, hdbscan or xshift, not '{m}'")),
+                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, bayesian, flowgrid, hdbscan, xshift, flowpeaks or immunoclust, not '{m}'")),
             };
         }
         match input.get("k") {
             Some(v) if v.as_str() == Some("auto") => {
                 if self.disc.cluster_method != ClusterMethod::FlowSom {
-                    return Err("k \"auto\" is for flowsom (phenograph, leiden, hdbscan, xshift and flowgrid find their own number; give kmeans and bayesian a number)".into());
+                    return Err("k \"auto\" is for flowsom (phenograph, leiden, hdbscan, xshift, flowpeaks, immunoclust and flowgrid find their own number; give kmeans and bayesian a number)".into());
                 }
                 self.disc.k_auto = true;
             }

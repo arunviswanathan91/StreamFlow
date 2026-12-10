@@ -26,6 +26,7 @@ mod assistant_gatepath;
 mod assistant_ep17;
 mod assistant_vfmo;
 mod assistant_investigate;
+mod assistant_autogate;
 mod assistant_beadqc;
 mod assistant_cytoglm;
 mod assistant_gatingtree;
