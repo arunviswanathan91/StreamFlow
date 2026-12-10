@@ -1088,6 +1088,8 @@ impl App {
 
         // ---- zoom & pan
         let hovered_in_plot = resp.hover_pos().filter(|p| plot.contains(*p));
+        // imaging (plan I2): the picked event ringed in orange, and the nearest event's image under the pointer
+        self.image_overlays(ctx, &painter, &map, &w, id, hovered_in_plot);
         if let Some(p) = hovered_in_plot {
             let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.5 {

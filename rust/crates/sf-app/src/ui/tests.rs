@@ -4017,6 +4017,68 @@ fn snapshots() {
         }
         last.unwrap()
     };
+    if want.iter().any(|w| w == "imaging") {
+        // The Image Wall beside a plot of two image features, on the synthetic S8-like run (SF_IMAGING_DEMO = the
+        // folder holding s8_demo.fcs, images\ and truth.json), event 2 picked: imaging-light.png / imaging-dark.png
+        // at 1600 x 1000 points, at 1x and at 2x (imaging-light-2x.png, ...)
+        use sf_core::json::Json;
+        let Some(demo) = std::env::var_os("SF_IMAGING_DEMO").map(std::path::PathBuf::from) else {
+            eprintln!("SKIPPED: SF_IMAGING_DEMO is not set");
+            return;
+        };
+        let truth = Json::parse(&std::fs::read_to_string(demo.join("truth.json")).unwrap()).unwrap();
+        let evs = truth.get("events").and_then(Json::as_arr).unwrap().to_vec();
+        let of_kind = |kind: &str| -> Json { Json::Arr(evs.iter().filter(|e| e.get("kind").and_then(Json::as_str) == Some(kind) && e.get("has_image").and_then(Json::as_bool) == Some(true)).filter_map(|e| e.get("event").cloned()).collect()) };
+        for (scale, dark) in [(1.0f32, false), (1.0, true), (2.0, false), (2.0, true)] {
+            let mut app = App::new();
+            app.theme_choice = if dark { theme::Choice::Dark } else { theme::Choice::Light };
+            app.load_files(&[demo.join("s8_demo.fcs")]);
+            app.set_headless();
+            let steps = [
+                ("link_images", Json::obj().with("path", Json::Str(demo.join("images").display().to_string())).with("has_image_gate", Json::Bool(true))),
+                ("compute_image_features", j(r#"{"texture":true}"#)),
+                ("image_set", Json::obj().with("name", Json::Str("round singles".into())).with("add", of_kind("round")).with("make_population", Json::Bool(true))),
+                ("image_set", Json::obj().with("name", Json::Str("elongated singles".into())).with("add", of_kind("elongated")).with("make_population", Json::Bool(true))),
+                ("train_image_classifier", j(r#"{"name":"shape","classes":[{"label":"round","population":["Set: round singles"]},{"label":"elongated","population":["Set: elongated singles"]}],"trees":200,"seed":7}"#)),
+                ("classify_images", j(r#"{"model":"shape"}"#)),
+            ];
+            for (tool, input) in steps {
+                let r = app.run_tool(tool, &input);
+                assert!(!r.is_error, "{tool}: {}", r.text);
+            }
+            let plot = app.open_tab(0, GateTree::ROOT).unwrap();
+            let (xs, ys) = (app.session.default_scale_of(0, "Img-Ch1-Eccentricity"), app.session.default_scale_of(0, "Img-Ch1-Area"));
+            if let Some(w) = app.session.window_mut(plot) {
+                w.x_chan = "Img-Ch1-Eccentricity".into();
+                w.y_chan = "Img-Ch1-Area".into();
+                w.x_scale = xs;
+                w.y_scale = ys;
+            }
+            app.open_image_wall(0, GateTree::ROOT).unwrap();
+            app.pick_event(0, 2);
+            app.img.set_name = "Doublets".into();
+            app.set_module(Module::Workstation);
+            app.set_dock(super::docks::Side::Left, true);
+            app.set_dock(super::docks::Side::Right, true);
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let mut snap = super::snapshot::Snapshotter::default();
+            let (pw, ph) = (1600.0f32, 1000.0f32);
+            let mut last = None;
+            for k in 0..10 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(pw, ph))), time: Some(1.0 + k as f64 * 0.05), ..Default::default() };
+                let o = ctx.run(input, |c| app.show(c));
+                snap.update(&o.textures_delta);
+                last = Some(o);
+            }
+            let o = last.unwrap();
+            let (wpx, hpx) = ((pw * scale) as usize, (ph * scale) as usize);
+            let rgba = snap.render(&ctx, &o, wpx, hpx);
+            let name = format!("imaging-{}{}.png", if dark { "dark" } else { "light" }, if scale > 1.0 { "-2x" } else { "" });
+            super::snapshot::write_png(&out.join(name), wpx, hpx, &rgba).unwrap();
+        }
+        return;
+    }
     if want.iter().any(|w| w == "qcclean") {
         // the QC screen's Cleaning view on one Treg-exp01 tube (SF_QC_FILE, default the Zombie AF700 tube) with one method
         // (SF_QC_METHOD, default StreamFLOW QC), for the design demo

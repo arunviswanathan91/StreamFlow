@@ -150,7 +150,12 @@ impl App {
         let body = Rect::from_min_max(egui::pos2(rect.left() + 1.0, head.bottom()), egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0));
         let mut gui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("tile_body", id)));
         gui.set_clip_rect(body.intersect(ui.clip_rect()));
-        self.graph_view(&mut gui, ctx, id, false);
+        // an Image Wall (plan I2) is drawn instead of the plot; the plot itself is left as it was
+        if self.is_image_wall(id) {
+            self.image_wall_view(&mut gui, ctx, id);
+        } else {
+            self.graph_view(&mut gui, ctx, id, false);
+        }
         // header drag: swap with the graph it is dropped on
         if head_resp.double_clicked() {
             self.ws.maxed = if self.ws.maxed == Some(id) { None } else { Some(id) };
@@ -201,6 +206,10 @@ impl App {
             let sample = theme::distinct_names(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>()).swap_remove(w.sample);
             let up: Vec<String> = crumbs.iter().rev().skip(1).map(|c| c.0.clone()).collect::<Vec<_>>().into_iter().rev().collect();
             let path = if up.is_empty() { sample.clone() } else { format!("{sample} · {}", up.join(" ▸ ")) };
+            let path = match self.wall_subtitle(id) {
+                Some(wall) => format!("{wall} · {path}"),
+                None => path,
+            };
             let full = format!("{name}\n{}\n{}\n{} events · {pct}", self.session.samples()[w.sample].name, crumbs.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(" ▸ "), super::shell::thousands(count));
             if ui.available_width() > 150.0 {
                 ui.add(egui::Label::new(RichText::new(count_txt).size(12.0)).truncate()).on_hover_text(&full);
@@ -314,11 +323,26 @@ impl App {
             let x1 = x(ui);
             ui.separator();
             let mut kind = w.kind;
-            super::theme::combo("tb_kind").width(104.0).selected_text(w.kind.label()).show_ui(ui, |ui| {
+            // "Image Wall" is offered once the sample has images linked (plan I2); a plot type leaves the wall
+            let wall = self.is_image_wall(id);
+            let has_images = self.session.images.link(&self.session.sample(w.sample).name).is_some();
+            let mut to_wall = None;
+            super::theme::combo("tb_kind").width(104.0).selected_text(if wall { "Image Wall" } else { w.kind.label() }).show_ui(ui, |ui| {
                 for k in PlotKind::ALL {
-                    ui.selectable_value(&mut kind, k, k.label());
+                    if ui.selectable_label(!wall && kind == k, k.label()).clicked() {
+                        kind = k;
+                        to_wall = Some(false);
+                    }
+                }
+                if has_images && ui.selectable_label(wall, "Image Wall").on_hover_text("The images of this population's events").clicked() {
+                    to_wall = Some(true);
                 }
             });
+            if let Some(on) = to_wall {
+                if let Err(e) = self.set_image_wall(id, on) {
+                    self.status = e;
+                }
+            }
             if kind != w.kind {
                 self.set_plot_kind(id, kind);
             }
@@ -430,6 +454,10 @@ impl App {
         let Some(w) = self.session.window(id).cloned() else { return };
         egui::ScrollArea::vertical().id_salt("inspector").auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+                if self.is_image_wall(id) {
+                    self.wall_inspector(ui, id, &w);
+                    return;
+                }
                 theme::section(ui, "Active graph");
                 egui::Grid::new("insp").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
                     ui.label(RichText::new("Sample").color(theme::muted()));

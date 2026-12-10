@@ -86,6 +86,7 @@ pub mod icons;
 mod shell;
 pub(crate) mod docks;
 mod graph_area;
+pub mod image_wall;
 mod assistant_imaging;
 mod workspace_file;
 mod workstation;
@@ -261,6 +262,8 @@ pub struct App {
     pub(crate) bool_dlg: boolean_view::State,
     /// Gate ▸ Range gate from percentiles… while it is open.
     pub(crate) range_dlg: Option<range_gate::Dlg>,
+    /// Image Walls, the seeker and the picked event (plan I2).
+    pub img: image_wall::State,
 }
 
 /// A request to save this app's own rendering as a PNG and quit (for documentation and checks); it only ever
@@ -326,6 +329,7 @@ impl App {
             proposals: proposals::State::default(),
             bool_dlg: boolean_view::State::default(),
             range_dlg: None,
+            img: image_wall::State::default(),
         }
     }
 

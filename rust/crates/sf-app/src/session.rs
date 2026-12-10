@@ -328,6 +328,14 @@ impl Session {
         self.images.image(s, row)
     }
 
+    /// A second window on the same population and axes as `from` (an Image Wall beside its plot).
+    pub fn open_window_like(&mut self, from: &GraphWindow) -> u64 {
+        let id = self.next_window;
+        self.next_window += 1;
+        self.windows.push(GraphWindow { id, drawing: Drawing::default(), status: String::new(), ..from.clone() });
+        id
+    }
+
     /// The image links, sets and every sample's `Img-` channels, for the workspace file.
     fn images_json(&self) -> Json {
         let mut feats = Json::obj();

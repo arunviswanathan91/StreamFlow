@@ -11,6 +11,8 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub struct Snapshotter {
     textures: HashMap<TextureId, (usize, usize, Vec<Color32>)>,
+    /// Each texture's filtering, so a nearest-filtered picture (the Image Wall) is drawn as the GPU draws it.
+    options: HashMap<TextureId, egui::TextureOptions>,
 }
 
 impl Snapshotter {
@@ -24,6 +26,7 @@ impl Snapshotter {
             match d.pos {
                 None => {
                     self.textures.insert(*id, (w, h, px));
+                    self.options.insert(*id, d.options);
                 }
                 Some([x0, y0]) => {
                     if let Some((tw, _, tex)) = self.textures.get_mut(id) {
@@ -41,11 +44,18 @@ impl Snapshotter {
         }
         for id in &delta.free {
             self.textures.remove(id);
+            self.options.remove(id);
         }
     }
 
-    fn sample(&self, id: TextureId, u: f32, v: f32) -> [f32; 4] {
+    fn sample(&self, id: TextureId, u: f32, v: f32, magnified: bool) -> [f32; 4] {
         let Some((w, h, px)) = self.textures.get(&id) else { return [1.0; 4] };
+        let filter = self.options.get(&id).map_or(egui::TextureFilter::Linear, |o| if magnified { o.magnification } else { o.minification });
+        if filter == egui::TextureFilter::Nearest {
+            let (x, y) = (((u * *w as f32).floor().max(0.0) as usize).min(w - 1), ((v * *h as f32).floor().max(0.0) as usize).min(h - 1));
+            let c = px[y * w + x];
+            return [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0];
+        }
         // bilinear
         let x = (u * *w as f32 - 0.5).clamp(0.0, (*w - 1) as f32);
         let y = (v * *h as f32 - 0.5).clamp(0.0, (*h - 1) as f32);
@@ -78,6 +88,11 @@ impl Snapshotter {
             for t in mesh.indices.chunks_exact(3) {
                 let v = [&mesh.vertices[t[0] as usize], &mesh.vertices[t[1] as usize], &mesh.vertices[t[2] as usize]];
                 let pts = v.map(|v| (v.pos.x * ppp, v.pos.y * ppp));
+                // more screen pixels than texels across the triangle: the texture is enlarged
+                let tw = self.textures.get(&mesh.texture_id).map_or(1.0, |t| t.0 as f32);
+                let du = v.iter().map(|v| v.uv.x).fold(f32::NEG_INFINITY, f32::max) - v.iter().map(|v| v.uv.x).fold(f32::INFINITY, f32::min);
+                let dx = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max) - pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+                let magnified = du * tw <= dx + 1e-3;
                 let area = (pts[1].0 - pts[0].0) * (pts[2].1 - pts[0].1) - (pts[2].0 - pts[0].0) * (pts[1].1 - pts[0].1);
                 if area.abs() < 1e-6 {
                     continue;
@@ -97,7 +112,7 @@ impl Snapshotter {
                         }
                         let col = |k: usize| v[0].color.to_array()[k] as f32 * w0 + v[1].color.to_array()[k] as f32 * w1 + v[2].color.to_array()[k] as f32 * w2;
                         let (u, vv) = (v[0].uv.x * w0 + v[1].uv.x * w1 + v[2].uv.x * w2, v[0].uv.y * w0 + v[1].uv.y * w1 + v[2].uv.y * w2);
-                        let tex = self.sample(mesh.texture_id, u, vv);
+                        let tex = self.sample(mesh.texture_id, u, vv, magnified);
                         let src = [col(0) * tex[0], col(1) * tex[1], col(2) * tex[2], col(3) * tex[3]];
                         let d = &mut buf[py as usize * w + px as usize];
                         let ia = 1.0 - src[3] / 255.0;
