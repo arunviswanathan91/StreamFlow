@@ -72,6 +72,7 @@ mod group_export;
 mod plot_export;
 mod plot_style_ui;
 mod layout_view;
+mod plate_view;
 mod longitudinal_view;
 mod scatter3d_view;
 mod export_view;

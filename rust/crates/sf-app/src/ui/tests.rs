@@ -4094,6 +4094,29 @@ fn snapshots() {
         super::snapshot::write_png(&out.join(format!("qcclean-{suffix}.png")), w, h, &rgba).unwrap();
         return;
     }
+    if want.iter().any(|w| w == "plate") {
+        // Layout ▸ Plate on the FCS files of SF_PLATE_DIR (files named with their wells, e.g. ..._A01.fcs; default the
+        // Treg-exp01 tubes, which have no wells and so show the placement list), coloured by event count, the sample
+        // of well C02 selected; SF_PLATE_VALUES=1 prints the values in the wells
+        let pdir = std::env::var_os("SF_PLATE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| dir.clone());
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&pdir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "fcs")).collect();
+        files.sort();
+        let choice = app.theme_choice;
+        let mut app = App::new();
+        app.theme_choice = choice;
+        app.load_files(&files);
+        app.set_module(Module::Layout);
+        app.lay.tab = super::layout_view::LayTab::Plate;
+        app.lay.plate.values = std::env::var("SF_PLATE_VALUES").as_deref() == Ok("1");
+        let _ = run(&mut app, &mut snap, &mut t, 3);
+        app.plate_select_well(2 * 12 + 1);
+        let o = run(&mut app, &mut snap, &mut t, 6);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        let tag = if app.lay.plate.values { "-values" } else { "" };
+        super::snapshot::write_png(&out.join(format!("plate{tag}-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
     if want.iter().any(|w| w == "wizard") {
         let mut all: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "fcs")).collect();
         all.sort();
@@ -9250,7 +9273,8 @@ fn the_agent_sees_the_samples_as_their_plate_with_a_value_per_well() {
     }
     let out = app.run_tool("plate_map", &j(r#"{"metric":"count"}"#));
     assert!(!out.is_error && out.png.is_some(), "{}", out.text);
-    assert!(out.text.starts_with("96-well plate, 3 sample(s) placed"), "{}", out.text);
+    assert!(out.text.starts_with("96 wells · 3 samples placed · 1 with no well; each well: events of All Events"), "{}", out.text);
+    assert!(out.text.contains("Colour scale (viridis, perceptually uniform): 100 (dark purple) to 400 (yellow)"), "{}", out.text);
     assert!(out.text.contains("\nA\t400\t200\t.\t") && out.text.contains("Note: beads.fcs: no well"), "{}", out.text);
     let med = app.run_tool("plate_map", &j(r#"{"metric":"median","channel":"FSC-A"}"#));
     assert!(!med.is_error && med.text.contains("\nA\t200\t99.50\t"), "{}", med.text);

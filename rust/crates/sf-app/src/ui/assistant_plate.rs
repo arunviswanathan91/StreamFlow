@@ -68,14 +68,14 @@ impl App {
             return Err(format!("no sample has a well: give the files a $WELLID keyword or a well (A01..H12) in the name. {}", map.notes.join("; ")));
         }
         let label = metric.label(&self.session);
-        let fmt = |v: f64| if matches!(metric, PlateMetric::Count) { format!("{v:.0}") } else if v.abs() >= 100.0 { format!("{v:.0}") } else { format!("{v:.2}") };
-        let title = format!("{} — {label}", crate::stats_table::pop_label(&path));
-        let fig = map.figure(&title, fmt);
+        let fmt = |v: f64| metric.format(v);
+        let title = crate::plate::plate_title(&metric.heading(&self.session), &path);
+        let fig = map.figure(&title, fmt, false);
         let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 110.0, false)?, 110.0)?;
-        let mut t = format!("{}-well plate, {placed} sample(s) placed; each well: {label} of {} ('.' = no sample, 'n/a' = population missing).\n", map.rows * map.cols, crate::stats_table::pop_label(&path));
+        let mut t = format!("{}; each well: {label} of {} ('.' = no sample, 'n/a' = population missing).\n", map.header(), crate::stats_table::pop_label(&path));
         t.push_str(&map.to_text(fmt));
         if let Some((a, b)) = map.range() {
-            t.push_str(&format!("Colour scale: {} (blue) to {} (red).\n", fmt(a), fmt(b)));
+            t.push_str(&format!("Colour scale (viridis, perceptually uniform): {} (dark purple) to {} (yellow).\n", fmt(a), fmt(b)));
         }
         for note in &map.notes {
             t.push_str(&format!("Note: {note}\n"));
