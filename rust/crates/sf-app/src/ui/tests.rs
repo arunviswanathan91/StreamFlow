@@ -9312,3 +9312,80 @@ fn gate_candidates_are_compared_by_count_edge_and_overlap() {
     assert!(app.run_tool("compare_gate_candidates", &j(r#"{"candidates":[["T valley"]]}"#)).is_error);
     assert!(app.run_tool("compare_gate_candidates", &j(r#"{"candidates":[["T valley"],[]]}"#)).is_error);
 }
+
+/// `annotate_cells` (GateMeClass): a marker table names the lineage populations; counts per type come back, the
+/// CD4+CD8+ events no row fits stay unassigned, a CSV table gives the same answer, and the types become populations
+/// only when asked (one undo step).
+#[test]
+fn an_agent_annotates_cell_types_from_a_marker_table() {
+    use sf_core::json::Json;
+    let mut app = lineage_app(30);
+    let table = r#"{"Th":"CD3+CD4+CD8-","Tc":{"CD3":"+","CD4":"-","CD8":"+"},"NK":"CD3-CD56+","Other":{"CD3":"-","CD56":"-"}}"#;
+    let out = app.run_tool("annotate_cells", &j(&format!(r#"{{"population":[],"marker_table":{table}}}"#)));
+    assert!(!out.is_error, "{}", out.text);
+    eprintln!("{}", out.text);
+    let d = out.data.clone().unwrap();
+    let s0 = &d.get("samples").and_then(Json::as_arr).unwrap()[0];
+    let count = |t: &str| s0.get("types").and_then(Json::as_arr).unwrap().iter().find(|x| x.get("type").and_then(Json::as_str) == Some(t)).and_then(|x| x.get("count")).and_then(Json::as_f64).unwrap();
+    for (t, want) in [("Th", 1200.0), ("Tc", 700.0), ("NK", 500.0), ("Other", 600.0)] {
+        assert!((count(t) - want).abs() <= 0.01 * want, "{t}: {} of {want}", count(t));
+    }
+    let unassigned = s0.get("unassigned").and_then(Json::as_f64).unwrap();
+    assert!((25.0..=50.0).contains(&unassigned), "the 30 CD4+CD8+ T cells fit no row: {unassigned}");
+    assert!(out.text.contains("Nothing was changed") && out.text.contains("CD3 in all events"), "{}", out.text);
+    assert_eq!(app.session.tree(0).children(GateTree::ROOT).unwrap().len(), 0);
+    // the same table from a CSV file (wide: type, then a column per marker)
+    let path = std::env::temp_dir().join(format!("sf_annotate_{}.csv", std::process::id()));
+    std::fs::write(&path, "Cell,CD3,CD4,CD8,CD56\nTh,+,+,-,*\nTc,+,-,+,*\nNK,-,*,*,+\nOther,-,*,*,-\n").unwrap();
+    let csv = app.run_tool("annotate_cells", &j(&format!(r#"{{"population":[],"path":{}}}"#, Json::Str(path.display().to_string()).write())));
+    let _ = std::fs::remove_file(&path);
+    assert!(!csv.is_error, "{}", csv.text);
+    assert_eq!(csv.data.as_ref().unwrap().get("samples"), d.get("samples"), "a CSV table annotates as the inline one");
+    // populations on request, one undo step
+    let made = app.run_tool("annotate_cells", &j(&format!(r#"{{"population":[],"marker_table":{table},"make_populations":true}}"#)));
+    assert!(!made.is_error && made.text.contains("Made 4 population(s)"), "{}", made.text);
+    let th = app.session.tree(0).find(&["GMC: Th"]).expect("GMC: Th");
+    assert_eq!(app.session.count(0, th) as f64, count("Th"));
+    assert!(!app.run_tool("undo", &j(r#"{"sample":0}"#)).is_error);
+    assert!(app.session.tree(0).find(&["GMC: Th"]).is_none(), "one undo step takes all four back");
+    // a drawn gate of the same name is never replaced
+    assert!(!app.run_tool("create_gate", &j(r#"{"parent":[],"name":"GMC: NK","type":"interval","x_channel":"CD56-A","x_min":5000,"x_max":100000}"#)).is_error);
+    let clash = app.run_tool("annotate_cells", &j(&format!(r#"{{"population":[],"marker_table":{table},"make_populations":true}}"#)));
+    assert!(clash.is_error && clash.text.contains("already has a drawn gate"), "{}", clash.text);
+    // bad tables say what is wrong
+    assert!(app.run_tool("annotate_cells", &j(r#"{"population":[],"marker_table":{"X":"CD99+"}}"#)).text.contains("known marker"));
+    assert!(app.run_tool("annotate_cells", &j(r#"{"population":[],"marker_table":{"X":{"CD3":"maybe"}}}"#)).is_error);
+    assert!(app.run_tool("annotate_cells", &j(r#"{"population":[]}"#)).text.contains("marker_table"));
+}
+
+/// `dafi_refine_gate` (DAFi): a rectangle drawn too tight on the CD4 T cells' CD3 axis cuts the population; the
+/// clusters whose centres lie inside it bring the whole population back. Requested and used k are reported, and the
+/// refined population is made only on request.
+#[test]
+fn an_agent_refines_a_tight_gate_by_dafi() {
+    use sf_core::json::Json;
+    let mut app = lineage_app(0);
+    assert!(!app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Th box","type":"rectangle","x_channel":"CD3-A","y_channel":"CD4-A","x_min":18000,"x_max":200000,"y_min":4000,"y_max":200000}"#)).is_error);
+    let gate_count = app.session.count(0, app.session.tree(0).find(&["Th box"]).unwrap());
+    assert!(gate_count < 1100, "the drawn gate cuts the 1200 CD4 T cells: {gate_count}");
+    let out = app.run_tool("dafi_refine_gate", &j(r#"{"gate":["Th box"],"channels":["CD3","CD4","CD8","CD56"],"k":4}"#));
+    assert!(!out.is_error, "{}", out.text);
+    eprintln!("{}", out.text);
+    let s = &out.data.as_ref().unwrap().get("samples").and_then(Json::as_arr).unwrap()[0];
+    let v = |k: &str| s.get(k).and_then(Json::as_f64).unwrap();
+    assert_eq!((v("k_requested"), v("k_used")), (4.0, 4.0));
+    assert_eq!(v("gate_events"), gate_count as f64);
+    assert!((1190.0..=1210.0).contains(&v("dafi_events")), "DAFi keeps the whole population: {}", v("dafi_events"));
+    assert_eq!(v("added") - v("removed"), v("dafi_events") - v("gate_events"));
+    assert!(out.text.contains("Nothing was changed"), "{}", out.text);
+    // k above the events' cap is reported as used
+    let capped = app.run_tool("dafi_refine_gate", &j(r#"{"gate":["Th box"],"k":100000}"#));
+    assert!(capped.text.contains("k requested 100000, used 300"), "{}", capped.text);
+    let made = app.run_tool("dafi_refine_gate", &j(r#"{"gate":["Th box"],"channels":["CD3","CD4","CD8","CD56"],"k":4,"make_population":true}"#));
+    assert!(!made.is_error, "{}", made.text);
+    let n = app.session.tree(0).find(&["DAFi Th box"]).expect("the refined population");
+    assert_eq!(app.session.count(0, n) as f64, v("dafi_events"));
+    // an event set cannot be refined; a missing gate is named
+    assert!(app.run_tool("dafi_refine_gate", &j(r#"{"gate":["DAFi Th box"]}"#)).text.contains("drawn gate"));
+    assert!(app.run_tool("dafi_refine_gate", &j(r#"{"gate":["Nope"]}"#)).is_error);
+}
