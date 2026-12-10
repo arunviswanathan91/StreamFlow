@@ -152,7 +152,7 @@ impl PlateMap {
         out.push_str(&(1..=self.cols).map(|c| c.to_string()).collect::<Vec<_>>().join("\t"));
         out.push('\n');
         for r in 0..self.rows {
-            out.push((b'A' + r as u8) as char);
+            out.push_str(&crate::index_sort::row_label(r));
             for c in 0..self.cols {
                 out.push('\t');
                 out.push_str(&match self.wells[r * self.cols + c] {
@@ -168,7 +168,7 @@ impl PlateMap {
 
     /// The plate as a figure: a circle per well filled by the pseudocolour scale, with the scale bar beneath.
     pub fn figure(&self, title: &str, fmt: impl Fn(f64) -> String) -> Figure {
-        let cell = if self.cols > 12 { 18.0 } else { 30.0 };
+        let cell = if self.cols > 24 { 12.0 } else if self.cols > 12 { 18.0 } else { 30.0 };
         let (left, top) = (24.0, 34.0);
         let w = left + cell * self.cols as f32 + 12.0;
         let h = top + cell * self.rows as f32 + 46.0;
@@ -179,7 +179,7 @@ impl PlateMap {
             fig.push(Item::Text(Text::new(left + cell * (c as f32 + 0.5), top - 8.0, (c + 1).to_string(), 7.0).align(Align::Center, VAlign::Middle).color(grey)));
         }
         for r in 0..self.rows {
-            fig.push(Item::Text(Text::new(left - 10.0, top + cell * (r as f32 + 0.5), ((b'A' + r as u8) as char).to_string(), 7.0).align(Align::Center, VAlign::Middle).color(grey)));
+            fig.push(Item::Text(Text::new(left - 10.0, top + cell * (r as f32 + 0.5), crate::index_sort::row_label(r), 7.0).align(Align::Center, VAlign::Middle).color(grey)));
             for c in 0..self.cols {
                 let (cx, cy) = (left + cell * (c as f32 + 0.5), top + cell * (r as f32 + 0.5));
                 let rad = cell * 0.42;

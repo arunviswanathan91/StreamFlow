@@ -254,7 +254,7 @@ impl App {
         if let Some(out) = self.run_investigate_tool(name, input) {
             return out;
         }
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_hyperfinder_tool(name, input)).or_else(|| self.run_scaling_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_refcheck_tool(name, input)).or_else(|| self.run_indexsort_tool(name, input)).or_else(|| self.run_edges_tool(name, input)).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_hyperfinder_tool(name, input)).or_else(|| self.run_scaling_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
             return out;
         }
         let r = match name {
@@ -529,49 +529,15 @@ impl App {
             Some(y) => Some(self.channel_arg(si, y)?),
             None => None,
         };
+        let own = self.axes_arg(input)?;
         let hist = y.is_none();
-        let yc = y.clone().unwrap_or_else(|| x.clone());
-        let (xs, ys) = (self.scale_of(si, &x), self.scale_of(si, &yc));
-        let mut req = BatchRequest {
-            population: path.clone(),
-            x_chan: x.clone(),
-            y_chan: yc.clone(),
-            x_scale: xs.clone(),
-            y_scale: ys,
-            kind: if hist { PlotKind::Histogram } else { PlotKind::Pseudocolor },
-            style: PlotStyle::default(),
-            samples: vec![si],
-            view: View::FitAll,
-            show_gates: input.get("show_gates").and_then(Json::as_bool).unwrap_or(true),
-            show_fmo: true,
-        };
-        // one range per channel pair across the samples that have the population (ALTRA-13: each sample picked its
-        // own, so the same value sat at a different place on each picture); "axes": "own" fits this sample alone
-        let own = match text(input, "axes") {
-            None | Some("shared") => false,
-            Some("own") => true,
-            Some(o) => return Err(format!("'axes' is \"shared\" or \"own\", not \"{o}\"")),
-        };
-        let mut shared_note = String::new();
-        if !own {
-            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-            let has = |s: &crate::sample::LoadedSample| s.channels.contains(&x) && s.channels.contains(&yc);
-            let with: Vec<usize> = (0..self.session.samples().len()).filter(|&s| s != si && has(self.session.sample(s)) && (refs.is_empty() || self.session.tree(s).find(&refs).is_some())).collect();
-            if !with.is_empty() {
-                // at most 24 others, spread over the list, so a 90-sample workspace stays quick
-                let step = with.len().div_ceil(24);
-                let mut pick: Vec<usize> = with.iter().step_by(step).copied().collect();
-                pick.push(si);
-                let all = BatchRequest { samples: pick.clone(), show_gates: false, show_fmo: false, ..req.clone() };
-                if let Ok((c, _)) = collect(&mut self.session, &all) {
-                    req.view = View::Fixed(c.range);
-                    shared_note = format!(" Axes shared with {} other sample(s) of the workspace (axes \"own\" fits this sample alone).", pick.len() - 1);
-                }
-            }
-        }
-        let (common, cells) = collect(&mut self.session, &req)?;
-        let cell = &cells[0];
+        let (req, common, cell, shared_note) = self.view_data(si, &path, &x, y.as_deref(), own, input.get("show_gates").and_then(Json::as_bool).unwrap_or(true))?;
+        let yc = req.y_chan.clone();
+        let xs = req.x_scale.clone();
+        let cell = &cell;
         let pts = cell.points.as_ref().ok_or_else(|| cell.note.clone().unwrap_or_else(|| "nothing to plot".into()))?;
+        // events piled on the chart's edges (FlowJo's "n % of events are on the chart edges")
+        let (edge_text, edge_json) = self.edge_words(si, &path, &x, y.as_deref(), pts, &common.range, hist)?;
         let fig = plot_figure(&PlotSpec {
             width: 420.0,
             height: 380.0,
@@ -603,8 +569,61 @@ impl App {
         }
         t.push_str(&gates);
         t.push_str(&shared_note);
+        t.push('\n');
+        t.push_str(&edge_text);
         self.status = format!("AI agent looked at sample {si} {} ({x}{})", path_text(&path), y.map(|y| format!(" × {y}")).unwrap_or_default());
-        Ok(ToolOutput { text: t, png: Some(png), is_error: false, data: None })
+        Ok(ToolOutput { text: t, png: Some(png), is_error: false, data: Some(Json::obj().with("sample", Json::num(si as f64)).with("events", Json::num(cell.events as f64)).with("edges", edge_json)) })
+    }
+
+    /// view_plot's "axes" argument: shared (false, the default) or own (true).
+    pub(super) fn axes_arg(&self, input: &Json) -> R<bool> {
+        match text(input, "axes") {
+            None | Some("shared") => Ok(false),
+            Some("own") => Ok(true),
+            Some(o) => Err(format!("'axes' is \"shared\" or \"own\", not \"{o}\"")),
+        }
+    }
+
+    /// What view_plot draws for one sample: the request, the shared axes, the sample's points and gates, and a note
+    /// on the shared range. One range per channel pair across the samples that have the population (ALTRA-13: each
+    /// sample picked its own, so the same value sat at a different place on each picture); `own` fits this sample.
+    pub(super) fn view_data(&mut self, si: usize, path: &[String], x: &str, y: Option<&str>, own: bool, show_gates: bool) -> R<(BatchRequest, crate::layout::PlotCommon, crate::layout::CellData, String)> {
+        let hist = y.is_none();
+        let yc = y.unwrap_or(x).to_string();
+        let x = x.to_string();
+        let (xs, ys) = (self.scale_of(si, &x), self.scale_of(si, &yc));
+        let mut req = BatchRequest {
+            population: path.to_vec(),
+            x_chan: x.clone(),
+            y_chan: yc.clone(),
+            x_scale: xs,
+            y_scale: ys,
+            kind: if hist { PlotKind::Histogram } else { PlotKind::Pseudocolor },
+            style: PlotStyle::default(),
+            samples: vec![si],
+            view: View::FitAll,
+            show_gates,
+            show_fmo: true,
+        };
+        let mut shared_note = String::new();
+        if !own {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            let has = |s: &crate::sample::LoadedSample| s.channels.contains(&x) && s.channels.contains(&yc);
+            let with: Vec<usize> = (0..self.session.samples().len()).filter(|&s| s != si && has(self.session.sample(s)) && (refs.is_empty() || self.session.tree(s).find(&refs).is_some())).collect();
+            if !with.is_empty() {
+                // at most 24 others, spread over the list, so a 90-sample workspace stays quick
+                let step = with.len().div_ceil(24);
+                let mut pick: Vec<usize> = with.iter().step_by(step).copied().collect();
+                pick.push(si);
+                let all = BatchRequest { samples: pick.clone(), show_gates: false, show_fmo: false, ..req.clone() };
+                if let Ok((c, _)) = collect(&mut self.session, &all) {
+                    req.view = View::Fixed(c.range);
+                    shared_note = format!(" Axes shared with {} other sample(s) of the workspace (axes \"own\" fits this sample alone).", pick.len() - 1);
+                }
+            }
+        }
+        let (common, mut cells) = collect(&mut self.session, &req)?;
+        Ok((req, common, cells.remove(0), shared_note))
     }
 
     fn t_channels(&mut self, input: &Json) -> R<String> {

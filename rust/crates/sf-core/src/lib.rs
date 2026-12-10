@@ -54,6 +54,8 @@ pub mod json;
 pub mod kmeans;
 pub mod linalg;
 pub mod ptest;
+pub mod refcheck;
+pub mod edges;
 pub mod positivity;
 pub mod logicle;
 pub mod mem;
