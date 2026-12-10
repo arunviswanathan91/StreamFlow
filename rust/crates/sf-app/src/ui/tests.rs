@@ -2011,6 +2011,238 @@ fn the_editor_runs_a_batch_with_controls_and_tokens_and_the_layout_survives_a_sa
     assert!(empty.write_batch_pdf(&scratch("never.pdf")).unwrap_err().contains("run the batch first"));
 }
 
+// ---- the layout editor's bar: undo / redo, named layouts; snapping with guides -----------------------------------
+
+/// Where the editor's bar drew a control, and whether it was enabled.
+fn bar_item(app: &App, name: &str) -> (Pos2, bool) {
+    let (_, r, on) = app.lay.ed.bar.iter().find(|(n, _, _)| *n == name).unwrap_or_else(|| panic!("no '{name}' in the bar: {:?}", app.lay.ed.bar.iter().map(|b| b.0).collect::<Vec<_>>()));
+    (r.center(), *on)
+}
+
+/// Click a control of the editor's bar with the pointer.
+fn press_bar(app: &mut App, ctx: &egui::Context, name: &str) {
+    let at = bar_item(app, name).0;
+    pointer(app, ctx, vec![egui::Event::PointerMoved(at)]);
+    pointer(app, ctx, vec![button(at, true)]);
+    pointer(app, ctx, vec![button(at, false)]);
+    settle(app, ctx);
+}
+
+#[test]
+fn the_layout_undo_and_redo_buttons_follow_the_history_and_take_back_a_whole_drag() {
+    let (mut app, ctx) = editor_app();
+    assert_eq!((bar_item(&app, "undo").1, bar_item(&app, "redo").1), (false, false), "nothing to undo or redo yet");
+    { let to = page_pt(&app, 0.3, 0.4); drag_sample(&mut app, &ctx, "t.fcs", to); }
+    settle(&mut app, &ctx);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1);
+    assert_eq!((bar_item(&app, "undo").1, bar_item(&app, "redo").1), (true, false));
+    // move the tile: the whole drag is one step
+    let (page_w, page_h) = (app.lay.ed.doc.page().width, app.lay.ed.doc.page().height);
+    let t0 = app.lay.ed.doc.tiles[0].clone();
+    let body = page_pt(&app, (t0.x + 50.0) / page_w, (t0.y + 50.0) / page_h);
+    drag(&mut app, &ctx, body, Pos2::new(body.x + 61.0, body.y + 37.0));
+    settle(&mut app, &ctx);
+    assert_ne!(app.lay.ed.doc.tiles[0].x, t0.x);
+    press_bar(&mut app, &ctx, "undo");
+    assert_eq!((app.lay.ed.doc.tiles[0].x, app.lay.ed.doc.tiles[0].y), (t0.x, t0.y), "Undo put the tile back where the drag began: {}", app.status);
+    assert_eq!((bar_item(&app, "undo").1, bar_item(&app, "redo").1), (true, true));
+    press_bar(&mut app, &ctx, "undo");
+    assert!(app.lay.ed.doc.tiles.is_empty(), "the dropped tile is undone too");
+    assert_eq!(app.lay.ed.selected, None, "the selection of an undone tile is dropped");
+    assert_eq!((bar_item(&app, "undo").1, bar_item(&app, "redo").1), (false, true));
+    press_bar(&mut app, &ctx, "redo");
+    press_bar(&mut app, &ctx, "redo");
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1);
+    assert_ne!(app.lay.ed.doc.tiles[0].x, t0.x, "both steps redone");
+    assert_eq!((bar_item(&app, "undo").1, bar_item(&app, "redo").1), (true, false));
+    // a click on a disabled button does nothing
+    press_bar(&mut app, &ctx, "redo");
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1);
+}
+
+#[test]
+fn named_layouts_are_saved_switched_renamed_deleted_and_kept_with_the_workspace() {
+    let (mut app, ctx) = editor_app();
+    { let to = page_pt(&app, 0.3, 0.4); drag_sample(&mut app, &ctx, "t.fcs", to); }
+    settle(&mut app, &ctx);
+    assert!(!bar_item(&app, "delete").1, "a layout never saved cannot be deleted");
+    // Save as… through the bar: the name field takes the typed name and Enter saves
+    press_bar(&mut app, &ctx, "save_as");
+    assert!(app.lay.ed.naming.is_some());
+    pointer(&mut app, &ctx, vec![egui::Event::Text("Treg figure 1".into())]);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Enter, false, false)]);
+    settle(&mut app, &ctx);
+    assert_eq!(app.lay.ed.naming, None, "{}", app.status);
+    assert_eq!(app.lay.ed.doc.name, "Treg figure 1");
+    assert_eq!(app.lay.ed.named.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["Treg figure 1"]);
+    assert!(bar_item(&app, "delete").1);
+    // a second named layout from this one, then changed: switching keeps each one's own state
+    app.layout_save_as("QC overview").unwrap();
+    { let to = page_pt(&app, 0.8, 0.7); drag_sample(&mut app, &ctx, "u.fcs", to); }
+    settle(&mut app, &ctx);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 2);
+    assert!(app.layout_switch("Treg figure 1"));
+    settle(&mut app, &ctx);
+    assert_eq!((app.lay.ed.doc.name.as_str(), app.lay.ed.doc.tiles.len()), ("Treg figure 1", 1));
+    assert!(app.layout_switch("qc overview"), "names match without case");
+    assert_eq!(app.lay.ed.doc.tiles.len(), 2, "the second tile was kept with QC overview when the page switched away");
+    // rename: the named copy follows; a name in use is refused
+    app.layout_rename("QC").unwrap();
+    assert_eq!(app.lay.ed.named.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["Treg figure 1", "QC"]);
+    assert!(app.layout_rename("treg FIGURE 1").unwrap_err().contains("already"));
+    assert!(app.layout_save_as("  ").is_err());
+    assert!(app.layout_save_as("TREG figure 1").unwrap_err().contains("already"), "another named layout is never overwritten");
+    app.layout_save_as("QC").unwrap();
+    assert!(app.status.contains("replacing"), "the shown one is updated under its own name: {}", app.status);
+    // both survive a saved workspace, and the page reopens on the layout it showed
+    let doc_json = app.workspace_document().write();
+    let mut other = two_sample_app();
+    let notes = other.apply_workspace_document(&sf_core::json::Json::parse(&doc_json).unwrap()).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(other.lay.ed.named, app.lay.ed.named);
+    assert_eq!(other.lay.ed.doc, app.lay.ed.doc);
+    // delete takes it out of the list; the page keeps showing it, and the button turns off
+    settle(&mut app, &ctx);
+    press_bar(&mut app, &ctx, "delete");
+    assert_eq!(app.lay.ed.named.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["Treg figure 1"]);
+    assert_eq!((app.lay.ed.doc.name.as_str(), app.lay.ed.doc.tiles.len()), ("QC", 2));
+    assert!(!bar_item(&app, "delete").1);
+    assert!(app.status.contains("still shows it"), "{}", app.status);
+    // switching away from a layout that is not named leaves it, and Ctrl+Z brings it back
+    assert!(app.layout_switch("Treg figure 1"));
+    settle(&mut app, &ctx);
+    assert!(app.status.contains("Ctrl+Z brings it back"), "{}", app.status);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert_eq!((app.lay.ed.doc.name.as_str(), app.lay.ed.doc.tiles.len()), ("QC", 2), "{}", app.status);
+    // Escape closes the name field without saving
+    press_bar(&mut app, &ctx, "save_as");
+    pointer(&mut app, &ctx, vec![egui::Event::Text("Never".into())]);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Escape, false, false)]);
+    settle(&mut app, &ctx);
+    assert_eq!(app.lay.ed.naming, None);
+    assert!(!app.lay.ed.named.iter().any(|l| l.name == "Never"));
+}
+
+#[test]
+fn a_dragged_tile_snaps_to_the_tile_beside_it_shows_dashed_guides_and_the_selection_says_so() {
+    let (mut app, ctx) = editor_app();
+    let (a, b) = {
+        let doc = &mut app.lay.ed.doc;
+        let a = doc.add_tile((180.0, 180.0), 200.0, 180.0); // x 80..280, y 90..270
+        let b = doc.add_tile((560.0, 420.0), 200.0, 160.0); // x 460..660, y 340..500: only its top can meet a line of a
+        for id in [a, b] {
+            doc.tile_mut(id).unwrap().add_layer("t.fcs", LayerRole::Iterator);
+        }
+        (a, b)
+    };
+    settle(&mut app, &ctx);
+    let (_, scale) = app.lay.ed.canvas.unwrap();
+    let (page_w, page_h) = (app.lay.ed.doc.page().width, app.lay.ed.doc.page().height);
+    let tb = app.lay.ed.doc.tile(b).unwrap().clone();
+    // drag b up so its top comes 2.5 pt below a's top (90): it snaps flush, and is held there mid-drag
+    let from = page_pt(&app, (tb.x + 60.0) / page_w, (tb.y + 60.0) / page_h);
+    let to = Pos2::new(from.x + 7.0 * scale, from.y - (tb.y - 92.5) * scale);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+    pointer(&mut app, &ctx, vec![button(from, true)]);
+    for k in 1..=4 {
+        let t = k as f32 / 4.0;
+        pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t))]);
+    }
+    let out = frame(&mut app, &ctx);
+    let t = app.lay.ed.doc.tile(b).unwrap().clone();
+    assert!((t.y - 90.0).abs() < 1e-3, "snapped flush with the top of the tile beside it: {}", t.y);
+    assert!((t.x - (tb.x + 7.0)).abs() < 0.6, "x follows the pointer (nothing to snap to there): {}", t.x);
+    assert_eq!(app.lay.ed.guides, vec![crate::layout_doc::Guide { vertical: false, at: 90.0 }]);
+    let text = drawn_text(&out);
+    assert!(text.iter().any(|s| s == "Snapped: top edge to a plot's top edge"), "{text:?}");
+    // the guide is drawn as a dashed line: many short accent segments on one row across the page
+    fn segments(s: &egui::Shape, acc: &mut Vec<[Pos2; 2]>) {
+        match s {
+            egui::Shape::LineSegment { points, stroke } if stroke.color == egui::epaint::ColorMode::Solid(theme::accent()) => acc.push(*points),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| segments(s, acc)),
+            _ => {}
+        }
+    }
+    let mut segs = Vec::new();
+    for c in &out.shapes {
+        segments(&c.shape, &mut segs);
+    }
+    let (rect, _) = app.lay.ed.canvas.unwrap();
+    let y = rect.top() + 90.0 * scale;
+    let on_row: Vec<&[Pos2; 2]> = segs.iter().filter(|p| p[0].y == p[1].y && (p[0].y - y).abs() < 1.0).collect();
+    assert!(on_row.len() > 20, "a dashed guide across the page at y = {y}: {} segments", on_row.len());
+    let ppp = ctx.pixels_per_point();
+    assert!(on_row.iter().all(|p| ((p[0].y * ppp - 0.5).fract()).abs() < 1e-3), "the guide sits on a pixel centre (sharp)");
+    // the Selection panel shows the plot, its place "(snapped)" and its size, and no "Select a plot" hint
+    assert!(text.iter().any(|s| s.starts_with("x ") && s.ends_with("(snapped)")), "{text:?}");
+    assert!(text.iter().any(|s| s == &format!("{:.0} % × {:.0} %", 100.0 * t.w / page_w, 100.0 * t.h / page_h)), "{text:?}");
+    assert!(text.iter().any(|s| s.starts_with("t") && s.contains("All Events")), "{text:?}");
+    assert!(!text.iter().any(|s| s.contains("Select a plot")), "{text:?}");
+    // released: the guides go, the tile stays snapped, and the whole drag is one undo step
+    pointer(&mut app, &ctx, vec![button(to, false)]);
+    settle(&mut app, &ctx);
+    assert!(app.lay.ed.guides.is_empty());
+    assert!((app.lay.ed.doc.tile(b).unwrap().y - 90.0).abs() < 1e-3);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert_eq!((app.lay.ed.doc.tile(b).unwrap().x, app.lay.ed.doc.tile(b).unwrap().y), (tb.x, tb.y));
+    // with Alt held the same drag places the tile freely: no snap, no guide
+    let alt = egui::Modifiers { alt: true, ..Default::default() };
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: alt }]);
+    for k in 1..=4 {
+        let t = k as f32 / 4.0;
+        let now = ctx.input(|i| i.time) + 0.04;
+        let raw = egui::RawInput { screen_rect: Some(screen()), time: Some(now), modifiers: alt, events: vec![egui::Event::PointerMoved(Pos2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t))], ..Default::default() };
+        let _ = ctx.run(raw, |c| app.show(c));
+    }
+    assert!(app.lay.ed.guides.is_empty());
+    assert!((app.lay.ed.doc.tile(b).unwrap().y - 92.5).abs() < 0.6, "{}", app.lay.ed.doc.tile(b).unwrap().y);
+    pointer(&mut app, &ctx, vec![button(to, false)]);
+    let _ = a;
+}
+
+#[test]
+fn ctrl_z_undoes_the_layout_in_the_editor_and_the_gating_on_the_workstation_never_the_other() {
+    let ctx = egui::Context::default();
+    let mut app = two_sample_app();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 1e5, y0: 0.0, y1: 1e5 }, "A").unwrap();
+    settle(&mut app, &ctx);
+    assert_eq!(children(&app).len(), 1);
+    // the Layout editor: Ctrl+Z / Ctrl+Y and Edit ▸ Undo belong to the layout
+    app.set_module(Module::Layout);
+    app.lay.tab = super::layout_view::LayTab::Editor;
+    settle(&mut app, &ctx);
+    assert!(app.layout_editor_active());
+    { let to = page_pt(&app, 0.3, 0.4); drag_sample(&mut app, &ctx, "t.fcs", to); }
+    settle(&mut app, &ctx);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert!(app.lay.ed.doc.tiles.is_empty(), "Ctrl+Z undid the layout: {}", app.status);
+    assert_eq!(children(&app).len(), 1, "and left the gate alone");
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert_eq!(children(&app).len(), 1, "with nothing left to undo in the layout, Ctrl+Z still never reaches the gating");
+    assert!(app.status.contains("nothing to undo"), "{}", app.status);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Y, true, false)]);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1, "Ctrl+Y redid the layout");
+    // typing in a text field: Ctrl+Z is the field's own, the layout is not undone
+    press_bar(&mut app, &ctx, "save_as");
+    assert_eq!(app.lay.ed.naming.as_ref().map(|n| n.0), Some(super::layout_editor::Naming::SaveAs));
+    pointer(&mut app, &ctx, vec![egui::Event::Text("ab".into())]);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1, "the layout was not undone while typing");
+    pointer(&mut app, &ctx, vec![key(egui::Key::Escape, false, false)]);
+    settle(&mut app, &ctx);
+    // back on the Workstation, Ctrl+Z is the gating's again and the layout stays as it is
+    app.set_module(Module::Workstation);
+    settle(&mut app, &ctx);
+    assert!(!app.layout_editor_active());
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert!(children(&app).is_empty(), "Ctrl+Z on the Workstation undid the gate: {}", app.status);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1, "and not the layout");
+    assert!(app.lay.ed.history.can_undo(), "the layout's history is untouched");
+}
+
 
 // ---- plot kinds and their options, on screen and in exports ------------------------------------------------------
 
@@ -4045,6 +4277,62 @@ fn snapshots() {
         let rgba = snap.render(&ctx, &o, w, h);
         let suffix = if theme::is_dark() { "dark" } else { "light" };
         super::snapshot::write_png(&out.join(format!("wizard-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "layout-editor") {
+        // the Layout editor as in the approved demo: one plot per Treg tube in a row, the third held mid-drag and
+        // snapped to the top edge of the two beside it (dashed guide and its note), the named-layout picker
+        app.set_module(Module::Layout);
+        app.lay.tab = super::layout_view::LayTab::Editor;
+        let names: Vec<String> = app.session.samples().iter().map(|s| s.name.clone()).collect();
+        let chans = app.session.sample(0).channels.clone();
+        let y_chan = if chans.iter().any(|c| c == "FSC-W") { "FSC-W" } else { "SSC-A" };
+        let plot = |doc: &mut crate::layout_doc::LayoutDoc, at: (f32, f32), sample: &str| {
+            let id = doc.add_tile(at, 206.0, 232.0);
+            let t = doc.tile_mut(id).unwrap();
+            (t.x_chan, t.y_chan) = ("FSC-A".into(), y_chan.into());
+            t.add_layer(sample, LayerRole::Iterator);
+            id
+        };
+        app.lay.ed.doc = crate::layout_doc::LayoutDoc::new("Treg figure 1");
+        plot(&mut app.lay.ed.doc, (150.0, 178.0), &names[0]);
+        plot(&mut app.lay.ed.doc, (396.0, 178.0), &names[1]);
+        for n in ["FMO panel", "QC overview"] {
+            let mut other = app.lay.ed.doc.clone();
+            other.name = n.into();
+            app.lay.ed.named.push(other);
+        }
+        app.layout_save_as("Treg figure 1").unwrap();
+        let _ = run(&mut app, &mut snap, &mut t, 4);
+        // the third plot is added (one undo step), then dragged up until its top meets the others'
+        let third = plot(&mut app.lay.ed.doc, (642.0, 330.0), &names[2]);
+        let _ = run(&mut app, &mut snap, &mut t, 4);
+        let (rect, scale) = app.lay.ed.canvas.unwrap();
+        let tile = app.lay.ed.doc.tile(third).unwrap().clone();
+        let top = app.lay.ed.doc.tiles[0].y;
+        let from = Pos2::new(rect.left() + (tile.x + 100.0) * scale, rect.top() + (tile.y + 120.0) * scale);
+        let to = Pos2::new(from.x, from.y - (tile.y - top - 2.5) * scale);
+        let held = |app: &mut App, snap: &mut super::snapshot::Snapshotter, t: &mut f64, events: Vec<egui::Event>| {
+            *t += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32))), time: Some(*t), events, ..Default::default() };
+            let o = ctx.run(input, |c| app.show(c));
+            snap.update(&o.textures_delta);
+            o
+        };
+        held(&mut app, &mut snap, &mut t, vec![egui::Event::PointerMoved(from)]);
+        held(&mut app, &mut snap, &mut t, vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        let mut o = None;
+        for k in 1..=8 {
+            let f = k as f32 / 8.0;
+            o = Some(held(&mut app, &mut snap, &mut t, vec![egui::Event::PointerMoved(Pos2::new(from.x, from.y + (to.y - from.y) * f))]));
+        }
+        for _ in 0..3 {
+            o = Some(held(&mut app, &mut snap, &mut t, vec![]));
+        }
+        assert!(!app.lay.ed.guides.is_empty(), "the third plot snapped: {:?}", app.lay.ed.doc.tile(third));
+        let rgba = snap.render(&ctx, o.as_ref().unwrap(), w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("layout-editor-{suffix}.png")), w, h, &rgba).unwrap();
         return;
     }
     if want.iter().any(|w| w == "review") {

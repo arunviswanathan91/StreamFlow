@@ -164,14 +164,27 @@ impl App {
                 });
 
                 ui.menu_button("Edit", |ui| {
-                    let sample = w.as_ref().map(|w| w.sample);
-                    if item(ui, sample.is_some_and(|s| self.session.can_undo(s)), "Undo", "Ctrl+Z") {
-                        ui.close_menu();
-                        self.do_undo(sample.unwrap());
-                    }
-                    if item(ui, sample.is_some_and(|s| self.session.can_redo(s)), "Redo", "Ctrl+Y") {
-                        ui.close_menu();
-                        self.do_redo(sample.unwrap());
+                    // in the Layout editor, Undo / Redo are the layout's (as Ctrl+Z / Ctrl+Y are there)
+                    if self.layout_editor_active() {
+                        let (u, r) = (self.lay.ed.history.can_undo(), self.lay.ed.history.can_redo());
+                        if item(ui, u, "Undo layout change", "Ctrl+Z") {
+                            ui.close_menu();
+                            self.editor_undo(false);
+                        }
+                        if item(ui, r, "Redo layout change", "Ctrl+Y") {
+                            ui.close_menu();
+                            self.editor_undo(true);
+                        }
+                    } else {
+                        let sample = w.as_ref().map(|w| w.sample);
+                        if item(ui, sample.is_some_and(|s| self.session.can_undo(s)), "Undo", "Ctrl+Z") {
+                            ui.close_menu();
+                            self.do_undo(sample.unwrap());
+                        }
+                        if item(ui, sample.is_some_and(|s| self.session.can_redo(s)), "Redo", "Ctrl+Y") {
+                            ui.close_menu();
+                            self.do_redo(sample.unwrap());
+                        }
                     }
                     ui.separator();
                     let gated = self.session.selected.filter(|(_, n)| *n != GateTree::ROOT);
