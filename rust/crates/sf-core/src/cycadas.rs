@@ -443,7 +443,7 @@ mod tests {
     }
 
     /// Reference numbers from R (outside the repo): Ckmeans.1d.dp 4.3.6 centres, Mclust(x, G = 2) midpoints (model V
-    /// chosen each time), cluster::silhouette, and CyCadas' own estimate_threshold run on the same vectors.
+    /// chosen each time; see y3 below), cluster::silhouette, and CyCadas' own estimate_threshold run on the same vectors.
     #[test]
     fn agrees_with_the_r_packages_and_cycadas_on_reference_vectors() {
         let x = [0.1, 0.12, 0.15, 0.2, 0.55, 0.6, 0.62, 0.9, 0.95, 0.97];
@@ -454,12 +454,17 @@ mod tests {
         let y3 = [0.05, 0.1, 0.11, 0.13, 0.4, 0.42, 0.45, 0.47, 0.5, 0.52, 0.55, 0.9, 0.95];
         let (l2, _) = kmeans_1d(&y2, 2).unwrap();
         assert!((silhouette_1d(&y2, &l2) - 0.6340196563).abs() < 1e-9);
-        for (y, th, gmm_mid) in [(&y1[..], 0.43075, 0.43075), (&y2[..], 0.3934090909, 0.2929898035), (&y3[..], 0.3354166667, 0.6312338179)] {
+        // On y3, mclust's hierarchical start ends in a local optimum (midpoint 0.6312, log-likelihood 1.884); the
+        // fit from the 2-means split reaches the higher one (midpoint 0.3313, log-likelihood 2.546; every contiguous
+        // split of the sorted values as a start, checked in NumPy, gives no higher). The better optimum is kept, so
+        // y3 is held to it, with a BIC above the one mclust's answer has (2 x 1.884 - 5 ln 13 = -9.057).
+        for (y, th, gmm_mid) in [(&y1[..], 0.43075, 0.43075), (&y2[..], 0.3934090909, 0.2929898035), (&y3[..], 0.3354166667, 0.331303)] {
             let t = estimate_threshold(y);
             assert!((t.threshold - th).abs() < 1e-8, "threshold {} against CyCadas' {th}", t.threshold);
             let g = gmm_1d(y).unwrap();
-            assert!(((g.means[0] + g.means[1]) / 2.0 - gmm_mid).abs() < 1e-3, "mixture midpoint {:?} against mclust's {gmm_mid}", g.means);
+            assert!(((g.means[0] + g.means[1]) / 2.0 - gmm_mid).abs() < 1e-3, "mixture midpoint {:?} against {gmm_mid}", g.means);
         }
+        assert!(gmm_1d(&y3).unwrap().bic > -9.057);
     }
 
     #[test]

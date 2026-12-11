@@ -263,7 +263,9 @@ impl App {
         let scaled = cycadas::normalize01(&finite_med, k, d);
         let to_scaled = |j: usize, data: f64| -> f64 {
             let (lo, hi) = range[j];
-            if hi > lo { ((tf.apply(data) - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 }
+            // not clamped: a given threshold above every cluster's median scales above 1 and makes none positive,
+            // one below them all scales below 0 and makes them all positive
+            if hi > lo { (tf.apply(data) - lo) / (hi - lo) } else { 0.0 }
         };
         let to_data = |j: usize, s: f64| -> f64 {
             let (lo, hi) = range[j];
@@ -650,6 +652,8 @@ mod tests {
     /// times its index (a known, growing shift), the second half of the samples with twice the CD8 T cells.
     fn app(samples: usize, shift: f64) -> App {
         let mut app = App::new();
+        // no window: wait_for_job waits in place for the clustering, as it does for a script or headless agent
+        app.set_headless();
         for s in 0..samples {
             let mut r = Rng::new(40 + s as u64);
             let mut ev: Vec<f32> = Vec::new();

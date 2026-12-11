@@ -165,7 +165,14 @@ impl App {
                 known.push(m);
             }
         }
-        let rows = table_rows(input, &known)?;
+        let mut rows = table_rows(input, &known)?;
+        // The same table gives the same result however it was written (an inline object, whose keys arrive sorted,
+        // or a CSV in the file's order): rows by name, markers by name, and '*' (any) the same as leaving it out.
+        for (_, r) in rows.iter_mut() {
+            r.retain(|(_, s)| *s != Sign::Any);
+            r.sort_by_key(|(m, _)| m.to_ascii_lowercase());
+        }
+        rows.sort_by_key(|(n, _)| n.trim().to_ascii_lowercase());
         let table = gatemeclass::Table::from_rows(&rows)?;
         let covariance = match input.get("variances").and_then(Json::as_str).unwrap_or("equal") {
             "equal" | "E" | "e" => Covariance::Tied,

@@ -174,16 +174,19 @@ fn nothing_on_any_screen_runs_under_a_panel_edge() {
                     out = Some(ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() }, |c| app.show(c)));
                 }
                 let mut acc = Vec::new();
-                for c in &out.unwrap().shapes {
+                let out = out.unwrap();
+                for c in &out.shapes {
                     cut_text(&c.shape, c.clip_rect, &mut acc);
                 }
+                // the failure names the text inside an overrunning widget, so the culprit can be found without a debugger
+                let texts_in = |r: Rect| -> String { out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { r.expand(2.0).contains(t.visual_bounding_rect().center()).then(|| t.galley.text().chars().take(40).collect::<String>()) } else { None }).collect::<Vec<_>>().join(" | ") };
                 ctx.viewport(|v| {
                     for (_, ws) in v.this_pass.widgets.layers() {
                         for w in ws {
                             let (r, seen) = (w.rect, w.interact_rect);
                             // (the window-wide panel senses reach a few points past the window: not content)
                             if r.width() > 4.0 && r.width() < wpx && seen.height() > 0.0 && (seen.right() < r.right() - 2.0 || seen.left() > r.left() + 2.0) {
-                                acc.push(format!("widget at x {:.0}..{:.0}, y {:.0}: only {:.0}..{:.0} visible", r.left(), r.right(), r.top(), seen.left(), seen.right()));
+                                acc.push(format!("widget at x {:.0}..{:.0}, y {:.0}: only {:.0}..{:.0} visible [{}]", r.left(), r.right(), r.top(), seen.left(), seen.right(), texts_in(r)));
                             }
                         }
                     }

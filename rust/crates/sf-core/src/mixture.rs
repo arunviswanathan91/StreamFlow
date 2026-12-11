@@ -374,6 +374,7 @@ fn first_moments(x: &[f64], d: usize, k: usize, resp: &[f64], u: &[f64], a: usiz
 /// for the error messages.
 fn m_step(x: &[f64], n: usize, d: usize, k: usize, resp: &[f64], u: &[f64], family: Family, covariance: Covariance, nu: Vec<f64>, reg: f64, iteration: usize) -> Result<Mixture, FitError> {
     let eps10 = 10.0 * f64::EPSILON;
+    let scale = data_scale(x, n, d);
     let parts = par_chunks(n, |a, b| first_moments(x, d, k, resp, u, a, b));
     let (mut nk, mut sw, mut sx) = (vec![eps10; k], vec![eps10; k], vec![0.0; k * d]);
     for (a, b, c) in parts {
@@ -449,7 +450,7 @@ fn m_step(x: &[f64], n: usize, d: usize, k: usize, resp: &[f64], u: &[f64], fami
                 s.iter_mut().zip(&scatter[c * d * d..(c + 1) * d * d]).for_each(|(a, b)| *a += b);
             }
             s.iter_mut().for_each(|v| *v /= total);
-            check_singular(&s, d, None, k, total, iteration)?;
+            check_singular(&s, d, scale, None, k, total, iteration)?;
             for j in 0..d {
                 s[j * d + j] += reg;
             }
@@ -458,7 +459,7 @@ fn m_step(x: &[f64], n: usize, d: usize, k: usize, resp: &[f64], u: &[f64], fami
         _ => (0..k)
             .map(|c| {
                 let mut s: Vec<f64> = scatter[c * d * d..(c + 1) * d * d].iter().map(|v| v / nk[c]).collect();
-                check_singular(&s, d, Some(c), k, nk[c], iteration)?;
+                check_singular(&s, d, scale, Some(c), k, nk[c], iteration)?;
                 for j in 0..d {
                     s[j * d + j] += reg;
                 }
@@ -470,15 +471,27 @@ fn m_step(x: &[f64], n: usize, d: usize, k: usize, resp: &[f64], u: &[f64], fami
 }
 
 /// A covariance (before regularisation) is singular when it has no Cholesky factor, or a direction whose variance is
-/// below 1e-12 of its largest variance (identical events, or events on a line or plane).
-fn check_singular(s: &[f64], d: usize, component: Option<usize>, k: usize, weight: f64, iteration: usize) -> Result<(), FitError> {
-    let scale = (0..d).map(|j| s[j * d + j]).fold(0.0, f64::max);
-    let ok = scale > 0.0 && cholesky(s, d).is_some_and(|(_, p)| p > 1e-12 * scale);
+/// below 1e-12 of the larger of its own largest variance and the data's (identical events, or events on a line or
+/// plane). The data's variance matters in one dimension, where a component's only variance is also its largest.
+fn check_singular(s: &[f64], d: usize, data_scale: f64, component: Option<usize>, k: usize, weight: f64, iteration: usize) -> Result<(), FitError> {
+    let own = (0..d).map(|j| s[j * d + j]).fold(0.0, f64::max);
+    let scale = own.max(data_scale);
+    let ok = own > 0.0 && cholesky(s, d).is_some_and(|(_, p)| p > 1e-12 * scale);
     if ok {
         Ok(())
     } else {
         Err(FitError::Singular { component, k, weight, iteration })
     }
+}
+
+/// The largest per-dimension variance of the data (the scale `check_singular` compares against).
+fn data_scale(x: &[f64], n: usize, d: usize) -> f64 {
+    (0..d)
+        .map(|j| {
+            let mu = (0..n).map(|i| x[i * d + j]).sum::<f64>() / n as f64;
+            (0..n).map(|i| (x[i * d + j] - mu).powi(2)).sum::<f64>() / n as f64
+        })
+        .fold(0.0, f64::max)
 }
 
 /// CM step 2 (Peel & McLachlan 2000): each component's `nu` from the posteriors and the `u` of the E step made with

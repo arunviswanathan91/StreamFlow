@@ -644,8 +644,12 @@ mod tests {
         let right = a.labels.iter().zip(&truth).filter(|(l, t)| **l == Some(**t)).count();
         assert!(right as f64 > 0.97 * truth.len() as f64, "{right} of {} right; counts {:?}, steps {:?}", truth.len(), a.counts, a.steps);
         assert_eq!(a.counts.iter().sum::<usize>() + a.unassigned, truth.len());
-        // a CD3+CD4m event fits no row: unassigned
-        assert!(a.labels.iter().zip(&a.signatures).all(|(l, s)| l.is_some() || s == b"+m"));
+        // an event is unassigned exactly when its signature fits no row (CD3+CD4m, or a monocyte in the far tail of
+        // its CD4 peak that reads CD3-CD4+), and an event whose signature fits a row always gets that row
+        let rows: [&[u8]; 4] = [b"++", b"+-", b"--", b"-m"];
+        for (l, s) in a.labels.iter().zip(&a.signatures) {
+            assert_eq!(l.is_none(), !rows.contains(&s.as_slice()), "{:?} {}; steps {:?}", l, String::from_utf8_lossy(s), a.steps);
+        }
         // deterministic
         assert_eq!(a, annotate(&x, truth.len(), &t, &Settings::default()).unwrap());
     }

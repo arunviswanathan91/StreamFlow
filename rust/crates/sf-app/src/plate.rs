@@ -115,8 +115,8 @@ pub fn ink_on(rgb: [u8; 3]) -> [u8; 3] {
     }
 }
 
-/// Round tick values for a scale from `lo` to `hi` (steps of 1, 2 or 5 times a power of ten, about `target` of
-/// them), with the step. A scale of one value has that one tick.
+/// Round tick values for a scale from `lo` to `hi`, with the step: the smallest step of 1, 2 or 5 times a power
+/// of ten that puts at most `target` ticks inside the range. A scale of one value has that one tick.
 pub fn nice_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
     if !(lo.is_finite() && hi.is_finite()) {
         return (vec![], 1.0);
@@ -124,9 +124,16 @@ pub fn nice_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
     if hi <= lo {
         return (vec![lo], 1.0);
     }
-    let raw = (hi - lo) / target.max(1) as f64;
-    let mag = 10f64.powf(raw.log10().floor());
-    let step = [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * mag).find(|s| *s >= raw * 0.999).unwrap_or(10.0 * mag);
+    let target = target.max(1) as f64;
+    let raw = (hi - lo) / target;
+    // m * 10^e, dividing for negative e so that 0.2 is exactly 2 / 10
+    let candidate = |m: f64, e: i32| if e >= 0 { m * 10f64.powi(e) } else { m / 10f64.powi(-e) };
+    let count = |s: f64| (hi / s + 1e-9).floor() - (lo / s - 1e-9).ceil() + 1.0;
+    let e0 = raw.log10().floor() as i32 - 1;
+    let step = (e0..e0 + 3)
+        .flat_map(|e| [1.0, 2.0, 5.0].map(|m| candidate(m, e)))
+        .find(|s| count(*s) <= target)
+        .unwrap_or_else(|| candidate(1.0, e0 + 3));
     let mut ticks = Vec::new();
     let mut k = (lo / step).ceil();
     while k * step <= hi + step * 1e-9 {

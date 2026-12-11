@@ -594,8 +594,7 @@ impl App {
         if let Some((si, row)) = self.img.picked.filter(|p| p.0 == w.sample) {
             ui.add_space(6.0);
             theme::section(ui, &format!("Event {row}"));
-            self.picked_event(ui, si, row, &spec, &names);
-            ui.add_space(4.0);
+            // the set controls sit with the event's title, above its (tall) picture, so they are always in view
             egui::Grid::new(("wall_set", id)).num_columns(2).spacing([10.0, 6.0]).min_col_width(70.0).show(ui, |ui| {
                 ui.label(RichText::new("Image set").color(theme::muted()));
                 ui.add(egui::TextEdit::singleline(&mut self.img.set_name).hint_text("Favourites").desired_width(field));
@@ -609,6 +608,8 @@ impl App {
                 }
                 self.status = format!("Event {row} added to the image set \"{set}\" ({} events). Sets are saved with the workspace.", e.len());
             }
+            ui.add_space(4.0);
+            self.picked_event(ui, si, row, &spec, &names);
         } else {
             ui.add_space(6.0);
             theme::caption(ui, "Click an image to show it large here and ring its event on the plots.");

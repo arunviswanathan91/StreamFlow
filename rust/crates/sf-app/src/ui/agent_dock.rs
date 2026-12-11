@@ -205,6 +205,12 @@ impl App {
     pub(crate) fn bottom_tabs(&mut self, ui: &mut egui::Ui, own: Option<&mut dyn FnMut(&mut App, &mut egui::Ui)>) -> bool {
         let mut fold = false;
         let own_title = self.own_bottom();
+        // The panel can be laid out wider than the part of it that shows (a narrow centre between both side panels):
+        // lay the tabs, the fold button and the Activity rows out in the visible width, so nothing sits under an edge
+        let visible = ui.clip_rect().right() - ui.max_rect().left();
+        if visible > 0.0 && visible < ui.max_rect().width() {
+            ui.set_max_width(visible);
+        }
         egui::Frame::none().inner_margin(egui::Margin { left: 6.0, right: 4.0, top: 3.0, bottom: 3.0 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let cur = self.bottom_tab();
@@ -251,7 +257,8 @@ impl App {
     // ---- Activity --------------------------------------------------------------------------------
 
     fn activity_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        // wraps: under a narrow centre (960 px window, both side panels open) the filter and the switch take two lines
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(6.0);
             let label = self.agent.filter.map_or("Every kind", kind_label);
             theme::combo("activity_filter").selected_text(label).width(110.0).show_ui(ui, |ui| {
@@ -269,13 +276,20 @@ impl App {
                     .on_hover_text(format!("{} Set when the agent's MCP session starts; it cannot be changed here.", mode_tip(m)));
             }
             ui.add_space(8.0);
+            // a combo box is a group, and a wrapping row never breaks inside or before a group: the label and its
+            // 120 px combo go to the next line themselves when they would run past the edge
+            // (in a wrapping row available_width() is the whole row; the space left on this line is before_wrap)
+            if ui.available_size_before_wrap().x < 210.0 {
+                ui.end_row();
+                ui.add_space(6.0);
+            }
             self.ask_first_switch(ui);
             let waiting = self.pending_proposals();
             if waiting > 0 {
                 theme::pill(ui, theme::Pill::Warn, &format!("{waiting} waiting for you"));
             }
             // the hint goes when the row is too narrow for it (the switch and the pill come first)
-            if ui.available_width() > 160.0 {
+            if ui.available_size_before_wrap().x > 160.0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(6.0);
                     ui.label(RichText::new("Ctrl+Z undoes the last change").size(11.0).color(theme::muted()));

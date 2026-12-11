@@ -16,7 +16,9 @@
 //! What is ours, not taken from the method: the split search (each cluster split in two by a local 2-component fit
 //! seeded by k-means, accepted when the local ICL gain is positive, then the whole mixture refitted and kept only if
 //! the global ICL rose), the golden-section fit of `a_j` on a seeded subsample, the plain (not adjusted)
-//! Bhattacharyya coefficient, and every cell cluster weighing the same in the meta-clustering. This module holds
+//! Bhattacharyya coefficient (immunoClust mixes it with a diagonal-covariance one). In the meta-clustering every cell
+//! cluster weighs its number of events, as the method's EM-method 20 does (immunoClust reference manual,
+//! `meta.Clustering`); the ICL's sample size is then the total number of events, our reading of those weights. This module holds
 //! only the minimal t-mixture EM it needs; it is meant to move onto the shared mixture module later.
 
 use crate::flowpeaks::{chol_inverse, cholesky};
@@ -615,8 +617,9 @@ struct MetaModel {
 }
 
 /// E-step of the meta model: responsibilities (`m x k`), pseudo log-likelihood (sum over objects of the log of the
-/// weighted Bhattacharyya coefficients) and the classification entropy.
-fn meta_e(objs: &[ClusterObject], d: usize, mm: &MetaModel) -> (Vec<f64>, f64, f64) {
+/// weighted Bhattacharyya coefficients) and the classification entropy. Each cell cluster counts with its weight
+/// `wt` (its number of events, as immunoClust's EM-method 20 does), in the likelihood and in the entropy.
+fn meta_e(objs: &[ClusterObject], wt: &[f64], d: usize, mm: &MetaModel) -> (Vec<f64>, f64, f64) {
     let (m, k) = (objs.len(), mm.w.len());
     let d2 = d * d;
     let mut tau = vec![0.0; m * k];
@@ -629,33 +632,35 @@ fn meta_e(objs: &[ClusterObject], d: usize, mm: &MetaModel) -> (Vec<f64>, f64, f
         let mx = lp.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let s: f64 = lp.iter().map(|v| (v - mx).exp()).sum();
         let lse = mx + s.ln();
-        ll += lse;
+        ll += wt[i] * lse;
         for c in 0..k {
             let t = (lp[c] - lse).exp();
             tau[i * k + c] = t;
             if t > 1e-300 {
-                en -= t * t.ln();
+                en -= wt[i] * t * t.ln();
             }
         }
     }
     (tau, ll, en)
 }
 
-fn meta_m(objs: &[ClusterObject], d: usize, k: usize, tau: &[f64], ridge: &[f64]) -> Option<MetaModel> {
+/// M-step: each cell cluster's responsibility counts with its weight `wt`.
+fn meta_m(objs: &[ClusterObject], wt: &[f64], d: usize, k: usize, tau: &[f64], ridge: &[f64]) -> Option<MetaModel> {
     let m = objs.len();
     let d2 = d * d;
+    let total: f64 = wt.iter().sum();
     let (mut w, mut means, mut covs) = (vec![0.0; k], vec![0.0; k * d], vec![0.0; k * d2]);
     for c in 0..k {
-        let st: f64 = (0..m).map(|i| tau[i * k + c]).sum();
-        if st <= 1e-9 {
+        let st: f64 = (0..m).map(|i| wt[i] * tau[i * k + c]).sum();
+        if st <= 1e-9 * total {
             return None;
         }
-        w[c] = st / m as f64;
+        w[c] = st / total;
         for j in 0..d {
-            means[c * d + j] = (0..m).map(|i| tau[i * k + c] * objs[i].mean[j]).sum::<f64>() / st;
+            means[c * d + j] = (0..m).map(|i| wt[i] * tau[i * k + c] * objs[i].mean[j]).sum::<f64>() / st;
         }
         for i in 0..m {
-            let t = tau[i * k + c];
+            let t = wt[i] * tau[i * k + c];
             if t == 0.0 {
                 continue;
             }
@@ -677,20 +682,23 @@ fn meta_m(objs: &[ClusterObject], d: usize, k: usize, tau: &[f64], ridge: &[f64]
     Some(MetaModel { w, means, covs })
 }
 
-fn meta_em(objs: &[ClusterObject], d: usize, tau0: Vec<f64>, k: usize, ridge: &[f64]) -> Option<(MetaModel, Vec<f64>, f64, f64)> {
+fn meta_em(objs: &[ClusterObject], wt: &[f64], d: usize, tau0: Vec<f64>, k: usize, ridge: &[f64]) -> Option<(MetaModel, Vec<f64>, f64, f64)> {
     let mut last = f64::NEG_INFINITY;
-    let mut mm = meta_m(objs, d, k, &tau0, ridge)?;
-    let (mut tau, mut ll, mut en) = meta_e(objs, d, &mm);
+    let mut mm = meta_m(objs, wt, d, k, &tau0, ridge)?;
+    let (mut tau, mut ll, mut en) = meta_e(objs, wt, d, &mm);
     for _ in 0..300 {
         if (ll - last).abs() <= 1e-8 * ll.abs().max(1.0) {
             break;
         }
         last = ll;
-        mm = meta_m(objs, d, k, &tau, ridge)?;
-        (tau, ll, en) = meta_e(objs, d, &mm);
+        mm = meta_m(objs, wt, d, k, &tau, ridge)?;
+        (tau, ll, en) = meta_e(objs, wt, d, &mm);
     }
     Some((mm, tau, ll, en))
 }
+
+/// Candidate splits tested per meta-cluster in each round (immunoClust's `J`, 8).
+const SUB_MODELS: usize = 8;
 
 /// Stage 2: meta-clusters of the cell clusters of many samples (all on one common scale).
 pub fn meta_cluster(objs: &[ClusterObject], d: usize, p: &MetaParams) -> Result<MetaResult, String> {
@@ -709,9 +717,12 @@ pub fn meta_cluster(objs: &[ClusterObject], d: usize, p: &MetaParams) -> Result<
             (1e-6 * v).max(1e-12)
         })
         .collect();
-    let mf = m as f64;
+    // immunoClust's meta-clustering (EM-method 20) weighs every cell cluster by its number of events, so the
+    // likelihood, the entropy and the ICL's sample size are all counted in events
+    let wt: Vec<f64> = objs.iter().map(|o| o.events as f64).collect();
+    let mf: f64 = wt.iter().sum();
     let mut k = 1;
-    let (mut mm, mut tau, mut ll, mut en) = meta_em(objs, d, vec![1.0; m], 1, &ridge).ok_or("meta-clustering could not fit one meta-cluster")?;
+    let (mut mm, mut tau, mut ll, mut en) = meta_em(objs, &wt, d, vec![1.0; m], 1, &ridge).ok_or("meta-clustering could not fit one meta-cluster")?;
     let mut best = icl(ll, en, 1, d, mf, p.bias);
     let mut history = vec![(1, best)];
     for round in 0..p.max_rounds {
@@ -725,7 +736,10 @@ pub fn meta_cluster(objs: &[ClusterObject], d: usize, p: &MetaParams) -> Result<
             if members.len() < 2 {
                 continue;
             }
-            // split the meta-cluster's cell clusters by 2-means on their centres (standardised)
+            // candidate splits of the meta-cluster's cell clusters: immunoClust builds and tests J = 8 sub-models per
+            // cluster (reference manual, meta.SubClustering); ours are seeded 2-means on the centres, half of them on
+            // standardised centres and half on the raw ones (standardising can make a shift shared by every marker
+            // outweigh a population difference in one marker), each refitted as a whole and kept by ICL
             let sub: Vec<f64> = members.iter().flat_map(|&i| objs[i].mean.clone()).collect();
             let sd: Vec<f64> = (0..d)
                 .map(|j| {
@@ -734,17 +748,28 @@ pub fn meta_cluster(objs: &[ClusterObject], d: usize, p: &MetaParams) -> Result<
                 })
                 .collect();
             let z: Vec<f64> = (0..sub.len()).map(|t| sub[t] / sd[t % d]).collect();
-            let Ok(km) = kmeans(&z, members.len(), d, 2, 3, 50, p.seed.wrapping_add((round * 1000 + c) as u64)) else { continue };
-            let mut t2 = vec![0.0; m * (k + 1)];
-            for i in 0..m {
-                let l = labels[i];
-                let col = if l == c { if km.labels[members.iter().position(|&x| x == i).unwrap()] == 0 { c } else { k } } else { l };
-                t2[i * (k + 1) + col] = 1.0;
-            }
-            let Some((mm2, tau2, ll2, en2)) = meta_em(objs, d, t2, k + 1, &ridge) else { continue };
-            let score = icl(ll2, en2, k + 1, d, mf, p.bias);
-            if score > best && improved.as_ref().map_or(true, |b| score > b.0) {
-                improved = Some((score, mm2, tau2, ll2, en2));
+            let mut tried: Vec<Vec<usize>> = Vec::new();
+            for j in 0..SUB_MODELS {
+                let input = if j % 2 == 0 { &z } else { &sub };
+                let seed = p.seed.wrapping_add((round * 1000 + c * SUB_MODELS + j) as u64);
+                let Ok(km) = kmeans(input, members.len(), d, 2, 1, 50, seed) else { continue };
+                // the same split (either labelling) is refitted once
+                let canon: Vec<usize> = km.labels.iter().map(|&l| if km.labels[0] == 0 { l } else { 1 - l }).collect();
+                if tried.contains(&canon) {
+                    continue;
+                }
+                tried.push(canon);
+                let mut t2 = vec![0.0; m * (k + 1)];
+                for i in 0..m {
+                    let l = labels[i];
+                    let col = if l == c { if km.labels[members.iter().position(|&x| x == i).unwrap()] == 0 { c } else { k } } else { l };
+                    t2[i * (k + 1) + col] = 1.0;
+                }
+                let Some((mm2, tau2, ll2, en2)) = meta_em(objs, &wt, d, t2, k + 1, &ridge) else { continue };
+                let score = icl(ll2, en2, k + 1, d, mf, p.bias);
+                if score > best && improved.as_ref().map_or(true, |b| score > b.0) {
+                    improved = Some((score, mm2, tau2, ll2, en2));
+                }
             }
         }
         match improved {

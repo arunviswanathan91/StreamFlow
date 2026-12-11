@@ -345,10 +345,17 @@ impl App {
                     painter.circle_filled(centre, rad, fill.map_or(no_value, |[a, b, c]| Color32::from_rgb(a, b, c)));
                     if let (true, Some(v), Some(rgb)) = (st.values, v, fill) {
                         let t = fmt(v);
-                        let w = text_w(ui, &t, &val_font);
-                        if w <= rad * 1.76 {
+                        let room = rad * 1.76;
+                        let mut font = val_font.clone();
+                        let mut w = text_w(ui, &t, &font);
+                        // a long value gets a smaller size before it is given up on, down to the 9 pt floor
+                        if w > room && font.size > 9.0 {
+                            font.size = (font.size * room / w).floor().max(9.0);
+                            w = text_w(ui, &t, &font);
+                        }
+                        if w <= room {
                             let [a, b, c] = ink_on(rgb);
-                            painter.text(centre, Align2::CENTER_CENTER, t, val_font.clone(), Color32::from_rgb(a, b, c));
+                            painter.text(centre, Align2::CENTER_CENTER, t, font, Color32::from_rgb(a, b, c));
                             st.labels.0 += 1;
                         } else {
                             st.labels.1 += 1;
