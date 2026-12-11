@@ -9831,3 +9831,50 @@ fn an_agent_refines_a_tight_gate_by_dafi() {
     assert!(app.run_tool("dafi_refine_gate", &j(r#"{"gate":["DAFi Th box"]}"#)).text.contains("drawn gate"));
     assert!(app.run_tool("dafi_refine_gate", &j(r#"{"gate":["Nope"]}"#)).is_error);
 }
+
+#[test]
+fn the_applied_matrix_caption_and_its_command_never_overlap() {
+    // the Applied matrix dock opens at 300 px: its caption and the agent's command (get_compensation) must not be
+    // drawn over each other there, nor at a wide dock
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.set_headless();
+    let out = app.run_tool("apply_compensation", &j(r#"{"matrix":"custom","detectors":["CD3-A","CD4-A"],"spillover":[[1,0.01],[0,1]]}"#));
+    assert!(!out.is_error, "{}", out.text);
+    app.set_module(Module::Compensation);
+    app.set_dock(docks::Side::Right, true);
+    // the default dock (300 px) and the narrowest one the user can drag it to (220 px), in a small and a wide window
+    for (wpx, dock) in [(960.0, None), (1490.0, None), (960.0, Some(220.0)), (1490.0, Some(220.0))] {
+        let id = egui::Id::new(("dock", Module::Compensation, docks::Side::Right));
+        ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(id));
+        if let Some(w) = dock {
+            let rect = Rect::from_min_max(Pos2::new(wpx - w, 80.0), Pos2::new(wpx, 860.0));
+            ctx.data_mut(|d| d.insert_persisted(id, egui::containers::panel::PanelState { rect }));
+        }
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() }, |c| app.show(c)));
+        }
+        let mut found: Vec<(String, Rect)> = Vec::new();
+        fn walk(s: &egui::Shape, found: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text().to_string();
+                    if txt.starts_with("% of the row dye") || txt == "get_compensation" {
+                        found.push((txt, t.visual_bounding_rect()));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, found)),
+                _ => {}
+            }
+        }
+        for c in &out.unwrap().shapes {
+            walk(&c.shape, &mut found);
+        }
+        let cap = found.iter().find(|f| f.0.starts_with("% of")).unwrap_or_else(|| panic!("no caption at {wpx} px, dock {dock:?}: {found:?}"));
+        // the screen's own toolbar may also name get_compensation: only the one in the caption's dock counts
+        let cmd = found.iter().filter(|f| f.0 == "get_compensation" && (f.1.top() - cap.1.top()).abs() < 40.0).min_by(|a, b| (a.1.top() - cap.1.top()).abs().total_cmp(&(b.1.top() - cap.1.top()).abs()));
+        let cmd = cmd.unwrap_or_else(|| panic!("no command near the caption at {wpx} px, dock {dock:?}: {found:?}"));
+        assert!(!cap.1.intersects(cmd.1), "at {wpx} px, dock {dock:?}, the caption {:?} and the command {:?} overlap", cap.1, cmd.1);
+    }
+}

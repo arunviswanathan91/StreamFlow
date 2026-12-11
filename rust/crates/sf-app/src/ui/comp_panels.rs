@@ -224,10 +224,20 @@ impl App {
                 theme::caption(ui, "This sample is not compensated. Apply a matrix (left) and it shows here.");
                 return;
             };
-            ui.horizontal(|ui| {
-                theme::caption(ui, "% of the row dye in the column detector");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| theme::caption(ui, "get_compensation"));
-            });
+            // the caption and the agent's command share a row only when both fit, measured in the caption's font (the
+            // dock can be dragged down to 220 px): otherwise the command goes on its own line, on the right
+            const CAPTION: &str = "% of the row dye in the column detector";
+            let width = |t: &str| ui.fonts(|f| f.layout_no_wrap(t.into(), egui::FontId::proportional(11.0), theme::muted()).size().x);
+            let need = width(CAPTION) + width("get_compensation") + ui.spacing().item_spacing.x + 4.0;
+            if ui.available_width() >= need {
+                ui.horizontal(|ui| {
+                    theme::caption(ui, CAPTION);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| theme::caption(ui, "get_compensation"));
+                });
+            } else {
+                theme::caption(ui, CAPTION);
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| theme::caption(ui, "get_compensation"));
+            }
             ui.add_space(4.0);
             let k = c.detectors.len();
             egui::Grid::new("comp_applied").spacing([3.0, 3.0]).min_col_width(40.0).show(ui, |ui| {
