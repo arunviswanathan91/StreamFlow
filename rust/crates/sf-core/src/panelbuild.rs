@@ -601,6 +601,75 @@ impl Problem {
     /// Put dye `x` on antigen `i`, drop whoever holds the same dye or detector, then give each dropped antigen its
     /// best still-valid dye. `None` when a locked antigen would be dropped.
     fn eject(&self, a: &[Option<usize>], i: usize, x: usize) -> Option<A> {
+        #[cfg(test)]
+        if tests::USE_REFERENCE_EJECT.with(|u| u.get()) {
+            return self.eject_reference(a, i, x);
+        }
+        let mut b = a.to_vec();
+        let mut dropped = Vec::new();
+        for k in 0..b.len() {
+            if k == i {
+                continue;
+            }
+            if let Some(y) = b[k] {
+                if y == x || self.det[y] == self.det[x] {
+                    if self.locked[k] {
+                        return None;
+                    }
+                    dropped.push(k);
+                    b[k] = None;
+                }
+            }
+        }
+        b[i] = Some(x);
+        for k in dropped {
+            // the candidate that scores the panel highest: only antigen k's own terms differ between candidates,
+            // so each is scored from those (one pass over the panel) instead of rescoring the whole panel
+            let (mut best, mut bv) = (None, f64::NEG_INFINITY);
+            for &m in &self.cand[k] {
+                if self.fits(&b, k, m) {
+                    let v = self.own_terms(&b, k, m);
+                    if v > bv {
+                        bv = v;
+                        best = Some(m);
+                    }
+                }
+            }
+            b[k] = best;
+        }
+        self.valid(&b).then_some(b)
+    }
+
+    /// Whether antigen `k` can take dye `m` beside the others of `a` (which already keep the rules): it is on
+    /// offer for `k`, and no other antigen has that dye or its primary detector.
+    fn fits(&self, a: &[Option<usize>], k: usize, m: usize) -> bool {
+        self.is_cand[k][m] && a.iter().enumerate().all(|(j, y)| j == k || y.is_none_or(|y| y != m && self.det[y] != self.det[m]))
+    }
+
+    /// The part of [`Problem::score`] that depends on antigen `k` holding dye `m` (the others as in `a`): its
+    /// placement, benefit and lock bonus, less its pair penalties with every other placed antigen.
+    fn own_terms(&self, a: &[Option<usize>], k: usize, m: usize) -> f64 {
+        let mut s = self.place + self.benefit[k][m] + if self.locked[k] { self.lock_bonus } else { 0.0 };
+        for (j, y) in a.iter().enumerate() {
+            let Some(y) = *y else { continue };
+            if j == k {
+                continue;
+            }
+            let (lo, x_lo, hi, x_hi) = if j < k { (j, y, k, m) } else { (k, m, j, y) };
+            let w = self.w[lo * self.n + hi];
+            let c = self.cos[x_lo * self.nn + x_hi];
+            if c > FLOOR {
+                s -= SIM_W * w * (c - FLOOR) / (1.0 - FLOOR);
+            }
+            s -= w * (self.spill_pen(lo, x_lo, hi, x_hi) + self.spill_pen(hi, x_hi, lo, x_lo));
+        }
+        s
+    }
+
+    /// [`Problem::eject`] as first written (every candidate scored by rescoring the whole panel), kept to check
+    /// that the faster one makes the same choices.
+    #[cfg(test)]
+    fn eject_reference(&self, a: &[Option<usize>], i: usize, x: usize) -> Option<A> {
         let mut b = a.to_vec();
         let mut dropped = Vec::new();
         for k in 0..b.len() {
@@ -1126,6 +1195,38 @@ pub fn nm_colour(nm: f64) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Makes [`Problem::eject`] use the reference version (this thread only).
+        pub(super) static USE_REFERENCE_EJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The faster `eject` (each candidate scored from its own terms) makes exactly the choices of the first one
+    /// (the whole panel rescored per candidate): 200 random problems through the annealing search, same panels,
+    /// same scores to rounding.
+    #[test]
+    fn the_faster_eject_finds_the_same_panels_as_the_reference() {
+        let lib = library();
+        let cyt = example_cytometers().remove(0);
+        let all: Vec<String> = lib.dyes.iter().map(|d| d.name.clone()).collect();
+        let mut r = Rng::new(42);
+        let mut moved = 0;
+        for case in 0..200 {
+            let n = 3 + r.below(8);
+            let markers: Vec<Marker> = (0..n).map(|i| Marker { name: format!("M{i}"), density: Density::ALL[r.below(3)], key: r.next_f64() < 0.2, lock: None }).collect();
+            let offers: Vec<Vec<String>> = (0..n).map(|_| all.iter().filter(|_| r.next_f64() < 0.35).cloned().collect()).collect();
+            let pairs: Vec<(String, String)> = (0..n).flat_map(|a| (0..n).map(move |b| (a, b))).filter(|&(a, b)| a < b).filter(|_| r.next_f64() < 0.3).map(|(a, b)| (format!("M{a}"), format!("M{b}"))).collect();
+            let opt = Options { seed: case as u64, exact_limit: 0.0 };
+            let fast = suggest(&markers, &offers, &pairs, &lib, &cyt, opt);
+            USE_REFERENCE_EJECT.with(|u| u.set(true));
+            let slow = suggest(&markers, &offers, &pairs, &lib, &cyt, opt);
+            USE_REFERENCE_EJECT.with(|u| u.set(false));
+            assert_eq!(fast.assign, slow.assign, "case {case}");
+            assert!((fast.score - slow.score).abs() <= 1e-9 * (1.0 + slow.score.abs()), "case {case}: {} vs {}", fast.score, slow.score);
+            moved += fast.placed();
+        }
+        assert!(moved > 600, "the cases place antigens: {moved}");
+    }
 
     /// A synthetic dye: Gaussian excitation and emission.
     fn dye(name: &str, ex: f64, em: f64, width: f64, b: u8) -> Dye {
