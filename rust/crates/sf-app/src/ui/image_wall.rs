@@ -555,7 +555,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().slider_width = slider_w;
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new(label).size(10.5).color(theme::muted()));
+                        ui.label(RichText::new(label).size(11.0).color(theme::muted()));
                         ui.add(egui::Slider::new(v, range).logarithmic(true).show_value(false)).on_hover_text(format!("{label} (display only)"));
                     });
                 }
@@ -678,7 +678,7 @@ impl App {
                     if resp.on_hover_text(format!("Show {} large", captions[k])).clicked() {
                         self.img.big = k;
                     }
-                    ui.add_sized([thumb, 12.0], egui::Label::new(RichText::new(&captions[k]).size(10.5).color(theme::faint())).truncate());
+                    ui.add_sized([thumb, 12.0], egui::Label::new(RichText::new(&captions[k]).size(11.0).color(theme::faint())).truncate());
                 });
             }
         });

@@ -232,8 +232,11 @@ pub fn paint(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
 
 /// An icon-only button of `size` points with a hover fill; `on` draws it as pressed.
 pub fn button(ui: &mut Ui, icon: Icon, size: f32, on: bool, tip: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    // the hit area is never under 24 points (WCAG 2.5.8); the drawn icon keeps its size
+    let (hit, resp) = ui.allocate_exact_size(Vec2::splat(size.max(24.0)), Sense::click());
+    let rect = Rect::from_center_size(hit.center(), Vec2::splat(size));
     let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip));
     if on {
         ui.painter().rect_filled(rect, 4.0, super::theme::accent_dim());
         ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0_f32, super::theme::accent()));
@@ -247,7 +250,9 @@ pub fn button(ui: &mut Ui, icon: Icon, size: f32, on: bool, tip: &str) -> Respon
 
 /// A small close button (tabs, graph headers): it turns red on hover so it is clear what a click will do.
 pub fn close_button(ui: &mut Ui, tip: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let (hit, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let rect = Rect::from_center_size(hit.center(), Vec2::splat(20.0));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
     let hot = resp.hovered();
     if hot {
         let fill = if super::theme::is_dark() { Color32::from_rgb(0x5A, 0x27, 0x30) } else { Color32::from_rgb(0xF6, 0xD6, 0xD9) };

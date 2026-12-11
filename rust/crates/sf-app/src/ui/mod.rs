@@ -57,6 +57,7 @@ mod compare_view;
 mod diff_view;
 mod cross_view;
 mod assays_view;
+mod panel_builder;
 mod panel_view;
 mod batches_view;
 mod discover_view;
@@ -158,7 +159,7 @@ impl Module {
             Module::DimReduction => "Dim. Reduction",
             Module::Clustering => "Clustering",
             Module::Spectral => "Spectral Unmixing",
-            Module::PanelDesigner => "Panel Designer",
+            Module::PanelDesigner => "Panel Builder",
             Module::CellCycle => "Cell Cycle",
             Module::Proliferation => "Proliferation",
             Module::Apoptosis => "Apoptosis",
@@ -228,6 +229,7 @@ pub struct App {
     pub qc: qc_view::State,
     pub assays: assays_view::State,
     pub pd: panel_view::State,
+    pub pb: panel_builder::State,
     pub(crate) status: String,
     /// Everything the app reported doing, in order: `(UTC time, message)`. Fed from the status line, so no action
     /// can forget to log itself.
@@ -311,6 +313,7 @@ impl App {
             qc: qc_view::State::default(),
             assays: assays_view::State::default(),
             pd: panel_view::State::default(),
+            pb: panel_builder::State::default(),
             status: "Open FCS files from the File menu (Ctrl+O).".into(),
             journal: Vec::new(),
             journal_last: "Open FCS files from the File menu (Ctrl+O).".into(),
@@ -597,7 +600,7 @@ impl App {
                 Module::DimReduction => self.dimred(ui, ctx),
                 Module::Clustering => self.clustering(ui, ctx),
                 Module::Spectral => self.spectral(ui),
-                Module::PanelDesigner => self.pd_screen(ui),
+                Module::PanelDesigner => self.pb_screen(ui),
                 Module::CellCycle => self.cell_cycle_screen(ui),
                 Module::Proliferation => self.proliferation_screen(ui),
                 Module::Apoptosis => self.apoptosis_screen(ui),

@@ -183,7 +183,7 @@ impl App {
                                 self.session.set_marker(c, None);
                             }
                         } else {
-                            ui.label(RichText::new(if before.is_empty() { "" } else { "from file" }).size(10.5).color(theme::muted()));
+                            ui.label(RichText::new(if before.is_empty() { "" } else { "from file" }).size(11.0).color(theme::muted()));
                         }
                         ui.end_row();
                     }

@@ -243,11 +243,11 @@ impl App {
             egui::Grid::new("comp_applied").spacing([3.0, 3.0]).min_col_width(40.0).show(ui, |ui| {
                 ui.label("");
                 for d in &c.detectors {
-                    ui.label(RichText::new(d.trim_end_matches("-A")).size(10.5).color(theme::muted()));
+                    ui.label(RichText::new(d.trim_end_matches("-A")).size(11.0).color(theme::muted()));
                 }
                 ui.end_row();
                 for i in 0..k {
-                    ui.label(RichText::new(c.detectors[i].trim_end_matches("-A")).size(10.5).color(theme::muted()));
+                    ui.label(RichText::new(c.detectors[i].trim_end_matches("-A")).size(11.0).color(theme::muted()));
                     for j in 0..k {
                         if i == j {
                             ui.add_sized([40.0, 20.0], egui::Label::new(RichText::new("—").color(theme::muted())));

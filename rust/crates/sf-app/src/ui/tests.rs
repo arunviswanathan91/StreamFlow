@@ -4473,6 +4473,7 @@ fn snapshots() {
         }
         app.pd.measured = true;
         app.set_module(Module::PanelDesigner);
+        app.pb.tab = super::panel_builder::Tab::Controls;
         app.pd_assign();
         let _ = run(&mut app, &mut snap, &mut t, 6);
         assert!(app.pd.report.is_some(), "{:?}", app.pd.note);
@@ -4480,6 +4481,29 @@ fn snapshots() {
         let rgba = snap.render(&ctx, &o, w, h);
         let suffix = if theme::is_dark() { "dark" } else { "light" };
         super::snapshot::write_png(&out.join(format!("panel-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if let Some(tab) = want.iter().find_map(|w| w.strip_prefix("panelbuilder")) {
+        // the Panel Builder on the dye database and product list named by STREAMFLOW_DYE_LIBRARY and
+        // STREAMFLOW_ANTIBODY_PRODUCTS, the example panel suggested: panelbuilder (Panel), panelbuilder-viewer,
+        // panelbuilder-order, panelbuilder-alts (the alternatives of CD25 open)
+        app.set_module(Module::PanelDesigner);
+        app.pb_suggest();
+        let _ = run(&mut app, &mut snap, &mut t, 4);
+        match tab {
+            "-viewer" => app.pb.tab = super::panel_builder::Tab::Viewer,
+            "-order" => app.pb.tab = super::panel_builder::Tab::Order,
+            "-alts" => {
+                let i = app.pb.markers.iter().position(|m| m.name == "CD25").unwrap_or(0);
+                ctx.memory_mut(|m| m.open_popup(egui::Id::new(("pb_alts", i))));
+            }
+            _ => {}
+        }
+        let o = run(&mut app, &mut snap, &mut t, 4);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("panelbuilder{tab}-{suffix}.png")), w, h, &rgba).unwrap();
+        eprintln!("{}", app.status);
         return;
     }
     if want.iter().any(|w| w == "assays") {
@@ -9042,6 +9066,7 @@ fn the_panel_designer_shows_assign_panel_rows() {
     app.set_headless();
     let ctx = egui::Context::default();
     app.set_module(Module::PanelDesigner);
+    app.pb.tab = super::panel_builder::Tab::Controls;
     assays_settle(&mut app, &ctx);
     assert_eq!(app.pd_dyes().iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["FITC", "PE"]);
     assert!(app.pd_reason().unwrap().starts_with("Name the markers"), "{:?}", app.pd_reason());
@@ -9107,6 +9132,7 @@ fn the_panel_designer_uses_the_dye_library_ratings_and_draws_its_spectra() {
     app.set_headless();
     let ctx = egui::Context::default();
     app.set_module(Module::PanelDesigner);
+    app.pb.tab = super::panel_builder::Tab::Controls;
     assert!(!app.run_tool("set_panel", &j(r#"{"markers":{"FITC-A":"CD25","PE-A":"CD4"}}"#)).is_error);
     app.pd.expr.insert("CD25".into(), Level::Dim);
     app.pd.expr.insert("CD4".into(), Level::Bright);
@@ -9877,4 +9903,177 @@ fn the_applied_matrix_caption_and_its_command_never_overlap() {
         let cmd = cmd.unwrap_or_else(|| panic!("no command near the caption at {wpx} px, dock {dock:?}: {found:?}"));
         assert!(!cap.1.intersects(cmd.1), "at {wpx} px, dock {dock:?}, the caption {:?} and the command {:?} overlap", cap.1, cmd.1);
     }
+}
+
+// ---------------------------------------------------------------- Panel Builder
+
+/// A dye database of Gaussian spectra under real fluorochrome names, and a product list selling them, for the
+/// Panel Builder tests (the user's own files are never read by tests).
+fn panel_builder_data() -> (sf_core::dyelib::DyeLibrary, sf_core::antibodies::Products) {
+    use sf_core::antibodies::{Product, Products};
+    use sf_core::dyelib::{Dye, DyeLibrary};
+    let g = |mu: f64, s: f64| (300..=850).step_by(2).map(|x| (x as f64, (-((x as f64 - mu) / s).powi(2) / 2.0).exp())).collect::<Vec<_>>();
+    let spec = [
+        ("Brilliant Violet 421", 407.0, 421.0, 5),
+        ("Brilliant Violet 510", 405.0, 510.0, 3),
+        ("Brilliant Violet 605", 405.0, 603.0, 4),
+        ("Brilliant Violet 650", 405.0, 645.0, 4),
+        ("Brilliant Violet 711", 405.0, 711.0, 4),
+        ("Brilliant Violet 786", 405.0, 786.0, 4),
+        ("FITC", 495.0, 519.0, 3),
+        ("PerCP-Cy5.5", 482.0, 695.0, 3),
+        ("PE", 565.0, 578.0, 5),
+        ("PE-Dazzle 594", 566.0, 610.0, 4),
+        ("PE-Cy5", 565.0, 667.0, 4),
+        ("PE-Cy7", 565.0, 778.0, 4),
+        ("APC", 650.0, 660.0, 4),
+        ("Alexa Fluor 700", 696.0, 719.0, 2),
+        ("APC-Cy7", 650.0, 785.0, 3),
+    ];
+    let dyes: Vec<Dye> = spec
+        .iter()
+        .map(|&(n, ex, em, b)| Dye {
+            name: n.into(),
+            aliases: vec![],
+            ex_max_nm: Some(ex),
+            em_max_nm: Some(em),
+            laser_nm: None,
+            filter: None,
+            brightness: Some(b),
+            tandem: None,
+            excitation: g(ex, 30.0),
+            emission: g(em, 16.0),
+            excitation_is_absorption: false,
+            source: "test".into(),
+            note: None,
+        })
+        .collect();
+    let mut p = Products { source: "a test list".into(), retrieved: "2026-12-11".into(), by_antigen: Default::default() };
+    let antigens = ["CD45", "CD3", "CD4", "CD8", "CD45RA", "CCR7", "CD27", "CD25", "CD127", "HLA-DR", "CD38", "PD-1", "MHC II"];
+    for (k, a) in antigens.iter().enumerate() {
+        let rows = spec
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| (j + k) % 3 != 0)
+            .map(|(j, s)| Product {
+                dye: s.0.into(),
+                vendor: if j % 2 == 0 { "Vendor A".into() } else { "Vendor B".into() },
+                catalogue: format!("{k}-{j}"),
+                clone: format!("C{k}"),
+                name: format!("{} anti-{a}", s.0),
+                rrid: format!("AB_{k}{j:02}"),
+                species: if *a == "MHC II" { vec!["mouse".into()] } else { vec!["human".into()] },
+                url: String::new(),
+                discontinued: false,
+            })
+            .collect();
+        p.by_antigen.insert(a.to_string(), rows);
+    }
+    (DyeLibrary::from_dyes(dyes), p)
+}
+
+/// The Panel Builder suggests one fluorochrome per antigen from what the vendors sell, every hard rule holds, the
+/// order list carries each antibody's RRID, and the screen fits every window width without anything cut.
+#[test]
+fn the_panel_builder_suggests_a_panel_and_fits_every_width() {
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    assert_eq!(Module::PanelDesigner.label(), "Panel Builder");
+    app.pb_suggest();
+    let r = app.pb.result.clone().expect("a suggestion").1;
+    assert!(r.check.is_empty(), "{:?}", r.check);
+    assert!(r.placed() >= 10, "{} of 12 placed: {:?}", r.placed(), r.unplaced);
+    let placed: Vec<&String> = r.assign.iter().flatten().collect();
+    let mut u = placed.clone();
+    u.sort();
+    u.dedup();
+    assert_eq!(u.len(), placed.len());
+    let rows = app.pb_order_rows();
+    for (m, row) in app.pb.markers.iter().zip(&rows) {
+        assert_eq!(row[0], m.name);
+        if !row[2].is_empty() {
+            assert!(row[11].starts_with("RRID:AB_"), "{row:?}");
+        }
+    }
+    assert!(app.pb_csv().starts_with("Antigen,Density,Fluorochrome,Laser,Detector,Filter,Reactivity,Vendor,Catalogue number,Clone,Product,RRID\r\n"));
+    // locking a fluorochrome keeps it and refits the rest
+    let alt = r.alternatives[0].iter().find(|a| Some(&a.dye) != r.assign[0].as_ref() && a.delta.is_some()).map(|a| a.dye.clone());
+    if let Some(d) = alt {
+        app.pb.markers[0].lock = Some(d.clone());
+        app.pb_suggest();
+        let r2 = &app.pb.result.as_ref().unwrap().1;
+        assert_eq!(r2.assign[0].as_ref(), Some(&d));
+        assert!(r2.check.is_empty());
+    }
+    // a changed input marks the suggestion stale
+    app.pb.markers[1].density = sf_core::panelbuild::Density::Dim;
+    let ctx = egui::Context::default();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.starts_with("The inputs changed since the last suggestion")), "{text:?}");
+    app.pb_suggest();
+    // every tab at every width: nothing cut by an edge, no widget only partly visible
+    for tab in [super::panel_builder::Tab::Panel, super::panel_builder::Tab::Viewer, super::panel_builder::Tab::Order] {
+        app.pb.tab = tab;
+        for wpx in [960.0, 1280.0, 1490.0, 1900.0] {
+            app.set_dock(docks::Side::Left, true);
+            let mut out = None;
+            for _ in 0..3 {
+                out = Some(ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() }, |c| app.show(c)));
+            }
+            let out = out.unwrap();
+            let mut bad = Vec::new();
+            for c in &out.shapes {
+                if let egui::Shape::Text(t) = &c.shape {
+                    let rr = t.visual_bounding_rect();
+                    if t.angle == 0.0 && (rr.right() > c.clip_rect.right() + 2.0 && rr.left() < c.clip_rect.right() - 2.0 || rr.left() < c.clip_rect.left() - 2.0 && rr.right() > c.clip_rect.left() + 2.0) {
+                        bad.push(format!("text {:?} at {:.0}..{:.0}, area ends {:.0}", t.galley.text(), rr.left(), rr.right(), c.clip_rect.right()));
+                    }
+                }
+            }
+            ctx.viewport(|v| {
+                for (_, ws) in v.this_pass.widgets.layers() {
+                    for w in ws {
+                        let (r, seen) = (w.rect, w.interact_rect);
+                        if r.width() > 4.0 && r.width() < wpx && seen.height() > 0.0 && (seen.right() < r.right() - 2.0 || seen.left() > r.left() + 2.0) {
+                            bad.push(format!("widget at {:.0}..{:.0}, y {:.0}: only {:.0}..{:.0} visible", r.left(), r.right(), r.top(), seen.left(), seen.right()));
+                        }
+                    }
+                }
+            });
+            assert!(bad.is_empty(), "{tab:?} at {wpx} px:\n{}", bad.join("\n"));
+        }
+    }
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// Mouse cells: only products that react with mouse count, so CD3 (human-only here) is left out and MHC II placed.
+#[test]
+fn the_panel_builder_switches_species() {
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    let ctx = egui::Context::default();
+    let _ = assays_settle(&mut app, &ctx);
+    app.pb.species = "mouse".into();
+    for m in &mut app.pb.markers {
+        if m.name == "HLA-DR" {
+            m.name = "MHC II".into();
+        }
+    }
+    app.pb.any_dye = false;
+    app.pb_suggest();
+    let r = app.pb.result.clone().unwrap().1;
+    let i = app.pb.markers.iter().position(|m| m.name == "MHC II").unwrap();
+    assert!(r.assign[i].is_some(), "{:?}", r.unplaced);
+    let k = app.pb.markers.iter().position(|m| m.name == "CD3").unwrap();
+    assert_eq!(r.assign[k], None);
+    assert!(r.unplaced.iter().any(|(u, why)| *u == k && why == "no selected vendor sells it conjugated"));
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
 }

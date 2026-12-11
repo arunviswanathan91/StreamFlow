@@ -327,7 +327,7 @@ impl App {
                 }
             }
             Module::Assays => self.assays_tools(ui, busy),
-            Module::PanelDesigner => self.pd_tools(ui, busy),
+            Module::PanelDesigner => self.pb_tools(ui, busy),
             Module::Classifier => {
                 if primary(ui, "Run classifier") {
                     self.run_classifier();

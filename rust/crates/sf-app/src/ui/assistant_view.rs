@@ -330,7 +330,7 @@ impl App {
                 ui.separator();
                 self.ai_folders_section(ui);
                 egui::CollapsingHeader::new(RichText::new("Without a window (scripts, batches)").strong()).default_open(false).show(ui, |ui| {
-                    ui.label(RichText::new("streamflow mcp --headless [files]   an MCP server on its own copy of the data\nstreamflow run files.fcs --cmd NAME --params JSON ... --out result.sfw\nstreamflow commands   lists every command and its parameters").monospace().size(10.5));
+                    ui.label(RichText::new("streamflow mcp --headless [files]   an MCP server on its own copy of the data\nstreamflow run files.fcs --cmd NAME --params JSON ... --out result.sfw\nstreamflow commands   lists every command and its parameters").monospace().size(11.0));
                 });
                 ui.separator();
                 ui.label(RichText::new("What agents did").strong());
@@ -340,8 +340,8 @@ impl App {
                 for a in self.ai.activity.iter().rev().take(200) {
                     let head = RichText::new(format!("{} {}", if a.is_error { "⚠" } else { "▸" }, a.command)).size(11.0).color(if a.is_error { theme::warn() } else { theme::text() });
                     egui::CollapsingHeader::new(head).id_salt(ui.next_auto_id()).default_open(false).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(&a.input).monospace().size(10.0)).wrap());
-                        ui.add(egui::Label::new(RichText::new(&a.result).size(10.5)).wrap());
+                        ui.add(egui::Label::new(RichText::new(&a.input).monospace().size(11.0)).wrap());
+                        ui.add(egui::Label::new(RichText::new(&a.result).size(11.0)).wrap());
                     });
                 }
             });
@@ -350,7 +350,7 @@ impl App {
 }
 
 fn copy_block(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).monospace().size(10.0)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0)).wrap());
     if ui.small_button("Copy").clicked() {
         ui.ctx().copy_text(text.to_string());
     }
@@ -373,9 +373,9 @@ impl App {
                 }
             });
         });
-        ui.label(RichText::new("Works with any model the app uses: Claude, GPT, Gemini, Qwen, DeepSeek, Kimi, or a local one in LM Studio. Each button adds one entry to that app's settings (the rest of the file is left as it was) and takes it out again.").size(10.5).color(theme::muted()));
+        ui.label(RichText::new("Works with any model the app uses: Claude, GPT, Gemini, Qwen, DeepSeek, Kimi, or a local one in LM Studio. Each button adds one entry to that app's settings (the rest of the file is left as it was) and takes it out again.").size(11.0).color(theme::muted()));
         if let Some((msg, err)) = &self.ai.app_msg {
-            ui.label(RichText::new(msg).size(10.5).color(if *err { theme::warn() } else { theme::good() }));
+            ui.label(RichText::new(msg).size(11.0).color(if *err { theme::warn() } else { theme::good() }));
         }
         let mut action: Option<(Client, bool)> = None;
         let rows = self.ai.apps.as_ref().map(|v| v.iter().map(|r| (r.client, r.found, r.files.clone())).collect::<Vec<_>>()).unwrap_or_default();
@@ -394,7 +394,7 @@ impl App {
                         if ui.small_button("Remove").clicked() {
                             *action = Some((c, false));
                         }
-                        ui.label(RichText::new("✔ added").size(10.5).color(theme::good()));
+                        ui.label(RichText::new("✔ added").size(11.0).color(theme::good()));
                     } else if moved {
                         if ui.small_button("Update").on_hover_text("It points at another copy of StreamFLOW; point it at this one").clicked() {
                             *action = Some((c, true));
@@ -404,9 +404,9 @@ impl App {
                     }
                 });
             });
-            ui.label(RichText::new(c.note()).size(10.0).color(theme::muted()));
+            ui.label(RichText::new(c.note()).size(11.0).color(theme::muted()));
             if let Some(p) = problem {
-                ui.label(RichText::new(p).size(10.0).color(theme::warn()));
+                ui.label(RichText::new(p).size(11.0).color(theme::warn()));
             }
             ui.add_space(3.0);
         };
@@ -431,11 +431,11 @@ impl App {
             self.ai.apps = Some(scan_apps());
         }
         egui::CollapsingHeader::new(RichText::new("Set up by hand (copy and paste)").strong()).id_salt("ai_manual").default_open(false).show(ui, |ui| {
-            ui.label(RichText::new("If a button above does not suit you, or the app is not listed: open the app, find its MCP settings, and paste these lines yourself.").size(10.5).color(theme::muted()));
+            ui.label(RichText::new("If a button above does not suit you, or the app is not listed: open the app, find its MCP settings, and paste these lines yourself.").size(11.0).color(theme::muted()));
             for c in Client::ALL {
                 egui::CollapsingHeader::new(RichText::new(c.name()).size(11.5)).id_salt(("ai_manual", c.name())).default_open(false).show(ui, |ui| {
                     for s in clients::manual(c, &exe) {
-                        ui.label(RichText::new(&s.what).size(10.5));
+                        ui.label(RichText::new(&s.what).size(11.0));
                         if !s.text.is_empty() {
                             copy_block(ui, &s.text);
                         }
@@ -445,24 +445,24 @@ impl App {
             }
         });
         egui::CollapsingHeader::new(RichText::new("Any other MCP app: lines to paste").strong()).id_salt("ai_paste").default_open(false).show(ui, |ui| {
-            ui.label(RichText::new("Cline, Roo Code, Cherry Studio (DeepSeek, Kimi, Qwen …), Windsurf / Devin, Kimi, Antigravity and most others take this (Cherry Studio: MCP ▸ Add ▸ Import from JSON):").size(10.5));
+            ui.label(RichText::new("Cline, Roo Code, Cherry Studio (DeepSeek, Kimi, Qwen …), Windsurf / Devin, Kimi, Antigravity and most others take this (Cherry Studio: MCP ▸ Add ▸ Import from JSON):").size(11.0));
             copy_block(ui, &clients::mcp_servers_json(&exe));
-            ui.label(RichText::new("Jan, AnythingLLM and apps with a form: type  stdio, command:").size(10.5));
+            ui.label(RichText::new("Jan, AnythingLLM and apps with a form: type  stdio, command:").size(11.0));
             copy_block(ui, &exe);
-            ui.label(RichText::new("and the argument  mcp").size(10.5));
-            ui.label(RichText::new("Zed (settings.json):").size(10.5));
+            ui.label(RichText::new("and the argument  mcp").size(11.0));
+            ui.label(RichText::new("Zed (settings.json):").size(11.0));
             copy_block(ui, &clients::zed_json(&exe));
-            ui.label(RichText::new("Continue (~/.continue/config.yaml):").size(10.5));
+            ui.label(RichText::new("Continue (~/.continue/config.yaml):").size(11.0));
             copy_block(ui, &clients::continue_yaml(&exe));
-            ui.label(RichText::new("Goose: open this link").size(10.5));
+            ui.label(RichText::new("Goose: open this link").size(11.0));
             copy_block(ui, &clients::goose_link(&exe));
-            ui.label(RichText::new("Claude Code by hand:").size(10.5));
+            ui.label(RichText::new("Claude Code by hand:").size(11.0));
             copy_block(ui, &format!("claude mcp add -s user streamflow -- \"{exe}\" mcp"));
         });
         egui::CollapsingHeader::new(RichText::new("ChatGPT, DeepSeek or Kimi websites?").strong()).id_salt("ai_web").default_open(false).show(ui, |ui| {
-            ui.label(RichText::new("Chat websites run in the provider's cloud and cannot start a program on your computer, so they cannot use StreamFLOW. Use a desktop app instead: the ChatGPT desktop app (via Codex above), or Cherry Studio, Qwen Code, Cline or LM Studio with a DeepSeek, Kimi or Qwen model.").size(10.5));
+            ui.label(RichText::new("Chat websites run in the provider's cloud and cannot start a program on your computer, so they cannot use StreamFLOW. Use a desktop app instead: the ChatGPT desktop app (via Codex above), or Cherry Studio, Qwen Code, Cline or LM Studio with a DeepSeek, Kimi or Qwen model.").size(11.0));
         });
-        ui.label(RichText::new(format!("The entry starts {exe}. If you move StreamFLOW, press Update.")).size(10.0).color(theme::muted()));
+        ui.label(RichText::new(format!("The entry starts {exe}. If you move StreamFLOW, press Update.")).size(11.0).color(theme::muted()));
     }
 }
 
@@ -473,7 +473,7 @@ impl App {
         let before = f.clone();
         let defaults = self.ai.default_folders.get_or_insert_with(crate::assist::folders::Folders::defaults).clone();
         ui.label(RichText::new("Folders AI apps may use").strong());
-        ui.label(RichText::new("Every command that opens or saves a file is checked against these. AI apps cannot change them. By default they read from your user folder and write only to Documents\\StreamFLOW.").size(10.5).color(theme::muted()));
+        ui.label(RichText::new("Every command that opens or saves a file is checked against these. AI apps cannot change them. By default they read from your user folder and write only to Documents\\StreamFLOW.").size(11.0).color(theme::muted()));
         for (title, write) in [("Read files from", false), ("Write files to", true)] {
             let list = if write { &mut f.write } else { &mut f.read };
             ui.horizontal(|ui| {
@@ -494,14 +494,14 @@ impl App {
                         if ui.small_button("✕").on_hover_text("Remove").clicked() {
                             gone = Some(i);
                         }
-                        ui.label(RichText::new(p.display().to_string()).size(10.5).monospace());
+                        ui.label(RichText::new(p.display().to_string()).size(11.0).monospace());
                     });
                 }
                 if let Some(i) = gone {
                     v.remove(i);
                 }
                 if v.is_empty() {
-                    ui.label(RichText::new("No folder: AI apps cannot read or write any file.").size(10.5).color(theme::warn()));
+                    ui.label(RichText::new("No folder: AI apps cannot read or write any file.").size(11.0).color(theme::warn()));
                 }
                 if ui.small_button("Add folder…").clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {

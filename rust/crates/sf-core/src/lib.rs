@@ -2,6 +2,7 @@
 
 
 pub mod analysis;
+pub mod antibodies;
 pub mod batchnorm;
 pub mod bgmm;
 pub mod changepoint;
@@ -68,6 +69,7 @@ pub mod mem;
 pub mod mixture;
 pub mod ot;
 pub mod panel;
+pub mod panelbuild;
 pub mod peakgates;
 pub mod pacmap;
 pub mod peacoqc;

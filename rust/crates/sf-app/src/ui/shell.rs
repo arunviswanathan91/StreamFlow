@@ -451,7 +451,7 @@ impl App {
                         ui.add_space(4.0);
                     }
                     if names {
-                        ui.label(RichText::new(*group).size(10.5).color(theme::muted()));
+                        ui.label(RichText::new(*group).size(11.0).color(theme::muted()));
                     }
                     for &m in items.iter() {
                         if module_button(ui, m, self.module == m, names).clicked() {

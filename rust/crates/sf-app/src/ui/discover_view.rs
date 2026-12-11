@@ -513,7 +513,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.disc.sel[i], name);
                     if ctl {
-                        ui.label(RichText::new("control tube").size(10.0).color(theme::muted())).on_hover_text("Left out of the map by default: control tubes form islands of their own. Tick it to include it.");
+                        ui.label(RichText::new("control tube").size(11.0).color(theme::muted())).on_hover_text("Left out of the map by default: control tubes form islands of their own. Tick it to include it.");
                     }
                 });
             }

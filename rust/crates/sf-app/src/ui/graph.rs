@@ -214,7 +214,7 @@ pub(super) fn channel_list(ui: &mut egui::Ui, chan: &mut String, channels: &[Str
             }
             any = true;
             if shown > 1 {
-                ui.label(RichText::new(format!("{title}  ({})", list.len())).size(10.5).strong().color(if *title != "Measured" && *title != "Compensated" { theme::accent() } else { theme::muted() }));
+                ui.label(RichText::new(format!("{title}  ({})", list.len())).size(11.0).strong().color(if *title != "Measured" && *title != "Compensated" { theme::accent() } else { theme::muted() }));
             }
             for c in hits {
                 ui.selectable_value(chan, (*c).clone(), shown_as(c));

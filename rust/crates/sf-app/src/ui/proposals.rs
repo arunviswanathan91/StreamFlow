@@ -255,7 +255,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("{} · {}", p.id, crate::assist::modes::title(&p.tool))).strong());
                     theme::pill(ui, if crate::assist::modes::kind(&p.tool) == crate::assist::modes::Kind::Destructive { theme::Pill::Warn } else { theme::Pill::Neutral }, super::agent_dock::kind_label(crate::assist::modes::kind(&p.tool)));
-                    ui.label(RichText::new(format!("{} · {}", p.client.as_deref().unwrap_or("AI agent"), p.time)).size(10.5).color(theme::muted()));
+                    ui.label(RichText::new(format!("{} · {}", p.client.as_deref().unwrap_or("AI agent"), p.time)).size(11.0).color(theme::muted()));
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Accept").on_hover_text("Run this change now").clicked() {
@@ -267,7 +267,7 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut p.reason).hint_text("reason (optional)").desired_width(170.0));
                 });
                 for l in argument_lines(&p.input) {
-                    ui.add(egui::Label::new(RichText::new(l).monospace().size(10.5)).wrap());
+                    ui.add(egui::Label::new(RichText::new(l).monospace().size(11.0)).wrap());
                 }
             }
         });

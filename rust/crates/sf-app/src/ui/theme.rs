@@ -65,7 +65,8 @@ pub const LIGHT: Palette = Palette {
     line: Color32::from_rgb(0xD2, 0xD6, 0xDB),
     text: Color32::from_rgb(0x1C, 0x1F, 0x23),
     muted: Color32::from_rgb(0x54, 0x5C, 0x66),
-    faint: Color32::from_rgb(0x6B, 0x73, 0x7D),
+    // 4.6:1 or more on every light surface (canvas, chrome, panel, hover), still lighter than muted
+    faint: Color32::from_rgb(0x5C, 0x64, 0x6E),
     accent: Color32::from_rgb(0x00, 0x79, 0x9A),
     accent_dim: Color32::from_rgb(0xBF, 0xE3, 0xEE),
     good: Color32::from_rgb(0x17, 0x80, 0x3D),
@@ -439,7 +440,7 @@ pub fn caption(ui: &mut Ui, text: impl Into<String>) {
 /// Section title inside a panel.
 pub fn section(ui: &mut Ui, text: &str) {
     ui.add_space(4.0);
-    ui.label(RichText::new(text.to_uppercase()).size(10.5).strong().color(muted()));
+    ui.label(RichText::new(text.to_uppercase()).size(11.0).strong().color(muted()));
     ui.add_space(2.0);
 }
 

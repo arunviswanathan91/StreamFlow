@@ -380,7 +380,7 @@ impl App {
         });
         ui.add_space(4.0);
         theme::section(ui, "Inputs");
-        ui.add(egui::Label::new(RichText::new(&a.input).monospace().size(10.5)).wrap());
+        ui.add(egui::Label::new(RichText::new(&a.input).monospace().size(11.0)).wrap());
         theme::section(ui, "Answer");
         ui.add(egui::Label::new(RichText::new(&a.result).size(11.0)).wrap());
         theme::section(ui, "Changed");
@@ -687,7 +687,7 @@ impl App {
         };
         let fell = matches!((requested, actual), (Some(r), Some(a)) if r != a);
         let text = if fell { format!("{base} · {} → {}", requested.unwrap_or(""), actual.unwrap_or("")) } else { base };
-        let rt = RichText::new(text).size(10.5).color(if fell { theme::warn() } else { theme::muted() });
+        let rt = RichText::new(text).size(11.0).color(if fell { theme::warn() } else { theme::muted() });
         match step {
             Some(n) => {
                 if ui.add(egui::Label::new(rt).sense(egui::Sense::click())).on_hover_text("Open this step in Activity").clicked() {
@@ -711,7 +711,7 @@ pub fn no_engine_tag(ui: &mut egui::Ui) {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn predicted_word(ui: &mut egui::Ui, predicted: bool) {
     let (w, tip) = if predicted { ("PREDICTED", "Computed from a model, not measured on these events") } else { ("Measured", "Measured on these events") };
-    ui.label(RichText::new(w).size(10.0).strong().color(if predicted { theme::warn() } else { theme::muted() })).on_hover_text(tip);
+    ui.label(RichText::new(w).size(11.0).strong().color(if predicted { theme::warn() } else { theme::muted() })).on_hover_text(tip);
 }
 
 impl App {
