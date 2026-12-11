@@ -207,6 +207,32 @@ fn sub(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
     ui.add(egui::Label::new(RichText::new(text.into()).size(11.0).color(theme::muted())).truncate())
 }
 
+/// Download data (or, with data in place, Check for newer data), and what the download is doing: the data pack
+/// comes from GitHub on request (see [`crate::data_pack`]); the loaders pick the files up by themselves.
+fn data_pack_button(ui: &mut egui::Ui, missing: bool) {
+    use crate::data_pack::Status;
+    let st = crate::data_pack::status();
+    if let Status::Running(t) = &st {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.add(egui::Label::new(RichText::new(t.as_str()).size(11.0).color(theme::muted())).truncate());
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        return;
+    }
+    let b = if missing { egui::Button::new(RichText::new("Download data").strong()).fill(theme::accent_dim()) } else { egui::Button::new("Check for newer data") };
+    if ui.add(b).on_hover_text("The StreamFLOW dye database and antibody product list (about 1.5 MB) from StreamFLOW's GitHub releases, checked before they are installed in Documents\\StreamFLOW").clicked() {
+        crate::data_pack::start();
+    }
+    match st {
+        Status::Done(t) => theme::caption(ui, t),
+        Status::Failed(e) => {
+            ui.add(egui::Label::new(RichText::new(e).size(11.0).color(theme::warn())).wrap());
+        }
+        _ => {}
+    }
+}
+
 /// In a `horizontal_wrapped` row, a frame (a chip) is not wrapped like a widget: start the next line by hand when a
 /// chip `w` points wide would not fit.
 fn chip_break(ui: &mut egui::Ui, w: f32) {
@@ -356,7 +382,7 @@ impl App {
         let prods = crate::antibody_products::get();
         self.pb_derive(&lib, &prods.products);
         if lib.is_empty() {
-            self.status = format!("No dye database found: {}", crate::dye_library::where_text());
+            self.status = "No dye database yet: Download data in the Setup panel (Data).".into();
             return;
         }
         let t0 = std::time::Instant::now();
@@ -629,7 +655,12 @@ impl App {
         });
         if lib.is_empty() {
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("No dye database found: {}.", crate::dye_library::where_text())).color(theme::warn()));
+            egui::Frame::none().fill(theme::warn_bg()).rounding(4.0_f32).inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("No dye database yet. The StreamFLOW dye database and antibody product list download separately, so the app itself stays small.").color(theme::warn()));
+                    data_pack_button(ui, true);
+                });
+            });
         }
         if self.pb.result.is_some() && self.pb_current().is_none() && self.pb.tab != Tab::Viewer {
             ui.add_space(6.0);
@@ -687,6 +718,8 @@ impl App {
                 for e in &prods.problems {
                     ui.label(RichText::new(e.as_str()).size(11.0).color(theme::warn()));
                 }
+                ui.add_space(4.0);
+                data_pack_button(ui, lib.is_empty() || p.is_empty());
             }
         });
     }

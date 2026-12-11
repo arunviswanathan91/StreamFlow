@@ -1,5 +1,6 @@
 //! The user's dye library: the JSON dye files in `Documents\StreamFLOW\dye library` (or the folder named by the
-//! `STREAMFLOW_DYE_LIBRARY` environment variable), read by [`sf_core::dyelib`]. Nothing is shipped with the app;
+//! `STREAMFLOW_DYE_LIBRARY` environment variable), read by [`sf_core::dyelib`]. The executable carries no dye data:
+//! the StreamFLOW dye database arrives with the data pack ([`crate::data_pack`], "Download data");
 //! without files the panel tools fall back to the small built-in table of emission peaks in `panel_check`.
 //!
 //! The library is read once and kept; it is read again when a file in the folder changes (checked at most every

@@ -1,6 +1,6 @@
 //! The user's antibody product list for the Panel Builder: the JSON files in `Documents\StreamFLOW\antibody
-//! products` (or the folder named by `STREAMFLOW_ANTIBODY_PRODUCTS`), read by [`sf_core::antibodies`]. Nothing is
-//! shipped with the app. Several files are merged antigen by antigen.
+//! products` (or the folder named by `STREAMFLOW_ANTIBODY_PRODUCTS`), read by [`sf_core::antibodies`]. The list
+//! arrives with the data pack ([`crate::data_pack`], "Download data"). Several files are merged antigen by antigen.
 //!
 //! Read once and kept; read again when a file in the folder changes (checked at most every few seconds, so screens
 //! may call [`get`] every frame).
