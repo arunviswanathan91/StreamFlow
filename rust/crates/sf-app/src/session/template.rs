@@ -155,6 +155,8 @@ impl Session {
                         Ok(()) => {
                             comp_changed = true;
                             out.comp_applied += 1;
+                            // formula channels read the Comp- columns: recompute them before any gate on Fx- is placed
+                            self.columns_changed(si);
                         }
                         Err(e) => {
                             comp_failed = true;
@@ -517,6 +519,37 @@ mod tests {
         assert!(s.redo(2));
         assert_eq!(s.samples[2].comp.as_ref(), Some(&m));
         assert!(s.states[2].tree.find(&["Cells", "CD3+"]).is_some());
+    }
+
+    /// A template's compensation recomputes the formula channels, as `Session::set_compensation` does.
+    #[test]
+    fn a_templates_compensation_recomputes_the_formula_channels() {
+        use crate::sample::CompInfo;
+        use sf_core::compensation::Mode;
+        let mut s = Session::new();
+        s.add_sample(sample("a.fcs", &["FSC-A", "CD3-A", "CD4-A"]));
+        s.add_sample(sample("b.fcs", &["FSC-A", "CD3-A", "CD4-A"]));
+        let identity = CompInfo { detectors: vec!["CD3-A".into(), "CD4-A".into()], spill: vec![1.0, 0.0, 0.0, 1.0], source: "old".into() };
+        s.set_compensation(1, &identity, Mode::Standard).unwrap();
+        let notes = s.set_formulas(vec![crate::formula::Formula::parse("sum", "[Comp-CD3-A] + [Comp-CD4-A]").unwrap()]);
+        assert!(notes.iter().all(|n| !n.contains("b.fcs")), "{notes:?}");
+        let tpl_comp = CompInfo { detectors: vec!["CD3-A".into(), "CD4-A".into()], spill: vec![1.0, 0.3, 0.2, 1.0], source: "tpl".into() };
+        s.set_compensation(0, &tpl_comp, Mode::Standard).unwrap();
+        s.states[0].tree.add_gate(GateTree::ROOT, "Cells", Gate::interval("FSC-A", 0.0, 50_000.0).unwrap()).unwrap();
+        let doc = Json::parse(&template_json(&s, 0).write()).unwrap();
+        let (tpl, m) = (template_tree(&doc).unwrap(), template_comp(&doc).unwrap());
+        let o = s.apply_template(&tpl, &[1], Some(&m));
+        assert_eq!(o.comp_applied, 1, "{o:?}");
+        let b = &s.samples[1];
+        let d = b.channels.len();
+        let (fx, c3, c4, r3, r4) = (b.channel_index("Fx-sum").expect("the formula channel is still there"), b.channel_index("Comp-CD3-A").unwrap(), b.channel_index("Comp-CD4-A").unwrap(), b.channel_index("CD3-A").unwrap(), b.channel_index("CD4-A").unwrap());
+        let mut changed = false;
+        for e in 0..b.n_events {
+            let row = &b.events[e * d..(e + 1) * d];
+            assert!((row[fx] - (row[c3] + row[c4])).abs() <= 1e-3 * (1.0 + row[fx].abs()), "event {e}: Fx-sum {} vs {}", row[fx], row[c3] + row[c4]);
+            changed |= (row[fx] - (row[r3] + row[r4])).abs() > 1.0;
+        }
+        assert!(changed, "the new matrix changed the compensated values, so the formula must have been recomputed");
     }
 
     #[test]

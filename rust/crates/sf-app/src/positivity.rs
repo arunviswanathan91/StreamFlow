@@ -80,12 +80,19 @@ pub fn fmo_marker(name: &str, panel: &[String]) -> Option<String> {
     let f = words.iter().position(|w| is_fmo_name(w))?;
     let w = words[f];
     let l = w.to_ascii_lowercase();
-    // the marker written onto the word: "CD197FMO", "FMOCD25", "CD4-FMO"
+    // the marker written onto the word: "CD197FMO", "FMOCD25", "CD4-FMO", "CD25-FMO-stain" (text after FMO first,
+    // else before it, either side without export words). `l` is `w` with ASCII letters lowered, byte for byte, so
+    // the place of the ASCII "fmo" in `l` is a character boundary in `w`.
     if l != "fmo" {
-        let rest = if l.ends_with("fmo") { &w[..w.len() - 3] } else { &w[3..] };
-        let rest = rest.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if !rest.is_empty() {
-            return Some(panel.iter().find(|m| norm(m) == norm(rest)).cloned().unwrap_or_else(|| rest.to_string()));
+        if let Some(i) = l.find("fmo") {
+            let sep = |c: char| !c.is_ascii_alphanumeric();
+            let after: Vec<&str> = w[i + 3..].split(sep).filter(|t| !t.is_empty()).take_while(|t| !export_word(t)).collect();
+            let mut before: Vec<&str> = w[..i].split(sep).filter(|t| !t.is_empty()).rev().take_while(|t| !export_word(t)).collect();
+            before.reverse();
+            let rest = if !after.is_empty() { after.join("-") } else { before.join("-") };
+            if !rest.is_empty() {
+                return Some(panel.iter().find(|m| norm(m) == norm(&rest)).cloned().unwrap_or(rest));
+            }
         }
     }
     let after: Vec<&str> = words[f + 1..].iter().copied().take_while(|w| !export_word(w)).take(3).collect();
@@ -336,6 +343,13 @@ mod tests {
         assert_eq!(m("TREG_CD4 FMO_012.fcs").as_deref(), Some("CD4"), "before FMO when only a number follows");
         assert_eq!(m("TREG_CD197FMO_011.fcs").as_deref(), Some("CD197"));
         assert_eq!(m("FMOCD25.fcs").as_deref(), Some("CD25"));
+        // FMO inside a word: the marker beside it, never a slice of it ("5-FMO-stain"); no panic on non-ASCII text
+        assert_eq!(m("CD25-FMO-stain.fcs").as_deref(), Some("CD25"));
+        assert_eq!(m("HLA-DR-FMO.fcs").as_deref(), Some("HLA-DR"));
+        assert_eq!(m("FMO-CD3-raw.fcs").as_deref(), Some("CD3"));
+        for n in ["xxé-fmo1.fcs", "éé-FMO-γ.fcs", "βFMO.fcs"] {
+            let _ = fmo_marker(n, &panel);
+        }
         assert_eq!(m("FMO_Unmixed.fcs"), None, "no marker named");
         assert_eq!(m("PBMC multicolor for FMOs_Unmixed.fcs"), None);
         assert_eq!(m("activated PBMC multi for FMOCD69 and CD83_Unmixed.fcs"), None, "the activated full stain of the same set");

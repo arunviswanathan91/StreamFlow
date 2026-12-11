@@ -228,9 +228,12 @@ impl Session {
     /// an existing copy are kept), and the group becomes its owner. Returns how many other samples received it.
     ///
     /// A quadrant population goes with the other three parts of its quadrant (ALTRA-21: copying one part moved only
-    /// that part, and the four no longer added up to the parent).
+    /// that part, and the four no longer added up to the parent); so does a curly quad population.
     pub fn apply_to_group(&mut self, sample: usize, node: NodeId, group: &str) -> Result<usize, String> {
-        let set = self.quadrant_set(sample, node);
+        let mut set = self.quadrant_set(sample, node);
+        if set.len() <= 1 {
+            set = self.curly_set(sample, node);
+        }
         if set.len() > 1 {
             let mut done = 0;
             for k in set {

@@ -77,9 +77,14 @@ impl Products {
         self.by_antigen.values().all(Vec::is_empty)
     }
 
-    /// The antigen's records, matched without regard to case.
+    /// The antigen's records, matched without regard to case (the exact spelling is looked up first; only a
+    /// different case reads every antigen).
     pub fn for_antigen(&self, antigen: &str) -> &[Product] {
-        self.by_antigen.iter().find(|(k, _)| k.eq_ignore_ascii_case(antigen.trim())).map(|(_, v)| v.as_slice()).unwrap_or_default()
+        let a = antigen.trim();
+        if let Some(v) = self.by_antigen.get(a) {
+            return v;
+        }
+        self.by_antigen.iter().find(|(k, _)| k.eq_ignore_ascii_case(a)).map(|(_, v)| v.as_slice()).unwrap_or_default()
     }
 
     /// Every vendor with at least one product still sold, most products first.

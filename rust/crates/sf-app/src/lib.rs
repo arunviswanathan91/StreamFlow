@@ -16,6 +16,7 @@ pub mod density;
 pub mod describe;
 pub mod drawing;
 pub mod dye_library;
+pub mod folder_cache;
 pub mod antibody_products;
 pub mod data_pack;
 pub mod embed;

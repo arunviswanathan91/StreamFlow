@@ -168,8 +168,9 @@ pub struct Session {
     pub scale_defaults: BTreeMap<String, ScaleSpec>,
     /// What applying the rules worked out or assumed (W from the negatives, a rule skipped), for the user to read.
     pub scale_notes: Vec<String>,
-    /// This workspace's plots open on the robust range (0.1-99.9 % of the events, widened) instead of every event's
-    /// full extent: one far-off event then no longer squeezes the rest. Saved with the workspace.
+    /// Fitting a plot uses the robust range (0.1-99.9 % of the events, widened) instead of every event's full extent:
+    /// one far-off event then no longer squeezes the rest (FR-16). On by default; off shows every event. Saved with
+    /// the workspace as `auto_range` ("robust" or "all").
     pub robust_range: bool,
 }
 
@@ -218,7 +219,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: false }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: true }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -592,8 +593,10 @@ impl Session {
             let span = (q1 - q0).max(f64::MIN_POSITIVE);
             ((q0 - 0.5 * span).max(v[0]), (q1 + 0.5 * span).min(v[n - 1]))
         };
-        let (x0, x1) = robust(finite.iter().map(|p| p.0).collect());
-        let (y0, y1) = robust(finite.iter().map(|p| p.1).collect());
+        let full = |v: Vec<f64>| -> (f64, f64) { v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x))) };
+        let fit = |v: Vec<f64>| if self.robust_range { robust(v) } else { full(v) };
+        let (x0, x1) = fit(finite.iter().map(|p| p.0).collect());
+        let (y0, y1) = fit(finite.iter().map(|p| p.1).collect());
         let pad = |lo: f64, hi: f64| {
             let span = if hi > lo { hi - lo } else { 1.0 };
             (lo - 0.01 * span, hi + 0.01 * span)
@@ -1556,7 +1559,7 @@ impl Session {
         );
         Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json())).with("formulas", Json::Arr(self.formulas.iter().map(|f| Json::obj().with("name", Json::Str(f.name.clone())).with("expression", Json::Str(f.expression.clone()))).collect())).with("images", self.images_json())
             .with("scale_defaults", Json::Obj(self.scale_defaults.iter().map(|(c, s)| (c.clone(), Json::Str(s.to_text()))).collect()))
-            .with("robust_range", Json::Bool(self.robust_range))
+            .with("auto_range", Json::Str(if self.robust_range { "robust" } else { "all" }.into()))
     }
 
     fn gate_stats_json(&self) -> Json {
@@ -1683,7 +1686,8 @@ impl Session {
                 }
             }
         }
-        self.robust_range = doc.get("robust_range").and_then(Json::as_bool).unwrap_or(false);
+        // the older "robust_range" key was saved but never read (always false, the robust range was used anyway): ignored
+        self.robust_range = doc.get("auto_range").and_then(Json::as_str) != Some("all");
         self.label_offsets.clear();
         for l in doc.get("label_offsets").and_then(Json::as_arr).unwrap_or(&[]) {
             let path: Vec<String> = l.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -2138,6 +2142,21 @@ mod tests {
         let w = s.open_population(i, GateTree::ROOT).unwrap();
         let r = s.auto_range(w).unwrap();
         assert!(r.x0 > -10_000.0 && r.x1 >= 1990.0, "{:?}", (r.x0, r.x1));
+        // turned off (scale_rules robust_range on=false), the range covers every event, and that is saved
+        s.robust_range = false;
+        let all = s.auto_range(w).unwrap();
+        assert!(all.x0 <= -5_500_000.0, "{:?}", (all.x0, all.x1));
+        let doc = s.to_workspace_json();
+        let mut back = Session::new();
+        back.add_sample(crate::sample::LoadedSample::synthetic("x.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], vec![0.0; 2]));
+        back.apply_workspace_json(&Json::parse(&doc.write()).unwrap()).unwrap();
+        assert!(!back.robust_range);
+        // a workspace saved before the setting worked ("robust_range": false, never read) opens on the robust range
+        let mut old = Session::new();
+        old.add_sample(crate::sample::LoadedSample::synthetic("x.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], vec![0.0; 2]));
+        let legacy = Json::parse(&doc.write().replace("\"auto_range\":\"all\"", "\"robust_range\":false")).unwrap();
+        old.apply_workspace_json(&legacy).unwrap();
+        assert!(old.robust_range);
     }
 
     #[test]

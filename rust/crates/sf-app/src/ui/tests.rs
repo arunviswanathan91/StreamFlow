@@ -10050,6 +10050,34 @@ fn the_panel_builder_suggests_a_panel_and_fits_every_width() {
     crate::antibody_products::set_override(None);
 }
 
+/// Picking a fluorochrome that clashes with another antigen's chosen one: the newest choice wins, the other is
+/// let go (and said), and the suggestion keeps every rule.
+#[test]
+fn the_panel_builder_lets_go_of_a_choice_the_newest_one_clashes_with() {
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    app.pb_suggest();
+    let r = app.pb.result.clone().expect("a suggestion").1;
+    // an alternative for some antigen that clashes with another antigen's fluorochrome or detector
+    let (i, alt, k) = r.alternatives.iter().enumerate().find_map(|(i, alts)| alts.iter().find(|a| a.clash.is_some() && !a.weak).map(|a| (i, a.dye.clone(), a.clash.unwrap()))).expect("a clashing alternative");
+    // the other antigen's fluorochrome is a choice too: both cannot stay
+    app.pb.markers[k].lock = r.assign[k].clone();
+    app.pb.markers[i].lock = Some(alt.clone());
+    let released = app.pb_release_clashing_locks(i);
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert!(released[0].starts_with(&format!("{}'s ", app.pb.markers[k].name)), "{released:?}");
+    assert_eq!((app.pb.markers[k].lock.clone(), app.pb.markers[i].lock.clone()), (None, Some(alt.clone())));
+    app.pb_suggest();
+    let r2 = app.pb.result.clone().unwrap().1;
+    assert_eq!(r2.assign[i].as_ref(), Some(&alt), "the newest choice stays");
+    assert!(r2.check.is_empty(), "{:?}", r2.check);
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
 /// Mouse cells: only products that react with mouse count, so CD3 (human-only here) is left out and MHC II placed.
 #[test]
 fn the_panel_builder_switches_species() {

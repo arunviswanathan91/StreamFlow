@@ -174,16 +174,18 @@ impl Fcs {
             Some(o) => return bad(format!("unsupported $BYTEORD '{o}'")),
         };
         // FCS-R4: a name used twice would make every lookup by name find the first
+        // (the new name is one no parameter of the file has and no earlier rename took: A, A, A_2 reads as A, A_3, A_2)
         {
-            let mut seen: HashMap<String, usize> = HashMap::new();
+            let originals: std::collections::HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+            let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
             for p in params.iter_mut() {
-                let n = seen.entry(p.name.clone()).or_insert(0);
-                *n += 1;
-                if *n > 1 {
-                    let new = format!("{}_{}", p.name, n);
-                    repairs.push(Repair { code: "FCS-R4", message: format!("two parameters are named '{}': this one is read as '{new}'", p.name) });
-                    p.name = new;
+                if used.insert(p.name.clone()) {
+                    continue;
                 }
+                let new = (2..).map(|k| format!("{}_{k}", p.name)).find(|c| !used.contains(c) && !originals.contains(c)).expect("an unused name");
+                repairs.push(Repair { code: "FCS-R4", message: format!("two parameters are named '{}': this one is read as '{new}'", p.name) });
+                used.insert(new.clone());
+                p.name = new;
             }
         }
         // FCS 3.2's $PnDATATYPE keyword: a parameter may store its values as I, F or D whatever $DATATYPE
@@ -741,6 +743,12 @@ mod tests {
         let r4 = Fcs::parse(&make_with(&["A", "B", "A"], &data, Some(4), false, None)).unwrap();
         assert_eq!(codes(&r4), vec!["FCS-R4"]);
         assert_eq!(r4.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["A", "B", "A_2"]);
+        // the new name never takes one the file already uses: A, A, A_2 reads as A, A_3, A_2 (all different)
+        let data4: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let taken = Fcs::parse(&make_with(&["A", "A", "A_2", "A"], &data4, Some(4), false, None)).unwrap();
+        let names: Vec<&str> = taken.params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["A", "A_3", "A_2", "A_4"]);
+        assert_eq!(codes(&taken), vec!["FCS-R4", "FCS-R4"]);
         // R5: no $TOT
         let r5 = Fcs::parse(&make_with(&["A", "B", "C"], &data, None, false, None)).unwrap();
         assert_eq!((codes(&r5), r5.n_events, r5.events.clone()), (vec!["FCS-R5"], 4, data.clone()));

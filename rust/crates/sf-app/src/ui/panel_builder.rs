@@ -95,6 +95,8 @@ pub struct State {
     fresh: bool,
     /// Fluorochrome colours by name, for the library `derived` was made from.
     colours: std::cell::RefCell<std::collections::HashMap<String, Color32>>,
+    /// Prepared curves by fluorochrome name, for the same library: built once, not on every frame.
+    curves: std::cell::RefCell<std::collections::HashMap<String, Option<std::sync::Arc<pb::Curves>>>>,
 }
 
 const START: [(&str, Density); 12] = [
@@ -139,6 +141,7 @@ impl Default for State {
             db_offers: None,
             fresh: false,
             colours: Default::default(),
+            curves: Default::default(),
         }
     }
 }
@@ -185,6 +188,11 @@ impl State {
     /// The colour of a fluorochrome: its emission maximum. Looked up once per name (a lookup scans the database).
     fn colour(&self, lib: &DyeLibrary, name: &str) -> Color32 {
         *self.colours.borrow_mut().entry(name.to_string()).or_insert_with(|| lib.get(name).and_then(|d| d.em_max_nm.or_else(|| pb::Curves::of(d).map(|c| c.em_peak))).map(colour).unwrap_or_else(theme::faint))
+    }
+
+    /// A fluorochrome's prepared curves (`None` without both spectra), built once per name for this library.
+    fn curves_of(&self, lib: &DyeLibrary, name: &str) -> Option<std::sync::Arc<pb::Curves>> {
+        self.curves.borrow_mut().entry(name.to_string()).or_insert_with(|| lib.get(name).and_then(pb::Curves::of).map(std::sync::Arc::new)).clone()
     }
 }
 
@@ -325,9 +333,9 @@ impl App {
         self.pb.result.as_ref().filter(|_| self.pb.fresh).map(|(_, s)| s)
     }
 
-    fn pb_derive(&mut self, lib: &DyeLibrary, prods: &Products) {
-        let lib_id = lib as *const DyeLibrary as usize + lib.dyes.len();
-        let prod_id = prods as *const Products as usize;
+    /// `lib_id` / `prod_id`: the generations the caller got `lib` and `prods` with (each loader numbers its
+    /// reloads), so derived offers are made again exactly when either was read again.
+    fn pb_derive(&mut self, lib: &DyeLibrary, lib_id: u64, prods: &Products, prod_id: u64) {
         let names: Vec<&str> = self.pb.markers.iter().map(|m| m.name.as_str()).collect();
         let key = format!("{lib_id}|{prod_id}|{}|{:?}|{:?}|{}|{:?}", self.pb.species, names, self.pb.excluded, self.pb.any_dye, self.pb.cyt);
         if self.pb.derived.key == key {
@@ -368,6 +376,7 @@ impl App {
         let antigens = prods.by_antigen.iter().filter(|(a, rows)| !names.iter().any(|n| n.eq_ignore_ascii_case(a)) && rows.iter().any(|p| reacts(p, &species))).map(|(a, _)| a.clone()).collect();
         self.pb.derived = Derived { key, offers, from_db, vendors, antigens };
         self.pb.colours.borrow_mut().clear();
+        self.pb.curves.borrow_mut().clear();
     }
 
     /// The products of antigen `name` on `dye`, from the selected vendors, for this species.
@@ -378,9 +387,9 @@ impl App {
     }
 
     pub(crate) fn pb_suggest(&mut self) {
-        let lib = crate::dye_library::get();
-        let prods = crate::antibody_products::get();
-        self.pb_derive(&lib, &prods.products);
+        let (lib, lib_id) = crate::dye_library::get_with_generation();
+        let (prods, prod_id) = crate::antibody_products::get_with_generation();
+        self.pb_derive(&lib, lib_id, &prods.products, prod_id);
         if lib.is_empty() {
             self.status = "No dye database yet: Download data in the Setup panel (Data).".into();
             return;
@@ -401,7 +410,10 @@ impl App {
                 None => self.pb.product.remove(&m),
             };
         }
-        let how = if res.method == "exact" { "every valid panel was checked" } else { "seeded search, checked to a local optimum" };
+        let how = match res.method {
+            pb::Method::Exact => "every valid panel was checked",
+            pb::Method::Annealing => "seeded search, checked to a local optimum",
+        };
         self.status = if res.check.is_empty() {
             format!("Suggested {} of {} fluorochromes in {ms} ms ({how}).", res.placed(), self.pb.markers.len())
         } else {
@@ -461,6 +473,7 @@ impl App {
 
     fn pb_apply(&mut self, acts: Vec<Act>) {
         let mut suggest = false;
+        let mut released: Vec<String> = Vec::new();
         for a in acts {
             match a {
                 Act::Species(s) => {
@@ -547,7 +560,11 @@ impl App {
                     self.status = format!("Added {v}.");
                 }
                 Act::Lock(i, d) => {
+                    let picked = d.is_some();
                     self.pb.markers[i].lock = d;
+                    if picked {
+                        released.extend(self.pb_release_clashing_locks(i));
+                    }
                     suggest = true;
                 }
                 Act::Product(m, rrid) => {
@@ -588,6 +605,24 @@ impl App {
         if suggest {
             self.pb_suggest();
         }
+        if !released.is_empty() {
+            self.status = format!("Your new choice clashes with {} (same fluorochrome or detector), so that choice was let go. {}", released.join(" and "), self.status);
+        }
+    }
+
+    /// The newest choice wins: release every other antigen's chosen fluorochrome that cannot stay beside antigen
+    /// `i`'s (the same dye, or the same primary detector). Returns "CD3's FITC" for each one released.
+    pub(crate) fn pb_release_clashing_locks(&mut self, i: usize) -> Vec<String> {
+        let lib = crate::dye_library::get();
+        let mut out = Vec::new();
+        loop {
+            let conflicts = pb::lock_conflicts(&self.pb.markers, &lib, &self.pb.cyt);
+            let Some(other) = conflicts.iter().find_map(|c| if c.later == i { Some(c.earlier) } else if c.earlier == i { Some(c.later) } else { None }) else { break };
+            if let Some(l) = self.pb.markers[other].lock.take() {
+                out.push(format!("{}'s {l}", self.pb.markers[other].name));
+            }
+        }
+        out
     }
 
     // ---------------------------------------------------------------- toolbar and screen
@@ -615,9 +650,9 @@ impl App {
             self.pd_screen(ui);
             return;
         }
-        let lib = crate::dye_library::get();
-        let prods = crate::antibody_products::get();
-        self.pb_derive(&lib, &prods.products);
+        let (lib, lib_id) = crate::dye_library::get_with_generation();
+        let (prods, prod_id) = crate::antibody_products::get_with_generation();
+        self.pb_derive(&lib, lib_id, &prods.products, prod_id);
         self.pb_refresh();
         let mut acts = Vec::new();
         self.dock(ui, Side::Left, 300.0, |app, ui| app.pb_setup(ui, &lib, &prods, &mut acts));
@@ -1265,11 +1300,11 @@ impl App {
     fn pb_placed(&self, lib: &DyeLibrary) -> Option<(Vec<(usize, String)>, pb::Prediction)> {
         let r = self.pb_current()?;
         let list: Vec<(usize, String)> = r.assign.iter().enumerate().filter_map(|(i, d)| d.clone().map(|d| (i, d))).collect();
-        let curves: Vec<pb::Curves> = list.iter().filter_map(|(_, d)| lib.get(d).and_then(pb::Curves::of)).collect();
+        let curves: Vec<std::sync::Arc<pb::Curves>> = list.iter().filter_map(|(_, d)| self.pb.curves_of(lib, d)).collect();
         if curves.len() != list.len() || list.is_empty() {
             return None;
         }
-        Some((list, pb::predict(&self.pb.cyt, &curves.iter().collect::<Vec<_>>())))
+        Some((list, pb::predict(&self.pb.cyt, &curves.iter().map(|c| c.as_ref()).collect::<Vec<_>>())))
     }
 
     fn pb_checks(&self, ui: &mut egui::Ui, lib: &DyeLibrary) {
@@ -1427,7 +1462,7 @@ impl App {
             let p = ui.painter_at(rect);
             let sx = |nm: f64| rect.left() + lw + ((nm - x0) / (x1 - x0)) as f32 * (w - lw - 8.0);
             let small = egui::FontId::proportional(10.0);
-            let curves: Vec<pb::Curves> = list.iter().filter_map(|(_, d)| lib.get(d).and_then(pb::Curves::of)).collect();
+            let curves: Vec<std::sync::Arc<pb::Curves>> = list.iter().filter_map(|(_, d)| self.pb.curves_of(lib, d)).collect();
             for (li, l) in cyt.lasers.iter().enumerate() {
                 let y0 = rect.top() + li as f32 * row_h;
                 let y1 = y0 + row_h - 16.0;

@@ -48,8 +48,9 @@ pub const CO_W: f64 = 4.0;
 /// Weight of the one-way spill penalty, and the spill (share of a fluorochrome's peak) below which it is free.
 pub const SPILL_W: f64 = 6.0;
 pub const SPILL_MIN: f64 = 0.05;
-/// What placing one antigen is worth: more than any brightness gain, so a panel never leaves an antigen out to
-/// make another brighter.
+/// What placing one antigen is worth at least: more than any brightness gain. The search raises it to more than
+/// everything one antigen's placement can cost in penalties too (see `place_value`), so a panel never leaves an
+/// antigen out to make the others score better: placing comes first, whatever the panel's size.
 pub const PLACE: f64 = 1000.0;
 /// Search spaces up to this size (product over antigens of candidates + 1) are enumerated exactly.
 pub const EXACT_LIMIT: f64 = 200_000.0;
@@ -71,13 +72,18 @@ pub enum Filter {
 
 impl Filter {
     /// Reads `450/50` (band-pass), `750 LP` or `LP 750` (long-pass), `500 SP` (short-pass). Edges and centres
-    /// 300-900 nm, widths 2-200 nm.
+    /// 300-850 nm and a band-pass inside it (the emission is integrated from [`NM0`] to [`NM1`]: light past the
+    /// grid would be silently lost), widths 2-200 nm.
     pub fn parse(text: &str) -> Option<Filter> {
         let s: String = text.trim().to_ascii_uppercase().chars().filter(|c| !c.is_whitespace()).collect();
-        let nm = |t: &str| t.parse::<f64>().ok().filter(|v| (300.0..=900.0).contains(v));
+        let nm = |t: &str| t.parse::<f64>().ok().filter(|v| (NM0..=NM1).contains(v));
         if let Some((c, w)) = s.split_once('/') {
             let w = w.parse::<f64>().ok().filter(|v| (2.0..=200.0).contains(v))?;
-            return Some(Filter::BandPass { centre: nm(c)?, width: w });
+            let c = nm(c)?;
+            if c - w / 2.0 < NM0 || c + w / 2.0 > NM1 {
+                return None;
+            }
+            return Some(Filter::BandPass { centre: c, width: w });
         }
         for (tag, long) in [("LP", true), ("SP", false)] {
             let edge = s.strip_suffix(tag).or_else(|| s.strip_prefix(tag)).and_then(nm);
@@ -462,14 +468,42 @@ pub struct Suggestion {
     pub why: Vec<Option<Why>>,
     /// (antigen index, reason) for each antigen left without a fluorochrome.
     pub unplaced: Vec<(usize, String)>,
-    /// "exact" (every valid panel checked) or "annealing" (seeded search, polished to a local optimum).
-    pub method: &'static str,
+    /// How the panel was found.
+    pub method: Method,
     /// The objective without the placement bonus.
     pub score: f64,
     /// Every fluorochrome on offer per antigen, best first.
     pub alternatives: Vec<Vec<Alternative>>,
     /// Hard rules broken (always empty unless there is a bug).
     pub check: Vec<String>,
+}
+
+/// How a [`Suggestion`] was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// Every valid panel was checked.
+    Exact,
+    /// Seeded annealing, polished to a local optimum.
+    Annealing,
+}
+
+impl Method {
+    pub fn label(self) -> &'static str {
+        match self {
+            Method::Exact => "exact",
+            Method::Annealing => "annealing",
+        }
+    }
+}
+
+/// Two antigens whose chosen (locked) fluorochromes cannot both be in the panel: the same fluorochrome, or the
+/// same primary detector. The earlier antigen keeps its choice; `later` is left out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockConflict {
+    pub earlier: usize,
+    pub later: usize,
+    /// The detector both would read in, when it is not the same fluorochrome.
+    pub detector: Option<DetRef>,
 }
 
 impl Suggestion {
@@ -509,6 +543,11 @@ struct Problem {
     send: Vec<f64>,
     recv: Vec<f64>,
     nn: usize,
+    /// What placing one antigen is worth ([`PLACE`] or more).
+    place: f64,
+    /// Added for each locked antigen placed: more than everything else together, so a panel that keeps every
+    /// chosen fluorochrome it can always wins (rule 4), in the exact search and the annealing alike.
+    lock_bonus: f64,
 }
 
 type A = Vec<Option<usize>>;
@@ -527,7 +566,7 @@ impl Problem {
         let mut s = 0.0;
         for (i, x) in a.iter().enumerate() {
             if let Some(x) = *x {
-                s += PLACE + self.benefit[i][x];
+                s += self.place + self.benefit[i][x] + if self.locked[i] { self.lock_bonus } else { 0.0 };
             }
         }
         for i in 0..a.len() {
@@ -657,10 +696,9 @@ impl Problem {
                 s.used_det[d] = false;
                 s.cur[i] = None;
             }
-            // unplaced: allowed, but PLACE makes it the last resort
-            if !s.p.locked[i] || s.p.cand[i].is_empty() {
-                rec(s, i + 1);
-            }
+            // unplaced: always a branch (so the search always reaches a whole panel), but `place` makes it the last
+            // resort, a locked antigen's included
+            rec(s, i + 1);
         }
         let ndet = self.det.iter().copied().max().map_or(0, |m| m + 1);
         let best_s = self.score(&start);
@@ -762,15 +800,19 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
             spill[x * nn + y] = sig[x][det[y]];
         }
     }
+    // chosen fluorochromes that cannot all stay: the earlier antigen keeps its choice, the later is left out
+    let lock_idx: Vec<Option<usize>> = markers.iter().map(|m| m.lock.as_deref().and_then(idx)).collect();
+    let conflicts = conflicts_among(&lock_idx, &det, &pred.detectors);
+    let blocked: Vec<bool> = (0..n).map(|i| conflicts.iter().any(|c| c.later == i)).collect();
     let cand: Vec<Vec<usize>> = markers
         .iter()
         .enumerate()
         .map(|(i, m)| match &m.lock {
-            Some(l) => idx(l).into_iter().collect(),
+            Some(_) if blocked[i] => Vec::new(),
+            Some(_) => lock_idx[i].into_iter().collect(),
             None => {
-                let mut v: Vec<usize> = offers.get(i).map(|o| o.iter().filter_map(|s| idx(s)).filter(|&j| signal[j] >= MIN_SIGNAL).collect()).unwrap_or_default();
-                v.dedup();
-                v
+                let mut seen = vec![false; nn];
+                offers.get(i).map(|o| o.iter().filter_map(|s| idx(s)).filter(|&j| signal[j] >= MIN_SIGNAL && !std::mem::replace(&mut seen[j], true)).collect()).unwrap_or_default()
             }
         })
         .collect();
@@ -791,6 +833,7 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
             }
         }
     }
+    let place = place_value(n, &benefit, w.iter().copied().fold(1.0, f64::max));
     let p = Problem {
         n,
         cand,
@@ -804,6 +847,8 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
         send: markers.iter().map(|m| m.density.send()).collect(),
         recv: markers.iter().map(|m| m.density.recv()).collect(),
         nn,
+        place,
+        lock_bonus: place * (n as f64 + 1.0),
     };
 
     // 1. exact assignment of antigens to detectors on the benefit; an antigen that cannot be placed takes a dummy
@@ -827,9 +872,18 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
             .collect(),
         Err(_) => vec![None; n],
     };
-    let start = if p.valid(&start) { start } else { vec![None; n] };
+    let mut start = if p.valid(&start) { start } else { vec![None; n] };
+    // the start is optimal on brightness alone and may have left a chosen fluorochrome out for another antigen; the
+    // searches never move a locked antigen, so put each one in now (whoever it displaces is placed again)
+    for i in 0..n {
+        if p.locked[i] && start[i].is_none() {
+            if let Some(b) = p.cand[i].first().and_then(|&x| p.eject(&start, i, x)) {
+                start = b;
+            }
+        }
+    }
     let space = p.cand.iter().fold(1.0_f64, |s, c| s * (c.len() + 1) as f64);
-    let (best, method) = if space <= opt.exact_limit { (p.exact(start), "exact") } else { (p.anneal(start, opt.seed), "annealing") };
+    let (best, method) = if space <= opt.exact_limit { (p.exact(start), Method::Exact) } else { (p.anneal(start, opt.seed), Method::Annealing) };
     let best_s = p.score(&best);
 
     // the result, with the reasons
@@ -837,15 +891,23 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
     let mut why = vec![None; n];
     for i in 0..n {
         let Some(x) = best[i] else {
-            let has_offer = markers[i].lock.is_some() || offers.get(i).is_some_and(|o| o.iter().any(|s| idx(s).is_some()));
-            let reason = if !p.cand[i].is_empty() {
-                "every fluorochrome it is sold on clashes with the rest of the panel (same detector)"
-            } else if has_offer {
-                "none of its conjugates is excited and collected well on this cytometer"
+            let has_offer = offers.get(i).is_some_and(|o| o.iter().any(|s| idx(s).is_some()));
+            let reason = if let Some(c) = conflicts.iter().find(|c| c.later == i) {
+                let (mine, theirs) = (markers[i].lock.as_deref().unwrap_or(""), markers[c.earlier].lock.as_deref().unwrap_or(""));
+                match c.detector {
+                    Some(d) => format!("its chosen {mine} reads in the same detector ({}) as {}'s chosen {theirs}: choose another for one of them", cyt.detector(d).name, markers[c.earlier].name),
+                    None => format!("its chosen {mine} is already chosen for {}: choose another for one of them", markers[c.earlier].name),
+                }
+            } else if let (Some(l), None) = (&markers[i].lock, lock_idx[i]) {
+                format!("its chosen {l} is not in the dye database, or has no spectra there")
+            } else if !p.cand[i].is_empty() {
+                "every fluorochrome it is sold on clashes with the rest of the panel (same detector)".to_string()
+            } else if markers[i].lock.is_some() || has_offer {
+                "none of its conjugates is excited and collected well on this cytometer".to_string()
             } else {
-                "no selected vendor sells it conjugated"
+                "no selected vendor sells it conjugated".to_string()
             };
-            unplaced.push((i, reason.to_string()));
+            unplaced.push((i, reason));
             continue;
         };
         let (mut alike, mut spill_in): (Option<(f64, usize)>, Option<(f64, usize)>) = (None, None);
@@ -901,13 +963,66 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
         .collect();
     let assign: Vec<Option<String>> = best.iter().map(|x| x.map(|x| names[x].clone())).collect();
     let placed = assign.iter().filter(|a| a.is_some()).count();
-    let mut s = Suggestion { assign, why, unplaced, method, score: best_s - PLACE * placed as f64, alternatives, check: Vec::new() };
-    s.check = check(&s, markers, offers, &names, &det, &signal);
+    let locked_placed = (0..n).filter(|&i| p.locked[i] && best[i].is_some()).count();
+    let mut s = Suggestion { assign, why, unplaced, method, score: best_s - place * placed as f64 - p.lock_bonus * locked_placed as f64, alternatives, check: Vec::new() };
+    let keepable: Vec<bool> = (0..n).map(|i| lock_idx[i].is_some() && !blocked[i]).collect();
+    s.check = check(&s, markers, offers, &names, &det, &signal, &keepable);
     s
 }
 
-/// Every hard rule, verified on a result.
-fn check(s: &Suggestion, markers: &[Marker], offers: &[Vec<String>], names: &[String], det: &[usize], signal: &[f64]) -> Vec<String> {
+/// More than placing an antigen can ever cost or any rearrangement of the others can gain: every brightness
+/// benefit plus every pair's largest penalty (similarity, and spill both ways at full strength), so a panel with
+/// one more antigen placed always scores higher.
+fn place_value(n: usize, benefit: &[Vec<f64>], w_max: f64) -> f64 {
+    let max_benefit = benefit.iter().flatten().copied().fold(0.0, f64::max);
+    let pair_max = w_max * (SIM_W + 2.0 * SPILL_W);
+    let pairs = (n * n.saturating_sub(1) / 2) as f64;
+    PLACE.max(n as f64 * max_benefit + pairs * pair_max + 1.0)
+}
+
+/// The chosen fluorochromes (`lock_idx`, by dye index) that cannot all stay, in antigen order: a later antigen
+/// whose choice is the same dye as, or reads in the same primary detector as, an earlier one's that stays.
+fn conflicts_among(lock_idx: &[Option<usize>], det: &[usize], detectors: &[DetRef]) -> Vec<LockConflict> {
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    let mut out = Vec::new();
+    for (i, x) in lock_idx.iter().enumerate() {
+        let Some(x) = *x else { continue };
+        match kept.iter().find(|&&(_, y)| y == x || det[y] == det[x]) {
+            Some(&(j, y)) => out.push(LockConflict { earlier: j, later: i, detector: (y != x).then(|| detectors[det[x]]) }),
+            None => kept.push((i, x)),
+        }
+    }
+    out
+}
+
+/// The antigens whose chosen fluorochromes cannot all stay on this cytometer (see [`LockConflict`]), for a screen
+/// to warn before suggesting. Chosen names the library does not have are skipped.
+pub fn lock_conflicts(markers: &[Marker], lib: &DyeLibrary, cyt: &Cytometer) -> Vec<LockConflict> {
+    let mut names: Vec<&str> = Vec::new();
+    let mut curves: Vec<Curves> = Vec::new();
+    let lock_idx: Vec<Option<usize>> = markers
+        .iter()
+        .map(|m| {
+            let l = m.lock.as_deref()?;
+            if let Some(k) = names.iter().position(|n| *n == l) {
+                return Some(k);
+            }
+            let c = Curves::of(lib.get(l)?)?;
+            names.push(l);
+            curves.push(c);
+            Some(names.len() - 1)
+        })
+        .collect();
+    if curves.is_empty() {
+        return Vec::new();
+    }
+    let pred = predict(cyt, &curves.iter().collect::<Vec<_>>());
+    conflicts_among(&lock_idx, &pred.primary, &pred.detectors)
+}
+
+/// Every hard rule, verified on a result. `keepable[i]`: antigen `i` has a chosen fluorochrome that the library
+/// has and that no earlier choice conflicts with, so it must be in the panel.
+fn check(s: &Suggestion, markers: &[Marker], offers: &[Vec<String>], names: &[String], det: &[usize], signal: &[f64], keepable: &[bool]) -> Vec<String> {
     let mut errs = Vec::new();
     let placed: Vec<&String> = s.assign.iter().flatten().collect();
     let mut u = placed.clone();
@@ -925,7 +1040,12 @@ fn check(s: &Suggestion, markers: &[Marker], offers: &[Vec<String>], names: &[St
         errs.push("two fluorochromes share a primary detector".to_string());
     }
     for (i, m) in markers.iter().enumerate() {
-        let Some(n) = &s.assign[i] else { continue };
+        let Some(n) = &s.assign[i] else {
+            if keepable[i] {
+                errs.push(format!("{} lost its chosen {}", m.name, m.lock.as_deref().unwrap_or("")));
+            }
+            continue;
+        };
         match &m.lock {
             Some(l) if l != n => errs.push(format!("{} lost its chosen {l}", m.name)),
             Some(_) => {}
@@ -1052,6 +1172,77 @@ mod tests {
         assert_eq!(Filter::parse("blue"), None);
         assert_eq!(Filter::LongPass { edge: 750.0 }.label(), "750 LP");
         assert_eq!(Filter::parse(&bp(586.0, 15.0).label()), Some(bp(586.0, 15.0)));
+        // nothing past the prediction grid (300-850 nm): its light would be silently lost
+        assert_eq!(Filter::parse("820/60"), Some(bp(820.0, 60.0)));
+        assert_eq!(Filter::parse("860/40"), None);
+        assert_eq!(Filter::parse("840/40"), None, "reaches 860");
+        assert_eq!(Filter::parse("900 LP"), None);
+        assert_eq!(Filter::parse("310/40"), None, "starts at 290");
+    }
+
+    /// Two chosen fluorochromes that cannot both stay (one detector, or one dye twice): the earlier antigen keeps
+    /// its choice, the later is left out with the reason, the rest of the panel is still suggested, and the
+    /// result says which method found it truthfully. Exact and annealing searches agree.
+    #[test]
+    fn clashing_choices_leave_the_later_one_out_with_the_reason() {
+        let lib = DyeLibrary::from_dyes(vec![dye("Fa", 488.0, 530.0, 20.0, 3), dye("Fb", 495.0, 525.0, 20.0, 4), dye("V", 405.0, 450.0, 20.0, 4)]);
+        let cyt = example_cytometers().remove(0);
+        let all = vec!["Fa".to_string(), "Fb".to_string(), "V".to_string()];
+        let mut markers = vec![Marker::new("CD3", Density::Bright), Marker::new("CD4", Density::Bright), Marker::new("CD8", Density::Medium)];
+        markers[0].lock = Some("Fa".into());
+        markers[1].lock = Some("Fb".into());
+        for (limit, method) in [(EXACT_LIMIT, Method::Exact), (0.0, Method::Annealing)] {
+            let s = suggest(&markers, &[all.clone(), all.clone(), all.clone()], &[], &lib, &cyt, Options { seed: 1, exact_limit: limit });
+            assert_eq!(s.method, method);
+            assert_eq!(s.assign, vec![Some("Fa".into()), None, Some("V".into())], "{method:?}");
+            let (i, why) = &s.unplaced[0];
+            assert_eq!(*i, 1);
+            assert!(why.contains("same detector (B1)") && why.contains("CD3"), "{why}");
+            assert!(s.check.is_empty(), "{:?}", s.check);
+        }
+        let c = lock_conflicts(&markers, &lib, &cyt);
+        assert_eq!(c, vec![LockConflict { earlier: 0, later: 1, detector: Some((1, 0)) }]);
+        // the same dye chosen twice
+        markers[1].lock = Some("Fa".into());
+        let s = suggest(&markers, &[all.clone(), all.clone(), all], &[], &lib, &cyt, Options::default());
+        assert!(s.unplaced[0].1.contains("already chosen for CD3"), "{:?}", s.unplaced);
+        assert_eq!(lock_conflicts(&markers, &lib, &cyt)[0].detector, None);
+    }
+
+    /// A chosen fluorochrome stays even when an unlocked antigen would score more on its detector: the brightness
+    /// start gives the detector to the other antigen, and the searches must still put the choice back (rule 4).
+    #[test]
+    fn a_chosen_fluorochrome_stays_when_another_antigen_wants_its_detector() {
+        let lib = DyeLibrary::from_dyes(vec![dye("Dull", 488.0, 530.0, 20.0, 1), dye("Bright", 490.0, 528.0, 20.0, 5)]);
+        let cyt = example_cytometers().remove(0);
+        let mut markers = vec![Marker::new("CD3", Density::Bright), Marker::new("FoxP3", Density::Dim)];
+        markers[0].lock = Some("Dull".into());
+        markers[1].key = true;
+        for limit in [EXACT_LIMIT, 0.0] {
+            let s = suggest(&markers, &[vec!["Dull".into()], vec!["Bright".into()]], &[], &lib, &cyt, Options { seed: 3, exact_limit: limit });
+            assert_eq!(s.assign, vec![Some("Dull".into()), None], "limit {limit}");
+            assert!(s.unplaced[0].1.contains("clashes"), "{:?}", s.unplaced);
+            assert!(s.check.is_empty(), "{:?}", s.check);
+        }
+    }
+
+    /// Placing an antigen is worth more than any panel's penalties can take away, at any size: every antigen of a
+    /// large panel whose antigens are all on the same cells is still placed when there are detectors for them.
+    #[test]
+    fn placing_an_antigen_outweighs_every_penalty() {
+        let benefit = vec![vec![8.0; 3]; 30];
+        let v = place_value(30, &benefit, CO_W);
+        assert!(v > 30.0 * 8.0 + 435.0 * CO_W * (SIM_W + 2.0 * SPILL_W), "{v}");
+        assert_eq!(place_value(2, &[vec![1.0]], 1.0), PLACE);
+        let lib = library();
+        let cyt = example_cytometers().remove(0);
+        let names: Vec<String> = (0..12).map(|k| format!("M{k}")).collect();
+        let markers: Vec<Marker> = names.iter().map(|n| Marker::new(n, Density::Dim)).collect();
+        let some: Vec<String> = lib.dyes.iter().step_by(3).map(|d| d.name.clone()).collect();
+        let pairs: Vec<(String, String)> = names.iter().flat_map(|a| names.iter().filter(move |b| a < *b).map(move |b| (a.clone(), b.clone()))).collect();
+        let s = suggest(&markers, &vec![some; 12], &pairs, &lib, &cyt, Options::default());
+        assert_eq!(s.placed(), 12, "{:?}", s.unplaced);
+        assert!(s.check.is_empty(), "{:?}", s.check);
     }
 
     #[test]
@@ -1157,7 +1348,7 @@ mod tests {
         let offer = vec!["Bright one".to_string(), "Dull one".to_string()];
         let s = suggest(&markers, &[offer.clone(), offer], &[], &lib, &cyt, Options::default());
         assert_eq!(s.assign, vec![Some("Bright one".into()), Some("Dull one".into())]);
-        assert_eq!(s.method, "exact");
+        assert_eq!(s.method, Method::Exact);
         // the alternatives of CD25 list both, the current one first
         assert_eq!(s.alternatives[0][0].dye, "Bright one");
         assert_eq!(s.alternatives[0][1].clash, Some(1));
@@ -1219,7 +1410,7 @@ mod timing {
         let t0 = std::time::Instant::now();
         let s = suggest(&markers, &offers, &pairs, &lib, &cyt, Options::default());
         let ms = t0.elapsed().as_millis();
-        eprintln!("{} placed, {} ms, {}", s.placed(), ms, s.method);
+        eprintln!("{} placed, {} ms, {}", s.placed(), ms, s.method.label());
         assert!(s.check.is_empty(), "{:?}", s.check);
         assert!(ms < 2000, "{ms} ms");
     }

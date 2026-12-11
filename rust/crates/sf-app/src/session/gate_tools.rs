@@ -113,6 +113,10 @@ impl Session {
             }
         }
         self.touch(sample);
+        // a synced group follows, as it does for a moved quadrant
+        for &k in &set {
+            self.propagate_if_synced(sample, k);
+        }
         Ok(set.len())
     }
 
@@ -312,6 +316,33 @@ mod tests {
         assert!(s.count(0, ids[0]) < before);
         s.undo(0);
         assert_eq!(s.count(0, ids[0]), before);
+    }
+
+    /// A curly quad goes to a group as all four parts (as straight quadrants do, ALTRA-21), and editing it on one
+    /// sample of a synced group moves it on the others.
+    #[test]
+    fn a_curly_quad_goes_to_a_group_whole_and_a_synced_group_follows_its_edits() {
+        let mut s = grid();
+        let copy = s.sample(0).clone();
+        let mut second = copy.clone();
+        second.name = "h.fcs".into();
+        s.add_sample(second);
+        let t = lg().build().unwrap();
+        let made = s.add_curly_quads(0, GateTree::ROOT, ("FITC-A", &lg()), ("PE-A", &lg()), t.forward(1000.0), t.forward(1000.0), Some(2.0), Some(3.0)).unwrap();
+        assert_eq!(made.nodes.len(), 4);
+        // giving ONE part to the group gives all four
+        s.apply_to_group(0, made.nodes[1], crate::session::ALL_SAMPLES).unwrap();
+        let on_h: Vec<_> = s.tree(1).children(GateTree::ROOT).unwrap().to_vec();
+        assert_eq!(on_h.len(), 4, "every part of the curly quad arrives");
+        let total: usize = on_h.iter().map(|&k| s.count(1, k)).sum();
+        assert_eq!(total, 8000, "the four parts add up to the parent");
+        // synced: moving and re-bending on sample 0 moves sample 1 too
+        s.all_synced = true;
+        s.edit_curly_quads(0, made.nodes[0], Some(t.forward(50_000.0)), None, Some(0.0), None).unwrap();
+        for &k in &on_h {
+            let g = s.gate_of(1, k).unwrap();
+            assert_eq!((g.xs[0], g.xs[1], g.ys[1]), (t.forward(50_000.0), 0.0, 3.0), "{}", s.tree(1).name(k).unwrap());
+        }
     }
 
     #[test]

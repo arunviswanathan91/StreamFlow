@@ -33,7 +33,14 @@ pub struct Formula {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    /// How deep the descent is now (brackets, signs, powers, function arguments).
+    depth: usize,
 }
+
+/// Formulas come from the user and from agents: deeper nesting, or a longer text, is refused rather than allowed to
+/// overflow the stack (the parser, `eval` and dropping the tree all recurse).
+const MAX_DEPTH: usize = 100;
+const MAX_LEN: usize = 2000;
 
 const FUNCS: [&str; 8] = ["log10", "ln", "exp", "sqrt", "abs", "asinh", "min", "max"];
 
@@ -67,6 +74,15 @@ impl<'a> Parser<'a> {
         Ok(l)
     }
     fn unary(&mut self) -> Result<Node, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return self.err(&format!("the formula is nested too deeply (at most {MAX_DEPTH} levels)"));
+        }
+        let r = self.unary_inner();
+        self.depth -= 1;
+        r
+    }
+    fn unary_inner(&mut self) -> Result<Node, String> {
         if self.peek() == Some(b'-') {
             self.i += 1;
             return Ok(Node::Neg(Box::new(self.unary()?)));
@@ -235,7 +251,10 @@ impl Formula {
         if name.contains(['[', ']']) {
             return Err("a formula channel's name cannot hold [ or ]".into());
         }
-        let mut p = Parser { s: expression.as_bytes(), i: 0 };
+        if expression.len() > MAX_LEN {
+            return Err(format!("the formula is longer than {MAX_LEN} characters"));
+        }
+        let mut p = Parser { s: expression.as_bytes(), i: 0, depth: 0 };
         let ast = p.expr()?;
         if p.peek().is_some() {
             return p.err("unexpected text after the formula");
@@ -279,6 +298,21 @@ impl Formula {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deep nesting from an agent or a file is refused with an error instead of overflowing the stack.
+    #[test]
+    fn deeply_nested_or_very_long_formulas_are_refused_not_a_crash() {
+        let deep = format!("{}[A]{}", "(".repeat(100_000), ")".repeat(100_000));
+        assert!(Formula::parse("x", &deep).unwrap_err().contains("longer than"));
+        for e in [format!("{}[A]{}", "(".repeat(150), ")".repeat(150)), format!("{}[A]", "- ".repeat(150)), format!("{}[A]", "[A]^".repeat(150)), format!("{}[A]{}", "abs(".repeat(150), ")".repeat(150))] {
+            let err = Formula::parse("x", &e).unwrap_err();
+            assert!(err.contains("nested too deeply"), "{err}");
+        }
+        // ordinary nesting still parses
+        let ok = format!("{}[A]{}", "(".repeat(50), ")".repeat(50));
+        assert!(Formula::parse("x", &ok).is_ok());
+        assert!(Formula::parse("x", &format!("{}[A]", "[A] + ".repeat(300))).is_ok(), "a long flat sum is fine");
+    }
 
     fn sample() -> LoadedSample {
         // FSC-A, FSC-H, PE-A, FITC-A

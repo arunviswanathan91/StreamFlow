@@ -17,7 +17,7 @@ pub const PRECOMPENSATED_PREFIXES: [&str; 3] = ["FJComp-", COMP_PREFIX, UNMIX_PR
 
 /// The channel name says its values are already compensated or unmixed.
 pub fn is_precompensated_name(c: &str) -> bool {
-    PRECOMPENSATED_PREFIXES.iter().any(|p| c.len() > p.len() && c[..p.len()].eq_ignore_ascii_case(p))
+    PRECOMPENSATED_PREFIXES.iter().any(|p| c.len() > p.len() && c.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
 }
 /// Prefix of the two channels holding an event's position on a pooled map (t-SNE / UMAP).
 pub const MAP_PREFIX: &str = "Map-";
@@ -446,6 +446,16 @@ impl LoadedSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A non-ASCII character where a prefix would end (IFN-γ: γ is bytes 4-5, "Comp-" is 5 bytes) must not panic.
+    #[test]
+    fn precompensated_names_with_non_ascii_characters_do_not_panic() {
+        for name in ["IFN-γ", "CD45ε", "γδ TCR", "Unmix", "FJCo€"] {
+            assert!(!is_precompensated_name(name), "{name}");
+        }
+        assert!(is_precompensated_name("comp-IFN-γ") && is_precompensated_name("FJComp-PE-A") && is_precompensated_name("Unmix-γδ"));
+        assert!(!is_precompensated_name("Comp-"), "the prefix alone is not a channel");
+    }
 
     fn two_color() -> LoadedSample {
         // FITC and PE with 30% of FITC spilling into PE: PE_measured = PE_true + 0.3 * FITC_true

@@ -200,8 +200,9 @@ impl App {
                     let n = shifts.len() as f64;
                     shifts.into_iter().map(|(dx, dy)| {
                         let mut h = g.clone();
-                        h.xs.iter_mut().for_each(|x| *x += dx);
-                        h.ys.iter_mut().for_each(|y| *y += dy);
+                        let (nx, ny) = sf_gating::adapt::positions(g);
+                        h.xs.iter_mut().take(nx).for_each(|x| *x += dx);
+                        h.ys.iter_mut().take(ny).for_each(|y| *y += dy);
                         members(&h).iter().zip(&base).filter(|(a, b)| a != b).count() as f64 / total
                     }).sum::<f64>() / n
                 };

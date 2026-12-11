@@ -256,6 +256,9 @@ pub struct DyeLibrary {
     pub folder: Option<PathBuf>,
     /// (squashed name or alias, dye index), built once so matching does not re-squash every name.
     keys: Vec<(String, usize)>,
+    /// Positions in `keys`, sorted by (key, dye index): [`DyeLibrary::get`] finds a name by binary search instead
+    /// of reading every key (it runs many times a frame on the Panel Builder).
+    order: Vec<u32>,
 }
 
 /// How complete a record is: a record with a laser, a filter and curves wins over a bare name.
@@ -292,6 +295,9 @@ impl DyeLibrary {
 
     fn index(&mut self) {
         self.keys = self.dyes.iter().enumerate().flat_map(|(i, d)| std::iter::once(&d.name).chain(d.aliases.iter()).map(move |n| (squash(n), i))).filter(|(k, _)| !k.is_empty()).collect();
+        let mut order: Vec<u32> = (0..self.keys.len() as u32).collect();
+        order.sort_by(|&a, &b| self.keys[a as usize].cmp(&self.keys[b as usize]));
+        self.order = order;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -321,7 +327,11 @@ impl DyeLibrary {
         if k.is_empty() {
             return None;
         }
-        self.keys.iter().filter(|(key, _)| *key == k).map(|&(_, i)| &self.dyes[i]).max_by_key(|d| richness(d))
+        // the keys equal to `k`, in dye order as a scan of `keys` would meet them, so ties resolve as before (the
+        // last of the most complete records)
+        let lo = self.order.partition_point(|&o| self.keys[o as usize].0.as_str() < k.as_str());
+        let hi = lo + self.order[lo..].partition_point(|&o| self.keys[o as usize].0 == k);
+        self.order[lo..hi].iter().map(|&o| &self.dyes[self.keys[o as usize].1]).max_by_key(|d| richness(d))
     }
 
     /// The dye a channel name or marker label carries ("Comp-BV421-A", "CD3 BV421", "FJComp-PE-Cy7-A"): the label
@@ -471,6 +481,30 @@ mod tests {
             source: "test".into(),
             note: None,
         }
+    }
+
+    /// The indexed lookup finds what a scan of every name and alias finds, ties included (the last of the most
+    /// complete records), for names, aliases, other spellings and names it does not have.
+    #[test]
+    fn indexed_lookup_matches_a_scan_of_every_name() {
+        let mut dyes = Vec::new();
+        for (k, n) in ["FITC", "PE", "PE-Cy7", "APC", "BV421", "PE", "fitc", "Alexa Fluor 488"].iter().enumerate() {
+            let mut d = dye(n, 400.0 + 20.0 * k as f64, 450.0 + 20.0 * k as f64, 405.0);
+            d.brightness = (k % 2 == 0).then_some(3);
+            if *n == "Alexa Fluor 488" {
+                d.aliases = vec!["AF488".into(), "FITC".into()];
+            }
+            dyes.push(d);
+        }
+        let lib = DyeLibrary::from_dyes(dyes);
+        let scan = |name: &str| {
+            let k = squash(name);
+            lib.keys.iter().filter(|(key, _)| !k.is_empty() && *key == k).map(|&(_, i)| &lib.dyes[i]).max_by_key(|d| richness(d)).map(|d| (d.name.clone(), d.ex_max_nm))
+        };
+        for q in ["FITC", "fitc", "F I T C", "PE", "pe-cy7", "PECy7", "AF488", "Alexa Fluor 488", "APC", "BV 421", "nothing", "", "-"] {
+            assert_eq!(lib.get(q).map(|d| (d.name.clone(), d.ex_max_nm)), scan(q), "{q:?}");
+        }
+        assert!(lib.get("FITC").is_some() && lib.get("nothing").is_none());
     }
 
     #[test]

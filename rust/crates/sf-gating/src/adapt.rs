@@ -219,17 +219,31 @@ pub fn confidence(agreement: f64, alignment: f64, boundary: f64) -> f64 {
 
 /// The gate carried through the axis maps (`yw` is ignored for a one-axis gate). Rectangle, interval, polygon
 /// and quadrant coordinates are mapped exactly; an ellipse's extents are mapped, which keeps its centre on the
-/// population and stretches it with the axes. Indexed gates (fixed event sets) cannot be moved.
+/// population and stretches it with the axes. A curly quad's centre is mapped and its two curliness values (raw
+/// data units, not positions: `xs[1]`, `ys[1]`) are kept. Indexed gates (fixed event sets) cannot be moved, and
+/// percentile and tethered gates find their bounds on each sample by themselves.
 pub fn adapt_gate(gate: &Gate, xw: &AxisWarp, yw: &AxisWarp) -> Result<Gate, String> {
-    if matches!(gate.kind, GateKind::Indexed(_)) {
-        return Err("a fixed event set has no shape to move".into());
+    match gate.kind {
+        GateKind::Indexed(_) => return Err("a fixed event set has no shape to move".into()),
+        GateKind::Percentile { .. } | GateKind::Tethered { .. } => return Err("a percentile or tethered gate finds its bounds on each sample by itself: there is nothing to adapt".into()),
+        _ => {}
     }
+    let (nx, ny) = positions(gate);
     let mut g = gate.clone();
-    g.xs = gate.xs.iter().map(|&x| xw.map(x)).collect();
+    g.xs.iter_mut().take(nx).for_each(|x| *x = xw.map(*x));
     if gate.y_chan.is_some() {
-        g.ys = gate.ys.iter().map(|&y| yw.map(y)).collect();
+        g.ys.iter_mut().take(ny).for_each(|y| *y = yw.map(*y));
     }
     Ok(g)
+}
+
+/// How many of a gate's `xs` and `ys` are positions on the axes (the rest are not coordinates: a curly quad's
+/// curliness), for anything that moves a gate.
+pub fn positions(gate: &Gate) -> (usize, usize) {
+    match gate.kind {
+        GateKind::CurlyQuad(_) => (1, 1),
+        _ => (gate.xs.len(), gate.ys.len()),
+    }
 }
 
 #[cfg(test)]
@@ -245,6 +259,22 @@ mod tests {
                 if rng.next_f64() < share_hi { hi + 0.3 * z } else { lo + 0.3 * z }
             })
             .collect()
+    }
+
+    /// A curly quad's centre moves with the axes; its curliness (raw units, not a position) stays as drawn.
+    #[test]
+    fn a_curly_quads_curliness_is_not_moved_as_a_coordinate() {
+        use crate::gate::Quad;
+        let id = sf_core::scale::ScaleSpec::Identity;
+        let g = Gate::curly_quad("CD4", "CD8", Quad::Q1, 100.0, 200.0, 5.0, 3.0, id.clone(), id.clone()).unwrap();
+        let (xw, yw) = (AxisWarp { src: vec![100.0], dst: vec![900.0], note: None }, AxisWarp { src: vec![200.0], dst: vec![50.0], note: None });
+        let a = adapt_gate(&g, &xw, &yw).unwrap();
+        assert_eq!((a.xs.clone(), a.ys.clone()), (vec![900.0, 5.0], vec![50.0, 3.0]));
+        assert!(Gate::new(a.kind.clone(), &a.x_chan, a.y_chan.as_deref(), a.xs.clone(), a.ys.clone()).is_ok(), "still a valid curly quad");
+        assert_eq!(positions(&g), (1, 1));
+        // percentile and tethered gates find their own bounds per sample: refused with the reason
+        let p = Gate::new(GateKind::Percentile { lo: 5.0, hi: 95.0 }, "CD4", None, vec![1.0, 2.0], vec![]).unwrap();
+        assert!(adapt_gate(&p, &xw, &yw).unwrap_err().contains("nothing to adapt"));
     }
 
     #[test]
