@@ -10,20 +10,33 @@
 //! the fraction of its emission the filter passes x the laser's power relative to the strongest laser (when every
 //! laser has a power). Band-pass filters are ideal top-hats, long- and short-pass filters open-ended top-hats. The
 //! dichroic is recorded with the detector but, as in the engine, not used. A dye's *primary detector* is the one
-//! where it is brightest on this cytometer; its *signal* is that peak over what an ideal set-up would collect
-//! (excitation 1, a 40 nm band centred on its emission maximum).
+//! where it is brightest on this cytometer (laser power included); its *signal* is what that detector gets without
+//! the laser power (excitation at the line x the share the filter passes) over what a standard set-up would collect
+//! (excitation 1, a 40 nm band centred on its emission maximum). Laser power is left out of the signal because a
+//! dye's brightness rating already describes it on a standard instrument with its usual laser: counting the power
+//! again made every dye on a weaker laser look weak (PE on a 50 mW yellow-green laser beside a 100 mW violet one
+//! fell below [`MIN_SIGNAL`] and could never be suggested). The power still shapes the spill between lasers.
 //!
 //! **Suggester.** Hard rules, never broken (and [`Suggestion::check`] verifies them on every result):
 //! 1. every antigen gets at most one fluorochrome and every fluorochrome is used at most once;
 //! 2. no two fluorochromes share a primary detector;
 //! 3. an antigen only gets a fluorochrome on offer for it (sold by a selected vendor), reaching at least
 //!    [`MIN_SIGNAL`] of its own best signal on this cytometer;
-//! 4. a fluorochrome the user picked for an antigen stays (locked).
+//! 4. a fluorochrome the user picked for an antigen stays (locked);
+//! 5. no fluorochrome reads in a detector kept free ([`Kind::Reserved`]); a viability dye marked to share the dump
+//!    channel reads in the dump's detector (the one allowed exception to rule 2).
 //!
-//! Objective (higher is better): placing an antigen first ([`PLACE`] each), then need x brightness x signal (need:
+//! **Priority.** When not every row fits, the lowest [`Priority`] gives way first: one more *must have* row placed
+//! outweighs any number of *wanted* ones, one more *wanted* outweighs any number of *optional* ones, and within a
+//! priority placing more comes first, then the objective below.
+//!
+//! Objective (higher is better): placing an antigen first ([`PLACE`] each), then need x brightness x the dye's
+//! signal here relative to the [`reference_cytometer`] its rating describes, at most 1 (need:
 //! dim 4, medium 2, bright 1, twice for a key antigen) minus a penalty for similar predicted signatures (cosine
-//! above [`FLOOR`]) and for one-way spill of one fluorochrome into another's primary detector (worse from a bright
-//! antigen into a dim one); antigens found on the same cells weigh [`CO_W`] times. Search: exact enumeration of
+//! above [`FLOOR`]) and for one-way spill of one fluorochrome into another's primary detector: spillover spreading,
+//! so worse from a bright antigen on a bright dye into a dim antigen's detector (after Nguyen et al., Cytometry A
+//! 2013: the spread a dye adds to another detector grows with its own signal); antigens found on the same cells
+//! weigh [`CO_W`] times. With [`suggest_sold`], a widely sold fluorochrome gains up to [`SOLD_W`]. Search: exact enumeration of
 //! every valid panel when the space is small; otherwise an exact Hungarian start on the benefit, seeded annealing
 //! (swap two antigens' fluorochromes, or put one on another candidate and re-place whoever it displaces), and a
 //! local search to a fixed point. Same inputs and seed, same panel.
@@ -37,7 +50,8 @@ pub const NM0: f64 = 300.0;
 pub const NM1: f64 = 850.0;
 const GRID: usize = (NM1 - NM0) as usize;
 
-/// A fluorochrome must reach this share of its best possible signal on the cytometer to be suggested.
+/// A fluorochrome must reach this share of what a standard set-up collects (see the module notes) to be suggested:
+/// it is excited by a laser and its detector catches enough of its emission.
 pub const MIN_SIGNAL: f64 = 0.25;
 /// Cosine similarity below this costs nothing.
 pub const FLOOR: f64 = 0.6;
@@ -48,6 +62,12 @@ pub const CO_W: f64 = 4.0;
 /// Weight of the one-way spill penalty, and the spill (share of a fluorochrome's peak) below which it is free.
 pub const SPILL_W: f64 = 6.0;
 pub const SPILL_MIN: f64 = 0.05;
+/// What a fluorochrome sold for every antigen by many vendors gains over one nobody else sells (see
+/// [`suggest_sold`]): a preference among fluorochromes of similar merit, well below what a step of brightness is
+/// worth to a dim antigen.
+pub const SOLD_W: f64 = 1.0;
+/// A dye's spread scales with its brightness rating over this (a dye rated 3 of 5 spreads as before).
+const SPREAD_REF: f64 = 0.6;
 /// What placing one antigen is worth at least: more than any brightness gain. The search raises it to more than
 /// everything one antigen's placement can cost in penalties too (see `place_value`), so a panel never leaves an
 /// antigen out to make the others score better: placing comes first, whatever the panel's size.
@@ -223,6 +243,32 @@ pub fn example_cytometers() -> Vec<Cytometer> {
     ]
 }
 
+/// The standard instrument brightness ratings are read against: five lasers (UV, violet, blue, yellow-green,
+/// red) with the usual filters. A dye's value on the user's cytometer is its rating times how its signal there
+/// compares with this one (at most 1), so a rating is not discounted for the filter it was measured through.
+pub fn reference_cytometer() -> Cytometer {
+    let laser = |name: &str, nm: f64, detectors: Vec<Detector>| Laser { name: name.into(), nm, power_mw: None, detectors };
+    let d = |n: &str, f: Filter| det(n, f, None);
+    Cytometer {
+        name: "Reference 5-laser".into(),
+        note: "the standard set-up brightness ratings are read against".into(),
+        lasers: vec![
+            laser("UV", 355.0, vec![d("U1", bp(379.0, 28.0)), d("U2", bp(450.0, 50.0)), d("U3", bp(515.0, 30.0)), d("U4", bp(586.0, 15.0)), d("U5", bp(670.0, 25.0)), d("U6", bp(740.0, 35.0)), d("U7", bp(820.0, 60.0))]),
+            laser("Violet", 405.0, vec![d("V1", bp(431.0, 28.0)), d("V2", bp(470.0, 15.0)), d("V3", bp(525.0, 50.0)), d("V4", bp(586.0, 15.0)), d("V5", bp(610.0, 20.0)), d("V6", bp(670.0, 30.0)), d("V7", bp(710.0, 50.0)), d("V8", bp(780.0, 60.0))]),
+            laser("Blue", 488.0, vec![d("B1", bp(530.0, 30.0)), d("B2", bp(610.0, 20.0)), d("B3", bp(695.0, 40.0)), d("B4", bp(780.0, 60.0))]),
+            laser("Yellow-green", 561.0, vec![d("YG1", bp(586.0, 15.0)), d("YG2", bp(610.0, 20.0)), d("YG3", bp(670.0, 30.0)), d("YG4", bp(710.0, 50.0)), d("YG5", bp(780.0, 60.0))]),
+            laser("Red", 640.0, vec![d("R1", bp(670.0, 30.0)), d("R2", bp(730.0, 45.0)), d("R3", bp(780.0, 60.0)), d("R4", bp(820.0, 60.0))]),
+        ],
+    }
+}
+
+/// Each dye's signal on `cyt` over its signal on the [`reference_cytometer`], at most 1 (its signal itself when
+/// the reference does not excite it).
+fn relative_to_reference(pred: &Prediction, dyes: &[&Curves]) -> Vec<f64> {
+    let r = predict(&reference_cytometer(), dyes);
+    (0..dyes.len()).map(|j| if r.signal[j] > 1e-9 { (pred.signal[j] / r.signal[j]).min(1.0) } else { pred.signal[j] }).collect()
+}
+
 // ---- prediction ---------------------------------------------------------------------------------------
 
 /// A dye's curves prepared for prediction: excitation (peak 1) and the running integral of its emission on the
@@ -289,6 +335,8 @@ pub struct Prediction {
     pub peak: Vec<f64>,
     /// Each dye's primary detector (index into `detectors`).
     pub primary: Vec<usize>,
+    /// Each dye's signal (0-1): its primary detector without the laser power, over a standard set-up.
+    pub signal: Vec<f64>,
     pub dyes: usize,
 }
 
@@ -306,11 +354,13 @@ pub fn predict(cyt: &Cytometer, dyes: &[&Curves]) -> Prediction {
     let top = cyt.lasers.iter().filter_map(|l| l.power_mw).fold(0.0, f64::max);
     let power = |l: usize| if all_power { cyt.lasers[l].power_mw.unwrap_or(1.0) / top } else { 1.0 };
     let mut raw = vec![0.0; dets.len() * f];
+    let mut bare = vec![0.0; dets.len() * f];
     for (j, c) in dyes.iter().enumerate() {
         let ex: Vec<f64> = cyt.lasers.iter().map(|l| c.excitation_at(l.nm)).collect();
         for (i, &(l, d)) in dets.iter().enumerate() {
             let (lo, hi) = cyt.lasers[l].detectors[d].filter.band();
-            raw[i * f + j] = ex[l] * c.fraction(lo, hi) * power(l);
+            bare[i * f + j] = ex[l] * c.fraction(lo, hi);
+            raw[i * f + j] = bare[i * f + j] * power(l);
         }
     }
     let mut peak = vec![0.0; f];
@@ -326,7 +376,8 @@ pub fn predict(cyt: &Cytometer, dyes: &[&Curves]) -> Prediction {
         peak[j] = best.max(0.0);
     }
     let matrix = (0..dets.len() * f).map(|k| if peak[k % f] > 0.0 { raw[k] / peak[k % f] } else { 0.0 }).collect();
-    Prediction { detectors: dets, matrix, peak, primary, dyes: f }
+    let signal = (0..f).map(|j| (bare[primary[j] * f + j] / dyes[j].ideal().max(1e-9)).min(1.0)).collect();
+    Prediction { detectors: dets, matrix, peak, primary, signal, dyes: f }
 }
 
 pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
@@ -415,7 +466,79 @@ impl Density {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// How much the panel needs a row: when not every row fits, the lowest priority gives way first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum Priority {
+    /// Lineage and backbone markers: left out only when nothing else can give way.
+    Must,
+    #[default]
+    Wanted,
+    /// Left out first.
+    Optional,
+}
+
+impl Priority {
+    pub const ALL: [Priority; 3] = [Priority::Must, Priority::Wanted, Priority::Optional];
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::Must => "Must have",
+            Priority::Wanted => "Wanted",
+            Priority::Optional => "Optional",
+        }
+    }
+    pub fn word(self) -> &'static str {
+        match self {
+            Priority::Must => "must",
+            Priority::Wanted => "wanted",
+            Priority::Optional => "optional",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Priority> {
+        Priority::ALL.into_iter().find(|p| p.word().eq_ignore_ascii_case(s.trim()) || p.label().eq_ignore_ascii_case(s.trim()))
+    }
+    fn tier(self) -> i32 {
+        match self {
+            Priority::Must => 2,
+            Priority::Wanted => 1,
+            Priority::Optional => 0,
+        }
+    }
+}
+
+/// What a row of the panel is.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Kind {
+    /// An antibody against one antigen.
+    #[default]
+    Antigen,
+    /// A dead-cell stain. `fixable`: an amine-reactive dye that survives fixation (needed when anything is stained
+    /// after fixing). `in_dump`: it reads in the dump channel's detector, one channel for both (common practice).
+    Viability { fixable: bool, in_dump: bool },
+    /// Several exclusion antibodies on one fluorochrome, in one detector (the antigens, by name).
+    Dump(Vec<String>),
+    /// A detector kept free: for a fluorescent protein, beads, or simply empty. `None` until one is chosen.
+    Reserved(Option<DetRef>),
+    /// A dye that is not an antibody: a fluorescent protein, a proliferation or DNA dye.
+    Reporter,
+}
+
+impl Kind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Kind::Antigen => "Antigen",
+            Kind::Viability { .. } => "Viability",
+            Kind::Dump(_) => "Dump",
+            Kind::Reserved(_) => "Kept free",
+            Kind::Reporter => "Reporter",
+        }
+    }
+    /// A row the suggester gives a fluorochrome to (every kind but a detector kept free).
+    pub fn takes_dye(&self) -> bool {
+        !matches!(self, Kind::Reserved(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Marker {
     pub name: String,
     pub density: Density,
@@ -423,11 +546,15 @@ pub struct Marker {
     pub key: bool,
     /// A fluorochrome the user chose for it: it stays.
     pub lock: Option<String>,
+    pub priority: Priority,
+    pub kind: Kind,
+    /// Stained inside the cell, after fixation and permeabilization.
+    pub intracellular: bool,
 }
 
 impl Marker {
     pub fn new(name: &str, density: Density) -> Marker {
-        Marker { name: name.into(), density, key: false, lock: None }
+        Marker { name: name.into(), density, ..Marker::default() }
     }
 }
 
@@ -474,6 +601,8 @@ pub struct Suggestion {
     pub score: f64,
     /// Every fluorochrome on offer per antigen, best first.
     pub alternatives: Vec<Vec<Alternative>>,
+    /// Advice on staining the panel as suggested (buffers, fixation), for the screen to show.
+    pub notes: Vec<String>,
     /// Hard rules broken (always empty unless there is a bug).
     pub check: Vec<String>,
 }
@@ -542,9 +671,11 @@ struct Problem {
     w: Vec<f64>,
     send: Vec<f64>,
     recv: Vec<f64>,
+    /// How much each dye spreads (its brightness rating over [`SPREAD_REF`]).
+    spread: Vec<f64>,
     nn: usize,
-    /// What placing one antigen is worth ([`PLACE`] or more).
-    place: f64,
+    /// What placing each antigen is worth: [`PLACE`] or more, times (n + 1) for each step of priority.
+    place: Vec<f64>,
     /// Added for each locked antigen placed: more than everything else together, so a panel that keeps every
     /// chosen fluorochrome it can always wins (rule 4), in the exact search and the annealing alike.
     lock_bonus: f64,
@@ -556,7 +687,7 @@ impl Problem {
     fn spill_pen(&self, i: usize, x: usize, k: usize, y: usize) -> f64 {
         let v = self.spill[x * self.nn + y] - SPILL_MIN;
         if v > 0.0 {
-            SPILL_W * v * self.send[i] * self.recv[k]
+            SPILL_W * v * self.send[i] * self.spread[x] * self.recv[k]
         } else {
             0.0
         }
@@ -566,7 +697,7 @@ impl Problem {
         let mut s = 0.0;
         for (i, x) in a.iter().enumerate() {
             if let Some(x) = *x {
-                s += self.place + self.benefit[i][x] + if self.locked[i] { self.lock_bonus } else { 0.0 };
+                s += self.place[i] + self.benefit[i][x] + if self.locked[i] { self.lock_bonus } else { 0.0 };
             }
         }
         for i in 0..a.len() {
@@ -649,7 +780,7 @@ impl Problem {
     /// The part of [`Problem::score`] that depends on antigen `k` holding dye `m` (the others as in `a`): its
     /// placement, benefit and lock bonus, less its pair penalties with every other placed antigen.
     fn own_terms(&self, a: &[Option<usize>], k: usize, m: usize) -> f64 {
-        let mut s = self.place + self.benefit[k][m] + if self.locked[k] { self.lock_bonus } else { 0.0 };
+        let mut s = self.place[k] + self.benefit[k][m] + if self.locked[k] { self.lock_bonus } else { 0.0 };
         for (j, y) in a.iter().enumerate() {
             let Some(y) = *y else { continue };
             if j == k {
@@ -832,6 +963,18 @@ impl Problem {
 /// `markers[i]`; `same_cells` lists pairs of antigen names found on the same cells. A name the database does not
 /// have, or has without both curves, is left out.
 pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String, String)], lib: &DyeLibrary, cyt: &Cytometer, opt: Options) -> Suggestion {
+    suggest_sold(markers, offers, same_cells, lib, cyt, opt, &Sold::new())
+}
+
+/// How widely each fluorochrome is sold, 0 (or missing) to 1, by its database name: see
+/// [`crate::antibodies::Products::availability`].
+pub type Sold = std::collections::BTreeMap<String, f64>;
+
+/// [`suggest`], preferring widely sold fluorochromes: each adds [`SOLD_W`] x `sold[name]` to its antigen's
+/// benefit, so of two fluorochromes that serve the panel about equally the common one wins (a conjugate one vendor
+/// makes for one antigen is hard to buy, and to replace when it is out of stock). With an empty `sold` this is
+/// [`suggest`].
+pub fn suggest_sold(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String, String)], lib: &DyeLibrary, cyt: &Cytometer, opt: Options, sold: &Sold) -> Suggestion {
     let n = markers.len();
     // every candidate dye, predicted once
     let mut names: Vec<String> = Vec::new();
@@ -858,7 +1001,8 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
     let nn = names.len();
     let idx = |s: &str| names.iter().position(|x| x == s);
     let pred = predict(cyt, &curves.iter().collect::<Vec<_>>());
-    let signal: Vec<f64> = (0..nn).map(|j| (pred.peak[j] / curves[j].ideal().max(1e-9)).min(1.0)).collect();
+    let signal: Vec<f64> = pred.signal.clone();
+    let rel = relative_to_reference(&pred, &curves.iter().collect::<Vec<_>>());
     let sig: Vec<Vec<f64>> = (0..nn).map(|j| pred.signature(j)).collect();
     let det = pred.primary.clone();
     let mut cos = vec![0.0; nn * nn];
@@ -869,22 +1013,42 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
             spill[x * nn + y] = sig[x][det[y]];
         }
     }
+    // detectors kept free (rule 5)
+    let reserved_at = |m: &Marker| match m.kind {
+        Kind::Reserved(Some(d)) => pred.detectors.iter().position(|&x| x == d),
+        _ => None,
+    };
+    let kept_free: Vec<usize> = markers.iter().filter_map(reserved_at).collect();
+    let free = |j: usize| !kept_free.contains(&det[j]);
+    // viability dyes that share the dump channel: placed after the search, in the dump's detector
+    let dump_i = markers.iter().position(|m| matches!(m.kind, Kind::Dump(_)));
+    let merged: Vec<usize> = if dump_i.is_some() { (0..n).filter(|&i| matches!(markers[i].kind, Kind::Viability { in_dump: true, .. })).collect() } else { Vec::new() };
     // chosen fluorochromes that cannot all stay: the earlier antigen keeps its choice, the later is left out
     let lock_idx: Vec<Option<usize>> = markers.iter().map(|m| m.lock.as_deref().and_then(idx)).collect();
-    let conflicts = conflicts_among(&lock_idx, &det, &pred.detectors);
+    let lock_for_conflicts: Vec<Option<usize>> = (0..n).map(|i| if merged.contains(&i) || !markers[i].kind.takes_dye() { None } else { lock_idx[i] }).collect();
+    let conflicts = conflicts_among(&lock_for_conflicts, &det, &pred.detectors);
     let blocked: Vec<bool> = (0..n).map(|i| conflicts.iter().any(|c| c.later == i)).collect();
-    let cand: Vec<Vec<usize>> = markers
-        .iter()
-        .enumerate()
-        .map(|(i, m)| match &m.lock {
+    let own = |i: usize| -> Vec<usize> {
+        match &markers[i].lock {
             Some(_) if blocked[i] => Vec::new(),
-            Some(_) => lock_idx[i].into_iter().collect(),
+            Some(_) => lock_idx[i].filter(|&j| free(j)).into_iter().collect(),
             None => {
                 let mut seen = vec![false; nn];
-                offers.get(i).map(|o| o.iter().filter_map(|s| idx(s)).filter(|&j| signal[j] >= MIN_SIGNAL && !std::mem::replace(&mut seen[j], true)).collect()).unwrap_or_default()
+                offers.get(i).map(|o| o.iter().filter_map(|s| idx(s)).filter(|&j| signal[j] >= MIN_SIGNAL && free(j) && !std::mem::replace(&mut seen[j], true)).collect()).unwrap_or_default()
             }
-        })
-        .collect();
+        }
+    };
+    let viab_cand: Vec<(usize, Vec<usize>)> = merged.iter().map(|&v| (v, own(v))).collect();
+    let mut cand: Vec<Vec<usize>> = (0..n).map(|i| if !markers[i].kind.takes_dye() || merged.contains(&i) { Vec::new() } else { own(i) }).collect();
+    if let Some(d) = dump_i {
+        // the dump goes where every viability dye sharing it has a dye of its own in the same detector; when no
+        // detector allows that, the dump is still placed and the viability dye is left out with the reason (a
+        // missing viability dye never costs the dump its place)
+        let shared: Vec<usize> = cand[d].iter().copied().filter(|&x| viab_cand.iter().all(|(_, vc)| vc.iter().any(|&y| y != x && det[y] == det[x]))).collect();
+        if !shared.is_empty() {
+            cand[d] = shared;
+        }
+    }
     let mut is_cand = vec![vec![false; nn]; n];
     for (i, c) in cand.iter().enumerate() {
         for &x in c {
@@ -892,7 +1056,8 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
         }
     }
     let need = |m: &Marker| m.density.need() * if m.key { 2.0 } else { 1.0 };
-    let benefit: Vec<Vec<f64>> = markers.iter().map(|m| (0..nn).map(|x| need(m) * brightness_weight(recs[x]) * signal[x]).collect()).collect();
+    let common: Vec<f64> = names.iter().map(|d| SOLD_W * sold.get(d).copied().unwrap_or(0.0).max(0.0)).collect();
+    let benefit: Vec<Vec<f64>> = markers.iter().map(|m| (0..nn).map(|x| need(m) * brightness_weight(recs[x]) * rel[x] + common[x]).collect()).collect();
     let pair = |a: &str, b: &str| same_cells.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a));
     let mut w = vec![1.0; n * n];
     for a in 0..n {
@@ -903,6 +1068,7 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
         }
     }
     let place = place_value(n, &benefit, w.iter().copied().fold(1.0, f64::max));
+    let tier_w = |i: usize| (n as f64 + 1.0).powi(markers[i].priority.tier());
     let p = Problem {
         n,
         cand,
@@ -915,14 +1081,16 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
         w,
         send: markers.iter().map(|m| m.density.send()).collect(),
         recv: markers.iter().map(|m| m.density.recv()).collect(),
+        spread: recs.iter().map(|d| brightness_weight(d) / SPREAD_REF).collect(),
         nn,
-        place,
-        lock_bonus: place * (n as f64 + 1.0),
+        place: (0..n).map(|i| place * tier_w(i)).collect(),
+        lock_bonus: place * (n as f64 + 1.0).powi(3),
     };
 
-    // 1. exact assignment of antigens to detectors on the benefit; an antigen that cannot be placed takes a dummy
+    // 1. exact assignment of antigens to detectors on the benefit; an antigen that cannot be placed takes a dummy,
+    // dearer the higher its priority (so the lowest priority gives way first here too)
     let nd = pred.detectors.len();
-    let big = 1e6;
+    let big = 1e11;
     let cols = nd + n;
     let mut cost = vec![big; n * cols];
     for i in 0..n {
@@ -930,7 +1098,7 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
             let c = &mut cost[i * cols + det[x]];
             *c = f64::min(*c, -p.benefit[i][x]);
         }
-        cost[i * cols + nd + i] = big / 2.0;
+        cost[i * cols + nd + i] = 1e4 * tier_w(i);
     }
     let start: A = match hungarian_min(&cost, n, cols) {
         Ok((col, _)) => (0..n)
@@ -954,6 +1122,17 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
     let space = p.cand.iter().fold(1.0_f64, |s, c| s * (c.len() + 1) as f64);
     let (best, method) = if space <= opt.exact_limit { (p.exact(start), Method::Exact) } else { (p.anneal(start, opt.seed), Method::Annealing) };
     let best_s = p.score(&best);
+    let search_placed: f64 = (0..n).filter(|&i| best[i].is_some()).map(|i| p.place[i]).sum();
+    let locked_placed = (0..n).filter(|&i| p.locked[i] && best[i].is_some()).count();
+    // the viability dyes sharing the dump channel: the brightest on offer in the dump's detector
+    let mut best = best;
+    if let Some(d) = dump_i {
+        if let Some(x) = best[d] {
+            for (v, vc) in &viab_cand {
+                best[*v] = vc.iter().copied().filter(|&y| y != x && det[y] == det[x]).max_by(|&a, &b| (brightness_weight(recs[a]) * signal[a]).total_cmp(&(brightness_weight(recs[b]) * signal[b])).then(b.cmp(&a)));
+            }
+        }
+    }
 
     // the result, with the reasons
     let mut unplaced = Vec::new();
@@ -961,7 +1140,24 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
     for i in 0..n {
         let Some(x) = best[i] else {
             let has_offer = offers.get(i).is_some_and(|o| o.iter().any(|s| idx(s).is_some()));
-            let reason = if let Some(c) = conflicts.iter().find(|c| c.later == i) {
+            let lock_free = lock_idx[i].map(|j| free(j));
+            let reason = if let Kind::Reserved(r) = &markers[i].kind {
+                match (r, reserved_at(&markers[i])) {
+                    (None, _) => "choose the detector to keep free".to_string(),
+                    (Some(_), None) => "the detector to keep free is not on this cytometer".to_string(),
+                    (Some(_), Some(_)) => continue,
+                }
+            } else if merged.contains(&i) {
+                let none = viab_cand.iter().find(|(v, _)| *v == i).is_none_or(|(_, vc)| vc.is_empty());
+                match dump_i.and_then(|d| best[d]) {
+                    _ if none && !has_offer => "no viability dye in the dye database reads well on this cytometer".to_string(),
+                    _ if none => "none of its dyes is excited and collected well on this cytometer".to_string(),
+                    None => "it shares the dump channel, which is not in the panel".to_string(),
+                    Some(_) => "no viability dye on offer reads in the dump channel's detector".to_string(),
+                }
+            } else if let (Some(l), Some(false)) = (&markers[i].lock, lock_free) {
+                format!("its chosen {l} reads in a detector kept free")
+            } else if let Some(c) = conflicts.iter().find(|c| c.later == i) {
                 let (mine, theirs) = (markers[i].lock.as_deref().unwrap_or(""), markers[c.earlier].lock.as_deref().unwrap_or(""));
                 match c.detector {
                     Some(d) => format!("its chosen {mine} reads in the same detector ({}) as {}'s chosen {theirs}: choose another for one of them", cyt.detector(d).name, markers[c.earlier].name),
@@ -970,11 +1166,17 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
             } else if let (Some(l), None) = (&markers[i].lock, lock_idx[i]) {
                 format!("its chosen {l} is not in the dye database, or has no spectra there")
             } else if !p.cand[i].is_empty() {
-                "every fluorochrome it is sold on clashes with the rest of the panel (same detector)".to_string()
+                let first = (0..n).any(|k| best[k].is_some() && markers[k].priority.tier() > markers[i].priority.tier());
+                format!("every fluorochrome it is sold on clashes with the rest of the panel (same detector){}", if first { "; rows of higher priority went first" } else { "" })
             } else if markers[i].lock.is_some() || has_offer {
                 "none of its conjugates is excited and collected well on this cytometer".to_string()
             } else {
-                "no selected vendor sells it conjugated".to_string()
+                match &markers[i].kind {
+                    Kind::Viability { .. } => "no viability dye in the dye database reads well on this cytometer".to_string(),
+                    Kind::Reporter => "choose its dye".to_string(),
+                    Kind::Dump(_) => "no fluorochrome is sold for every antigen in it".to_string(),
+                    _ => "no selected vendor sells it conjugated".to_string(),
+                }
             };
             unplaced.push((i, reason));
             continue;
@@ -999,6 +1201,9 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
     // alternatives: every dye on offer, ranked by what the whole panel would score with it
     let alternatives = (0..n)
         .map(|i| {
+            if !markers[i].kind.takes_dye() {
+                return Vec::new();
+            }
             let mut list: Vec<String> = offers.get(i).cloned().unwrap_or_default();
             if let Some(l) = &markers[i].lock {
                 if !list.contains(l) {
@@ -1017,26 +1222,131 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
                 let weak = signal[x] < MIN_SIGNAL;
                 let clash = (0..n).find(|&k| k != i && best[k].is_some_and(|y| y == x || det[y] == det[x]));
                 let offered = offers.get(i).is_some_and(|o| o.contains(&name)) || markers[i].lock.as_deref() == Some(name.as_str());
-                let ok = offered && !weak && clash.is_none() && {
+                if merged.contains(&i) {
+                    // it must read in the dump's detector; any viability dye there does
+                    let at = dump_i.and_then(|d| best[d]).map(|y| det[y]);
+                    let fits = offered && !weak && at == Some(det[x]) && free(x);
+                    rows.push(Alternative { dye: name, delta: fits.then_some(0.0), detector: pred.detectors[det[x]], signal: signal[x], brightness: recs[x].brightness, clash: if fits { None } else { dump_i }, weak });
+                    continue;
+                }
+                let clash = clash.filter(|k| !merged.contains(k));
+                let ok = offered && !weak && clash.is_none() && free(x) && {
                     let used: Vec<usize> = b.iter().flatten().copied().collect();
                     let mut u = used.clone();
                     u.sort_unstable();
                     u.dedup();
                     u.len() == used.len()
                 };
-                rows.push(Alternative { dye: name, delta: ok.then(|| p.score(&b) - best_s), detector: pred.detectors[det[x]], signal: signal[x], brightness: recs[x].brightness, clash, weak });
+                let mut sb = b.clone();
+                for &v in &merged {
+                    sb[v] = None;
+                }
+                rows.push(Alternative { dye: name, delta: ok.then(|| p.score(&sb) - best_s), detector: pred.detectors[det[x]], signal: signal[x], brightness: recs[x].brightness, clash, weak });
             }
             rows.sort_by(|a, b| b.delta.unwrap_or(-1e9).total_cmp(&a.delta.unwrap_or(-1e9)).then(b.signal.total_cmp(&a.signal)));
             rows
         })
         .collect();
     let assign: Vec<Option<String>> = best.iter().map(|x| x.map(|x| names[x].clone())).collect();
-    let placed = assign.iter().filter(|a| a.is_some()).count();
-    let locked_placed = (0..n).filter(|&i| p.locked[i] && best[i].is_some()).count();
-    let mut s = Suggestion { assign, why, unplaced, method, score: best_s - place * placed as f64 - p.lock_bonus * locked_placed as f64, alternatives, check: Vec::new() };
-    let keepable: Vec<bool> = (0..n).map(|i| lock_idx[i].is_some() && !blocked[i]).collect();
-    s.check = check(&s, markers, offers, &names, &det, &signal, &keepable);
+    let notes = notes(markers, &assign, lib, dump_i.is_some());
+    let mut s = Suggestion { assign, why, unplaced, method, score: best_s - search_placed - p.lock_bonus * locked_placed as f64, alternatives, notes, check: Vec::new() };
+    let keepable: Vec<bool> = (0..n).map(|i| lock_idx[i].is_some_and(|j| free(j)) && !blocked[i] && !merged.contains(&i) && markers[i].kind.takes_dye()).collect();
+    s.check = check(&s, markers, offers, &names, &det, &signal, &keepable, &Shared { merged: &merged, dump: dump_i, kept_free: &kept_free });
     s
+}
+
+/// What each placed row's fluorochrome puts into the other rows' detectors, for the screen's spread map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spread {
+    /// `spill[from][into]`: the share of row `from`'s peak signal read in row `into`'s primary detector.
+    pub spill: Vec<Vec<f64>>,
+    /// `cost[from][into]`: that spill as the suggester's objective counts it: [`SPILL_W`] x the spill above
+    /// [`SPILL_MIN`] x how much `from`'s antigen sends (a bright antigen more) x its dye's brightness x how much
+    /// `into`'s antigen is hurt (a dim one more), [`CO_W`] times for antigens on the same cells.
+    pub cost: Vec<Vec<f64>>,
+    /// The complexity index of the placed fluorochromes on this cytometer ([`complexity`]).
+    pub complexity: f64,
+}
+
+/// The spread between the rows of a panel as assigned (`assign[i]` is row `i`'s fluorochrome, as in
+/// [`Suggestion::assign`]). Rows without a fluorochrome, or with one the database lacks, are zero; so are two rows
+/// that read in the same detector (a viability dye sharing the dump channel).
+pub fn spread(markers: &[Marker], assign: &[Option<String>], same_cells: &[(String, String)], lib: &DyeLibrary, cyt: &Cytometer) -> Spread {
+    let n = markers.len();
+    let placed: Vec<(usize, &Dye, Curves)> = (0..n).filter_map(|i| assign.get(i)?.as_deref().and_then(|d| lib.get(d)).and_then(|d| Curves::of(d).map(|c| (i, d, c)))).collect();
+    let pred = predict(cyt, &placed.iter().map(|(_, _, c)| c).collect::<Vec<_>>());
+    let pair = |a: &str, b: &str| same_cells.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a));
+    let mut spill = vec![vec![0.0; n]; n];
+    let mut cost = vec![vec![0.0; n]; n];
+    for (a, (i, d, _)) in placed.iter().enumerate() {
+        let sig = pred.signature(a);
+        for (b, (k, _, _)) in placed.iter().enumerate() {
+            if a == b || pred.primary[a] == pred.primary[b] {
+                continue;
+            }
+            let v = sig[pred.primary[b]];
+            spill[*i][*k] = v;
+            if v > SPILL_MIN {
+                let w = if pair(&markers[*i].name, &markers[*k].name) { CO_W } else { 1.0 };
+                cost[*i][*k] = w * SPILL_W * (v - SPILL_MIN) * markers[*i].density.send() * (brightness_weight(d) / SPREAD_REF) * markers[*k].density.recv();
+            }
+        }
+    }
+    // the complexity of what the detectors have to tell apart: one fluorochrome per detector (a viability dye in the
+    // dump channel is read together with the dump)
+    let mut seen = Vec::new();
+    let own: Vec<&Curves> = placed.iter().enumerate().filter(|(a, _)| !seen.contains(&pred.primary[*a]) && { seen.push(pred.primary[*a]); true }).map(|(_, (_, _, c))| c).collect();
+    Spread { spill, cost, complexity: complexity(&predict(cyt, &own)) }
+}
+
+/// A polymer dye (Brilliant Violet, Ultraviolet or Blue, Super Bright): two or more in one tube need a polymer
+/// stain buffer, or they stick to each other.
+pub fn is_polymer(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    let short = |p: &str| l.strip_prefix(p).is_some_and(|r| r.trim_start().starts_with(|c: char| c.is_ascii_digit()));
+    ["brilliant violet", "brilliant ultraviolet", "brilliant ultra violet", "brilliant uv", "brilliant blue", "super bright", "superbright"].iter().any(|p| l.starts_with(p)) || ["bv", "buv", "bb", "sb"].iter().any(|p| short(p))
+}
+
+/// A tandem dye (a donor coupled to an acceptor, such as PE-Cy7): fixation and light can break it apart.
+pub fn is_tandem(d: &Dye) -> bool {
+    if let Some(t) = d.tandem {
+        return t;
+    }
+    let l = d.name.to_ascii_lowercase();
+    ["pe-", "pe/", "apc-", "apc/", "percp-", "percp/"].iter().any(|p| l.starts_with(p) && l.len() > p.len())
+}
+
+/// Advice on staining the panel as assigned: polymer buffer, tandems inside fixed cells, a viability dye that does
+/// not survive fixation, a viability dye meant for a dump channel the panel does not have.
+fn notes(markers: &[Marker], assign: &[Option<String>], lib: &DyeLibrary, has_dump: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let polymers: Vec<&str> = assign.iter().flatten().map(String::as_str).filter(|n| is_polymer(n)).collect();
+    if polymers.len() >= 2 {
+        out.push(format!("{} polymer dyes ({}): stain them with a polymer stain buffer (such as Brilliant Stain Buffer) so they do not stick to each other.", polymers.len(), polymers.join(", ")));
+    }
+    let fixed = markers.iter().any(|m| m.intracellular);
+    for (m, a) in markers.iter().zip(assign) {
+        let Some(d) = a else { continue };
+        if m.intracellular && lib.get(d).is_some_and(is_tandem) {
+            out.push(format!("{} is stained inside the cell on {d}, a tandem dye: fixation and permeabilization can break tandems apart; check the vendor's advice, or choose another dye for it.", m.name));
+        }
+        if let Kind::Viability { fixable: false, .. } = m.kind {
+            if fixed {
+                out.push(format!("{d} for {} does not survive fixation, but the panel stains inside fixed cells: choose a fixable viability dye.", m.name));
+            }
+        }
+    }
+    if !has_dump && markers.iter().any(|m| matches!(m.kind, Kind::Viability { in_dump: true, .. })) {
+        out.push("The viability dye is meant to share the dump channel, but the panel has no dump row: it gets a detector of its own.".to_string());
+    }
+    out
+}
+
+/// The exceptions [`check`] allows: viability dyes sharing the dump's detector; detectors kept free.
+struct Shared<'a> {
+    merged: &'a [usize],
+    dump: Option<usize>,
+    kept_free: &'a [usize],
 }
 
 /// More than placing an antigen can ever cost or any rearrangement of the others can gain: every brightness
@@ -1044,7 +1354,7 @@ pub fn suggest(markers: &[Marker], offers: &[Vec<String>], same_cells: &[(String
 /// one more antigen placed always scores higher.
 fn place_value(n: usize, benefit: &[Vec<f64>], w_max: f64) -> f64 {
     let max_benefit = benefit.iter().flatten().copied().fold(0.0, f64::max);
-    let pair_max = w_max * (SIM_W + 2.0 * SPILL_W);
+    let pair_max = w_max * (SIM_W + 2.0 * SPILL_W / SPREAD_REF);
     let pairs = (n * n.saturating_sub(1) / 2) as f64;
     PLACE.max(n as f64 * max_benefit + pairs * pair_max + 1.0)
 }
@@ -1091,16 +1401,29 @@ pub fn lock_conflicts(markers: &[Marker], lib: &DyeLibrary, cyt: &Cytometer) -> 
 
 /// Every hard rule, verified on a result. `keepable[i]`: antigen `i` has a chosen fluorochrome that the library
 /// has and that no earlier choice conflicts with, so it must be in the panel.
-fn check(s: &Suggestion, markers: &[Marker], offers: &[Vec<String>], names: &[String], det: &[usize], signal: &[f64], keepable: &[bool]) -> Vec<String> {
+#[allow(clippy::too_many_arguments)]
+fn check(s: &Suggestion, markers: &[Marker], offers: &[Vec<String>], names: &[String], det: &[usize], signal: &[f64], keepable: &[bool], sh: &Shared) -> Vec<String> {
     let mut errs = Vec::new();
-    let placed: Vec<&String> = s.assign.iter().flatten().collect();
+    let ix = |n: &str| names.iter().position(|x| x == n);
+    for &v in sh.merged {
+        if let (Some(a), Some(b)) = (s.assign[v].as_deref().and_then(ix), sh.dump.and_then(|d| s.assign[d].as_deref()).and_then(ix)) {
+            if det[a] != det[b] {
+                errs.push(format!("{} does not read in the dump channel's detector", markers[v].name));
+            }
+        }
+    }
+    for (i, a) in s.assign.iter().enumerate() {
+        if a.as_deref().and_then(ix).is_some_and(|j| sh.kept_free.contains(&det[j])) {
+            errs.push(format!("{} reads in a detector kept free", markers[i].name));
+        }
+    }
+    let placed: Vec<&String> = s.assign.iter().enumerate().filter(|(i, _)| !sh.merged.contains(i)).filter_map(|(_, a)| a.as_ref()).collect();
     let mut u = placed.clone();
     u.sort();
     u.dedup();
     if u.len() != placed.len() {
         errs.push("a fluorochrome is used twice".to_string());
     }
-    let ix = |n: &str| names.iter().position(|x| x == n);
     let mut ds: Vec<usize> = placed.iter().filter_map(|n| ix(n)).map(|j| det[j]).collect();
     let nd = ds.len();
     ds.sort_unstable();
@@ -1148,12 +1471,14 @@ pub fn database_offers(cyt: &Cytometer, lib: &DyeLibrary, per_detector: usize) -
     if pool.is_empty() || cyt.detector_count() == 0 {
         return Vec::new();
     }
-    let pred = predict(cyt, &pool.iter().map(|(_, c)| c).collect::<Vec<_>>());
+    let curves: Vec<&Curves> = pool.iter().map(|(_, c)| c).collect();
+    let pred = predict(cyt, &curves);
+    let rel = relative_to_reference(&pred, &curves);
     let mut by_det: Vec<Vec<(f64, usize)>> = vec![Vec::new(); pred.detectors.len()];
-    for (j, (d, c)) in pool.iter().enumerate() {
-        let s = (pred.peak[j] / c.ideal().max(1e-9)).min(1.0);
+    for (j, (d, _)) in pool.iter().enumerate() {
+        let s = pred.signal[j];
         if s >= MIN_SIGNAL {
-            by_det[pred.primary[j]].push((brightness_weight(d) * s, j));
+            by_det[pred.primary[j]].push((brightness_weight(d) * rel[j], j));
         }
     }
     let mut out = Vec::new();
@@ -1162,6 +1487,73 @@ pub fn database_offers(cyt: &Cytometer, lib: &DyeLibrary, per_detector: usize) -
         out.extend(v.into_iter().take(per_detector).map(|(_, j)| pool[j].0.name.clone()));
     }
     out
+}
+
+/// The offers of an antigen the product list does not have. With a product list (`sold` not empty): every
+/// fluorochrome the list sells conjugated to some other antigen and the database has curves for, so the panel stays
+/// on fluorochromes antibodies are really sold on (the suggester then prefers the common ones and drops those
+/// that read badly here). Without one: [`database_offers`], which also returns dyes never sold on an antibody.
+pub fn fallback_offers(cyt: &Cytometer, lib: &DyeLibrary, sold: &Sold, per_detector: usize) -> Vec<String> {
+    let known: Vec<String> = sold.keys().filter(|d| lib.get(d).and_then(Curves::of).is_some()).cloned().collect();
+    if known.is_empty() {
+        database_offers(cyt, lib, per_detector)
+    } else {
+        known
+    }
+}
+
+/// Which dyes that are not antibodies a row can take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Special {
+    /// Amine-reactive dead-cell stains that survive fixation (Zombie, LIVE/DEAD Fixable, Ghost Dye, Fixable
+    /// Viability dyes).
+    FixableViability,
+    /// Every dead-cell stain: the fixable ones and the DNA dyes for unfixed cells (7-AAD, DAPI, PI, SYTOX, TO-PRO-3,
+    /// DRAQ7).
+    AnyViability,
+    /// Fluorescent proteins and proliferation dyes (GFP and its relatives, mCherry, tdTomato, CFSE, CellTrace).
+    Reporter,
+}
+
+fn special_kind(name: &str) -> Option<Special> {
+    let l = name.to_ascii_lowercase();
+    let has = |ps: &[&str]| ps.iter().any(|p| l.contains(p));
+    if has(&["zombie", "live/dead fix", "livedead fix", "live/dead fixable", "ghost dye", "fix viability", "fixable viability", "viability dye efluor", "viakrome", "fixable live", "fixable near-ir", "fixable aqua", "fixable violet", "fixable blue"]) {
+        return Some(Special::FixableViability);
+    }
+    if has(&["7-aad", "dapi", "propidium iodide", "sytox", "to-pro-3", "topro-3", "draq7"]) {
+        return Some(Special::AnyViability);
+    }
+    let fp = ["gfp", "yfp", "cfp", "bfp", "mcherry", "tdtomato", "dsred", "mneongreen", "zsgreen", "venus", "mkate", "mruby", "mscarlet", "mturquoise", "mcitrine", "mplum", "katushka", "cfse", "celltrace", "proliferation dye", "cell proliferation", "cellvue", "pkh26", "pkh67"];
+    has(&fp).then_some(Special::Reporter)
+}
+
+/// The dye database's dyes of one kind that read well on this cytometer (signal at least [`MIN_SIGNAL`]), one per
+/// name, the strongest signal first. A row of that kind takes them as its offers.
+pub fn special_dyes(cyt: &Cytometer, lib: &DyeLibrary, which: Special) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut pool: Vec<(&Dye, Curves)> = Vec::new();
+    for d in &lib.dyes {
+        let k = special_kind(&d.name);
+        let fits = match which {
+            Special::FixableViability => k == Some(Special::FixableViability),
+            Special::AnyViability => matches!(k, Some(Special::FixableViability | Special::AnyViability)),
+            Special::Reporter => k == Some(Special::Reporter),
+        };
+        if !fits || !seen.insert(crate::dyelib::squash(&d.name)) {
+            continue;
+        }
+        if let Some(c) = Curves::of(d) {
+            pool.push((d, c));
+        }
+    }
+    if pool.is_empty() || cyt.detector_count() == 0 {
+        return Vec::new();
+    }
+    let pred = predict(cyt, &pool.iter().map(|(_, c)| c).collect::<Vec<_>>());
+    let mut v: Vec<(f64, &str)> = (0..pool.len()).filter(|&j| pred.signal[j] >= MIN_SIGNAL).map(|j| (pred.signal[j], pool[j].0.name.as_str())).collect();
+    v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+    v.into_iter().map(|(_, n)| n.to_string()).collect()
 }
 
 /// A display colour for a wavelength, `[r, g, b]` (violet through red).
@@ -1213,7 +1605,7 @@ mod tests {
         let mut moved = 0;
         for case in 0..200 {
             let n = 3 + r.below(8);
-            let markers: Vec<Marker> = (0..n).map(|i| Marker { name: format!("M{i}"), density: Density::ALL[r.below(3)], key: r.next_f64() < 0.2, lock: None }).collect();
+            let markers: Vec<Marker> = (0..n).map(|i| Marker { name: format!("M{i}"), density: Density::ALL[r.below(3)], key: r.next_f64() < 0.2, lock: None, ..Default::default() }).collect();
             let offers: Vec<Vec<String>> = (0..n).map(|_| all.iter().filter(|_| r.next_f64() < 0.35).cloned().collect()).collect();
             let pairs: Vec<(String, String)> = (0..n).flat_map(|a| (0..n).map(move |b| (a, b))).filter(|&(a, b)| a < b).filter(|_| r.next_f64() < 0.3).map(|(a, b)| (format!("M{a}"), format!("M{b}"))).collect();
             let opt = Options { seed: case as u64, exact_limit: 0.0 };
@@ -1226,6 +1618,74 @@ mod tests {
             moved += fast.placed();
         }
         assert!(moved > 600, "the cases place antigens: {moved}");
+    }
+
+    #[test]
+    fn a_widely_sold_fluorochrome_wins_between_equals_but_not_over_a_much_brighter_one() {
+        let lib = DyeLibrary::from_dyes(vec![dye("Rare", 495.0, 520.0, 15.0, 4), dye("Common", 495.0, 520.0, 15.0, 4), dye("Dull", 495.0, 520.0, 15.0, 1), dye("Bright", 495.0, 520.0, 15.0, 5)]);
+        let cyt = example_cytometers().remove(0);
+        let names = |v: &[&str]| vec![v.iter().map(|s| s.to_string()).collect::<Vec<String>>()];
+        let sold = |v: &[&str]| -> Sold { v.iter().map(|s| (s.to_string(), 1.0)).collect() };
+        let medium = [Marker::new("CD3", Density::Medium)];
+        // the same dye under two names: the one that is sold widely is taken, whichever is listed first
+        for offers in [names(&["Rare", "Common"]), names(&["Common", "Rare"])] {
+            let s = suggest_sold(&medium, &offers, &[], &lib, &cyt, Options::default(), &sold(&["Common"]));
+            assert_eq!(s.assign[0].as_deref(), Some("Common"));
+            assert!(s.check.is_empty(), "{:?}", s.check);
+            let s = suggest_sold(&medium, &offers, &[], &lib, &cyt, Options::default(), &sold(&["Rare"]));
+            assert_eq!(s.assign[0].as_deref(), Some("Rare"));
+            // no availability given: the plain suggester, whatever it picks
+            assert_eq!(suggest_sold(&medium, &offers, &[], &lib, &cyt, Options::default(), &Sold::new()), suggest(&medium, &offers, &[], &lib, &cyt, Options::default()));
+        }
+        // a dim antigen keeps the bright dye nobody else sells over the dull one everybody sells
+        let dim = [Marker::new("CD25", Density::Dim)];
+        let s = suggest_sold(&dim, &names(&["Dull", "Bright"]), &[], &lib, &cyt, Options::default(), &sold(&["Dull"]));
+        assert_eq!(s.assign[0].as_deref(), Some("Bright"));
+        // a negative or huge value in the map is not trusted beyond its range's lower end
+        let s = suggest_sold(&medium, &names(&["Rare", "Common"]), &[], &lib, &cyt, Options::default(), &[("Rare".to_string(), -5.0), ("Common".to_string(), 0.5)].into_iter().collect());
+        assert_eq!(s.assign[0].as_deref(), Some("Common"));
+    }
+
+    #[test]
+    fn the_spread_map_counts_spill_as_the_objective_does() {
+        // two dyes on the yellow-green laser, close enough that the first reads in the second's detector
+        let lib = DyeLibrary::from_dyes(vec![dye("Green", 561.0, 586.0, 25.0, 5), dye("Far", 561.0, 612.0, 25.0, 2)]);
+        let cyt = example_cytometers().remove(0);
+        let markers = [Marker::new("CD3", Density::Bright), Marker::new("CD25", Density::Dim), Marker::new("CD4", Density::Medium)];
+        let assign = [Some("Green".to_string()), Some("Far".to_string()), None];
+        let s = spread(&markers, &assign, &[], &lib, &cyt);
+        assert!(s.spill[0][1] > SPILL_MIN, "the test needs spill: {}", s.spill[0][1]);
+        // bright antigen on a bright dye into a dim antigen's detector: SPILL_W x excess x send 1 x 5/5 over the reference x recv 1
+        let want = SPILL_W * (s.spill[0][1] - SPILL_MIN) * 1.0 * (1.0 / SPREAD_REF) * 1.0;
+        assert!((s.cost[0][1] - want).abs() < 1e-12, "{} vs {want}", s.cost[0][1]);
+        // the same pair on the same cells weighs CO_W times
+        let co = spread(&markers, &assign, &[("CD25".to_string(), "CD3".to_string())], &lib, &cyt);
+        assert!((co.cost[0][1] - CO_W * want).abs() < 1e-12);
+        // nothing on the diagonal or for the row without a fluorochrome
+        for i in 0..3 {
+            assert_eq!((s.spill[i][i], s.cost[i][i], s.spill[2][i], s.cost[i][2]), (0.0, 0.0, 0.0, 0.0));
+        }
+        assert!(s.complexity.is_finite() && s.complexity >= 1.0);
+        // two rows in one detector (a viability dye sharing the dump channel) do not spread into each other
+        let twin = DyeLibrary::from_dyes(vec![dye("Green", 495.0, 525.0, 30.0, 5), dye("Green2", 495.0, 527.0, 30.0, 5)]);
+        let t = spread(&markers[..2], &[Some("Green".to_string()), Some("Green2".to_string())], &[], &twin, &cyt);
+        assert_eq!((t.spill[0][1], t.cost[0][1], t.cost[1][0]), (0.0, 0.0, 0.0));
+        // and count once in the complexity index (two alike signatures would make it huge)
+        assert_eq!(t.complexity, 1.0);
+    }
+
+    #[test]
+    fn an_antigen_without_products_is_offered_what_antibodies_are_sold_on() {
+        let lib = DyeLibrary::from_dyes(vec![dye("Conjugate", 495.0, 525.0, 30.0, 3), dye("Tracker", 405.0, 450.0, 30.0, 5), dye("NoCurves", 495.0, 525.0, 30.0, 3)]);
+        let cyt = example_cytometers().remove(0);
+        // no product list: the database's best rated dyes, whatever they are
+        assert!(fallback_offers(&cyt, &lib, &Sold::new(), 3).contains(&"Tracker".to_string()));
+        // with one: only fluorochromes it sells on some antibody, and only those the database knows
+        let sold: Sold = [("Conjugate".to_string(), 0.8), ("Unknown".to_string(), 0.9)].into_iter().collect();
+        assert_eq!(fallback_offers(&cyt, &lib, &sold, 3), vec!["Conjugate".to_string()]);
+        // a list whose fluorochromes the database lacks falls back to the database
+        let none: Sold = [("Unknown".to_string(), 0.9)].into_iter().collect();
+        assert!(!fallback_offers(&cyt, &lib, &none, 3).is_empty());
     }
 
     /// A synthetic dye: Gaussian excitation and emission.
@@ -1374,7 +1834,7 @@ mod tests {
 
     fn panel(n: usize, r: &mut Rng, lib: &DyeLibrary) -> (Vec<Marker>, Vec<Vec<String>>, Vec<(String, String)>) {
         let markers: Vec<Marker> = (0..n)
-            .map(|i| Marker { name: format!("M{i}"), density: Density::ALL[r.below(3)], key: r.next_f64() < 0.15, lock: None })
+            .map(|i| Marker { name: format!("M{i}"), density: Density::ALL[r.below(3)], key: r.next_f64() < 0.15, lock: None, ..Default::default() })
             .collect();
         let offers: Vec<Vec<String>> = (0..n)
             .map(|_| {
@@ -1472,9 +1932,117 @@ mod tests {
         assert!(!v.is_empty() && v.len() <= 2 * cyt.detector_count());
         let curves: Vec<Curves> = v.iter().map(|n| Curves::of(lib.get(n).unwrap()).unwrap()).collect();
         let p = predict(&cyt, &curves.iter().collect::<Vec<_>>());
-        for (j, c) in curves.iter().enumerate() {
-            assert!(p.peak[j] / c.ideal() >= MIN_SIGNAL - 1e-9);
+        for j in 0..curves.len() {
+            assert!(p.signal[j] >= MIN_SIGNAL - 1e-9);
         }
+    }
+
+    /// PE on a yellow-green laser half as strong as the violet one, read through the narrow 586/15 filter: usable.
+    /// Before, the signal counted the laser power on top of the narrow filter and PE fell below the floor, so the
+    /// brightest dye in flow cytometry could never be suggested. Its spill shape still sees the power.
+    #[test]
+    fn pe_on_a_weaker_laser_and_a_narrow_filter_is_still_suggested() {
+        let lib = DyeLibrary::from_dyes(vec![dye("PE", 565.0, 578.0, 16.0, 5), dye("BV421", 405.0, 421.0, 16.0, 5)]);
+        let cyt = example_cytometers().remove(0);
+        let c: Vec<Curves> = ["PE", "BV421"].iter().map(|n| Curves::of(lib.get(n).unwrap()).unwrap()).collect();
+        let p = predict(&cyt, &c.iter().collect::<Vec<_>>());
+        let yg1 = p.detectors.iter().position(|&d| cyt.detector(d).name == "YG1").unwrap();
+        assert_eq!(p.primary[0], yg1);
+        assert!(p.signal[0] >= MIN_SIGNAL, "PE signal {}", p.signal[0]);
+        assert!(p.peak[0] / c[0].ideal() < MIN_SIGNAL, "the old measure would have dropped it: {}", p.peak[0] / c[0].ideal());
+        let s = suggest(&[Marker::new("CD25", Density::Dim)], &[vec!["PE".into()]], &[], &lib, &cyt, Options::default());
+        assert_eq!(s.assign, vec![Some("PE".to_string())]);
+    }
+
+    /// More rows than detectors: the lowest priority gives way first, whatever the brightness gain (the optional
+    /// rows are dim, so they would gain most from the two bright dyes), in the exact and the annealing search.
+    #[test]
+    fn when_not_everything_fits_the_lowest_priority_gives_way() {
+        let lib = DyeLibrary::from_dyes(vec![dye("A", 405.0, 450.0, 20.0, 5), dye("B", 488.0, 530.0, 20.0, 5)]);
+        let cyt = example_cytometers().remove(0);
+        let both = vec!["A".to_string(), "B".to_string()];
+        let mk = |n: &str, d: Density, p: Priority| Marker { name: n.into(), density: d, priority: p, ..Marker::default() };
+        let markers = [mk("Opt1", Density::Dim, Priority::Optional), mk("Want", Density::Bright, Priority::Wanted), mk("Must", Density::Bright, Priority::Must), mk("Opt2", Density::Dim, Priority::Optional)];
+        for limit in [EXACT_LIMIT, 0.0] {
+            let s = suggest(&markers, &vec![both.clone(); 4], &[], &lib, &cyt, Options { seed: 3, exact_limit: limit });
+            assert!(s.check.is_empty(), "{:?}", s.check);
+            assert!(s.assign[1].is_some() && s.assign[2].is_some(), "limit {limit}: {:?}", s.assign);
+            assert!(s.assign[0].is_none() && s.assign[3].is_none());
+            assert!(s.unplaced.iter().all(|(_, why)| why.ends_with("rows of higher priority went first")), "{:?}", s.unplaced);
+        }
+    }
+
+    /// A detector kept free gets no fluorochrome: the antigen that would have read there moves to its next dye.
+    #[test]
+    fn a_detector_kept_free_gets_no_fluorochrome() {
+        let lib = DyeLibrary::from_dyes(vec![dye("Good", 488.0, 530.0, 20.0, 5), dye("Next", 405.0, 450.0, 20.0, 3)]);
+        let cyt = example_cytometers().remove(0);
+        let b1 = cyt.detectors().into_iter().find(|&d| cyt.detector(d).name == "B1").unwrap();
+        let free = Marker { name: "GFP channel".into(), kind: Kind::Reserved(Some(b1)), ..Marker::default() };
+        let offers = vec![vec![], vec!["Good".to_string(), "Next".to_string()]];
+        let s = suggest(&[free.clone(), Marker::new("CD4", Density::Medium)], &offers, &[], &lib, &cyt, Options::default());
+        assert_eq!(s.assign, vec![None, Some("Next".to_string())]);
+        assert!(s.unplaced.is_empty(), "a detector kept free is not 'left out': {:?}", s.unplaced);
+        assert!(s.check.is_empty(), "{:?}", s.check);
+        // without a detector chosen, the row says so
+        let open = Marker { kind: Kind::Reserved(None), ..free };
+        let s = suggest(&[open], &[vec![]], &[], &lib, &cyt, Options::default());
+        assert_eq!(s.unplaced, vec![(0, "choose the detector to keep free".to_string())]);
+    }
+
+    /// A viability dye marked to share the dump channel reads in the dump's detector (the dump only goes where a
+    /// viability dye on offer can join it); on its own it takes a detector like any row.
+    #[test]
+    fn a_viability_dye_can_share_the_dump_channel() {
+        let lib = DyeLibrary::from_dyes(vec![dye("Dump violet", 405.0, 525.0, 20.0, 4), dye("Dump red", 640.0, 670.0, 20.0, 5), dye("Aqua", 405.0, 522.0, 20.0, 3), dye("CD3 dye", 488.0, 530.0, 20.0, 4)]);
+        let cyt = example_cytometers().remove(0);
+        let dump = Marker { name: "Dump".into(), density: Density::Bright, kind: Kind::Dump(vec!["CD14".into(), "CD19".into()]), ..Marker::default() };
+        let viab = Marker { name: "Live/dead".into(), density: Density::Bright, kind: Kind::Viability { fixable: true, in_dump: true }, ..Marker::default() };
+        let offers = vec![vec!["Dump red".to_string(), "Dump violet".to_string()], vec!["Aqua".to_string()], vec!["CD3 dye".to_string()]];
+        for limit in [EXACT_LIMIT, 0.0] {
+            let s = suggest(&[dump.clone(), viab.clone(), Marker::new("CD3", Density::Bright)], &offers, &[], &lib, &cyt, Options { seed: 1, exact_limit: limit });
+            assert_eq!(s.assign, vec![Some("Dump violet".to_string()), Some("Aqua".to_string()), Some("CD3 dye".to_string())], "limit {limit}");
+            assert_eq!(s.why[0].as_ref().unwrap().detector, s.why[1].as_ref().unwrap().detector);
+            assert!(s.check.is_empty(), "{:?}", s.check);
+        }
+        // a viability dye with nothing on offer never costs the dump its place
+        let empty = vec![offers[0].clone(), vec![], offers[2].clone()];
+        let s = suggest(&[dump.clone(), viab.clone(), Marker::new("CD3", Density::Bright)], &empty, &[], &lib, &cyt, Options::default());
+        assert!(s.assign[0].is_some() && s.assign[1].is_none(), "{:?}", s.assign);
+        assert_eq!(s.unplaced, vec![(1, "no viability dye in the dye database reads well on this cytometer".to_string())]);
+        // not sharing: Aqua needs its own detector, which the violet dump dye would also want
+        let alone = Marker { kind: Kind::Viability { fixable: true, in_dump: false }, ..viab };
+        let s = suggest(&[dump, alone, Marker::new("CD3", Density::Bright)], &offers, &[], &lib, &cyt, Options::default());
+        assert_eq!(s.assign[0].as_deref(), Some("Dump red"));
+        assert_eq!(s.assign[1].as_deref(), Some("Aqua"));
+        assert!(s.check.is_empty(), "{:?}", s.check);
+    }
+
+    #[test]
+    fn staining_notes_follow_the_panel() {
+        let mut lib = vec![dye("Brilliant Violet 421", 405.0, 421.0, 16.0, 5), dye("BV605", 405.0, 603.0, 16.0, 4), dye("PE-Cy7", 565.0, 778.0, 20.0, 4), dye("DAPI", 360.0, 461.0, 20.0, 3)];
+        lib[2].tandem = Some(true);
+        let lib = DyeLibrary::from_dyes(lib);
+        let cyt = example_cytometers().remove(0);
+        let markers = [
+            Marker::new("CD3", Density::Bright),
+            Marker::new("CD4", Density::Bright),
+            Marker { name: "FOXP3".into(), intracellular: true, ..Marker::default() },
+            Marker { name: "Dead".into(), kind: Kind::Viability { fixable: false, in_dump: true }, ..Marker::default() },
+        ];
+        let offers = vec![vec!["Brilliant Violet 421".to_string()], vec!["BV605".to_string()], vec!["PE-Cy7".to_string()], vec!["DAPI".to_string()]];
+        let s = suggest(&markers, &offers, &[], &lib, &cyt, Options::default());
+        let all = s.notes.join(" | ");
+        assert!(all.contains("2 polymer dyes"), "{all}");
+        assert!(all.contains("FOXP3 is stained inside the cell on PE-Cy7"), "{all}");
+        assert!(s.assign[3].is_none() || all.contains("does not survive fixation"), "{all}");
+        assert!(all.contains("no dump row"), "{all}");
+        assert!(is_polymer("BUV395") && is_polymer("Super Bright 600") && is_polymer("BB515") && !is_polymer("PE") && !is_polymer("BVxyz"));
+        assert_eq!(special_kind("Zombie Aqua"), Some(Special::FixableViability));
+        assert_eq!(special_kind("7-AAD"), Some(Special::AnyViability));
+        assert_eq!(special_kind("CellTrace Violet"), Some(Special::Reporter));
+        assert_eq!(special_kind("eGFP"), Some(Special::Reporter));
+        assert_eq!(special_kind("FITC"), None);
     }
 
     #[test]
@@ -1504,7 +2072,7 @@ mod timing {
         let lib = DyeLibrary::from_dyes(dyes);
         let names = ["CD45", "CD3", "CD4", "CD8", "CD45RA", "CCR7", "CD27", "CD25", "CD127", "HLA-DR", "CD38", "PD-1"];
         let dens = [Density::Bright, Density::Bright, Density::Bright, Density::Bright, Density::Medium, Density::Dim, Density::Medium, Density::Dim, Density::Medium, Density::Medium, Density::Medium, Density::Dim];
-        let markers: Vec<Marker> = names.iter().zip(dens).map(|(n, d)| Marker { name: n.to_string(), density: d, key: *n == "CD25", lock: None }).collect();
+        let markers: Vec<Marker> = names.iter().zip(dens).map(|(n, d)| Marker { name: n.to_string(), density: d, key: *n == "CD25", lock: None, ..Default::default() }).collect();
         let offers: Vec<Vec<String>> = (0..names.len()).map(|k| (0..15).filter(|j| (j + k) % 3 != 0).map(|j| format!("F{j}")).collect()).collect();
         let pairs: Vec<(String, String)> = [("CD3", "CD4"), ("CD3", "CD8"), ("CD45RA", "CCR7"), ("CCR7", "CD27"), ("CD4", "CD25"), ("CD25", "CD127"), ("HLA-DR", "CD38"), ("PD-1", "HLA-DR")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         let cyt = example_cytometers().remove(0);

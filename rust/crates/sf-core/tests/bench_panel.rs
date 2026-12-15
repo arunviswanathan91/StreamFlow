@@ -15,7 +15,7 @@
 
 use sf_core::antibodies::Products;
 use sf_core::dyelib::DyeLibrary;
-use sf_core::panelbuild::{database_offers, predict, suggest, Curves, Cytometer, Density, Detector, Filter, Laser, Marker, Options, MIN_SIGNAL};
+use sf_core::panelbuild::{database_offers, predict, suggest_sold, Curves, Cytometer, Density, Detector, Filter, Laser, Marker, Options, MIN_SIGNAL};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -102,7 +102,7 @@ fn max_placeable(offers: &[Vec<String>], lib: &DyeLibrary, cyt: &Cytometer) -> u
         }
     }
     let pred = predict(cyt, &curves.iter().collect::<Vec<_>>());
-    let ok: Vec<bool> = (0..names.len()).map(|j| (pred.peak[j] / curves[j].ideal().max(1e-9)).min(1.0) >= MIN_SIGNAL).collect();
+    let ok: Vec<bool> = (0..names.len()).map(|j| pred.signal[j] >= MIN_SIGNAL).collect();
     let adj: Vec<Vec<usize>> = offers
         .iter()
         .map(|o| {
@@ -125,7 +125,13 @@ fn max_placeable(offers: &[Vec<String>], lib: &DyeLibrary, cyt: &Cytometer) -> u
         false
     }
     let mut owner = vec![None; pred.detectors.len()];
-    (0..adj.len()).filter(|&u| augment(u, &adj, &mut vec![false; pred.detectors.len()], &mut owner)).count()
+    let most = (0..adj.len()).filter(|&u| augment(u, &adj, &mut vec![false; pred.detectors.len()], &mut owner)).count();
+    let reach: Vec<usize> = adj.iter().flatten().copied().collect();
+    let none: Vec<String> = (0..pred.detectors.len()).filter(|d| !reach.contains(d)).map(|d| format!("{:?}", pred.detectors[d])).collect();
+    if !none.is_empty() {
+        eprintln!("      detectors no offered dye reads best in: {}", none.join(", "));
+    }
+    most
 }
 
 const ANTIGENS: [&str; 30] = [
@@ -163,7 +169,11 @@ fn panel_builder_on_real_data() {
     drop(text);
 
     // ---- 1. suggest -----------------------------------------------------------------------------------------
-    let cyt = big_cytometer();
+    let cyt = match std::env::var("SF_BENCH_CYT").as_deref() {
+        Ok("example16") => sf_core::panelbuild::example_cytometers().remove(0),
+        Ok("example10") => sf_core::panelbuild::example_cytometers().remove(1),
+        _ => big_cytometer(),
+    };
     let known = |d: &str| lib.get(d).is_some_and(|r| r.excitation.len() > 1 && r.emission.len() > 1);
     let t = Instant::now();
     let fallback = database_offers(&cyt, &lib, 3);
@@ -186,10 +196,15 @@ fn panel_builder_on_real_data() {
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
-    eprintln!("== suggest() on {} ({} detectors), release build", cyt.name, cyt.detector_count());
+    // SF_BENCH_SOLD: how strongly widely sold fluorochromes are preferred, as a multiple of the engine's SOLD_W
+    // (0 = off, 1 = as the app runs it)
+    let sold_x: f64 = std::env::var("SF_BENCH_SOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let avail = products.availability(|p| p.reacts_with("human"));
+    let sold: sf_core::panelbuild::Sold = avail.iter().map(|(d, a)| (d.clone(), a * sold_x)).collect();
+    eprintln!("== suggest() on {} ({} detectors), release build, widely-sold preference x{sold_x}", cyt.name, cyt.detector_count());
     eprintln!("{:>3} {:>9} {:>11} {:>10} {:>8} {:>8} {:>8} {:>8}  {:>16}  {}", "n", "from list", "options", "method", "placed", "min ms", "med ms", "max ms", "panel fingerprint", "check");
-    for n in [12usize, 14, 20, 30] {
-        let markers: Vec<Marker> = ANTIGENS[..n].iter().enumerate().map(|(k, a)| Marker { name: a.to_string(), density: dens[k % dens.len()], key: *a == "CD25", lock: None }).collect();
+    for n in [8usize, 10, 12, 13, 14, 20, 30].into_iter().filter(|&n| n <= cyt.detector_count() + 14) {
+        let markers: Vec<Marker> = ANTIGENS[..n].iter().enumerate().map(|(k, a)| Marker { name: a.to_string(), density: dens[k % dens.len()], key: *a == "CD25", lock: None, ..Default::default() }).collect();
         let made: Vec<(Vec<String>, bool)> = ANTIGENS[..n].iter().map(|a| offer_for(a)).collect();
         let offers: Vec<Vec<String>> = made.iter().map(|m| m.0.clone()).collect();
         let from_list = made.iter().filter(|m| !m.1).count();
@@ -199,7 +214,7 @@ fn panel_builder_on_real_data() {
         let mut last = None;
         for _ in 0..runs {
             let t = Instant::now();
-            let s = suggest(&markers, &offers, &pairs, &lib, &cyt, Options::default());
+            let s = suggest_sold(&markers, &offers, &pairs, &lib, &cyt, Options::default(), &sold);
             ms.push(t.elapsed().as_secs_f64() * 1e3);
             last = Some(s);
         }
@@ -212,6 +227,18 @@ fn panel_builder_on_real_data() {
             h = (h ^ b as u64).wrapping_mul(0x100000001b3);
         }
         eprintln!("{:>3} {:>9} {:>11} {:>10} {:>8} {:>8.0} {:>8.0} {:>8.0}  {:>16x}  {}", n, from_list, opt_text, s.method.label(), s.placed(), ms[0], ms[ms.len() / 2], ms[ms.len() - 1], h, if s.check.is_empty() { "ok".to_string() } else { format!("{:?}", s.check) });
+        let classic = ["PE", "APC", "Brilliant Violet 421", "FITC", "PE-Cy7", "APC-Cy7", "Alexa Fluor 700"];
+        let used: Vec<&str> = classic.iter().copied().filter(|c| s.assign.iter().flatten().any(|a| a == c)).collect();
+        eprintln!("      classic dyes used: {}", if used.is_empty() { "none".to_string() } else { used.join(", ") });
+        // how common the chosen fluorochromes are, and the score without the preference (the physics alone)
+        let av: Vec<f64> = s.assign.iter().flatten().map(|d| avail.get(d).copied().unwrap_or(0.0)).collect();
+        let bonus: f64 = s.assign.iter().flatten().map(|d| sf_core::panelbuild::SOLD_W * sold.get(d).copied().unwrap_or(0.0)).sum();
+        let rare = av.iter().filter(|a| **a < 0.4).count();
+        eprintln!("      availability: mean {:.2}, {rare} of {} below 0.4; score without the preference {:.3}", av.iter().sum::<f64>() / av.len().max(1) as f64, av.len(), s.score - bonus);
+        if n == 12 || n == 13 {
+            let line: Vec<String> = markers.iter().zip(&s.assign).map(|(m, a)| format!("{}={}", m.name, a.as_deref().unwrap_or("-"))).collect();
+            eprintln!("      panel: {}", line.join(", "));
+        }
         for (i, why) in &s.unplaced {
             eprintln!("      not placed: {} - {why}", markers[*i].name);
         }

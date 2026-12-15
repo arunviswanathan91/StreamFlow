@@ -22,6 +22,7 @@ fn main() -> eframe::Result<()> {
     }
     let mut app = App::new();
     app.load_export_prefs();
+    app.pb_restore_last();
     if let Err(e) = rules_load {
         app.set_status(format!("Scaling rules not read: {e}"));
     }

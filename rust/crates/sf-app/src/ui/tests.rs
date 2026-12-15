@@ -10014,6 +10014,16 @@ fn the_panel_builder_suggests_a_panel_and_fits_every_width() {
     let text = drawn_text(&assays_settle(&mut app, &ctx));
     assert!(text.iter().any(|t| t.starts_with("The inputs changed since the last suggestion")), "{text:?}");
     app.pb_suggest();
+    // with every kind of row in the panel too
+    {
+        use super::panel_builder::Act;
+        use sf_core::panelbuild::Kind;
+        app.pb_apply(vec![Act::AddRow(Kind::Viability { fixable: true, in_dump: true }), Act::AddRow(Kind::Dump(Vec::new())), Act::AddRow(Kind::Reserved(None)), Act::AddRow(Kind::Reporter)]);
+        let n = app.pb.markers.len();
+        app.pb_apply(vec![Act::DumpMembers(n - 3, "CD14, CD19".into()), Act::Reserve(n - 2, Some((1, 1)))]);
+        app.pb_suggest();
+        assert!(app.pb.result.as_ref().unwrap().1.check.is_empty());
+    }
     // every tab at every width: nothing cut by an edge, no widget only partly visible
     for tab in [super::panel_builder::Tab::Panel, super::panel_builder::Tab::Viewer, super::panel_builder::Tab::Order] {
         app.pb.tab = tab;
@@ -10046,6 +10056,85 @@ fn the_panel_builder_suggests_a_panel_and_fits_every_width() {
             assert!(bad.is_empty(), "{tab:?} at {wpx} px:\n{}", bad.join("\n"));
         }
     }
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// Typing suggests antigens by any name; a new antigen takes the table's starting values and its usual partners;
+/// another name finds the products; viability, dump, kept-free and reporter rows are placed by their rules; the
+/// order list gives each dumped antigen a row; the web search names antigen, dye and species; a panel file reads
+/// back as it was.
+#[test]
+fn the_panel_builder_suggests_names_adds_every_kind_of_row_and_keeps_panels() {
+    use super::panel_builder::{row_for, Act};
+    use sf_core::panelbuild::{Density, Kind, Priority};
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    app.pb.markers = vec![row_for("CD3"), row_for("CD4"), row_for("PD-1")];
+    assert_eq!((app.pb.markers[0].priority, app.pb.markers[2].density), (Priority::Must, Density::Dim));
+    app.pb.pairs.clear();
+    // another name for one already in the panel
+    app.pb_apply(vec![Act::AddMarker("CD279".into())]);
+    assert_eq!(app.pb.markers.len(), 3);
+    assert!(app.status.contains("already in the panel, as PD-1"), "{}", app.status);
+    // a new antigen: starting values and the pairs usually on the same cells
+    app.pb_apply(vec![Act::AddMarker("CD25".into())]);
+    let m = app.pb.markers.last().unwrap();
+    assert_eq!((m.name.as_str(), m.density, m.priority), ("CD25", Density::Dim, Priority::Wanted));
+    assert!(app.pb.pairs.contains(&("CD4".to_string(), "CD25".to_string())), "{:?}", app.pb.pairs);
+    assert!(app.status.contains("on the same cells as CD4"), "{}", app.status);
+    // a CD number finds the products listed under the common name
+    app.pb.markers[2].name = "CD279".into();
+    app.pb_suggest();
+    let r = app.pb.result.clone().unwrap().1;
+    assert!(r.assign[2].is_some(), "{:?}", r.unplaced);
+    let rows = app.pb_order_rows();
+    assert!(rows[2][11].starts_with("RRID:"), "{:?}", rows[2]);
+    // every kind of row
+    app.pb_apply(vec![Act::AddRow(Kind::Dump(Vec::new())), Act::AddRow(Kind::Viability { fixable: true, in_dump: true }), Act::AddRow(Kind::Reserved(None)), Act::AddRow(Kind::Reporter)]);
+    let n = app.pb.markers.len();
+    let (dump, viab, free, rep) = (n - 4, n - 3, n - 2, n - 1);
+    app.pb_apply(vec![Act::DumpMembers(dump, "CD45RA, CD27 ; CD45RA".into()), Act::Reserve(free, Some((0, 0)))]);
+    assert_eq!(app.pb.markers[dump].kind, Kind::Dump(vec!["CD45RA".into(), "CD27".into()]));
+    app.pb_suggest();
+    let r = app.pb.result.clone().unwrap().1;
+    assert!(r.check.is_empty(), "{:?}", r.check);
+    assert!(r.assign[free].is_none() && !r.unplaced.iter().any(|u| u.0 == free));
+    assert!(r.why.iter().flatten().all(|w| w.detector != (0, 0)), "nothing in the detector kept free");
+    // the test dye database has no viability or reporter dyes: those rows say so
+    for k in [viab, rep] {
+        assert!(r.assign[k].is_none());
+    }
+    assert!(r.assign[dump].is_some(), "a viability dye with nothing on offer never costs the dump its place: {:?}", r.unplaced);
+    {
+        let rows = app.pb_order_rows();
+        assert!(rows.iter().any(|row| row[0] == "CD45RA (Dump)") && rows.iter().any(|row| row[0] == "CD27 (Dump)"), "{:?}", rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>());
+        assert!(!rows.iter().any(|row| row[0] == "Kept free"));
+    }
+    // the web search
+    let d = r.assign[0].clone().unwrap();
+    assert_eq!(crate::web_search::query(&["CD3"], &d, &app.pb.species), format!("anti-human CD3 {d} antibody"));
+    // typing suggests from the antigen table, with what each marks
+    let ctx = egui::Context::default();
+    let _ = assays_settle(&mut app, &ctx);
+    ctx.data_mut(|m| m.insert_temp(egui::Id::new("pb_add_text"), "treg".to_string()));
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "FOXP3"), "{text:?}");
+    assert!(text.iter().any(|t| t.contains("regulatory T cells")), "{text:?}");
+    // a panel file reads back as it was
+    let dir = std::env::temp_dir().join(format!("sf-panel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("p.sfpanel");
+    std::fs::write(&f, sf_core::panelfile::to_json(&app.pb_doc()).write()).unwrap();
+    let before = app.pb_doc();
+    app.pb.markers.clear();
+    app.pb_open_path(&f).unwrap();
+    assert_eq!(app.pb_doc(), before);
+    assert!(!app.pb.autosave, "tests never write the user's last panel");
+    let _ = std::fs::remove_dir_all(&dir);
     crate::dye_library::set_override(None);
     crate::antibody_products::set_override(None);
 }

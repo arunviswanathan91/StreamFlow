@@ -18,6 +18,7 @@ pub mod drawing;
 pub mod dye_library;
 pub mod folder_cache;
 pub mod antibody_products;
+pub mod web_search;
 pub mod data_pack;
 pub mod embed;
 pub mod fcs_diag;
