@@ -419,7 +419,16 @@ impl App {
     pub fn load_files(&mut self, files: &[std::path::PathBuf]) {
         let (mut ok, mut failed, mut repaired) = (0, Vec::new(), Vec::new());
         for f in files {
-            match self.session.load_any(f) {
+            // a folder of images or an Amnis file: opened as open_images does, with a population per class folder
+            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if f.is_dir() || ext == "cif" || ext == "rif" {
+                match self.im_open_images(&sf_core::json::Json::obj().with("path", sf_core::json::Json::Str(f.display().to_string()))) {
+                    Ok(_) => ok += 1,
+                    Err(e) => failed.push(e),
+                }
+                continue;
+            }
+            match self.session.load_fcs(f) {
                 Ok(i) => {
                     ok += 1;
                     let s = self.session.sample(i);

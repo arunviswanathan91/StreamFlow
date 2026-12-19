@@ -272,6 +272,9 @@ impl App {
                 if tr.n_val > 0 {
                     t.push_str(&format!("Validation confusion matrix ({} held-out images never trained on; rows = true class, columns = predicted):\n", tr.n_val));
                     t.push_str(&confusion_text(&tr.model.classes, &tr.val_confusion));
+                    if let Some(w) = near_chance(&tr.val_confusion) {
+                        t.push_str(&w);
+                    }
                 } else {
                     t.push_str("No validation images (validation_share 0): the accuracies above are on the training images and say little about new cells.\n");
                 }
@@ -396,6 +399,24 @@ impl App {
     }
 }
 
+/// A warning when a classifier's balanced accuracy on held-out images is within 10 points of chance (1 / classes):
+/// high plain accuracy then only means the commonest class is guessed for every cell.
+pub fn near_chance(conf: &[Vec<usize>]) -> Option<String> {
+    let k = conf.iter().filter(|r| r.iter().sum::<usize>() > 0).count();
+    if k < 2 {
+        return None;
+    }
+    let bal = sf_deep::balanced_accuracy(conf);
+    let chance = 1.0 / k as f64;
+    (bal < chance + 0.10).then(|| {
+        format!(
+            "WARNING: balanced validation accuracy {:.1}% is close to chance ({:.1}% for {k} classes): the network mostly gives every cell the commonest class, whatever its plain accuracy. Train longer (more epochs), give the rare classes more images, or use method classical; do not use this model's classes as results.\n",
+            100.0 * bal,
+            100.0 * chance
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +450,15 @@ mod tests {
     }
 
     #[test]
+    fn a_model_that_guesses_the_commonest_class_is_flagged_and_a_useful_one_is_not() {
+        // 5 classes, every cell called the first: 97.8% plain accuracy, 20% balanced
+        let lazy = vec![vec![6310, 0, 0, 0, 0], vec![121, 0, 0, 0, 0], vec![14, 0, 0, 0, 0], vec![3, 0, 0, 0, 0], vec![5, 0, 0, 0, 0]];
+        assert!(near_chance(&lazy).unwrap().contains("20.0%"));
+        let fair = vec![vec![80, 20], vec![30, 70]];
+        assert!(near_chance(&fair).is_none());
+    }
+
+    #[test]
     fn an_agent_opens_class_folders_trains_a_deep_classifier_classifies_and_saves_it() {
         let d = class_folders("e2e", 60);
         let mut app = App::new();
@@ -436,6 +466,9 @@ mod tests {
         let r = app.run_tool("open_images", &Json::obj().with("path", Json::Str(d.display().to_string())));
         assert!(!r.is_error, "{}", r.text);
         assert!(r.text.contains("120 events") && r.text.contains("bar 60, disc 60"), "{}", r.text);
+        // images alone have no fluorescence: nothing to compensate
+        let ov = app.run_tool("get_overview", &Json::obj());
+        assert!(!ov.text.contains("NOT COMPENSATED"), "{}", ov.text);
         let t = app.run_tool(
             "train_image_classifier",
             &j(r#"{"name":"shape","method":"deep","classes":[{"label":"disc","population":["disc"]},{"label":"bar","population":["bar"]}],"epochs":10,"image_size":20,"width":8,"blocks":1,"batch":16,"learning_rate":0.003,"seed":2,"device":"gpu"}"#),

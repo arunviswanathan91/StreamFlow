@@ -48,10 +48,11 @@ pub fn short_name(channel: &str) -> String {
     c.strip_suffix("-A").or_else(|| c.strip_suffix("-H")).or_else(|| c.strip_suffix("-W")).unwrap_or(c).to_string()
 }
 
-/// The scale a channel is shown on by default: scatter/time linear, fluorescence logicle.
+/// The scale a channel is shown on by default: scatter/time and numbers that name something (image and object
+/// numbers, a class) linear, fluorescence logicle.
 pub fn default_scale(channel: &str, range: f64) -> ScaleSpec {
     let up = channel.to_ascii_uppercase();
-    if up.starts_with("MAP-") || up.starts_with(&crate::imaging::IMG_PREFIX.to_ascii_uppercase()) || up.contains("FSC") || up.contains("SSC") || up.contains("TIME") || up.contains("WIDTH") || up.ends_with("-W") || up.ends_with("-H") && up.starts_with("FSC") {
+    if matches!(up.as_str(), "IMAGE NUMBER" | "OBJECT NUMBER" | "CLASS") || up.starts_with("MAP-") || up.starts_with(&crate::imaging::IMG_PREFIX.to_ascii_uppercase()) || up.contains("FSC") || up.contains("SSC") || up.contains("TIME") || up.contains("WIDTH") || up.ends_with("-W") || up.ends_with("-H") && up.starts_with("FSC") {
         ScaleSpec::Identity
     } else {
         ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 }
@@ -1992,6 +1993,7 @@ mod tests {
     fn default_scales_follow_the_channel_kind() {
         assert!(default_scale("FSC-A", 262144.0).is_identity() && default_scale("SSC-H", 1.0).is_identity() && default_scale("Time", 1.0).is_identity());
         assert!(matches!(default_scale("FITC-A", 262144.0), ScaleSpec::Logicle { .. }));
+        assert!(default_scale("Image Number", 5e4).is_identity() && default_scale("Class", 7.0).is_identity() && default_scale("Object Number", 420.0).is_identity());
     }
 
     #[test]

@@ -42,6 +42,9 @@ if ($info.ProductName -ne "StreamFLOW") {
 # --- the build machine's folder names ------------------------------------------------------------
 # Rust keeps source paths for panic messages; rust/build-release.sh remaps them. A plain
 # `cargo build` leaves the user name and home folder in the exe ~300 times.
+# The project's own public address (the data-pack download) names its GitHub account, which may begin with the
+# build machine's user name; it is published on purpose, so it is masked before the search.
+$text = [regex]::Replace($text, 'github\.com/[A-Za-z0-9-]+/StreamFlow/', 'github.com/OWNER/StreamFlow/', 'IgnoreCase')
 $leaks = @($env:USERPROFILE, $env:USERNAME, (Split-Path -Parent $PSScriptRoot)) |
     Where-Object { $_ -and $_.Length -ge 3 } | Select-Object -Unique
 foreach ($s in $leaks) {

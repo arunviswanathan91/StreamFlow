@@ -442,7 +442,8 @@ impl App {
                 ch.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
             ));
         }
-        let raw: Vec<usize> = (0..self.session.samples().len()).filter(|&i| self.session.sample(i).comp.is_none() && !self.session.sample(i).unmixed && !pre.contains(&i)).collect();
+        // a sample made from images alone has no fluorescence to compensate
+        let raw: Vec<usize> = (0..self.session.samples().len()).filter(|&i| self.session.sample(i).comp.is_none() && !self.session.sample(i).unmixed && !pre.contains(&i) && !self.session.sample(i).keywords.contains_key(crate::imaging::IMAGE_SOURCE_KEY)).collect();
         let with_matrix = raw.iter().filter(|&&i| matches!(self.session.sample(i).embedded_spillover(), Some(Ok(_)))).count();
         if !raw.is_empty() {
             out.push_str(&format!(
