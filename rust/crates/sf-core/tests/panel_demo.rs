@@ -18,14 +18,6 @@ use sf_core::json::Json;
 use sf_core::panelbuild::{example_cytometers, fallback_offers, nm_colour, special_dyes, spread, suggest_sold, Cytometer, Density, Kind, Marker, Options, Sold, Special};
 use std::path::PathBuf;
 
-const LISTS: [(&str, &str, [&str; 13]); 5] = [
-    ("treg", "Regulatory T cell", ["CD45", "CD3", "CD4", "CD8", "CD25", "CD127", "FOXP3", "Helios", "CD45RA", "CD39", "CTLA-4", "Ki-67", "HLA-DR"]),
-    ("tcell", "T cell memory", ["CD45", "CD3", "CD4", "CD8", "CD45RA", "CCR7", "CD27", "CD28", "CD95", "CD127", "CD25", "PD-1", "HLA-DR"]),
-    ("bcell", "B cell", ["CD45", "CD3", "CD19", "CD20", "CD27", "IgD", "IgM", "IgG", "CD38", "CD24", "CD21", "CD10", "CD138"]),
-    ("nk", "NK cell", ["CD45", "CD3", "CD14", "CD56", "CD16", "NKG2A", "NKG2C", "NKG2D", "NKp46", "CD57", "CD94", "KIR2DL1", "CD69"]),
-    ("myeloid", "Myeloid", ["CD45", "CD3", "CD19", "CD14", "CD16", "HLA-DR", "CD11c", "CD123", "CD1c", "CD141", "CD11b", "CD33", "CD64"]),
-];
-
 fn s(v: &str) -> Json {
     Json::Str(v.to_string())
 }
@@ -204,7 +196,7 @@ fn write_the_panel_builder_demo_data() {
     let ctx = Ctx { lib: &lib, products: &products, cyt: &cyt, sold: &sold, any_dye: fallback_offers(&cyt, &lib, &sold, 3), viability: special_dyes(&cyt, &lib, Special::FixableViability) };
 
     let mut panels = Vec::new();
-    for (k, (id, title, names)) in LISTS.iter().enumerate() {
+    for (k, (id, title, names)) in antigens::STARTING_LISTS.iter().enumerate() {
         let mut markers: Vec<Marker> = names
             .iter()
             .map(|n| {

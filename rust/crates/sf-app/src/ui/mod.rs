@@ -58,6 +58,7 @@ mod diff_view;
 mod cross_view;
 mod assays_view;
 mod panel_builder;
+mod panel_result;
 mod panel_view;
 mod batches_view;
 mod discover_view;

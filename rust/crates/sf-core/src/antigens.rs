@@ -283,6 +283,16 @@ pub fn find(name: &str) -> Option<&'static Antigen> {
     ANTIGENS.iter().find(|a| key(a.name) == k).or_else(|| ANTIGENS.iter().find(|a| a.aliases.iter().any(|x| key(x) == k)))
 }
 
+/// Everyday starting lists for a new panel: (id, title, antigens). Ordinary textbook choices written for StreamFLOW,
+/// not published panels; every antigen is in [`ANTIGENS`], which gives its class, priority and partners.
+pub const STARTING_LISTS: [(&str, &str, [&str; 13]); 5] = [
+    ("treg", "Regulatory T cell", ["CD45", "CD3", "CD4", "CD8", "CD25", "CD127", "FOXP3", "Helios", "CD45RA", "CD39", "CTLA-4", "Ki-67", "HLA-DR"]),
+    ("tcell", "T cell memory", ["CD45", "CD3", "CD4", "CD8", "CD45RA", "CCR7", "CD27", "CD28", "CD95", "CD127", "CD25", "PD-1", "HLA-DR"]),
+    ("bcell", "B cell", ["CD45", "CD3", "CD19", "CD20", "CD27", "IgD", "IgM", "IgG", "CD38", "CD24", "CD21", "CD10", "CD138"]),
+    ("nk", "NK cell", ["CD45", "CD3", "CD14", "CD56", "CD16", "NKG2A", "NKG2C", "NKG2D", "NKp46", "CD57", "CD94", "KIR2DL1", "CD69"]),
+    ("myeloid", "Myeloid", ["CD45", "CD3", "CD19", "CD14", "CD16", "HLA-DR", "CD11c", "CD123", "CD1c", "CD141", "CD11b", "CD33", "CD64"]),
+];
+
 /// Every name an antigen goes by: the name given first, then the table's name and other names (when it knows it).
 pub fn names(name: &str) -> Vec<String> {
     let mut out = vec![name.to_string()];

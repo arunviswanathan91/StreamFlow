@@ -4493,6 +4493,9 @@ fn snapshots() {
         match tab {
             "-viewer" => app.pb.tab = super::panel_builder::Tab::Viewer,
             "-order" => app.pb.tab = super::panel_builder::Tab::Order,
+            "-selected" => app.pb.sel = app.pb.markers.iter().position(|m| m.name == "CD25"),
+            "-spread" => app.pb.show_spread = true,
+            "-edit" => app.pb.edit_cyt = true,
             "-alts" => {
                 let i = app.pb.markers.iter().position(|m| m.name == "CD25").unwrap_or(0);
                 ctx.memory_mut(|m| m.open_popup(egui::Id::new(("pb_alts", i))));
@@ -10024,6 +10027,8 @@ fn the_panel_builder_suggests_a_panel_and_fits_every_width() {
         app.pb_suggest();
         assert!(app.pb.result.as_ref().unwrap().1.check.is_empty());
     }
+    app.pb.sel = Some(0);
+    app.pb.show_spread = true;
     // every tab at every width: nothing cut by an edge, no widget only partly visible
     for tab in [super::panel_builder::Tab::Panel, super::panel_builder::Tab::Viewer, super::panel_builder::Tab::Order] {
         app.pb.tab = tab;
@@ -10163,6 +10168,91 @@ fn the_panel_builder_lets_go_of_a_choice_the_newest_one_clashes_with() {
     let r2 = app.pb.result.clone().unwrap().1;
     assert_eq!(r2.assign[i].as_ref(), Some(&alt), "the newest choice stays");
     assert!(r2.check.is_empty(), "{:?}", r2.check);
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// A starting list is only a start: every row of every list can be renamed, reclassed, re-prioritised, moved inside
+/// the cell, unpaired, turned into another kind, removed and added to; the panel before it comes back; an edited
+/// list saves and reads back as edited; and the species, vendors and instrument stay free to change.
+#[test]
+fn every_starting_list_of_the_panel_builder_is_fully_editable() {
+    use super::panel_builder::Act;
+    use sf_core::antigens::STARTING_LISTS;
+    use sf_core::panelbuild::{Density, Kind, Priority};
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    let mine = app.pb_doc();
+    for (k, (_, title, names)) in STARTING_LISTS.iter().enumerate() {
+        app.pb_apply(vec![Act::Start(k)]);
+        assert_eq!(app.pb.markers.len(), names.len() + 1, "{title}");
+        assert!(app.pb.markers.iter().all(|m| m.lock.is_none()), "{title}: nothing is fixed");
+        for i in 0..names.len() {
+            let to = format!("Mine {i}");
+            app.pb_apply(vec![Act::Rename(i, to.clone()), Act::Density(i, Density::Dim), Act::Priority(i, Priority::Optional), Act::Inside(i, true), Act::Key(i, true)]);
+            let m = &app.pb.markers[i];
+            assert_eq!((m.name.as_str(), m.density, m.priority, m.intracellular, m.key), (to.as_str(), Density::Dim, Priority::Optional, true, true), "{title}");
+        }
+        app.pb_apply(vec![Act::Pair("Mine 0".into(), "Mine 1".into(), true)]);
+        assert!(app.pb.pairs.contains(&("Mine 0".into(), "Mine 1".into())));
+        app.pb_apply(vec![Act::Pair("Mine 1".into(), "Mine 0".into(), false)]);
+        assert!(!app.pb.pairs.iter().any(|p| p.0 == "Mine 0" && p.1 == "Mine 1"));
+        // another kind and back
+        app.pb_apply(vec![Act::Kind(0, Kind::Dump(Vec::new()))]);
+        assert_eq!(app.pb.markers[0].kind, Kind::Dump(vec!["Mine 0".into()]));
+        app.pb_apply(vec![Act::Kind(0, Kind::Antigen)]);
+        assert_eq!((app.pb.markers[0].name.as_str(), &app.pb.markers[0].kind), ("Mine 0", &Kind::Antigen));
+        // any name is taken, in the antigen table or not
+        app.pb_apply(vec![Act::AddMarker("My own antibody".into())]);
+        assert_eq!(app.pb.markers.last().unwrap().name, "My own antibody");
+        let edited = app.pb_doc();
+        app.pb_apply(vec![Act::Previous]);
+        assert_eq!(app.pb_doc(), mine, "{title}: the panel before is back");
+        let back = sf_core::panelfile::from_json(&sf_core::json::Json::parse(&sf_core::panelfile::to_json(&edited).write()).unwrap()).unwrap();
+        assert_eq!(back, edited, "{title}: the edited list saves as edited");
+        app.pb_apply(vec![Act::Start(k)]);
+        while !app.pb.markers.is_empty() {
+            app.pb_apply(vec![Act::RmMarker(0)]);
+        }
+        app.pb_apply(vec![Act::AddMarker("CD4".into())]);
+        assert_eq!(app.pb.markers.len(), 1, "{title}: cleared and begun again");
+        app.pb_apply(vec![Act::Previous]);
+        app.pb_set_doc(mine.clone());
+    }
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// Trying a row on another detector shows what it would take there and changes nothing until it is kept; kept, the
+/// row stays on that detector and the rest is fitted around it.
+#[test]
+fn a_row_of_the_panel_builder_is_tried_on_another_detector() {
+    use super::panel_builder::Act;
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    app.pb_suggest();
+    let r = app.pb.result.clone().unwrap().1;
+    let (i, a) = r.alternatives.iter().enumerate().find_map(|(i, v)| v.iter().find(|a| a.delta.is_some() && r.why[i].as_ref().is_some_and(|w| w.detector != a.detector)).map(|a| (i, a.clone()))).expect("a move");
+    app.pb_apply(vec![Act::TryOn(i, a.detector)]);
+    let t = app.pb.try_move.clone().expect("trying");
+    let alt = t.alt.clone().expect("a fluorochrome there");
+    assert_eq!((t.row, t.det, alt.detector), (i, a.detector, a.detector));
+    assert_eq!(app.pb.result.as_ref().unwrap().1.assign, r.assign, "nothing changes while trying");
+    let ctx = egui::Context::default();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.starts_with("Trying ")) && text.iter().any(|t| t == "Keep it there"), "{text:?}");
+    app.pb_apply(vec![Act::Untry]);
+    assert!(app.pb.try_move.is_none() && app.pb.markers[i].lock.is_none());
+    app.pb_apply(vec![Act::TryOn(i, a.detector), Act::Lock(i, Some(alt.dye.clone()))]);
+    let r = app.pb.result.clone().unwrap().1;
+    assert_eq!((r.assign[i].as_ref(), r.why[i].as_ref().map(|w| w.detector)), (Some(&alt.dye), Some(a.detector)));
+    assert!(r.check.is_empty() && app.pb.try_move.is_none(), "{:?}", r.check);
     crate::dye_library::set_override(None);
     crate::antibody_products::set_override(None);
 }

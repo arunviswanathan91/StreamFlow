@@ -182,6 +182,78 @@ fn bp(centre: f64, width: f64) -> Filter {
     Filter::BandPass { centre, width }
 }
 
+/// The cytometer an FCS file describes: each fluorescence detector (one per `-A` parameter, or per parameter in files
+/// without areas) with the laser (`$PnL`) and filter (`$PnF`) the file records, grouped by laser from the shortest
+/// wavelength. Returns the detectors left out, each with the reason; an error when no detector has both. Nothing is
+/// guessed from a detector's name.
+pub fn cytometer_from_keywords(name: &str, keyword: impl Fn(&str) -> Option<String>) -> Result<(Cytometer, Vec<String>), String> {
+    let get = |k: String| keyword(&k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let n = get("$PAR".into()).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(4096);
+    let names: Vec<(usize, String)> = (1..=n).filter_map(|i| get(format!("$P{i}N")).map(|v| (i, v))).collect();
+    let areas = names.iter().any(|(_, v)| v.ends_with("-A"));
+    let mut lasers: Vec<Laser> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    for (i, full) in &names {
+        let up = full.to_ascii_uppercase();
+        let derived = ["COMP-", "FJCOMP-", "UNMIX-"].iter().any(|p| up.starts_with(p));
+        if up.contains("FSC") || up.contains("SSC") || up.starts_with("TIME") || derived || up.ends_with("-H") || up.ends_with("-W") || (areas && !up.ends_with("-A")) {
+            continue;
+        }
+        let det = full.strip_suffix("-A").unwrap_or(full).to_string();
+        let nm: Vec<f64> = get(format!("$P{i}L")).unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).filter(|v| (300.0..=900.0).contains(v)).collect();
+        let filter = get(format!("$P{i}F")).and_then(|f| Filter::parse(&f));
+        let (nm, filter) = match (nm.as_slice(), filter) {
+            ([nm], Some(f)) => (*nm, f),
+            ([], Some(_)) => {
+                left.push(format!("{det} (no laser in the file)"));
+                continue;
+            }
+            ([_], None) => {
+                left.push(format!("{det} (no filter in the file)"));
+                continue;
+            }
+            ([], None) => {
+                left.push(format!("{det} (no laser or filter in the file)"));
+                continue;
+            }
+            _ => {
+                left.push(format!("{det} (read from several lasers)"));
+                continue;
+            }
+        };
+        let k = match lasers.iter().position(|l| (l.nm - nm).abs() < 1.0) {
+            Some(k) => k,
+            None => {
+                let colour = match nm {
+                    v if v < 376.0 => "Ultraviolet",
+                    v if v < 430.0 => "Violet",
+                    v if v < 505.0 => "Blue",
+                    v if v < 545.0 => "Green",
+                    v if v < 600.0 => "Yellow-green",
+                    v if v < 700.0 => "Red",
+                    _ => "Infrared",
+                };
+                lasers.push(Laser { name: colour.into(), nm, power_mw: None, detectors: Vec::new() });
+                lasers.len() - 1
+            }
+        };
+        if lasers[k].detectors.iter().any(|d| d.name == det) {
+            left.push(format!("{det} (named twice)"));
+            continue;
+        }
+        lasers[k].detectors.push(Detector { name: det, filter, dichroic: None });
+    }
+    if lasers.is_empty() {
+        return Err(if left.is_empty() {
+            "this file has no fluorescence detectors".into()
+        } else {
+            format!("this file names {} detectors but records a laser and a filter together for none of them. Edit the instrument by hand", left.len())
+        });
+    }
+    lasers.sort_by(|a, b| a.nm.total_cmp(&b.nm));
+    Ok((Cytometer { name: name.into(), note: "Lasers and filters as the FCS file records them".into(), lasers }, left))
+}
+
 /// Two example layouts to start from. They are examples, labelled so: the user edits them to match the
 /// instrument's own filter sheet.
 pub fn example_cytometers() -> Vec<Cytometer> {
@@ -1587,6 +1659,23 @@ pub fn nm_colour(nm: f64) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lasers and filters come from the file's own keywords; a detector missing either is left out and named, and a
+    /// file that records neither is refused rather than guessed.
+    #[test]
+    fn a_cytometer_is_read_from_fcs_keywords() {
+        let kw: std::collections::HashMap<&str, &str> = [
+            ("$PAR", "8"), ("$P1N", "FSC-A"), ("$P2N", "PE-A"), ("$P2L", "561"), ("$P2F", "586/15"), ("$P3N", "PE-H"), ("$P3L", "561"), ("$P3F", "586/15"),
+            ("$P4N", "BV421-A"), ("$P4L", "405"), ("$P4F", "450/50"), ("$P5N", "APC-A"), ("$P5L", "640"), ("$P6N", "Time"), ("$P7N", "B2-A"), ("$P7L", "488,561"), ("$P7F", "610/20"), ("$P8N", "Comp-PE-A"),
+        ].into_iter().collect();
+        let (c, left) = cytometer_from_keywords("Mine", |k| kw.get(k).map(|v| v.to_string())).unwrap();
+        assert_eq!(c.lasers.iter().map(|l| (l.name.as_str(), l.nm, l.detectors.len())).collect::<Vec<_>>(), [("Violet", 405.0, 1), ("Yellow-green", 561.0, 1)]);
+        assert_eq!(c.lasers[1].detectors[0].name, "PE");
+        assert_eq!(left, ["APC (no filter in the file)", "B2 (read from several lasers)"]);
+        let bare = |k: &str| match k { "$PAR" => Some("2".to_string()), "$P1N" => Some("V1-A".into()), "$P2N" => Some("V2-A".into()), _ => None };
+        assert!(cytometer_from_keywords("x", bare).unwrap_err().contains("names 2 detectors"));
+        assert!(cytometer_from_keywords("x", |_| None).is_err());
+    }
 
     thread_local! {
         /// Makes [`Problem::eject`] use the reference version (this thread only).

@@ -1,14 +1,15 @@
 //! The Panel Builder screen: plan a panel from nothing, before the experiment, for one cytometer.
 //!
-//! Setup dock: species, an editable cytometer (lasers, power, detectors, filters, dichroics), the vendors to buy
-//! from, antigens found on the same cells. Panel tab: rows (antigens, a viability dye, a dump channel, a detector
-//! kept free, a reporter dye) with Dim / Medium / Bright, priority, Key and inside-the-cell; typing an antigen
-//! suggests names from `sf_core::antigens` (CD numbers and other names find it) with their starting values. Each
-//! antibody can be searched for on the web (`crate::web_search`) when the product list does not have it. Panels
-//! save and open as files, and the last one comes back when the app starts (`sf_core::panelfile`). Suggest
-//! fluorochromes fills Fluorochrome, Detector and Antibody; each fluorochrome opens every alternative, ranked, and
-//! picking one keeps it and fits the rest around it. Checks, the similarity matrix and the panel's spectra laser by
-//! laser follow. Spectra viewer: any fluorochrome of the StreamFLOW dye database. Order list: the CSV to buy from.
+//! Setup dock: the instrument (lasers, power, detectors, filters, dichroics; an example, edited by hand, or read from
+//! an FCS file's keywords), species, the vendors to buy from. Panel tab: the result drawn as the instrument with its
+//! quality and the selected row (`panel_result`), then one row per antigen, viability dye, dump channel, detector
+//! kept free or reporter dye with its class (primary, secondary, tertiary: the antigen's density), priority,
+//! inside-the-cell flag and the antigens on the same cells; typing an antigen suggests names from
+//! `sf_core::antigens` with their starting values. Each antibody can be searched for on the web
+//! (`crate::web_search`). Panels save and open as files, and the last one comes back when the app starts
+//! (`sf_core::panelfile`). Picking an alternative, or dragging a row to another detector, keeps it and fits the rest
+//! around it. Similarity and the panel's spectra laser by laser follow. Spectra viewer: any fluorochrome of the
+//! StreamFLOW dye database. Order list: the CSV to buy from.
 //!
 //! The maths is `sf_core::panelbuild`; the spectra are the user's dye library (`crate::dye_library`), the products
 //! the user's product lists (`crate::antibody_products`). In the screen the dye data is "the StreamFLOW dye
@@ -17,6 +18,7 @@
 
 use super::docks::Side;
 use super::icons::{self, Icon};
+use super::panel_result::{card, seg, seg_width, TryMove};
 use super::{theme, App};
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Stroke, Vec2};
 use sf_core::antibodies::{Product, Products};
@@ -55,7 +57,7 @@ impl Tab {
 }
 
 /// A fluorochrome whose availability (see `Products::availability`) is below this gets a note in the checks.
-const RARELY_SOLD: f64 = 0.4;
+pub(super) const RARELY_SOLD: f64 = 0.4;
 
 /// What the screen derived from its inputs; rebuilt when they change.
 #[derive(Default)]
@@ -83,7 +85,8 @@ pub struct State {
     /// Vendors left out (every other vendor is selected).
     pub excluded: BTreeSet<String>,
     pub pairs: Vec<(String, String)>,
-    /// Antigens without any product for this species get the database's best fluorochromes per detector.
+    /// Antigens without any product for this species get the database's best fluorochromes per detector (they always
+    /// do without a product list).
     pub any_dye: bool,
     /// The last suggestion and the inputs it was made from.
     pub result: Option<(String, Suggestion)>,
@@ -93,8 +96,22 @@ pub struct State {
     clear_add: bool,
     /// CSV waiting to go to the clipboard.
     copy: Option<String>,
-    pub pair_a: usize,
-    pub pair_b: usize,
+    /// The row shown in Selected row.
+    pub sel: Option<usize>,
+    /// The instrument shows the spread each detector receives.
+    pub show_spread: bool,
+    pub(crate) try_move: Option<TryMove>,
+    /// The row whose cell is being dragged.
+    pub(crate) drag: Option<usize>,
+    pub all_alts: bool,
+    /// The spread of `result`'s panel, and how long the fit took.
+    pub spread: Option<pb::Spread>,
+    pub ms: u128,
+    /// The dock shows the instrument's editor.
+    pub edit_cyt: bool,
+    pub all_vendors: bool,
+    /// The panel replaced by the last starting list.
+    previous: Option<sf_core::panelfile::PanelDoc>,
     pub viewer: Vec<String>,
     pub viewer_query: String,
     pub viewer_ex: bool,
@@ -139,16 +156,24 @@ impl Default for State {
             species: "human".into(),
             cyt_index: 0,
             cyt: pb::example_cytometers().remove(0),
-            markers: START.iter().map(|&(n, d)| Marker { density: d, key: n == "CD25", ..row_for(n) }).collect(),
+            markers: START.iter().map(|&(n, d)| Marker { density: d, ..row_for(n) }).collect(),
             excluded: BTreeSet::new(),
             pairs: PAIRS.iter().map(|&(a, b)| (a.to_string(), b.to_string())).collect(),
-            any_dye: true,
+            any_dye: false,
             result: None,
             product: Default::default(),
             clear_add: false,
             copy: None,
-            pair_a: 0,
-            pair_b: 1,
+            sel: None,
+            show_spread: false,
+            try_move: None,
+            drag: None,
+            all_alts: false,
+            spread: None,
+            ms: 0,
+            edit_cyt: false,
+            all_vendors: false,
+            previous: None,
             viewer: ["Brilliant Violet 421", "FITC", "PE", "PE-Cy7", "APC"].map(String::from).to_vec(),
             viewer_query: String::new(),
             viewer_ex: true,
@@ -176,8 +201,22 @@ pub(crate) enum Act {
     VendorsAll,
     VendorsNone,
     AnyDye(bool),
-    AddPair,
-    RmPair(usize),
+    /// Two antigens are (or are no longer) on the same cells.
+    Pair(String, String, bool),
+    Select(Option<usize>),
+    ShowSpread(bool),
+    AllAlts(bool),
+    AllVendors(bool),
+    Drag(Option<usize>),
+    TryOn(usize, pb::DetRef),
+    Untry,
+    Kind(usize, Kind),
+    Rename(usize, String),
+    /// Start from one of `antigens::STARTING_LISTS`.
+    Start(usize),
+    Previous,
+    EditCyt(bool),
+    ReadFcs,
     Density(usize, Density),
     Key(usize, bool),
     Priority(usize, Priority),
@@ -203,19 +242,33 @@ pub(crate) enum Act {
 
 const ORDER_COLS: [&str; 12] = ["Antigen", "Density", "Fluorochrome", "Laser", "Detector", "Filter", "Reactivity", "Vendor", "Catalogue number", "Clone", "Product", "RRID"];
 
-fn colour(nm: f64) -> Color32 {
+pub(super) fn colour(nm: f64) -> Color32 {
     let [r, g, b] = pb::nm_colour(nm);
     Color32::from_rgb(r, g, b)
 }
 
-fn pct(x: f64) -> String {
+pub(super) fn pct(x: f64) -> String {
     format!("{}%", (100.0 * x).round())
 }
 
 impl State {
     /// The colour of a fluorochrome: its emission maximum. Looked up once per name (a lookup scans the database).
-    fn colour(&self, lib: &DyeLibrary, name: &str) -> Color32 {
+    pub(super) fn colour(&self, lib: &DyeLibrary, name: &str) -> Color32 {
         *self.colours.borrow_mut().entry(name.to_string()).or_insert_with(|| lib.get(name).and_then(|d| d.em_max_nm.or_else(|| pb::Curves::of(d).map(|c| c.em_peak))).map(colour).unwrap_or_else(theme::faint))
+    }
+
+    /// How widely a fluorochrome is sold (0 to 1); `None` when no selected vendor sells it, or without a list.
+    pub(super) fn derived_common(&self, dye: &str) -> Option<f64> {
+        self.derived.common.get(dye).copied()
+    }
+
+    /// A row name no other row has: `base`, or `base 2`, `base 3`...
+    fn unique_name(&self, base: &str) -> String {
+        let taken = |n: &str| self.markers.iter().any(|m| m.name == n);
+        if !taken(base) {
+            return base.into();
+        }
+        (2..).map(|k| format!("{base} {k}")).find(|n| !taken(n)).unwrap_or_default()
     }
 
     /// A fluorochrome's prepared curves (`None` without both spectra), built once per name for this library.
@@ -224,13 +277,13 @@ impl State {
     }
 }
 
-fn swatch(ui: &mut egui::Ui, c: Color32) {
+pub(super) fn swatch(ui: &mut egui::Ui, c: Color32) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
     ui.painter().circle_filled(r.center(), 4.5, c);
 }
 
 /// A fixed-width cell: its content cannot widen the row.
-fn cell<R>(ui: &mut egui::Ui, w: f32, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub(super) fn cell<R>(ui: &mut egui::Ui, w: f32, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
         ui.set_width(w);
         ui.spacing_mut().item_spacing.y = 1.0;
@@ -244,7 +297,7 @@ fn wa_width(ui: &egui::Ui) -> f32 {
     (ui.available_width() - 4.0).max(80.0)
 }
 
-fn sub(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+pub(super) fn sub(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
     ui.add(egui::Label::new(RichText::new(text.into()).size(11.0).color(theme::muted())).truncate())
 }
 
@@ -282,31 +335,20 @@ fn chip_break(ui: &mut egui::Ui, w: f32) {
     }
 }
 
-fn text_w(ui: &egui::Ui, t: &str, size: f32) -> f32 {
+pub(super) fn text_w(ui: &egui::Ui, t: &str, size: f32) -> f32 {
     ui.fonts(|f| f.layout_no_wrap(t.to_string(), egui::FontId::proportional(size), theme::text()).size().x)
 }
 
-/// The width of [`density_seg`]: each segment is its label plus the button padding, at least 50 points.
-fn density_seg_width(ui: &egui::Ui) -> f32 {
-    let pad = 2.0 * ui.spacing().button_padding.x;
-    Density::ALL.iter().map(|d| (ui.fonts(|f| f.layout_no_wrap(d.label().to_string(), egui::FontId::proportional(12.0), theme::text()).size().x) + pad).max(50.0)).sum::<f32>().ceil()
+/// The class of an antigen, after Mahnke and Roederer (2007): how the screen names the three densities.
+pub(super) fn class_label(d: Density) -> &'static str {
+    match d {
+        Density::Bright => "Primary",
+        Density::Medium => "Secondary",
+        Density::Dim => "Tertiary",
+    }
 }
 
-/// Dim / Medium / Bright as one segmented control.
-fn density_seg(ui: &mut egui::Ui, cur: Density) -> Option<Density> {
-    let mut out = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        for d in Density::ALL {
-            let on = d == cur;
-            let r = ui.add(egui::Button::new(RichText::new(d.label()).size(12.0).color(if on { theme::text() } else { theme::muted() })).fill(if on { theme::raised() } else { theme::input() }).stroke(Stroke::new(1.0_f32, if on { theme::line() } else { Color32::TRANSPARENT })).min_size(Vec2::new(50.0, 20.0)));
-            if r.clicked() && !on {
-                out = Some(d);
-            }
-        }
-    });
-    out
-}
+const CLASS_TIP: &str = "Primary: clear on/off, bright. Secondary: several levels. Tertiary: dim or critical; gets the brightest fluorochrome and the detector with the least spread.";
 
 /// A text field that keeps what is typed while it has the cursor and reports each parseable value.
 fn edit_field<T>(ui: &mut egui::Ui, id: egui::Id, shown: String, w: f32, hint: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
@@ -358,7 +400,7 @@ pub(crate) fn row_for(name: &str) -> Marker {
 }
 
 /// The products for an antigen under any of its names (`CD279` finds those listed as `PD-1`).
-fn products_for<'a>(prods: &'a Products, name: &str) -> Vec<&'a Product> {
+pub(super) fn products_for<'a>(prods: &'a Products, name: &str) -> Vec<&'a Product> {
     let mut out: Vec<&Product> = Vec::new();
     for n in antigens::names(name) {
         for p in prods.for_antigen(&n) {
@@ -383,7 +425,7 @@ impl App {
     }
 
     /// The suggestion, when it was made from the inputs as they are now.
-    fn pb_current(&self) -> Option<&Suggestion> {
+    pub(super) fn pb_current(&self) -> Option<&Suggestion> {
         self.pb.result.as_ref().filter(|_| self.pb.fresh).map(|(_, s)| s)
     }
 
@@ -411,7 +453,7 @@ impl App {
         let special = |k: usize| specials[k].clone();
         let excluded = self.pb.excluded.clone();
         let cyt = self.pb.cyt.clone();
-        let any_dye = self.pb.any_dye;
+        let any_dye = self.pb.any_dye || prods.is_empty();
         let mut sold = |name: &str| -> Vec<String> {
             let mut v: Vec<String> = Vec::new();
             for p in products_for(prods, name).into_iter().filter(|p| !p.discontinued && reacts(p, &species) && !excluded.contains(&p.vendor)) {
@@ -482,7 +524,7 @@ impl App {
     }
 
     /// The products of antigen `name` on `dye`, from the selected vendors, for this species.
-    fn pb_products(&self, prods: &Products, name: &str, dye: &str) -> Vec<Product> {
+    pub(super) fn pb_products(&self, prods: &Products, name: &str, dye: &str) -> Vec<Product> {
         let mut v: Vec<Product> = products_for(prods, name).into_iter().filter(|p| !p.discontinued && p.dye == dye && reacts(p, &self.pb.species) && !self.pb.excluded.contains(&p.vendor)).cloned().collect();
         v.sort_by(|a, b| a.vendor.cmp(&b.vendor).then(a.catalogue.cmp(&b.catalogue)));
         v
@@ -520,10 +562,13 @@ impl App {
             pb::Method::Annealing => "seeded search, checked to a local optimum",
         };
         self.status = if res.check.is_empty() {
-            format!("Suggested {} of {} fluorochromes in {ms} ms ({how}).", res.placed(), self.pb.markers.len())
+            format!("Suggested {} of {} fluorochromes in {ms} ms ({how}).", res.placed(), self.pb.markers.iter().filter(|m| m.kind.takes_dye()).count())
         } else {
             format!("The suggestion broke a rule: {}. Please report this.", res.check.join("; "))
         };
+        self.pb.spread = Some(pb::spread(&self.pb.markers, &res.assign, &self.pb.pairs, &lib, &self.pb.cyt));
+        self.pb.ms = ms;
+        self.pb.try_move = None;
         self.pb.result = Some((self.pb_inputs_key(), res));
         self.pb.fresh = true;
     }
@@ -646,21 +691,44 @@ impl App {
                 }
                 Act::VendorsAll => self.pb.excluded.clear(),
                 Act::VendorsNone => self.pb.excluded = self.pb.derived.vendors.iter().map(|(v, _)| v.clone()).collect(),
-                Act::AnyDye(on) => self.pb.any_dye = on,
-                Act::AddPair => {
-                    let n = &self.pb.markers;
-                    if let (Some(a), Some(b)) = (n.get(self.pb.pair_a), n.get(self.pb.pair_b)) {
-                        let (a, b) = (a.name.clone(), b.name.clone());
-                        if a != b && !self.pb.pairs.iter().any(|(x, y)| (*x == a && *y == b) || (*x == b && *y == a)) {
-                            self.pb.pairs.push((a, b));
-                        }
+                Act::AnyDye(on) => {
+                    let had = self.pb.result.is_some();
+                    self.pb.any_dye = on;
+                    suggest |= had;
+                }
+                Act::Pair(a, b, on) => {
+                    self.pb.pairs.retain(|(x, y)| !((*x == a && *y == b) || (*x == b && *y == a)));
+                    if on && a != b {
+                        self.pb.pairs.push((a, b));
                     }
                 }
-                Act::RmPair(i) => {
-                    if i < self.pb.pairs.len() {
-                        self.pb.pairs.remove(i);
+                Act::Select(i) => self.pb.sel = i,
+                Act::ShowSpread(on) => self.pb.show_spread = on,
+                Act::AllAlts(on) => self.pb.all_alts = on,
+                Act::AllVendors(on) => self.pb.all_vendors = on,
+                Act::Drag(i) => self.pb.drag = i,
+                Act::TryOn(i, d) => self.pb_try_on(i, d),
+                Act::Untry => {
+                    self.pb.try_move = None;
+                    self.status = "Put back.".into();
+                }
+                Act::Kind(i, kind) => self.pb_set_kind(i, kind),
+                Act::Rename(i, name) => self.pb_rename(i, name.trim()),
+                Act::Start(k) => {
+                    let Some((_, title, names)) = antigens::STARTING_LISTS.get(k) else { continue };
+                    self.pb.previous = Some(self.pb_doc());
+                    self.pb_start(names);
+                    self.pb_suggest();
+                    self.status = format!("Started from the {title} list. {}", self.status);
+                }
+                Act::Previous => {
+                    if let Some(d) = self.pb.previous.take() {
+                        self.pb_set_doc(d);
+                        self.status = "The panel before the starting list is back.".into();
                     }
                 }
+                Act::EditCyt(on) => self.pb.edit_cyt = on,
+                Act::ReadFcs => self.pb_read_fcs_dialog(),
                 Act::Density(i, d) => self.pb.markers[i].density = d,
                 Act::Key(i, k) => self.pb.markers[i].key = k,
                 Act::Priority(i, p) => self.pb.markers[i].priority = p,
@@ -673,12 +741,7 @@ impl App {
                         Kind::Reporter => ("Reporter", Density::Medium, Priority::Wanted),
                         Kind::Antigen => ("Antigen", Density::Medium, Priority::Wanted),
                     };
-                    let mut name = name.to_string();
-                    let mut k = 2;
-                    while self.pb.markers.iter().any(|m| m.name == name) {
-                        name = format!("{} {k}", name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' '));
-                        k += 1;
-                    }
+                    let name = self.pb.unique_name(name);
                     // a viability dye must survive fixation when anything is stained inside the cell
                     let kind = match kind {
                         Kind::Viability { in_dump, .. } => Kind::Viability { fixable: self.pb.markers.iter().any(|m| m.intracellular), in_dump },
@@ -722,6 +785,11 @@ impl App {
                 }
                 Act::RmMarker(i) => {
                     let m = self.pb.markers.remove(i);
+                    self.pb.sel = match self.pb.sel {
+                        Some(s) if s == i => None,
+                        Some(s) if s > i => Some(s - 1),
+                        s => s,
+                    };
                     self.status = format!("Removed {}.", m.name);
                 }
                 Act::AddMarker(v) => {
@@ -804,6 +872,102 @@ impl App {
         }
     }
 
+    /// The rows of a starting list: each antigen with its starting values, the pairs usually on the same cells, and a
+    /// fixable viability dye.
+    pub(crate) fn pb_start(&mut self, names: &[&str]) {
+        let mut markers: Vec<Marker> = names.iter().map(|n| row_for(n)).collect();
+        markers.push(Marker { name: "Viability".into(), density: Density::Bright, priority: Priority::Must, kind: Kind::Viability { fixable: true, in_dump: false }, ..Marker::default() });
+        let mut pairs = Vec::new();
+        for (i, a) in names.iter().enumerate() {
+            for b in names[i + 1..].iter().filter(|b| antigens::co_expressed(a, b)) {
+                pairs.push((a.to_string(), b.to_string()));
+            }
+        }
+        self.pb.markers = markers;
+        self.pb.pairs = pairs;
+        self.pb.product.clear();
+        self.pb.result = None;
+        self.pb.sel = None;
+        self.pb.try_move = None;
+    }
+
+    /// Change what row `i` is. An antigen made a dump channel is its first antigen; a dump channel made antigens gives
+    /// one row for each of its antigens not yet in the panel.
+    fn pb_set_kind(&mut self, i: usize, kind: Kind) {
+        let old = self.pb.markers[i].clone();
+        if std::mem::discriminant(&old.kind) == std::mem::discriminant(&kind) {
+            return;
+        }
+        self.pb.sel = Some(i);
+        if kind == Kind::Antigen {
+            let members = if let Kind::Dump(v) = &old.kind { v.clone() } else { Vec::new() };
+            let mut rows: Vec<Marker> = members.iter().filter(|a| !self.pb.markers.iter().any(|m| m.kind == Kind::Antigen && antigens::same(&m.name, a))).map(|a| row_for(a)).collect();
+            if rows.is_empty() {
+                rows.push(Marker::new(&self.pb.unique_name("Antigen"), Density::Medium));
+                self.status = "Type the antigen's name in Selected row.".into();
+            }
+            self.pb.markers.splice(i..=i, rows);
+            return;
+        }
+        let (name, kind) = match kind {
+            Kind::Viability { .. } => ("Viability", Kind::Viability { fixable: self.pb.markers.iter().any(|m| m.intracellular), in_dump: false }),
+            Kind::Dump(_) => ("Dump", Kind::Dump(if old.kind == Kind::Antigen { vec![old.name.clone()] } else { Vec::new() })),
+            Kind::Reserved(_) => ("Kept free", Kind::Reserved(None)),
+            _ => ("Reporter", Kind::Reporter),
+        };
+        let name = self.pb.unique_name(name);
+        self.pb.markers[i] = Marker { name, kind, lock: None, intracellular: false, ..old };
+    }
+
+    fn pb_rename(&mut self, i: usize, name: &str) {
+        let old = self.pb.markers[i].name.clone();
+        if name.is_empty() || name == old {
+            return;
+        }
+        if let Some(m) = self.pb.markers.iter().enumerate().find(|(k, m)| *k != i && antigens::same(&m.name, name)).map(|(_, m)| m) {
+            self.status = format!("{name} is already in the panel{}.", if m.name == name { String::new() } else { format!(", as {}", m.name) });
+            return;
+        }
+        for p in &mut self.pb.pairs {
+            for side in [&mut p.0, &mut p.1] {
+                if *side == old {
+                    *side = name.to_string();
+                }
+            }
+        }
+        self.pb.product.remove(&old);
+        let m = &mut self.pb.markers[i];
+        m.name = name.to_string();
+        if m.kind == Kind::Antigen {
+            // the old antigen's fluorochrome may not be sold for the new one
+            m.lock = None;
+        }
+        self.status = format!("{old} is now {name}.");
+    }
+
+    fn pb_read_fcs_dialog(&mut self) {
+        let Some(p) = rfd::FileDialog::new().add_filter("FCS", &["fcs", "lmd"]).pick_file() else { return };
+        if let Err(e) = self.pb_read_fcs(&p) {
+            self.status = format!("Instrument not read: {e}.");
+        }
+    }
+
+    /// Take the lasers, detectors and filters an FCS file records as the instrument.
+    pub(crate) fn pb_read_fcs(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let s = crate::sample::LoadedSample::from_fcs(path)?;
+        let name = s.keywords.get("$CYT").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| "From an FCS file".into());
+        let (c, left) = pb::cytometer_from_keywords(&name, |k| s.keywords.get(k).cloned())?;
+        self.status = format!("Instrument read from {}: {} lasers, {} detectors{}.", s.name, c.lasers.len(), c.detector_count(), if left.is_empty() { String::new() } else { format!("; left out: {}", left.join(", ")) });
+        // a detector kept free belongs to the instrument before
+        for m in &mut self.pb.markers {
+            if let Kind::Reserved(d) = &mut m.kind {
+                *d = None;
+            }
+        }
+        self.pb.cyt = c;
+        Ok(())
+    }
+
     /// The newest choice wins: release every other antigen's chosen fluorochrome that cannot stay beside antigen
     /// `i`'s (the same dye, or the same primary detector). Returns "CD3's FITC" for each one released.
     pub(crate) fn pb_release_clashing_locks(&mut self, i: usize) -> Vec<String> {
@@ -823,12 +987,6 @@ impl App {
 
     pub(super) fn pb_tools(&mut self, ui: &mut egui::Ui, busy: bool) {
         self.pb_refresh();
-        for t in Tab::ALL {
-            if ui.add(egui::SelectableLabel::new(self.pb.tab == t, t.label())).on_hover_text(t.tip()).clicked() {
-                self.pb.tab = t;
-            }
-        }
-        ui.separator();
         if self.pb.tab == Tab::Controls {
             self.pd_tools(ui, busy);
             return;
@@ -837,12 +995,40 @@ impl App {
         if r.on_hover_text("One fluorochrome per row for this cytometer, from what the selected vendors sell").clicked() {
             self.pb_suggest();
         }
+        let mut acts = Vec::new();
+        ui.menu_button("Start from…", |ui| {
+            ui.set_min_width(300.0);
+            for (k, (_, title, names)) in antigens::STARTING_LISTS.iter().enumerate() {
+                if ui.button(format!("{title} · {} rows", names.len() + 1)).on_hover_text(names.join(", ")).clicked() {
+                    acts.push(Act::Start(k));
+                    ui.close_menu();
+                }
+            }
+            if self.pb.previous.is_some() {
+                ui.separator();
+                if ui.button("Back to the panel before").clicked() {
+                    acts.push(Act::Previous);
+                    ui.close_menu();
+                }
+            }
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new("Everyday starting lists, written for StreamFLOW. Each row takes its class, priority and partners from the antigen table; change any of them. The panel you have now can be brought back.").size(11.0).color(theme::muted())).wrap());
+        })
+        .response
+        .on_hover_text("Start from a ready list of antigens");
+        ui.separator();
         if icons::button(ui, Icon::Open, 22.0, false, "Open a panel file").clicked() {
             self.pb_open_dialog();
         }
         if icons::button(ui, Icon::Save, 22.0, false, "Save this panel as a file").clicked() {
             self.pb_save_dialog();
         }
+        ui.separator();
+        let modes = [("Only what I can buy", "Each antigen gets a fluorochrome a selected vendor sells conjugated to it"), ("Any fluorochrome", "Antigens the product list lacks take any fluorochrome of the dye database; find the conjugate yourself")];
+        if let Some(k) = seg(ui, &modes, usize::from(self.pb.any_dye)) {
+            acts.push(Act::AnyDye(k == 1));
+        }
+        self.pb_apply(acts);
     }
 
     // ---------------------------------------------------------------- panel files
@@ -868,6 +1054,8 @@ impl App {
         self.pb.excluded = d.excluded.into_iter().collect();
         self.pb.any_dye = d.any_dye;
         self.pb.result = None;
+        self.pb.sel = None;
+        self.pb.try_move = None;
         self.pb.product.clear();
     }
 
@@ -932,6 +1120,7 @@ impl App {
 
     pub(super) fn pb_screen(&mut self, ui: &mut egui::Ui) {
         if self.pb.tab == Tab::Controls {
+            egui::TopBottomPanel::top("pb_tabs").frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0))).show_inside(ui, |ui| self.pb_title_bar(ui, "This workspace's single-stain controls"));
             self.pd_screen(ui);
             return;
         }
@@ -939,7 +1128,15 @@ impl App {
         let (prods, prod_id) = crate::antibody_products::get_with_generation();
         self.pb_derive(&lib, lib_id, &prods.products, prod_id);
         self.pb_refresh();
+        if !self.pb.fresh {
+            self.pb.try_move = None;
+            self.pb.drag = None;
+        }
+        self.pb.sel = self.pb.sel.filter(|&i| i < self.pb.markers.len());
         let mut acts = Vec::new();
+        if self.pb.try_move.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            acts.push(Act::Untry);
+        }
         self.dock(ui, Side::Left, 300.0, |app, ui| app.pb_setup(ui, &lib, &prods, &mut acts));
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -963,17 +1160,32 @@ impl App {
         }
     }
 
-    fn pb_head(&self, ui: &mut egui::Ui, lib: &DyeLibrary, prods: &Products) {
+    /// The screen's title, what it is about, and its tabs at the right.
+    fn pb_title_bar(&mut self, ui: &mut egui::Ui, about: &str) {
+        let items: Vec<(&str, &str)> = Tab::ALL.iter().map(|t| (t.label(), t.tip())).collect();
+        let tw = seg_width(ui, &items.iter().map(|i| i.0).collect::<Vec<_>>());
+        ui.horizontal(|ui| {
+            let left = (ui.available_width() - tw - 12.0).max(60.0);
+            ui.allocate_ui_with_layout(Vec2::new(left, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_width(left);
+                ui.add(egui::Label::new(RichText::new("Panel Builder").strong().size(15.0)).truncate());
+                ui.add(egui::Label::new(RichText::new(about).color(theme::muted())).truncate());
+            });
+            let on = Tab::ALL.iter().position(|t| *t == self.pb.tab).unwrap_or(0);
+            if let Some(k) = seg(ui, &items, on) {
+                self.pb.tab = Tab::ALL[k];
+            }
+        });
+    }
+
+    fn pb_head(&mut self, ui: &mut egui::Ui, lib: &DyeLibrary, prods: &Products) {
         let sp = if self.pb.species == "mouse" { "Mouse" } else { "Human" };
         let vendors = self.pb.derived.vendors.iter().filter(|(v, _)| !self.pb.excluded.contains(v)).count();
-        let mut parts = vec![sp.to_string(), self.pb.cyt.name.clone(), format!("{} antigens", self.pb.markers.len())];
+        let mut parts = vec![sp.to_string(), self.pb.cyt.name.clone(), format!("{} rows", self.pb.markers.len())];
         if !prods.is_empty() {
             parts.push(format!("{vendors} vendors"));
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Panel Builder").strong().size(15.0));
-            ui.label(RichText::new(parts.join(" · ")).color(theme::muted()));
-        });
+        self.pb_title_bar(ui, &parts.join(" · "));
         if lib.is_empty() {
             ui.add_space(6.0);
             egui::Frame::none().fill(theme::warn_bg()).rounding(4.0_f32).inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
@@ -1005,24 +1217,16 @@ impl App {
         egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
             ui.set_width(w);
             {
-                theme::section(ui, "Species");
-                ui.horizontal(|ui| {
-                    for (v, t) in [("human", "Human"), ("mouse", "Mouse")] {
-                        if ui.add(egui::SelectableLabel::new(self.pb.species == v, t)).clicked() && self.pb.species != v {
-                            acts.push(Act::Species(v.into()));
-                        }
-                    }
-                });
-                theme::caption(ui, "Antibodies are listed for the species the cells come from.");
-                ui.add_space(8.0);
-                theme::section(ui, "Cytometer");
+                theme::section(ui, "Instrument");
                 self.pb_cytometer(ui, acts);
+                ui.add_space(8.0);
+                theme::section(ui, "Species");
+                if let Some(k) = seg(ui, &[("Human", "Anti-human antibodies"), ("Mouse", "Anti-mouse antibodies")], usize::from(self.pb.species == "mouse")) {
+                    acts.push(Act::Species(if k == 1 { "mouse" } else { "human" }.into()));
+                }
                 ui.add_space(8.0);
                 theme::section(ui, "Vendors");
                 self.pb_vendors(ui, prods, acts);
-                ui.add_space(8.0);
-                theme::section(ui, "On the same cells");
-                self.pb_pairs(ui, acts);
                 ui.add_space(8.0);
                 theme::section(ui, "Data");
                 let spectra = lib.dyes.iter().filter(|d| d.has_spectra()).count();
@@ -1050,19 +1254,34 @@ impl App {
         let base = &examples[self.pb.cyt_index.min(examples.len() - 1)];
         let edited = base.lasers != self.pb.cyt.lasers;
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 64.0).max(120.0);
-            theme::combo("pb_cyt").width(w).selected_text(base.name.as_str()).show_ui(ui, |ui| {
+            let w = (ui.available_width() - 52.0).max(120.0);
+            theme::combo("pb_cyt").width(w).selected_text(self.pb.cyt.name.as_str()).show_ui(ui, |ui| {
                 for (i, c) in examples.iter().enumerate() {
                     if ui.selectable_label(i == self.pb.cyt_index, c.name.as_str()).clicked() {
                         acts.push(Act::Cyt(i));
                     }
                 }
             });
-            if ui.add_enabled(edited, egui::Button::new("Reset")).on_hover_text("Back to the saved configuration").clicked() {
+            if ui.add(egui::Button::new(if self.pb.edit_cyt { "Done" } else { "Edit" })).on_hover_text("Lasers, power, detectors and filters").clicked() {
+                acts.push(Act::EditCyt(!self.pb.edit_cyt));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Read from an FCS file…").on_hover_text("Takes the detectors, lasers and filters the file records").clicked() {
+                acts.push(Act::ReadFcs);
+            }
+            if edited && ui.button("Reset").on_hover_text(format!("Back to {}", base.name)).clicked() {
                 acts.push(Act::ResetCyt);
             }
         });
-        theme::caption(ui, format!("{} lasers, {} detectors{}. {}.", self.pb.cyt.lasers.len(), self.pb.cyt.detector_count(), if edited { " · edited" } else { "" }, base.note));
+        if !self.pb.edit_cyt {
+            self.pb_laser_list(ui);
+        }
+        let note = if self.pb.cyt.name == base.name { &base.note } else { &self.pb.cyt.note };
+        theme::caption(ui, format!("{} lasers, {} detectors{}. {}.", self.pb.cyt.lasers.len(), self.pb.cyt.detector_count(), if edited { " · edited" } else { "" }, note));
+        if !self.pb.edit_cyt {
+            return;
+        }
         ui.add_space(4.0);
         let cyt = &self.pb.cyt;
         for (li, l) in cyt.lasers.iter().enumerate() {
@@ -1186,7 +1405,8 @@ impl App {
         if p.is_empty() {
             theme::caption(ui, format!("No product list: fluorochromes come from the dye database. Put product lists in {}.", crate::antibody_products::where_text()));
         } else {
-            for (v, n) in &self.pb.derived.vendors {
+            let all = self.pb.derived.vendors.len();
+            for (v, n) in self.pb.derived.vendors.iter().take(if self.pb.all_vendors { all } else { 12 }) {
                 ui.horizontal(|ui| {
                     let mut on = !self.pb.excluded.contains(v);
                     let w = ui.available_width() - 40.0;
@@ -1207,235 +1427,213 @@ impl App {
                 if ui.small_button("None").clicked() {
                     acts.push(Act::VendorsNone);
                 }
+                if all > 12 && ui.small_button(if self.pb.all_vendors { "Show 12".to_string() } else { format!("Show all {all}") }).clicked() {
+                    acts.push(Act::AllVendors(!self.pb.all_vendors));
+                }
             });
             let sp = if self.pb.species == "mouse" { "Anti-mouse" } else { "Anti-human" };
-            theme::caption(ui, format!("{sp} conjugates, cross-reactive clones included. Source: {}{}.", p.source, if p.retrieved.is_empty() { String::new() } else { format!(", {}", p.retrieved) }));
+            theme::caption(ui, format!("{sp} conjugates, cross-reactive clones included.{} Source: {}{}.", if self.pb.any_dye { " Used for the antigens the list has; the others take any fluorochrome." } else { " Common fluorochromes are preferred when the panel is about as good." }, p.source, if p.retrieved.is_empty() { String::new() } else { format!(", {}", p.retrieved) }));
         }
-        let mut any = self.pb.any_dye;
-        let tip = "An antigen with no product for this species gets the three brightest rated fluorochromes each detector reads well. It has no antibody in the order list.";
-        ui.horizontal_top(|ui| {
-            let changed = ui.checkbox(&mut any, "").on_hover_text(tip).changed();
-            // the label wraps in the dock instead of widening it
-            let clicked = ui.add(egui::Label::new("Antigens without a product: suggest from the dye database").wrap().sense(egui::Sense::click())).on_hover_text(tip).clicked();
-            if clicked {
-                any = !any;
-            }
-            if changed || clicked {
-                acts.push(Act::AnyDye(any));
-            }
-        });
-    }
-
-    fn pb_pairs(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let names: Vec<String> = self.pb.markers.iter().map(|m| m.name.clone()).collect();
-        let shown: Vec<(usize, &(String, String))> = self.pb.pairs.iter().enumerate().filter(|(_, (a, b))| names.contains(a) && names.contains(b)).collect();
-        if shown.is_empty() {
-            theme::caption(ui, "None yet.");
-        }
-        ui.horizontal_wrapped(|ui| {
-            let sp = ui.spacing().item_spacing.x;
-            for (i, (a, b)) in shown {
-                // margin 8, the label, the 24-point remove button, margin 2
-                chip_break(ui, 8.0 + text_w(ui, &format!("{a} + {b}"), 12.0) + sp + 24.0 + 2.0);
-                egui::Frame::none().fill(theme::raised()).rounding(10.0_f32).inner_margin(egui::Margin { left: 8.0, right: 2.0, top: 1.0, bottom: 1.0 }).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{a} + {b}")).size(12.0));
-                        if icons::close_button(ui, &format!("Remove {a} + {b}")).clicked() {
-                            acts.push(Act::RmPair(i));
-                        }
-                    });
-                });
-            }
-        });
-        if names.len() >= 2 {
-            ui.horizontal(|ui| {
-                let sp = ui.spacing().item_spacing.x;
-                let add_w = ui.fonts(|f| f.layout_no_wrap("Add".into(), egui::TextStyle::Button.resolve(ui.style()), theme::text()).size().x) + 2.0 * ui.spacing().button_padding.x;
-                let w = ((ui.available_width() - add_w - 2.0 * sp) / 2.0).floor().max(60.0);
-                for (k, sel) in [("a", &mut self.pb.pair_a), ("b", &mut self.pb.pair_b)] {
-                    *sel = (*sel).min(names.len() - 1);
-                    theme::combo(("pb_pair", k)).width(w).selected_text(names[*sel].as_str()).show_ui(ui, |ui| {
-                        for (i, n) in names.iter().enumerate() {
-                            ui.selectable_value(sel, i, n.as_str());
-                        }
-                    });
-                }
-                if ui.button("Add").clicked() {
-                    acts.push(Act::AddPair);
-                }
-            });
-        }
-        theme::caption(ui, "Antigens on the same cells get fluorochromes with different spectra (4x the penalty).");
     }
 
     // ---------------------------------------------------------------- the Panel tab
 
     fn pb_panel(&mut self, ui: &mut egui::Ui, lib: &DyeLibrary, prods: &Products, acts: &mut Vec<Act>) {
+        self.pb_sum_bar(ui, acts);
         let w = ui.available_width();
-        let checks_w = 290.0;
-        let side = w >= 1180.0;
-        if side {
+        let side_w = 320.0;
+        // beside the instrument when there is room, else the two under it
+        if w >= 900.0 {
             ui.horizontal_top(|ui| {
-                let sw = w - checks_w - 12.0;
-                ui.allocate_ui_with_layout(Vec2::new(sw, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(sw);
-                    self.pb_sheet(ui, lib, prods, acts);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let mw = w - side_w - 8.0;
+                ui.allocate_ui_with_layout(Vec2::new(mw, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(mw);
+                    self.pb_imap(ui, lib, acts);
                 });
-                ui.allocate_ui_with_layout(Vec2::new(checks_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(checks_w);
+                ui.allocate_ui_with_layout(Vec2::new(side_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(side_w);
                     self.pb_checks(ui, lib);
+                    self.pb_selected(ui, lib, prods, acts);
                 });
             });
         } else {
-            self.pb_sheet(ui, lib, prods, acts);
+            self.pb_imap(ui, lib, acts);
+            self.pb_selected(ui, lib, prods, acts);
             self.pb_checks(ui, lib);
         }
+        self.pb_sheet(ui, lib, prods, acts);
+        self.pb_similarity(ui, lib);
         self.pb_spectra(ui, lib);
     }
 
     fn pb_sheet(&self, ui: &mut egui::Ui, lib: &DyeLibrary, prods: &Products, acts: &mut Vec<Act>) {
-        let res = self.pb_current();
-        Self::qc_panel(ui, "Panel", "", |ui| {
-            let w = ui.available_width();
-            let sp = ui.spacing().item_spacing.x;
-            // one line per antigen when it fits, else two
-            let (wa, wd, wp, wk, wi, wf, wt, wr) = (128.0, density_seg_width(ui), 92.0, 30.0, 44.0, 178.0, 138.0, 24.0);
-            let wide = w >= wa + wd + wp + wk + wi + wf + wt + 170.0 + wr + 8.0 * sp;
-            // narrow: fluorochrome, detector and antibody share the second line when the antibody gets 120 points,
-            // else the antibody takes a third line of its own
-            let shared = w >= wf + wt + 120.0 + 2.0 * sp;
-            let (wf, wt) = if wide || shared { (wf, wt) } else { ((w - sp) * 0.5, (w - sp) * 0.5) };
-            let wab = if wide { w - (wa + wd + wp + wk + wi + wf + wt + wr + 8.0 * sp) } else if shared { w - wf - wt - 2.0 * sp } else { w };
-            let head = |ui: &mut egui::Ui, w: f32, t: &str| cell(ui, w, |ui| ui.label(RichText::new(t).size(11.5).color(theme::muted())));
-            ui.horizontal(|ui| {
-                head(ui, wa, "Antigen");
-                head(ui, wd, "Density");
-                head(ui, wp, "Priority").on_hover_text("When not every row fits, the lowest priority is left out first");
-                head(ui, wk, "Key");
-                head(ui, wi, "Inside").on_hover_text("Stained inside the cell, after fixation and permeabilization");
-                if wide {
-                    head(ui, wf, "Fluorochrome");
-                    head(ui, wt, "Detector");
-                    head(ui, wab, "Antibody");
-                }
-            });
-            theme::rule(ui);
-            for (i, m) in self.pb.markers.iter().enumerate() {
-                let offers = self.pb.derived.offers.get(i).map(Vec::len).unwrap_or(0);
-                let from_db = self.pb.derived.from_db.get(i).copied().unwrap_or(false);
-                let first = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
-                    cell(ui, wa, |ui| self.pb_name_cell(ui, i, offers, from_db, acts));
-                    cell(ui, wd, |ui| {
-                        if !m.kind.takes_dye() {
-                            return;
-                        }
-                        if let Some(d) = density_seg(ui, m.density) {
-                            acts.push(Act::Density(i, d));
-                        }
-                    });
-                    cell(ui, wp, |ui| {
-                        theme::combo(("pb_prio", i)).width(wp - 6.0).selected_text(m.priority.label()).show_ui(ui, |ui| {
-                            for p in Priority::ALL {
-                                let tip = match p {
-                                    Priority::Must => "Lineage and backbone: left out only when nothing else can give way",
-                                    Priority::Wanted => "Left out before nothing that is a must, after everything optional",
-                                    Priority::Optional => "Left out first when not every row fits",
-                                };
-                                if ui.selectable_label(m.priority == p, p.label()).on_hover_text(tip).clicked() && m.priority != p {
-                                    acts.push(Act::Priority(i, p));
+        let rows = format!("{} rows · {} detectors", self.pb.markers.len(), self.pb.cyt.detector_count());
+        card(
+            ui,
+            "Panel",
+            |ui| theme::caption(ui, rows),
+            |ui| {
+                let w = ui.available_width();
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let sp = 6.0;
+                // one line per row when it fits, else two: what it is, then what it got
+                let (wk, wc, wp, wi, wr) = (88.0, 94.0, 94.0, 42.0, 24.0);
+                let (mut ws, mut wf, wt, mut wb) = (150.0, 160.0, 88.0, 130.0);
+                let fixed = wk + wc + wp + wi + wr;
+                let wide = w >= fixed + 120.0 + ws + wf + wt + wb + 9.0 * sp;
+                let wn = if wide {
+                    let spare = w - (fixed + 120.0 + ws + wf + wt + wb + 9.0 * sp);
+                    ws += spare * 0.3;
+                    wf += spare * 0.25;
+                    wb += spare * 0.1;
+                    120.0 + spare * 0.35
+                } else {
+                    let rest = w - wt - 3.0 * sp;
+                    wf = rest * 0.4;
+                    ws = rest * 0.3;
+                    wb = rest * 0.3;
+                    (w - fixed - 5.0 * sp).max(90.0)
+                };
+                let head = |ui: &mut egui::Ui, w: f32, t: &str| cell(ui, w, |ui| ui.add(egui::Label::new(RichText::new(t).size(11.5).color(theme::muted())).truncate()));
+                ui.horizontal(|ui| {
+                    head(ui, wk, "Kind");
+                    head(ui, wn, "Row");
+                    head(ui, wc, "Class").on_hover_text(CLASS_TIP);
+                    head(ui, wp, "Priority").on_hover_text("When not every row fits, the lowest priority gives way first");
+                    head(ui, wi, "Inside").on_hover_text("Stained inside the cell, after fixation and permeabilization");
+                    if wide {
+                        head(ui, ws, "Same cells as");
+                        head(ui, wf, "Fluorochrome");
+                        head(ui, wt, "Detector");
+                        head(ui, wb, "Sold");
+                    }
+                });
+                theme::rule(ui);
+                for (i, m) in self.pb.markers.iter().enumerate() {
+                    let offers = self.pb.derived.offers.get(i).map(Vec::len).unwrap_or(0);
+                    let from_db = self.pb.derived.from_db.get(i).copied().unwrap_or(false);
+                    let first = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
+                        cell(ui, wk, |ui| {
+                            theme::combo(("pb_kind", i)).width(wk - 2.0).selected_text(RichText::new(m.kind.label()).size(12.0)).show_ui(ui, |ui| {
+                                for k in [Kind::Antigen, Kind::Viability { fixable: false, in_dump: false }, Kind::Dump(Vec::new()), Kind::Reserved(None), Kind::Reporter] {
+                                    let on = std::mem::discriminant(&k) == std::mem::discriminant(&m.kind);
+                                    if ui.selectable_label(on, k.label()).clicked() && !on {
+                                        acts.push(Act::Kind(i, k));
+                                    }
                                 }
+                            });
+                        });
+                        cell(ui, wn, |ui| self.pb_name_cell(ui, i, offers, from_db, acts));
+                        cell(ui, wc, |ui| {
+                            if !m.kind.takes_dye() {
+                                return;
+                            }
+                            theme::combo(("pb_class", i)).width(wc - 2.0).selected_text(RichText::new(class_label(m.density)).size(12.0)).show_ui(ui, |ui| {
+                                for d in [Density::Bright, Density::Medium, Density::Dim] {
+                                    if ui.selectable_label(m.density == d, format!("{} ({})", class_label(d), d.word())).clicked() && m.density != d {
+                                        acts.push(Act::Density(i, d));
+                                    }
+                                }
+                                ui.set_max_width(260.0);
+                                theme::caption(ui, CLASS_TIP);
+                            });
+                        });
+                        cell(ui, wp, |ui| {
+                            if !m.kind.takes_dye() {
+                                return;
+                            }
+                            theme::combo(("pb_prio", i)).width(wp - 2.0).selected_text(RichText::new(m.priority.label()).size(12.0)).show_ui(ui, |ui| {
+                                for p in Priority::ALL {
+                                    let tip = match p {
+                                        Priority::Must => "Lineage and backbone: left out only when nothing else can give way",
+                                        Priority::Wanted => "Left out after everything optional, before any must have",
+                                        Priority::Optional => "Left out first when not every row fits",
+                                    };
+                                    if ui.selectable_label(m.priority == p, p.label()).on_hover_text(tip).clicked() && m.priority != p {
+                                        acts.push(Act::Priority(i, p));
+                                    }
+                                }
+                            });
+                        });
+                        cell(ui, wi, |ui| {
+                            if !matches!(m.kind, Kind::Antigen | Kind::Dump(_)) {
+                                return;
+                            }
+                            let mut v = m.intracellular;
+                            if ui.checkbox(&mut v, "").on_hover_text("Stained inside the cell, after fixation and permeabilization: tandem dyes and viability dyes are checked for it").changed() {
+                                acts.push(Act::Inside(i, v));
                             }
                         });
-                    });
-                    cell(ui, wk, |ui| {
-                        if !m.kind.takes_dye() {
-                            return;
+                    };
+                    let got = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
+                        cell(ui, wf, |ui| self.pb_fluor_cell(ui, lib, i, wf, acts));
+                        cell(ui, wt, |ui| self.pb_det_cell(ui, i));
+                        cell(ui, wb, |ui| self.pb_sold_cell(ui, prods, i, acts));
+                    };
+                    let same = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
+                        cell(ui, ws, |ui| self.pb_same_cell(ui, i, ws, acts));
+                    };
+                    let remove = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
+                        if icons::close_button(ui, &format!("Remove {}", m.name)).clicked() {
+                            acts.push(Act::RmMarker(i));
                         }
-                        let mut k = m.key;
-                        if ui.checkbox(&mut k, "").on_hover_text("Key antigen: its fluorochrome counts twice").changed() {
-                            acts.push(Act::Key(i, k));
-                        }
-                    });
-                    cell(ui, wi, |ui| {
-                        if !matches!(m.kind, Kind::Antigen | Kind::Dump(_)) {
-                            return;
-                        }
-                        let mut v = m.intracellular;
-                        if ui.checkbox(&mut v, "").on_hover_text("Stained inside the cell, after fixation and permeabilization: tandem dyes and viability dyes are checked for it").changed() {
-                            acts.push(Act::Inside(i, v));
-                        }
-                    });
-                };
-                let second = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
-                    cell(ui, wf, |ui| self.pb_fluor_cell(ui, lib, i, wf, acts));
-                    cell(ui, wt, |ui| self.pb_det_cell(ui, i));
-                };
-                let product = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
-                    cell(ui, wab, |ui| self.pb_prod_cell(ui, prods, i, wab, acts));
-                };
-                let remove = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
-                    if icons::button(ui, Icon::Trash, 20.0, false, &format!("Remove {}", m.name)).clicked() {
-                        acts.push(Act::RmMarker(i));
+                    };
+                    // the selected row's fill goes under what is drawn after it
+                    let under = ui.painter().add(egui::Shape::Noop);
+                    let top = ui.cursor().top();
+                    ui.add_space(3.0);
+                    if wide {
+                        ui.horizontal_top(|ui| {
+                            first(ui, acts);
+                            same(ui, acts);
+                            got(ui, acts);
+                            remove(ui, acts);
+                        });
+                    } else {
+                        ui.horizontal_top(|ui| {
+                            first(ui, acts);
+                            remove(ui, acts);
+                        });
+                        ui.horizontal_top(|ui| {
+                            got(ui, acts);
+                            same(ui, acts);
+                        });
                     }
-                };
-                ui.add_space(3.0);
-                if wide {
-                    ui.horizontal_top(|ui| {
-                        first(ui, acts);
-                        second(ui, acts);
-                        product(ui, acts);
-                        remove(ui, acts);
-                    });
-                } else {
-                    ui.horizontal_top(|ui| {
-                        first(ui, acts);
-                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| remove(ui, acts));
-                    });
-                    ui.horizontal_top(|ui| {
-                        second(ui, acts);
-                        if shared {
-                            product(ui, acts);
-                        }
-                    });
-                    if !shared {
-                        product(ui, acts);
+                    ui.add_space(3.0);
+                    if self.pb.sel == Some(i) {
+                        let r = Rect::from_min_max(Pos2::new(ui.min_rect().left() - 4.0, top), Pos2::new(ui.min_rect().left() + w + 4.0, ui.cursor().top()));
+                        ui.painter().set(under, egui::Shape::rect_filled(r, 3.0_f32, theme::accent_dim()));
                     }
+                    theme::rule(ui);
                 }
-                ui.add_space(3.0);
-                theme::rule(ui);
-            }
-            ui.add_space(4.0);
-            let _ = res;
-            ui.horizontal_wrapped(|ui| {
-                let mut t: String = ui.data_mut(|d| d.get_temp(egui::Id::new("pb_add_text"))).unwrap_or_default();
-                let r = ui.add(egui::TextEdit::singleline(&mut t).desired_width(220.0).hint_text("Add an antigen: name, CD number or cell type"));
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("+ Add").clicked() || enter {
-                    acts.push(Act::AddMarker(t.clone()));
-                }
-                ui.data_mut(|d| d.insert_temp(egui::Id::new("pb_add_text"), t));
-                theme::caption(ui, format!("{} rows · {} detectors", self.pb.markers.len(), self.pb.cyt.detector_count()));
-            });
-            let q = ui.data_mut(|d| d.get_temp::<String>(egui::Id::new("pb_add_text"))).unwrap_or_default();
-            self.pb_add_suggestions(ui, prods, &q, acts);
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                theme::caption(ui, "Add a row:");
-                let has_dump = self.pb.markers.iter().any(|m| matches!(m.kind, Kind::Dump(_)));
-                if ui.small_button("+ Viability dye").on_hover_text("A dead-cell stain: fixable when anything is stained inside the cell; it can share the dump channel").clicked() {
-                    acts.push(Act::AddRow(Kind::Viability { fixable: false, in_dump: has_dump }));
-                }
-                if ui.add_enabled(!has_dump, egui::Button::new("+ Dump channel").small()).on_hover_text("Several exclusion antibodies (such as CD14, CD19, CD56) on one fluorochrome, in one detector").on_disabled_hover_text("The panel has a dump channel: add antigens to it").clicked() {
-                    acts.push(Act::AddRow(Kind::Dump(Vec::new())));
-                }
-                if ui.small_button("+ Keep a detector free").on_hover_text("For a fluorescent protein, beads, or simply empty: no fluorochrome is put there").clicked() {
-                    acts.push(Act::AddRow(Kind::Reserved(None)));
-                }
-                if ui.small_button("+ Reporter dye").on_hover_text("A fluorescent protein (GFP, mCherry…) or a proliferation dye (CFSE, CellTrace…)").clicked() {
-                    acts.push(Act::AddRow(Kind::Reporter));
-                }
-            });
-        });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let mut t: String = ui.data_mut(|d| d.get_temp(egui::Id::new("pb_add_text"))).unwrap_or_default();
+                    let r = ui.add(egui::TextEdit::singleline(&mut t).desired_width(220.0).hint_text("Antigen: type CD279 or PD-1"));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("+ Antigen").clicked() || enter {
+                        acts.push(Act::AddMarker(t.clone()));
+                    }
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new("pb_add_text"), t));
+                    let has_dump = self.pb.markers.iter().any(|m| matches!(m.kind, Kind::Dump(_)));
+                    if ui.button("+ Viability").on_hover_text("A dead-cell stain: fixable when anything is stained inside the cell; it can share the dump channel").clicked() {
+                        acts.push(Act::AddRow(Kind::Viability { fixable: false, in_dump: has_dump }));
+                    }
+                    if ui.add_enabled(!has_dump, egui::Button::new("+ Dump")).on_hover_text("Several exclusion antibodies (such as CD14, CD19, CD56) on one fluorochrome, in one detector").on_disabled_hover_text("The panel has a dump channel: add antigens to it").clicked() {
+                        acts.push(Act::AddRow(Kind::Dump(Vec::new())));
+                    }
+                    if ui.button("+ Keep a detector free").on_hover_text("For a fluorescent protein, beads, or simply empty: no fluorochrome is put there").clicked() {
+                        acts.push(Act::AddRow(Kind::Reserved(None)));
+                    }
+                    if ui.button("+ Reporter").on_hover_text("A fluorescent protein (GFP, mCherry…) or a proliferation dye (CFSE, CellTrace…)").clicked() {
+                        acts.push(Act::AddRow(Kind::Reporter));
+                    }
+                });
+                let q = ui.data_mut(|d| d.get_temp::<String>(egui::Id::new("pb_add_text"))).unwrap_or_default();
+                self.pb_add_suggestions(ui, prods, &q, acts);
+            },
+        );
     }
 
     /// What the user is typing, matched against the antigen table (names, CD numbers, other names, cell types) and
@@ -1492,15 +1690,20 @@ impl App {
     fn pb_name_cell(&self, ui: &mut egui::Ui, i: usize, offers: usize, from_db: bool, acts: &mut Vec<Act>) {
         let m = &self.pb.markers[i];
         let known = antigens::find(&m.name);
-        let name = ui.add(egui::Label::new(RichText::new(m.name.as_str()).strong()).truncate());
+        let left_out = self.pb_current().is_some_and(|r| r.unplaced.iter().any(|u| u.0 == i));
+        let text = RichText::new(m.name.as_str()).strong();
+        let name = ui.add(egui::Label::new(if left_out { text.color(theme::warn()) } else { text }).truncate().selectable(false).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if name.clicked() {
+            acts.push(Act::Select(Some(i)));
+        }
         if let Some(a) = known.filter(|_| m.kind == Kind::Antigen) {
             let other = if a.name != m.name { format!("{} · ", a.name) } else { String::new() };
             name.on_hover_text(format!("{other}{}{}", a.cells, if a.aliases.is_empty() { String::new() } else { format!("\nAlso: {}", a.aliases.join(", ")) }));
         }
         match &m.kind {
             Kind::Antigen => {
-                let t = if from_db { format!("{offers} from the dye database") } else { format!("{offers} fluorochromes on offer") };
-                sub(ui, t).on_hover_text(if from_db { "No product for this species: the brightest rated fluorochromes each detector reads well. Search the web to check one is sold." } else { "Fluorochromes the selected vendors sell conjugated to this antigen" });
+                let offer = if from_db { format!("{offers} fluorochromes on offer from the dye database: no product for this species is in the list. Search the web to check one is sold.") } else { format!("{offers} fluorochromes the selected vendors sell conjugated to it") };
+                sub(ui, known.map_or_else(|| format!("{offers} fluorochromes on offer"), |a| a.cells.to_string())).on_hover_text(offer);
             }
             Kind::Viability { fixable, in_dump } => {
                 sub(ui, format!("{offers} viability dyes"));
@@ -1598,6 +1801,7 @@ impl App {
             if res.is_none() {
                 acts.push(Act::Suggest);
             } else {
+                acts.push(Act::Select(Some(i)));
                 ui.memory_mut(|mem| mem.toggle_popup(popup));
             }
         }
@@ -1704,7 +1908,7 @@ impl App {
     }
 
     /// The web search for row `i` on `dye`: its antigen (each antigen of a dump channel), the dye, the species.
-    fn pb_query(&self, i: usize, dye: &str) -> String {
+    pub(super) fn pb_query(&self, i: usize, dye: &str) -> String {
         let m = &self.pb.markers[i];
         let names: Vec<&str> = match &m.kind {
             Kind::Dump(members) if !members.is_empty() => members.iter().map(String::as_str).collect(),
@@ -1713,7 +1917,7 @@ impl App {
         crate::web_search::query(&names, dye, &self.pb.species)
     }
 
-    fn pb_prod_cell(&self, ui: &mut egui::Ui, prods: &Products, i: usize, w: f32, acts: &mut Vec<Act>) {
+    pub(super) fn pb_prod_cell(&self, ui: &mut egui::Ui, prods: &Products, i: usize, w: f32, acts: &mut Vec<Act>) {
         let m = &self.pb.markers[i];
         let search = |ui: &mut egui::Ui, acts: &mut Vec<Act>, dye: &str| {
             let tip = if dye.is_empty() { format!("Search the web for anti-{} {} antibodies", self.pb.species, m.name) } else { format!("Search the web for anti-{} {} on {dye}: check it is sold", self.pb.species, m.name) };
@@ -1808,54 +2012,46 @@ impl App {
     }
 
     fn pb_checks(&self, ui: &mut egui::Ui, lib: &DyeLibrary) {
-        Self::qc_panel(ui, "Checks", "", |ui| {
+        card(ui, "Panel quality", |_| {}, |ui| {
             let Some(r) = self.pb_current() else {
                 theme::caption(ui, if self.pb.result.is_some() { "The inputs changed: suggest again." } else { "No suggestion yet. Press Suggest fluorochromes." });
                 return;
             };
-            for n in &r.notes {
-                ui.horizontal_wrapped(|ui| {
-                    let (rr, _) = ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
-                    icons::paint(ui.painter(), rr, Icon::Warning, theme::warn());
-                    ui.label(RichText::new(n.as_str()).size(12.0));
-                });
-                ui.add_space(2.0);
-            }
             let placed = self.pb_placed(lib);
             let names = |i: usize| self.pb.markers[i].name.as_str();
-            let (cos, cx) = match &placed {
+            let cos = match &placed {
                 Some((list, p)) => {
                     let sig: Vec<Vec<f64>> = (0..list.len()).map(|j| p.signature(j)).collect();
                     let cos: Vec<Vec<f64>> = sig.iter().map(|a| sig.iter().map(|b| pb::cosine(a, b)).collect()).collect();
-                    (cos, pb::complexity(p))
+                    cos
                 }
-                None => (Vec::new(), 1.0),
+                None => Vec::new(),
             };
             let list = placed.as_ref().map(|p| p.0.clone()).unwrap_or_default();
-            let mut worst: Option<(f64, usize, usize)> = None;
-            for a in 0..list.len() {
-                for b in a + 1..list.len() {
-                    if worst.is_none_or(|w| cos[a][b] > w.0) {
-                        worst = Some((cos[a][b], a, b));
-                    }
-                }
-            }
-            egui::Grid::new("pb_kv").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
-                let row = |ui: &mut egui::Ui, k: &str, v: String, tip: &str| {
-                    let r = ui.label(RichText::new(k).color(theme::muted()));
-                    if !tip.is_empty() {
-                        r.on_hover_text(tip);
-                    }
-                    ui.label(RichText::new(v).strong());
-                    ui.end_row();
-                };
-                row(ui, "Antigens placed", format!("{} of {}", r.placed(), self.pb.markers.len()), "");
-                row(ui, "Detectors used", format!("{} of {}", r.placed(), self.pb.cyt.detector_count()), "");
-                row(ui, "Complexity index", if cx.is_finite() { format!("{cx:.1}") } else { "∞".into() }, "Condition number of the predicted signatures: how much unmixing amplifies noise");
-                if let Some((c, a, b)) = worst {
-                    row(ui, &format!("Most alike: {} · {}", names(list[a].0), names(list[b].0)), format!("{c:.2}"), "");
-                }
-            });
+            let takes = self.pb.markers.iter().filter(|m| m.kind.takes_dye()).count();
+            let dim: f64 = self.pb.markers.iter().enumerate().filter(|(i, m)| m.density == Density::Dim && r.assign[*i].is_some()).map(|(i, _)| self.pb_received(i)).sum();
+            let rare = list.iter().filter(|(i, d)| self.pb.markers[*i].kind == Kind::Antigen && !self.pb.derived.from_db.get(*i).copied().unwrap_or(false) && self.pb.derived_common(d).is_some_and(|a| a < RARELY_SOLD)).count();
+            let unrated = list.iter().filter(|(i, _)| r.why[*i].as_ref().is_some_and(|w| w.brightness.is_none())).count();
+            let cx = self.pb.spread.as_ref().map_or(1.0, |s| s.complexity);
+            let row = |ui: &mut egui::Ui, k: &str, v: String, warn: bool, tip: &str| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let t = RichText::new(v).size(12.0).strong();
+                        ui.label(if warn { t.color(theme::warn()) } else { t });
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let r = ui.add(egui::Label::new(RichText::new(k).size(12.0).color(theme::muted())).truncate());
+                            if !tip.is_empty() {
+                                r.on_hover_text(tip);
+                            }
+                        });
+                    });
+                });
+            };
+            row(ui, "Rows with a fluorochrome", format!("{} of {takes}", r.placed()), r.placed() < takes, "");
+            row(ui, "Spread into tertiary detectors", format!("{dim:.2}"), false, "The sum of what the panel spreads into the detectors of tertiary antigens, as the panel score counts it");
+            row(ui, "Complexity index", if cx.is_finite() { format!("{cx:.1}") } else { "∞".into() }, false, "How alike the fluorochromes look to the detectors together (condition number of the predicted signatures): lower is easier to compensate or unmix");
+            row(ui, "Rarely sold fluorochromes", rare.to_string(), rare > 0, "Sold for few antigens or by one vendor");
+            row(ui, "Not rated for brightness", unrated.to_string(), false, "Counted as 3 of 5");
             ui.add_space(6.0);
             let line = |ui: &mut egui::Ui, ok: bool, t: String| {
                 ui.horizontal_top(|ui| {
@@ -1868,11 +2064,13 @@ impl App {
                 line(ui, false, format!("Rule broken: {e}"));
             }
             if r.check.is_empty() {
-                line(ui, true, "Each fluorochrome is used once, each detector holds one.".into());
-                line(ui, true, "Each fluorochrome is on offer for its antigen.".into());
+                line(ui, true, "Each fluorochrome is used once, each detector holds one (a viability dye may share the dump channel).".into());
             }
             for (i, why) in &r.unplaced {
                 line(ui, false, format!("{} not placed: {why}.", names(*i)));
+            }
+            for n in &r.notes {
+                line(ui, false, n.clone());
             }
             let co = |a: &str, b: &str| self.pb.pairs.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a));
             for a in 0..list.len() {
@@ -1912,21 +2110,21 @@ impl App {
                     }
                 }
             }
-            let unrated = list.iter().filter(|(i, _)| r.why[*i].as_ref().is_some_and(|w| w.brightness.is_none())).count();
-            if unrated > 0 {
-                theme::caption(ui, format!("{unrated} fluorochrome{} not rated for brightness and counted as 3 of 5.", if unrated > 1 { "s are" } else { " is" }));
-            }
-            if list.len() >= 2 {
-                ui.add_space(8.0);
-                self.pb_sim_matrix(ui, &list, &cos);
-            }
         });
+    }
+
+    /// How alike the placed fluorochromes look on this cytometer, pair by pair.
+    fn pb_similarity(&self, ui: &mut egui::Ui, lib: &DyeLibrary) {
+        let Some((list, p)) = self.pb_placed(lib).filter(|(l, _)| l.len() >= 2) else { return };
+        let sig: Vec<Vec<f64>> = (0..list.len()).map(|j| p.signature(j)).collect();
+        let cos: Vec<Vec<f64>> = sig.iter().map(|a| sig.iter().map(|b| pb::cosine(a, b)).collect()).collect();
+        card(ui, "Similarity", |_| {}, |ui| self.pb_sim_matrix(ui, &list, &cos));
     }
 
     fn pb_sim_matrix(&self, ui: &mut egui::Ui, list: &[(usize, String)], cos: &[Vec<f64>]) {
         let n = list.len();
         let lab_w = 58.0;
-        let cs = ((ui.available_width() - lab_w) / n as f32).clamp(8.0, 22.0);
+        let cs = ((ui.available_width() - lab_w) / n as f32).clamp(8.0, 24.0);
         let head_h = 50.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(lab_w + cs * n as f32, head_h + cs * n as f32), egui::Sense::hover());
         let p = ui.painter_at(rect);
