@@ -228,3 +228,18 @@ This product includes or derives from the following third-party work.
    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
+
+10. Bio-Formats (Open Microscopy Environment), BSD 2-Clause (components/formats-bsd).
+   StreamFLOW's reader for Amnis ImageStream / FlowSight .cif and .rif files
+   (rust/crates/sf-app/src/cif.rs) was written from the description of the file layout and
+   its two compressions in Bio-Formats' FlowSightReader. No Bio-Formats code is included.
+
+11. deepometry (Broad Institute, Carpenter lab), BSD 3-Clause.
+   The preparation of per-event images for the deep image classifier
+   (rust/crates/sf-deep/src/prep.rs: per-channel 0.5-99.5 percentile clipping, cropping or
+   padding with noise drawn from the image border) follows the method deepometry describes.
+   No deepometry code is included.
+
+12. burn (Tracel AI), MIT OR Apache-2.0.
+   The deep image classifier (rust/crates/sf-deep) is built on the burn deep-learning
+   framework; its licence texts are in THIRD-PARTY-NOTICES.txt with the other crates.

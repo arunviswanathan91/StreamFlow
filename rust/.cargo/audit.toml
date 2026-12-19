@@ -7,4 +7,16 @@ ignore = [
     # past 0.29 (its accesskit pulls a fixed quick-xml).
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
+    # zip 0.6 and zstd-safe 5.0 (archive extraction; legacy-frame decompression): only through tch / torch-sys, the
+    # libtorch backend of burn, which Cargo.lock records but no feature of sf-deep enables (sf-deep takes burn with
+    # default-features = false and only the pure-Rust flex backend); `cargo tree --workspace --all-features
+    # --target all -e all -i tch` prints nothing, so neither crate is compiled into the exe. Remove these when burn's
+    # tch backend moves to zip 9 / zstd-safe 7.4.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+    "RUSTSEC-2026-0403",
 ]

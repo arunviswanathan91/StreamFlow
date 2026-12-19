@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sf-fcs", "crates/sf-core", "crates/sf-gating", "crates/sf-app"]
+members = ["crates/sf-fcs", "crates/sf-core", "crates/sf-gating", "crates/sf-deep", "crates/sf-app"]
 
 [workspace.package]
 edition = "2021"

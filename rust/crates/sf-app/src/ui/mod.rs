@@ -91,6 +91,7 @@ pub(crate) mod docks;
 mod graph_area;
 pub mod image_wall;
 mod assistant_imaging;
+mod assistant_deep;
 mod workspace_file;
 mod workstation;
 mod certificate;
@@ -418,7 +419,7 @@ impl App {
     pub fn load_files(&mut self, files: &[std::path::PathBuf]) {
         let (mut ok, mut failed, mut repaired) = (0, Vec::new(), Vec::new());
         for f in files {
-            match self.session.load_fcs(f) {
+            match self.session.load_any(f) {
                 Ok(i) => {
                     ok += 1;
                     let s = self.session.sample(i);
@@ -488,14 +489,14 @@ impl App {
                     refused.push(e);
                     continue;
                 }
-                if p.is_file() {
+                if p.is_file() || p.is_dir() {
                     found = Some(p.clone());
                     break;
                 }
             }
             match found {
                 Some(p) => {
-                    if let Err(e) = self.session.load_fcs(&p) {
+                    if let Err(e) = self.session.load_any(&p) {
                         notes.push(format!("{name}: could not be read ({e})"));
                     }
                 }

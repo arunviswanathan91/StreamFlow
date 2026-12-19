@@ -11,9 +11,12 @@
 //! * **A folder of per-event files** (TIFF or PNG): one file per event (pages or colour planes are channels), or one
 //!   file per event and channel named with a `Ch<k>` token (`Sample_123_Ch1.ome.tif`, as IDEAS exports them). The
 //!   event's image number is the last number in the file name once the channel token is taken out.
-//! * **Amnis CIF**: recognised, and refused with the reason when its images use Amnis's own compression (codes 30817
-//!   / 30818), which the pure-Rust `tiff` reader cannot decode: export the images to TIFF from IDEAS and link that
-//!   folder instead. No real CIF file was available to test with.
+//! * **Amnis CIF / RIF** (ImageStream, FlowSight): read directly by [`crate::cif`], one object per event, matched by
+//!   the `Object Number` parameter IDEAS writes into its FCS exports (or by position).
+//! * JPEG images are read too (public image sets are often published that way); they are lossy, 8-bit.
+//!
+//! A folder of images (or a `.cif`) can also be opened as a sample of its own ([`open_image_sample`]), with one
+//! population per class sub-folder.
 //!
 //! An event is matched to its image by its position in the file (event `row` has image number `row + first`) or by
 //! the value of an image-ID parameter. Display settings never change the data: they are applied to a copy for the
@@ -34,6 +37,8 @@ pub enum Layout {
     S8Folders,
     /// One file (or one file per channel) per event in one folder.
     PerEventFiles,
+    /// An Amnis ImageStream / FlowSight `.cif` file (all objects in one file).
+    AmnisCif,
 }
 
 impl Layout {
@@ -41,6 +46,7 @@ impl Layout {
         match self {
             Layout::S8Folders => "BD S8 extracted TIFF folders",
             Layout::PerEventFiles => "per-event image files",
+            Layout::AmnisCif => "Amnis CIF file",
         }
     }
 }
@@ -70,6 +76,22 @@ enum Entry {
     File(PathBuf),
     /// One file per channel: `(channel number from the name, file)`, sorted by channel number.
     Channels(Vec<(u32, PathBuf)>),
+    /// One object of an Amnis `.cif` file.
+    Cif(CifEntry),
+}
+
+/// One object of an open `.cif` file.
+#[derive(Debug, Clone)]
+pub struct CifEntry {
+    pub file: Arc<crate::cif::CifFile>,
+    /// Index into the file's object list.
+    pub object: usize,
+}
+
+impl PartialEq for CifEntry {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.file, &o.file) && self.object == o.object
+    }
 }
 
 /// One event's image: a plane per channel, all the same size.
@@ -131,6 +153,7 @@ impl ImageLink {
                 }
                 out
             }
+            Entry::Cif(c) => c.file.read_object(c.object)?,
         };
         if planes.is_empty() {
             return Err(format!("image {id} holds no channel"));
@@ -167,6 +190,34 @@ pub struct Images {
     pub features_info: Option<String>,
     /// Trained image classifiers, by name (kept for this session only).
     pub models: BTreeMap<String, ImageModel>,
+    /// Trained or loaded deep image classifiers, by name (session; save_image_classifier writes one to a file).
+    pub deep_models: BTreeMap<String, DeepImageModel>,
+    /// A deep classifier being trained (one at a time).
+    pub deep_job: Option<DeepJob>,
+}
+
+/// A deep image classifier and the image channels it reads.
+#[derive(Debug, Clone)]
+pub struct DeepImageModel {
+    pub model: sf_deep::Model,
+    /// The image channels it reads, by name, in order (a subset of the sample's image channels).
+    pub channels: Vec<String>,
+    pub summary: String,
+}
+
+/// A deep classifier being trained on a worker thread.
+pub struct DeepJob {
+    pub name: String,
+    pub job: crate::jobs::Job<sf_deep::Trained>,
+    /// Epochs finished so far (the worker appends).
+    pub progress: Arc<std::sync::Mutex<Vec<sf_deep::Epoch>>>,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub channels: Vec<String>,
+    pub epochs: usize,
+    /// Text about the training data, put before the result.
+    pub preface: String,
+    /// The requested and the actual backend.
+    pub requested: String,
 }
 
 /// A trained classical image classifier (features + random forest).
@@ -240,7 +291,9 @@ impl Images {
                     _ => None,
                 };
                 let names: Vec<String> = l.get("channels").and_then(Json::as_arr).map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                match link_images(Path::new(path), s, key, &names) {
+                // a sample made from images alone is linked to them again the way it was opened
+                let relinked = if s.keywords.contains_key(IMAGE_SOURCE_KEY) { open_image_sample(Path::new(path), &names).map(|is| is.link) } else { link_images(Path::new(path), s, key, &names) };
+                match relinked {
                     Ok(link) => {
                         self.links.insert(name.clone(), link);
                     }
@@ -299,7 +352,7 @@ impl Lru {
 
 // ---- file names ------------------------------------------------------------------------------------------------
 
-const IMAGE_EXTS: [&str; 3] = ["tif", "tiff", "png"];
+const IMAGE_EXTS: [&str; 5] = ["tif", "tiff", "png", "jpg", "jpeg"];
 
 fn is_image_file(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
@@ -309,7 +362,7 @@ fn is_image_file(p: &Path) -> bool {
 /// (`_Ch3.`, `Ch3_`), the image number the last run of digits once that token is removed.
 pub fn parse_name(file_name: &str) -> (Option<u64>, Option<u32>) {
     let mut stem = file_name.to_string();
-    for ext in [".ome.tiff", ".ome.tif", ".tiff", ".tif", ".png"] {
+    for ext in [".ome.tiff", ".ome.tif", ".ome.jpg", ".ome.jpeg", ".tiff", ".tif", ".png", ".jpg", ".jpeg"] {
         if stem.to_ascii_lowercase().ends_with(ext) {
             stem.truncate(stem.len() - ext.len());
             break;
@@ -357,80 +410,80 @@ fn is_s8_folder(p: &Path) -> bool {
     p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 8 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Read the first IFD's compression code of a TIFF-structured file (CIF) without decoding it.
-fn tiff_compressions(path: &Path) -> Result<Vec<u16>, String> {
-    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let le = match data.get(0..2) {
-        Some(b"II") => true,
-        Some(b"MM") => false,
-        _ => return Err(format!("{} is not a TIFF-structured file", path.display())),
-    };
-    let u16_at = |o: usize| -> Option<u16> { data.get(o..o + 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) }) };
-    let u32_at = |o: usize| -> Option<u32> { data.get(o..o + 4).map(|b| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }) };
-    if u16_at(2) != Some(42) {
-        return Err(format!("{} is not a classic TIFF (BigTIFF CIF files are not read)", path.display()));
-    }
-    let mut out = Vec::new();
-    let mut off = u32_at(4).unwrap_or(0) as usize;
-    let mut seen = std::collections::HashSet::new();
-    while off != 0 && seen.insert(off) && out.len() < 2_000_000 {
-        let Some(n) = u16_at(off) else { break };
-        let mut comp = 1u16;
-        for e in 0..n as usize {
-            let at = off + 2 + e * 12;
-            if u16_at(at) == Some(259) {
-                comp = u16_at(at + 8).unwrap_or(1);
-            }
-        }
-        out.push(comp);
-        off = u32_at(off + 2 + n as usize * 12).unwrap_or(0) as usize;
-    }
-    Ok(out)
-}
-
 /// Link `s` to the images at `path` (a folder, or an Amnis `.cif` file). `key = None`: an image-ID parameter when
 /// the sample has one (ImageID, Image ID, Object Number, ...), else the event position, starting at 0 or 1 as the
 /// file numbers do. `names` renames the channels in order.
 pub fn link_images(path: &Path, s: &crate::sample::LoadedSample, key: Option<Key>, names: &[String]) -> Result<ImageLink, String> {
-    if path.is_file() {
+    let (layout, entries, unnamed) = if path.is_file() {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if ext == "cif" {
-            let comps = tiff_compressions(path)?;
-            let amnis = comps.iter().filter(|&&c| c == 30817 || c == 30818).count();
-            return Err(if amnis > 0 {
-                format!(
-                    "{} is an Amnis CIF with {} image directories, {amnis} of them in Amnis's own compression (codes 30817/30818), which StreamFLOW cannot decode yet. Export the images from IDEAS (Tools > Export .tif images: one file per object and channel, e.g. Sample_123_Ch1.ome.tif) and link that folder instead.",
-                    path.display(),
-                    comps.len()
-                )
-            } else {
-                format!("{} is a CIF file without Amnis compression ({} directories); this layout has never been seen by StreamFLOW and is not read. Export the images to TIFF from IDEAS and link that folder.", path.display(), comps.len())
-            });
+        if ext != "cif" {
+            return Err(format!("{} is a file: link the folder that holds the image files (or an Amnis .cif file)", path.display()));
         }
-        return Err(format!("{} is a file: link the folder that holds the image files (or an Amnis .cif file)", path.display()));
-    }
-    if !path.is_dir() {
-        return Err(format!("{} does not exist", path.display()));
-    }
-    let list = |dir: &Path| -> Result<Vec<PathBuf>, String> {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        v.sort();
-        Ok(v)
-    };
-    let top = list(path)?;
-    let s8: Vec<&PathBuf> = top.iter().filter(|p| is_s8_folder(p)).collect();
-    let (layout, files) = if !s8.is_empty() {
-        let mut f = Vec::new();
-        for d in &s8 {
-            f.extend(list(d)?.into_iter().filter(|p| p.is_file() && is_image_file(p)));
-        }
-        (Layout::S8Folders, f)
+        let cif = Arc::new(crate::cif::CifFile::open(path)?);
+        let entries: HashMap<u64, Entry> = (0..cif.objects().len()).map(|k| (cif.objects()[k].number, Entry::Cif(CifEntry { file: cif.clone(), object: k }))).collect();
+        (Layout::AmnisCif, entries, 0)
     } else {
-        (Layout::PerEventFiles, top.into_iter().filter(|p| p.is_file() && is_image_file(p)).collect::<Vec<_>>())
+        if !path.is_dir() {
+            return Err(format!("{} does not exist", path.display()));
+        }
+        let list = |dir: &Path| -> Result<Vec<PathBuf>, String> {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            v.sort();
+            Ok(v)
+        };
+        let top = list(path)?;
+        let s8: Vec<&PathBuf> = top.iter().filter(|p| is_s8_folder(p)).collect();
+        let (layout, files) = if !s8.is_empty() {
+            let mut f = Vec::new();
+            for d in &s8 {
+                f.extend(list(d)?.into_iter().filter(|p| p.is_file() && is_image_file(p)));
+            }
+            (Layout::S8Folders, f)
+        } else {
+            (Layout::PerEventFiles, top.into_iter().filter(|p| p.is_file() && is_image_file(p)).collect::<Vec<_>>())
+        };
+        if files.is_empty() {
+            return Err(format!("{} holds no TIFF, PNG or JPEG image files{}", path.display(), if layout == Layout::S8Folders { " in its 8-digit folders" } else { " (nor 8-digit folders of them, as BD S8 extracts make)" }));
+        }
+        let (entries, unnamed) = group_files(files);
+        (layout, entries, unnamed)
     };
-    if files.is_empty() {
-        return Err(format!("{} holds no TIFF or PNG image files{}", path.display(), if layout == Layout::S8Folders { " in its 8-digit folders" } else { " (nor 8-digit folders of them, as BD S8 extracts make)" }));
+    if entries.is_empty() {
+        return Err(format!("none of the images in {} has a number to match it to an event", path.display()));
     }
+    let key = match key {
+        Some(Key::Parameter(p)) => {
+            let real = s.channels.iter().find(|c| c.eq_ignore_ascii_case(&p)).cloned().ok_or_else(|| format!("{} has no parameter {p}; its parameters: {}", s.name, s.channels.join(", ")))?;
+            Key::Parameter(real)
+        }
+        Some(k) => k,
+        None => match id_parameter(s) {
+            Some(p) => Key::Parameter(p),
+            None => Key::EventIndex { first: if entries.contains_key(&0) || !entries.contains_key(&1) { 0 } else { 1 } },
+        },
+    };
+    // read the first image (lowest number) for its channels and size
+    let first_id = *entries.keys().min().unwrap();
+    let (size, channel_names) = entry_info(&entries[&first_id], names)?;
+    Ok(ImageLink { source: path.to_path_buf(), layout, key, channel_names, size, entries, unnamed_files: unnamed })
+}
+
+/// The FCS-style keyword that marks a sample made from images alone; its value is the folder or `.cif` file the
+/// images came from, so a saved workspace can open it again.
+pub const IMAGE_SOURCE_KEY: &str = "SF-IMAGE-SOURCE";
+
+/// A sample made from images alone (no FCS file): one event per image, with its link and, when the images sit in
+/// one sub-folder per class, the class populations.
+pub struct ImageSample {
+    pub sample: crate::sample::LoadedSample,
+    pub link: ImageLink,
+    /// `(class name, event rows)`: one per sub-folder, in name order (empty for a flat folder).
+    pub classes: Vec<(String, Vec<u32>)>,
+}
+
+/// Group image files into per-event entries by the number (and `Ch<k>` token) in their names; also the number of
+/// files without a number.
+fn group_files(files: Vec<PathBuf>) -> (HashMap<u64, Entry>, usize) {
     let mut singles: HashMap<u64, PathBuf> = HashMap::new();
     let mut per_ch: HashMap<u64, Vec<(u32, PathBuf)>> = HashMap::new();
     let mut unnamed = 0;
@@ -449,23 +502,12 @@ pub fn link_images(path: &Path, s: &crate::sample::LoadedSample, key: Option<Key
         v.sort();
         entries.insert(id, Entry::Channels(v));
     }
-    if entries.is_empty() {
-        return Err(format!("none of the image files in {} has a number in its name to match it to an event", path.display()));
-    }
-    let key = match key {
-        Some(Key::Parameter(p)) => {
-            let real = s.channels.iter().find(|c| c.eq_ignore_ascii_case(&p)).cloned().ok_or_else(|| format!("{} has no parameter {p}; its parameters: {}", s.name, s.channels.join(", ")))?;
-            Key::Parameter(real)
-        }
-        Some(k) => k,
-        None => match id_parameter(s) {
-            Some(p) => Key::Parameter(p),
-            None => Key::EventIndex { first: if entries.contains_key(&0) || !entries.contains_key(&1) { 0 } else { 1 } },
-        },
-    };
-    // read the first image (lowest number) for its channels and size
-    let first_id = *entries.keys().min().unwrap();
-    let (size, auto_names) = match &entries[&first_id] {
+    (entries, unnamed)
+}
+
+/// The size and channel names of an entry, read from its first file; `names` renames the channels in order.
+fn entry_info(e: &Entry, names: &[String]) -> Result<((usize, usize), Vec<String>), String> {
+    let (size, auto) = match e {
         Entry::File(p) => {
             let pages = decode_file(p)?;
             let size = pages.first().map(|(_, pl)| (pl.w, pl.h)).ok_or_else(|| format!("{} holds no image", p.display()))?;
@@ -476,8 +518,9 @@ pub fn link_images(path: &Path, s: &crate::sample::LoadedSample, key: Option<Key
             let size = pages.first().map(|(_, pl)| (pl.w, pl.h)).ok_or_else(|| format!("{} holds no image", list[0].1.display()))?;
             (size, list.iter().map(|(c, _)| format!("Ch{c}")).collect())
         }
+        Entry::Cif(c) => (c.file.size_of(c.object), c.file.channel_names()),
     };
-    let mut channel_names = auto_names;
+    let mut channel_names = auto;
     for (k, n) in names.iter().enumerate() {
         if let Some(slot) = channel_names.get_mut(k) {
             if !n.trim().is_empty() {
@@ -491,7 +534,109 @@ pub fn link_images(path: &Path, s: &crate::sample::LoadedSample, key: Option<Key
             return Err(format!("two image channels are named {n}; give channel_names"));
         }
     }
-    Ok(ImageLink { source: path.to_path_buf(), layout, key, channel_names, size, entries, unnamed_files: unnamed })
+    Ok((size, channel_names))
+}
+
+/// Open a folder of per-event images, or an Amnis `.cif` file, as a sample of its own: one event per image, with
+/// the parameter `Image Number` (the number in the file name, or the CIF object number) and, when the folder holds
+/// one sub-folder of images per class (as IDEAS exports and public image sets are laid out), a `Class` parameter
+/// (0, 1, ... in sub-folder name order) and one population per class. `Img-` features, the Image Wall and the
+/// classifiers then work on it like on any linked sample.
+pub fn open_image_sample(path: &Path, names: &[String]) -> Result<ImageSample, String> {
+    let stem = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let list = |dir: &Path| -> Result<Vec<PathBuf>, String> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        v.sort();
+        Ok(v)
+    };
+    // (class index, image number, entry), in event order
+    let mut events: Vec<(Option<usize>, u64, Entry)> = Vec::new();
+    let mut class_names: Vec<String> = Vec::new();
+    let mut unnamed = 0;
+    let layout;
+    if path.is_file() {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext != "cif" {
+            return Err(format!("{} is a file: open a folder of image files or an Amnis .cif file", path.display()));
+        }
+        let cif = Arc::new(crate::cif::CifFile::open(path)?);
+        for (k, obj) in cif.objects().iter().enumerate() {
+            events.push((None, obj.number, Entry::Cif(CifEntry { file: cif.clone(), object: k })));
+        }
+        layout = Layout::AmnisCif;
+    } else if path.is_dir() {
+        let top = list(path)?;
+        let mut files: Vec<PathBuf> = top.iter().filter(|p| p.is_file() && is_image_file(p)).cloned().collect();
+        for d in top.iter().filter(|p| is_s8_folder(p)) {
+            files.extend(list(d)?.into_iter().filter(|p| p.is_file() && is_image_file(p)));
+        }
+        if !files.is_empty() {
+            let (entries, u) = group_files(files);
+            unnamed = u;
+            let mut ids: Vec<u64> = entries.keys().copied().collect();
+            ids.sort_unstable();
+            let mut entries = entries;
+            for id in ids {
+                events.push((None, id, entries.remove(&id).unwrap()));
+            }
+        } else {
+            // one sub-folder of images per class
+            for d in top.iter().filter(|p| p.is_dir()) {
+                let f: Vec<PathBuf> = list(d)?.into_iter().filter(|p| p.is_file() && is_image_file(p)).collect();
+                if f.is_empty() {
+                    continue;
+                }
+                let (entries, u) = group_files(f);
+                unnamed += u;
+                if entries.is_empty() {
+                    continue;
+                }
+                let c = class_names.len();
+                class_names.push(d.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
+                let mut ids: Vec<u64> = entries.keys().copied().collect();
+                ids.sort_unstable();
+                let mut entries = entries;
+                for id in ids {
+                    events.push((Some(c), id, entries.remove(&id).unwrap()));
+                }
+            }
+        }
+        layout = Layout::PerEventFiles;
+    } else {
+        return Err(format!("{} does not exist", path.display()));
+    }
+    if events.is_empty() {
+        return Err(format!("{} holds no TIFF, PNG or JPEG image file with a number in its name, nor sub-folders of them (one per class)", path.display()));
+    }
+    let (size, channel_names) = entry_info(&events[0].2, names)?;
+    let with_class = !class_names.is_empty();
+    let chans: Vec<&str> = if with_class { vec!["Image Number", "Class"] } else { vec!["Image Number"] };
+    let mut data = Vec::with_capacity(events.len() * chans.len());
+    let mut classes: Vec<(String, Vec<u32>)> = class_names.iter().map(|n| (n.clone(), Vec::new())).collect();
+    let mut entries = HashMap::new();
+    let mut max_id = 0u64;
+    for (row, (c, id, e)) in events.into_iter().enumerate() {
+        data.push(id as f32);
+        max_id = max_id.max(id);
+        if let Some(c) = c {
+            data.push(c as f32);
+            classes[c].1.push(row as u32);
+        }
+        entries.insert(row as u64, e);
+    }
+    let mut ranges = vec![(max_id + 1) as f64];
+    if with_class {
+        ranges.push(class_names.len() as f64);
+    }
+    let mut sample = crate::sample::LoadedSample::synthetic(&stem, &chans, ranges, data);
+    sample.path = Some(path.to_path_buf());
+    sample.keywords.insert(IMAGE_SOURCE_KEY.into(), path.display().to_string());
+    sample.keywords.insert("$FIL".into(), stem.clone());
+    if layout == Layout::AmnisCif {
+        sample.keywords.insert("$CYT".into(), "Amnis (CIF)".into());
+    }
+    let link = ImageLink { source: path.to_path_buf(), layout, key: Key::EventIndex { first: 0 }, channel_names, size, entries, unnamed_files: unnamed };
+    Ok(ImageSample { sample, link, classes })
 }
 
 /// A parameter that holds each event's image number, if the sample has one.
@@ -544,6 +689,9 @@ pub fn decode_file(path: &Path) -> Result<Vec<(Option<String>, Plane)>, String> 
     if ext == "png" {
         return decode_png(&bytes).map_err(|e| format!("{}: {e}", path.display()));
     }
+    if ext == "jpg" || ext == "jpeg" {
+        return decode_jpeg(&bytes).map_err(|e| format!("{}: {e}", path.display()));
+    }
     decode_tiff(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -593,6 +741,23 @@ fn decode_tiff(bytes: &[u8]) -> Result<Vec<(Option<String>, Plane)>, String> {
         d.next_image().map_err(|e| e.to_string())?;
     }
     Ok(out)
+}
+
+/// A JPEG (8-bit; lossy, so only for display, features and classifiers on image sets published that way):
+/// greyscale gives one plane, colour three.
+fn decode_jpeg(bytes: &[u8]) -> Result<Vec<(Option<String>, Plane)>, String> {
+    let mut d = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(bytes));
+    let px = d.decode().map_err(|e| format!("{e:?}"))?;
+    let info = d.info().ok_or("a JPEG without a size")?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    if w == 0 || h == 0 {
+        return Err("an empty JPEG".into());
+    }
+    let spp = px.len() / (w * h);
+    if spp == 0 || spp * w * h != px.len() {
+        return Err(format!("a {w} x {h} JPEG decoded to {} values", px.len()));
+    }
+    (0..spp).map(|k| Ok((None, Plane::new(w, h, (0..w * h).map(|p| px[p * spp + k] as f32).collect())?))).collect()
 }
 
 fn decode_png(bytes: &[u8]) -> Result<Vec<(Option<String>, Plane)>, String> {
@@ -1180,25 +1345,56 @@ mod tests {
     }
 
     #[test]
-    fn an_amnis_compressed_cif_is_refused_with_the_reason_and_what_to_do() {
+    fn an_amnis_cif_links_by_object_number_and_opens_as_a_sample() {
         let d = tmp("cif");
-        // a minimal little-endian TIFF: one IFD with Compression = 30817
-        let mut b: Vec<u8> = b"II".to_vec();
-        b.extend(42u16.to_le_bytes());
-        b.extend(8u32.to_le_bytes());
-        b.extend(1u16.to_le_bytes());
-        b.extend(259u16.to_le_bytes());
-        b.extend(3u16.to_le_bytes());
-        b.extend(1u32.to_le_bytes());
-        b.extend(30817u32.to_le_bytes());
-        b.extend(0u32.to_le_bytes());
+        let objs: Vec<(u64, usize, usize, Vec<u16>)> = (0..4u64).map(|k| (k, 6, 2, (0..12).map(|i| (k * 100 + i) as u16).collect())).collect();
         let p = d.join("run.cif");
-        std::fs::write(&p, b).unwrap();
-        let s = LoadedSample::synthetic("x", &["FSC-A"], vec![1.0], vec![0.0]);
-        let e = link_images(&p, &s, None, &[]).unwrap_err();
-        assert!(e.contains("Amnis") && e.contains("30817") && e.contains("Export the images"), "{e}");
+        crate::cif::tests::write_cif(&p, 2, &objs);
+        // an IDEAS FCS export: Object Number in reverse order, one object without an event
+        let s = LoadedSample::synthetic("run.fcs", &["Object Number", "Intensity_MC_Ch02"], vec![4.0, 1e5], vec![3.0, 1.0, 2.0, 1.0, 1.0, 1.0]);
+        let link = link_images(&p, &s, None, &[]).unwrap();
+        assert_eq!(link.layout, Layout::AmnisCif);
+        assert_eq!(link.key, Key::Parameter("Object Number".into()));
+        assert_eq!((link.channel_names.clone(), link.size), (vec!["Ch1".to_string(), "Ch2".into()], (3, 2)));
+        let img = link.load(&s, 0).unwrap();
+        assert_eq!(img.planes.len(), 2);
+        assert_eq!(img.planes[1].px[0], 303.0, "event 0 is object 3, channel 2 starts at x = 3");
+        assert!(link_report(&link, &s).contains("1 image file(s) match no event"));
+        let is = open_image_sample(&p, &[]).unwrap();
+        assert_eq!((is.sample.n_events, is.sample.channels.clone()), (4, vec!["Image Number".to_string()]));
+        assert_eq!(is.sample.keywords.get(IMAGE_SOURCE_KEY).map(String::as_str), Some(p.display().to_string().as_str()));
+        assert_eq!(is.link.load(&is.sample, 2).unwrap().planes[0].px[1], 201.0);
         assert!(link_images(&d.join("nothing"), &s, None, &[]).unwrap_err().contains("does not exist"));
-        assert!(link_images(&d, &s, None, &[]).unwrap_err().contains("no TIFF or PNG"));
+        assert!(link_images(&d, &s, None, &[]).unwrap_err().contains("no TIFF, PNG or JPEG"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_of_class_folders_opens_as_a_sample_with_one_population_per_class() {
+        let d = tmp("classes");
+        for (c, n) in [("G1", 3), ("Mitosis", 2)] {
+            std::fs::create_dir_all(d.join(c)).unwrap();
+            for k in 0..n {
+                for ch in [1, 2] {
+                    fixture::write_tiff(&d.join(c).join(format!("{}_Ch{ch}.ome.tif", 10 + k)), &[vec![(ch * 10 + k) as u16; 16]], 4, 4);
+                }
+            }
+        }
+        let is = open_image_sample(&d, &["BF".into()]).unwrap();
+        assert_eq!(is.sample.n_events, 5);
+        assert_eq!(is.sample.channels, vec!["Image Number".to_string(), "Class".into()]);
+        assert_eq!(is.classes, vec![("G1".to_string(), vec![0, 1, 2]), ("Mitosis".to_string(), vec![3, 4])]);
+        assert_eq!(is.link.channel_names, vec!["BF".to_string(), "Ch2".into()]);
+        // event 4 is Mitosis image 11, its second channel
+        assert_eq!(is.link.load(&is.sample, 4).unwrap().planes[1].px[0], 21.0);
+        assert_eq!(is.sample.events[4 * 2..4 * 2 + 2], [11.0, 1.0]);
+        // a saved workspace links it again the way it was opened (by row), not by searching for an image number
+        let mut imgs = Images::default();
+        imgs.links.insert(is.sample.name.clone(), is.link.clone());
+        let mut back = Images::default();
+        assert!(back.read_json(&imgs.to_json(), std::slice::from_ref(&is.sample)).is_empty());
+        assert_eq!(back.links[&is.sample.name].key, Key::EventIndex { first: 0 });
+        assert_eq!(back.links[&is.sample.name].load(&is.sample, 4).unwrap().planes[1].px[0], 21.0);
         let _ = std::fs::remove_dir_all(&d);
     }
 

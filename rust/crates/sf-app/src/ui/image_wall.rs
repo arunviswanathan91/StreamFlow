@@ -219,6 +219,36 @@ impl App {
         self.link_and_open_wall(si, &dir.display().to_string(), false);
     }
 
+    /// File > Link Amnis .cif: link the shown sample (an FCS that IDEAS exported) to its `.cif` by Object Number.
+    pub(super) fn link_cif_dialog(&mut self) {
+        let n = self.session.samples().len();
+        if n == 0 {
+            return;
+        }
+        let si = self.active_graph().and_then(|id| self.session.window(id)).map_or(self.ws.tree_sample.min(n - 1), |w| w.sample);
+        let Some(f) = rfd::FileDialog::new().set_title(format!("Amnis image file for {}", self.session.sample(si).name)).add_filter("Amnis image file", &["cif", "rif"]).pick_file() else { return };
+        self.link_and_open_wall(si, &f.display().to_string(), false);
+    }
+
+    /// File > Open images as a sample (a folder) / Open Amnis .cif: a sample of its own, then its Image Wall.
+    pub(super) fn open_images_dialog(&mut self, cif: bool) {
+        use sf_core::json::Json;
+        let picked = if cif { rfd::FileDialog::new().add_filter("Amnis image file", &["cif", "rif"]).pick_file() } else { rfd::FileDialog::new().set_title("Folder of per-event images (or of one folder per class)").pick_folder() };
+        let Some(p) = picked else { return };
+        match self.im_open_images(&Json::obj().with("path", Json::Str(p.display().to_string()))) {
+            Ok(t) => self.status = t.lines().next().unwrap_or("").to_string(),
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        }
+        let si = self.session.samples().len() - 1;
+        let _ = self.open_tab(si, GateTree::ROOT);
+        if let Err(e) = self.open_image_wall(si, GateTree::ROOT) {
+            self.status = e;
+        }
+    }
+
     /// Link sample `si`'s images, optionally measure them (`Img-` channels), and open its Image Wall beside its plot.
     pub fn link_and_open_wall(&mut self, si: usize, dir: &str, features: bool) {
         use sf_core::json::Json;
@@ -477,6 +507,7 @@ impl App {
         let lay = match layout {
             imaging::Layout::S8Folders => "folders laid out as BD S8 extracts",
             imaging::Layout::PerEventFiles => "one file per event",
+            imaging::Layout::AmnisCif => "an Amnis CIF file",
         };
         theme::caption(ui, format!("{} of {} events have an image · {lay} · {} × {} px · matched by {key}", super::shell::thousands(with), super::shell::thousands(total), size.0, size.1));
         if let Some(c) = synthetic(self.session.sample(w.sample)) {

@@ -106,6 +106,7 @@ impl App {
                 Ok(ToolOutput::ok(s.clone()).with_data(Json::obj().with("state", Json::Str(state.into())).with("text", Json::Str(s))))
             }
             "wait_for_job" => Ok(ToolOutput::ok(self.d_wait(input))),
+            "cancel_job" if self.session.images.deep_job.is_some() => Ok(ToolOutput::ok(format!("Stopping {} after its current batch; the best epoch so far is kept as the classifier (wait_for_job for the report).", self.deep_cancel().unwrap_or_default()))),
             "cancel_job" => Ok(ToolOutput::ok(match self.disc_cancel_jobs() {
                 Some(j) => format!("Stopped waiting for {j}. Its result will be ignored."),
                 None => "Nothing was running.".into(),
@@ -327,14 +328,18 @@ impl App {
 
     /// Collect a finished job and say where things stand.
     pub(super) fn d_status(&mut self) -> String {
-        let running = |app: &Self| app.disc.is_busy() || app.disc.cmp.job_label().is_some();
+        let running = |app: &Self| app.disc.is_busy() || app.disc.cmp.job_label().is_some() || app.session.images.deep_job.is_some();
         let busy = running(self);
         self.status.clear();
         self.poll_jobs();
+        let deep_note = self.deep_poll();
+        if let Some(j) = self.deep_job_label() {
+            return format!("running: {j}");
+        }
         // the map comparisons (cross entropy, groups inside clusters) are collected here too, not only by the window
         self.disc_poll_compare_jobs();
         if busy && !running(self) {
-            self.ai.job_note = Some(self.status.clone());
+            self.ai.job_note = Some(deep_note.unwrap_or_else(|| self.status.clone()));
         }
         if let Some(j) = self.disc.job_label().or_else(|| self.disc.cmp.job_label()) {
             return format!("running: {j}");

@@ -365,6 +365,11 @@ impl App {
 
     fn im_train(&mut self, input: &Json) -> R<String> {
         self.need_samples()?;
+        match text(input, "method").map(str::to_ascii_lowercase).as_deref() {
+            None | Some("classical") | Some("forest") => {}
+            Some("deep") | Some("cnn") | Some("resnet") => return self.im_train_deep(input),
+            Some(o) => return Err(format!("'method' is classical or deep, not {o}")),
+        }
         let name = text(input, "name").ok_or("'name' is required: the classifier's name (used by classify_images)")?.to_string();
         let classes = input.get("classes").and_then(Json::as_arr).filter(|a| a.len() >= 2).ok_or("'classes' is required: at least two {\"label\", \"sample\", \"population\"} entries (the same label may appear for several samples)")?;
         let trees = num(input, "trees").map_or(200, |v| v.clamp(10.0, 2000.0) as usize);
@@ -479,7 +484,18 @@ impl App {
 
     fn im_classify(&mut self, input: &Json) -> R<String> {
         let mname = text(input, "model").ok_or("'model' is required: a classifier made with train_image_classifier")?.to_string();
-        let model = self.session.images.models.get(&mname).cloned().ok_or_else(|| format!("no image classifier {mname}; trained: {}", self.session.images.models.keys().cloned().collect::<Vec<_>>().join(", ")))?;
+        if let Some(note) = self.deep_poll() {
+            self.ai.job_note = Some(note);
+        }
+        if self.session.images.deep_models.contains_key(&mname) {
+            return self.im_classify_deep(&mname, input);
+        }
+        if self.session.images.deep_job.as_ref().is_some_and(|j| j.name == mname) {
+            return Err(format!("{mname} is still training: wait_for_job first"));
+        }
+        let model = self.session.images.models.get(&mname).cloned().ok_or_else(|| {
+            format!("no image classifier {mname}; trained: {}", self.session.images.models.keys().chain(self.session.images.deep_models.keys()).cloned().collect::<Vec<_>>().join(", "))
+        })?;
         let si = self.sample_arg(input)?;
         let node = self.im_node(si, input)?;
         if self.im_link_of(si)?.channel_names != model.channels {
@@ -573,7 +589,25 @@ impl App {
         // which image channels have an object (a non-empty mask), per pool event
         let objs: Vec<Vec<bool>>;
         let mut capped = None;
-        if !img_cols.is_empty() && !flag(input, "recompute", false) {
+        if let Some(mname) = text(input, "model").map(str::to_string) {
+            // the deep classifier's embedding: what the network learned to tell the classes apart by
+            if pool.len() > max_pool {
+                let pick = sf_core::rng::Rng::new(seed).choose_sorted(pool.len(), max_pool);
+                capped = Some(pool.len());
+                pool = pick.into_iter().map(|q| pool[q]).collect();
+            }
+            if !pool.contains(&row) {
+                pool.push(row);
+            }
+            let (kept, e) = self.deep_embeddings(&mname, si, &pool)?;
+            pool = kept;
+            if !pool.contains(&row) {
+                return Err(format!("event {row}'s image could not be read"));
+            }
+            objs = pool.iter().map(|_| vec![true; chans.len()]).collect();
+            feats = e;
+            how = format!("the deep classifier {mname}'s embedding ({} values per image)", feats.first().map_or(0, Vec::len));
+        } else if !img_cols.is_empty() && !flag(input, "recompute", false) {
             // the Img- channels already computed: every event of the population, fast
             let s = self.session.sample(si);
             let d = s.channels.len();

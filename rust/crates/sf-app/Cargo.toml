@@ -21,6 +21,8 @@ eframe = "0.29"
 rfd = "0.15"
 png = "0.18"
 tiff = "0.11"
+zune-jpeg = "0.5"
+sf-deep = { path = "../sf-deep" }
 ab_glyph = "0.2"
 miniz_oxide = "0.8"
 getrandom = "0.2"

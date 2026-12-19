@@ -106,6 +106,18 @@ impl App {
                         ui.close_menu();
                         self.link_images_dialog();
                     }
+                    if item(ui, !self.session.samples().is_empty(), "Link Amnis .cif to this sample…", "") {
+                        ui.close_menu();
+                        self.link_cif_dialog();
+                    }
+                    if item(ui, true, "Open images as a sample…", "") {
+                        ui.close_menu();
+                        self.open_images_dialog(false);
+                    }
+                    if item(ui, true, "Open Amnis .cif / .rif…", "") {
+                        ui.close_menu();
+                        self.open_images_dialog(true);
+                    }
                     ui.separator();
                     if item(ui, true, "New workspace", "") {
                         ui.close_menu();

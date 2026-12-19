@@ -151,10 +151,10 @@ impl Folders {
 }
 
 /// Every command that takes a file, for [`rules`] (ALTRA-1: a hand-written list went out of date).
-const FILE_COMMANDS: [&str; 24] = [
+const FILE_COMMANDS: [&str; 27] = [
     "open_files", "open_workspace", "apply_gating_template", "create_sample_group", "verify_certificate", "check_spectral_library", "save_workspace", "export_statistics", "gating_strategy",
     "save_gating_template", "export_flowjo_workspace", "export_map", "export_plot", "summary_plot", "save_analysis_log", "save_certificate", "save_spectral_library", "export_events", "read_analysis_steps",
-    "link_images", "image_wall", "replay_analysis", "qc_report", "annotate_cells",
+    "link_images", "image_wall", "replay_analysis", "qc_report", "annotate_cells", "open_images", "save_image_classifier", "load_image_classifier",
 ];
 
 /// The rules that hold whatever the folder settings say (told to agents and shown in the F2 panel): which kinds of
@@ -367,7 +367,9 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "read_analysis_steps" | "replay_analysis" => ("path", Read, &["md", "txt", "sfw"]),
         "export_events" => ("folder", Folder, &[]),
         // a folder of images (read, never written), or an Amnis .cif file
-        "link_images" => ("path", ReadFolder, &["cif"]),
+        "link_images" | "open_images" => ("path", ReadFolder, &["cif", "rif"]),
+        "save_image_classifier" => ("path", Write, &["sfdeep"]),
+        "load_image_classifier" => ("path", Read, &["sfdeep"]),
         "image_wall" => ("path", Write, &["png"]),
         _ => return None,
     };

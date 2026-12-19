@@ -394,6 +394,22 @@ impl Session {
         }
     }
 
+    /// Load an FCS file, or open a folder of images / an Amnis `.cif` or `.rif` as a sample of its own.
+    pub fn load_any(&mut self, path: &Path) -> Result<usize, String> {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !path.is_dir() && ext != "cif" && ext != "rif" {
+            return self.load_fcs(path);
+        }
+        let is = crate::imaging::open_image_sample(path, &[])?;
+        if let Some(i) = self.samples.iter().position(|x| x.name == is.sample.name) {
+            return Err(format!("a sample named '{}' is already loaded (#{i})", is.sample.name));
+        }
+        let name = is.sample.name.clone();
+        let i = self.add_sample(is.sample);
+        self.images.links.insert(name, is.link);
+        Ok(i)
+    }
+
     pub fn load_fcs(&mut self, path: &Path) -> Result<usize, String> {
         let s = LoadedSample::from_fcs(path)?;
         if let Some(i) = self.samples.iter().position(|x| x.name == s.name) {
