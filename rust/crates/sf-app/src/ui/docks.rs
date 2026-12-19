@@ -27,8 +27,13 @@ impl Side {
 pub fn sides(m: Module) -> [(Side, Option<&'static str>); 3] {
     let (l, r, b): (Option<&str>, Option<&str>, Option<&str>) = match m {
         Module::Workstation => (Some("Populations"), Some("Inspector"), Some("Statistics table")),
-        Module::Compensation => (Some("Compensation"), None, Some("Check this matrix")),
-        Module::DimReduction | Module::Clustering => (Some("Setup"), Some("Clusters"), None),
+        Module::Compensation => (Some("Compensation"), Some("Applied matrix"), Some("Check this matrix")),
+        Module::Qc => (Some("Files"), Some("Instrument"), None),
+        Module::Assays => (Some("Inputs"), None, None),
+        Module::DimReduction => (Some("Setup"), Some("Clusters"), None),
+        Module::Clustering => (Some("Setup"), Some("Clusters"), Some("Cluster table")),
+        Module::Spectral => (Some("Setup"), Some("Unmixing check"), None),
+        Module::PanelDesigner => (Some("Setup"), None, None),
         Module::Export | Module::Plugins | Module::AnalysisLog => (None, None, None),
         _ => (Some("Setup"), None, None),
     };
@@ -52,7 +57,9 @@ impl Default for DockState {
 /// How a module's docks start: settings and side panels open, tables folded — except the compensation check,
 /// which is part of the screen's job.
 fn default_state(m: Module) -> DockState {
-    DockState { bottom: m == Module::Compensation, ..DockState::default() }
+    // Compensation opens with its matrix check below and the applied matrix beside it, as in the demo
+    // Clustering opens with its cluster table (sizes, stability, MEM labels) under the heat map
+    DockState { bottom: matches!(m, Module::Compensation | Module::Clustering), right: m == Module::Compensation, ..DockState::default() }
 }
 
 impl App {
@@ -76,7 +83,12 @@ impl App {
     }
 
     pub fn has_dock(&self, side: Side) -> Option<&'static str> {
-        sides(self.module).iter().find(|(s, _)| *s == side).and_then(|(_, t)| *t)
+        let own = sides(self.module).iter().find(|(s, _)| *s == side).and_then(|(_, t)| *t);
+        // every screen has a bottom dock: Activity and Jobs live there beside the screen's own bottom panel
+        if side == Side::Bottom {
+            return own.or(Some("Activity"));
+        }
+        own
     }
 
     /// Open or fold one dock of the current module (and leave focus mode).
@@ -116,6 +128,15 @@ impl App {
     /// Draw one dock of the current module inside `ui` (call before the centre). Folded, it is a narrow strip with
     /// its title that opens it again; in focus mode it is not drawn at all.
     pub(super) fn dock(&mut self, ui: &mut egui::Ui, side: Side, default_size: f32, f: impl FnOnce(&mut App, &mut egui::Ui)) {
+        self.dock_inner(ui, side, default_size, f);
+        // a screen without a bottom panel of its own gets the Activity one after its last side dock
+        let last = if sides(self.module)[1].1.is_some() { Side::Right } else { Side::Left };
+        if side == last {
+            self.agent_bottom_dock(ui);
+        }
+    }
+
+    fn dock_inner(&mut self, ui: &mut egui::Ui, side: Side, default_size: f32, f: impl FnOnce(&mut App, &mut egui::Ui)) {
         let Some(title) = self.has_dock(side) else { return };
         let id = egui::Id::new(("dock", self.module, side));
         let frame = egui::Frame::none().fill(theme::panel_2()).inner_margin(egui::Margin::ZERO);
@@ -134,14 +155,47 @@ impl App {
             }
             return;
         }
-        let body = |app: &mut App, ui: &mut egui::Ui| {
-            if dock_header(ui, title, side) {
+        let mut f = Some(f);
+        let mut body = |app: &mut App, ui: &mut egui::Ui| {
+            if side == Side::Bottom {
+                // the bottom dock's header is a row of tabs: the screen's own panel, Activity, Jobs
+                let mut own = |app: &mut App, ui: &mut egui::Ui| {
+                    if let Some(f) = f.take() {
+                        f(app, ui);
+                    }
+                };
+                if app.bottom_tabs(ui, Some(&mut own)) {
+                    app.set_dock(side, false);
+                }
+                return;
+            }
+            if side == Side::Right && app.module == Module::Workstation {
+                // the Workstation's right dock: the Inspector and Gate review as tabs
+                if app.right_tabs(ui) {
+                    app.set_dock(side, false);
+                }
+                if app.ws.review_tab {
+                    egui::ScrollArea::vertical().id_salt(id.with("review")).auto_shrink([false, false]).show(ui, |ui| app.gate_review(ui));
+                    return;
+                }
+            } else if side == Side::Right && matches!(app.module, Module::DimReduction | Module::Clustering) {
+                // Dim. Reduction: Clusters and Quality; Clustering: Clusters and Stability
+                if app.disc_right_tabs(ui) {
+                    app.set_dock(side, false);
+                }
+                if app.disc_second_tab() {
+                    egui::ScrollArea::vertical().id_salt(id.with("second")).auto_shrink([false, false]).show(ui, |ui| app.disc_second_panel(ui));
+                    return;
+                }
+            } else if dock_header(ui, title, side) {
                 app.set_dock(side, false);
             }
             // A dock scrolls when its content is larger than the dock, in BOTH directions. An egui panel otherwise
             // widens to its widest row (a long sample name) and snaps back there after every drag of its edge, so
             // the width the user drags to would never hold.
-            egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| f(app, ui));
+            if let Some(f) = f.take() {
+                egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| f(app, ui));
+            }
         };
         match side {
             Side::Left => {
@@ -167,8 +221,12 @@ impl App {
                 let right_w = 6.0 * 30.0 + 20.0;
                 let left_w = (ui.available_width() - right_w).max(0.0);
                 ui.allocate_ui_with_layout(Vec2::new(left_w, 30.0), Layout::left_to_right(Align::Center), |ui| {
-                    ui.set_clip_rect(ui.max_rect());
+                    let room = ui.max_rect();
+                    ui.set_clip_rect(room);
                     self.module_tools(ui);
+                    // how far the tools ran past their room (hidden under the panel buttons); 0 when they fit.
+                    // The ui's own max_rect grows with what is drawn, so compare with the room it was given.
+                    self.toolbar_overflow = (ui.min_rect().right() - room.right()).max(0.0);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let dark = theme::is_dark();
@@ -216,6 +274,14 @@ impl App {
                     self.compute_statistics();
                 }
             }
+            Module::Qc => {
+                if primary(ui, "Run QC") {
+                    self.run_busy("Scoring every file…", |app| app.run_qc_screen());
+                }
+                ui.checkbox(&mut self.qc.make_gate, "QC pass gate").on_hover_text("Run QC also makes a 'QC pass' population of the events that pass, under All Events in every sample (one undo step each)");
+                ui.separator();
+                self.qc_view_tabs(ui);
+            }
             Module::DimReduction => {
                 if primary(ui, "Run embedding") {
                     self.disc_run_embedding();
@@ -260,6 +326,8 @@ impl App {
                     self.run_kinetics();
                 }
             }
+            Module::Assays => self.assays_tools(ui, busy),
+            Module::PanelDesigner => self.pb_tools(ui, busy),
             Module::Classifier => {
                 if primary(ui, "Run classifier") {
                     self.run_classifier();

@@ -142,21 +142,38 @@ impl Folders {
             Some(v) => v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; "),
         };
         format!(
-            "You may read files from: {}.\nYou may write files to: {}.\n(Set by the user in StreamFLOW's AI agent panel; paths elsewhere are refused.)\n{RULES}",
+            "You may read files from: {}.\nYou may write files to: {}.\n(Set by the user in StreamFLOW's AI agent panel; paths elsewhere are refused.)\n{}",
             l(&self.read),
-            l(&self.write)
+            l(&self.write),
+            rules()
         )
     }
 }
 
-/// The rules that hold whatever the folder settings say (told to agents and shown in the F2 panel).
-pub const RULES: &str = "Always: give full paths (C:\\...\\file.ext); relative, network (\\\\server) and device paths are refused. \
-Each command takes only its own kinds of file: open_files .fcs/.lmd/.wsp, open_workspace and save_workspace .sfw, \
-export_statistics .csv/.xlsx, save_gating_template and apply_gating_template .sfg, export_flowjo_workspace .wsp, \
-gating_strategy and export_plot .png/.svg/.pdf, export_map .csv/.png/.svg/.pdf; export_events writes into a folder. \
-Never written: AppData, StreamFLOW's settings folder, hidden folders (.ssh, .claude, .cursor ...), the Start Menu and \
-Startup folders, and program or script files (.exe, .cmd, .ps1, .js, .lnk ...). An existing file you did not write in \
-this session is replaced only with \"overwrite\": true (ask the user first). Files larger than 4 GB are not opened.";
+/// Every command that takes a file, for [`rules`] (ALTRA-1: a hand-written list went out of date).
+const FILE_COMMANDS: [&str; 27] = [
+    "open_files", "open_workspace", "apply_gating_template", "create_sample_group", "verify_certificate", "check_spectral_library", "save_workspace", "export_statistics", "gating_strategy",
+    "save_gating_template", "export_flowjo_workspace", "export_map", "export_plot", "summary_plot", "save_analysis_log", "save_certificate", "save_spectral_library", "export_events", "read_analysis_steps",
+    "link_images", "image_wall", "replay_analysis", "qc_report", "annotate_cells", "open_images", "save_image_classifier", "load_image_classifier",
+];
+
+/// The rules that hold whatever the folder settings say (told to agents and shown in the F2 panel): which kinds of
+/// file each command takes, from [`file_arg`] itself.
+pub fn rules() -> String {
+    let mut kinds = Vec::new();
+    for t in FILE_COMMANDS {
+        let Some(a) = file_arg(t) else { continue };
+        kinds.push(match a.access {
+            Access::Folder => format!("{t} writes into a folder"),
+            Access::ReadFolder => format!("{t} reads a folder of image files or a {} file", a.exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join("/")),
+            _ => format!("{t} {} {}", if a.access == Access::Read { "reads" } else { "writes" }, a.exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join("/")),
+        });
+    }
+    format!(
+        "Always: give full paths (C:\\...\\file.ext); relative, network (\\\\server) and device paths are refused. Each command takes only its own kinds of file: {}. Never written: AppData, StreamFLOW's settings folder, hidden folders (.ssh, .claude, .cursor ...), the Start Menu and Startup folders, and program or script files (.exe, .cmd, .ps1, .js, .lnk ...). An existing file you did not write in this session is replaced only with \"overwrite\": true (ask the user first). Files larger than 4 GB are not opened.",
+        kinds.join(", ")
+    )
+}
 
 /// The real, absolute path: `..` and `.` removed, links and 8.3 short names resolved through the deepest part that
 /// exists (a file being written does not exist yet).
@@ -263,6 +280,13 @@ const EXECUTABLE: [&str; 40] = [
     "jar", "py", "pyw", "sh", "scf", "appref-ms", "settingcontent-ms", "library-ms", "application",
 ];
 
+/// The file begins "FCS" followed by a version digit ("FCS2.0", "FCS3.1"): an FCS file whatever its name.
+fn has_fcs_magic(p: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 6];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head.starts_with(b"FCS") && head[3].is_ascii_digit() && head[4] == b'.'
+}
+
 fn extension(p: &Path) -> String {
     p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
@@ -306,6 +330,8 @@ pub enum Access {
     Write,
     /// A folder the command writes files into (it names them itself).
     Folder,
+    /// A folder the command reads files from (link_images), or one file of the listed kinds.
+    ReadFolder,
 }
 
 /// A command's file argument: its key, how it is used, and the kinds of file (extensions) it takes.
@@ -321,8 +347,9 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
     use Access::*;
     let (key, access, exts): (&'static str, Access, &'static [&'static str]) = match tool {
         "open_files" => ("paths", Read, &["fcs", "lmd", "wsp"]),
+        "create_sample_group" | "annotate_cells" => ("path", Read, &["csv", "tsv", "txt"]),
         "open_workspace" => ("path", Read, &["sfw", "wsp"]),
-        "apply_gating_template" => ("path", Read, &["sfg"]),
+        "apply_gating_template" => ("path", Read, &["sfg", "xml"]),
         "save_workspace" => ("path", Write, &["sfw"]),
         "export_statistics" => ("path", Write, &["csv", "xlsx"]),
         "gating_strategy" => ("path", Write, &["png", "svg", "pdf"]),
@@ -330,9 +357,20 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "export_flowjo_workspace" => ("path", Write, &["wsp"]),
         "export_map" => ("path", Write, &["csv", "png", "svg", "pdf"]),
         "export_plot" => ("path", Write, &["png", "svg", "pdf"]),
-        "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv"]),
+        "qc_report" => ("path", Write, &["png", "svg", "pdf"]),
+        "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv", "pzfx"]),
         "save_analysis_log" => ("path", Write, &["md", "txt"]),
+        "save_certificate" => ("path", Write, &["json"]),
+        "verify_certificate" => ("path", Read, &["json"]),
+        "save_spectral_library" => ("path", Write, &["sfl"]),
+        "check_spectral_library" => ("path", Read, &["sfl"]),
+        "read_analysis_steps" | "replay_analysis" => ("path", Read, &["md", "txt", "sfw"]),
         "export_events" => ("folder", Folder, &[]),
+        // a folder of images (read, never written), or an Amnis .cif file
+        "link_images" | "open_images" => ("path", ReadFolder, &["cif", "rif"]),
+        "save_image_classifier" => ("path", Write, &["sfdeep"]),
+        "load_image_classifier" => ("path", Read, &["sfdeep"]),
+        "image_wall" => ("path", Write, &["png"]),
         _ => return None,
     };
     Some(FileArg { key, access, exts })
@@ -437,7 +475,9 @@ pub fn check_command(tool: &str, input: &Json, folders: &Folders, created: &Hash
             for p in &paths {
                 folders.check(p, false)?;
                 let ext = extension(p);
-                if !rule.exts.contains(&ext.as_str()) {
+                // CellQuest-era FCS 2.0 files carry no .fcs ("!TNF2598.002"): one that opens with the FCS magic is
+                // still an FCS file (S08-2). Read only after the folder check above has passed.
+                if !rule.exts.contains(&ext.as_str()) && !(rule.exts.contains(&"fcs") && has_fcs_magic(p)) {
                     return Err(format!("refused: {tool} reads only {} files, not '{}'", rule.exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", "), p.display()));
                 }
                 if let Ok(m) = std::fs::metadata(p) {
@@ -472,6 +512,14 @@ pub fn check_command(tool: &str, input: &Json, folders: &Folders, created: &Hash
                 }
                 make_default_dir(p);
                 out.folder = Some(p.clone());
+            }
+        }
+        Access::ReadFolder => {
+            for p in &paths {
+                folders.check(p, false)?;
+                if !p.is_dir() && !rule.exts.contains(&extension(p).as_str()) {
+                    return Err(format!("refused: {tool} reads a folder of images or a {} file, not '{}'", rule.exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", "), p.display()));
+                }
             }
         }
     }
@@ -616,6 +664,12 @@ mod tests {
         assert!(check_command("save_gating_template", &Json::obj().with("path", s(&base.join("t.json"))), &any, &created, None).is_err());
         assert!(check_command("export_plot", &Json::obj().with("path", s(&base.join("p.jpg"))), &any, &created, None).is_err());
         assert!(check_command("open_files", &Json::obj().with("paths", Json::Arr(vec![s(&base.join("id_rsa"))])), &any, &created, None).is_err());
+        // S08-2: a CellQuest FCS 2.0 file without .fcs opens when it starts with the FCS magic; other files do not
+        std::fs::write(base.join("!TNF2598.002"), b"FCS2.0    000058").unwrap();
+        std::fs::write(base.join("notes.002"), b"FCSx is not a header").unwrap();
+        assert!(check_command("open_files", &Json::obj().with("paths", Json::Arr(vec![s(&base.join("!TNF2598.002"))])), &any, &created, None).is_ok());
+        assert!(check_command("open_files", &Json::obj().with("paths", Json::Arr(vec![s(&base.join("notes.002"))])), &any, &created, None).is_err());
+        assert!(check_command("create_sample_group", &Json::obj().with("path", s(&base.join("!TNF2598.002"))), &any, &created, None).is_err(), "only commands that read .fcs take it");
         // a path with spaces around it is checked and used trimmed
         let padded = Json::Str(format!("  {}  ", base.join("s.csv").display()));
         let c = check_command("export_statistics", &Json::obj().with("path", padded).with("populations", Json::Arr(vec![])), &any, &created, None).unwrap();
@@ -671,10 +725,21 @@ mod tests {
             }
             if let Some(r) = file_arg(name) {
                 assert!(props.contains_key(r.key), "{name}");
-                if r.access != Access::Read {
+                if !matches!(r.access, Access::Read | Access::ReadFolder) {
                     assert!(props.contains_key("overwrite"), "{name} writes files: its schema should offer overwrite");
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_file_rules_name_every_command_that_takes_a_file() {
+        let r = rules();
+        for t in super::super::tools::names() {
+            if file_arg(&t).is_some() {
+                assert!(r.contains(&format!("{t} ")), "{t} missing from the rules agents are told: {r}");
+            }
+        }
+        assert!(r.contains("summary_plot writes .png/.svg/.pdf/.csv/.pzfx") && r.contains("create_sample_group reads .csv/.tsv/.txt"), "{r}");
     }
 }

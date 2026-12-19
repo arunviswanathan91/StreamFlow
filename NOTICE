@@ -145,3 +145,101 @@ This product includes or derives from the following third-party work.
    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
+
+7. CyCadas (Luxembourg Institute of Health), MIT License.
+   The threshold, phenotype-tree and differential-abundance logic in
+   rust/crates/sf-core/src/cycadas.rs is ported from CyCadas' R code (R/fct_thresholds.R,
+   R/fct_tree.R, R/fct_da.R, R/fct_expression.R, R/fct_composition.R). The LGPL/GPL libraries
+   CyCadas calls are not ported; each is re-derived from its paper.
+
+   MIT License
+
+   Copyright (c) 2023 Luxembourg Institute of Health
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+8. DAFi-gating (J. Craig Venter Institute), MIT License.
+   The DAFi filtering in rust/crates/sf-core/src/dafi.rs is ported from DAFi-gating's C program
+   (C/DAFi-gating_omp.c: recursive_optimize and the clustering-mode filtering of main).
+
+   MIT License
+
+   Authors: Yu "Max" Qian, Ivan Chang and Bob Sinkovits.
+   Copyright: Author and J. Craig Venter Institute.
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+9. GateMeClass (Caligola et al.), MIT License.
+   The marker-table annotation in rust/crates/sf-core/src/gatemeclass.rs is ported from the
+   GateMeClass R package (R/GateMeClass.R: generate_set_values, parse_marker_table,
+   set_marker_expression, set_marker_expression_GMM, cell_classification). The mixture fit is
+   StreamFLOW's own.
+
+   MIT License
+
+   Copyright (c) 2023 Simone Caligola
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+10. Bio-Formats (Open Microscopy Environment), BSD 2-Clause (components/formats-bsd).
+   StreamFLOW's reader for Amnis ImageStream / FlowSight .cif and .rif files
+   (rust/crates/sf-app/src/cif.rs) was written from the description of the file layout and
+   its two compressions in Bio-Formats' FlowSightReader. No Bio-Formats code is included.
+
+11. deepometry (Broad Institute, Carpenter lab), BSD 3-Clause.
+   The preparation of per-event images for the deep image classifier
+   (rust/crates/sf-deep/src/prep.rs: per-channel 0.5-99.5 percentile clipping, cropping or
+   padding with noise drawn from the image border) follows the method deepometry describes.
+   No deepometry code is included.
+
+12. burn (Tracel AI), MIT OR Apache-2.0.
+   The deep image classifier (rust/crates/sf-deep) is built on the burn deep-learning
+   framework; its licence texts are in THIRD-PARTY-NOTICES.txt with the other crates.

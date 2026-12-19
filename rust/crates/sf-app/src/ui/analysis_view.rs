@@ -37,6 +37,8 @@ pub struct State {
     pub annexin_channel: String,
     pub pi_channel: String,
     pub dj_fox: bool,
+    /// The optional parts of the cell-cycle model (plan D6): free G2/G1 ratio, Poisson weights, quadratic S, debris.
+    pub cycle_model: sf_core::analysis::CycleOptions,
     pub use_hint: bool,
     pub mu_hint: f64,
     /// Cell cycle: start the fit from a G2/M peak position instead (G0/G1 is then half of it).
@@ -83,6 +85,7 @@ impl Default for State {
             annexin_channel: String::new(),
             pi_channel: String::new(),
             dj_fox: true,
+            cycle_model: Default::default(),
             use_hint: false,
             mu_hint: 0.0,
             use_g2_hint: false,
@@ -193,6 +196,7 @@ impl App {
                 bins: Some(self.ana.cycle_bins.clamp(64, 1024)),
                 mu_g1_hint: if self.ana.use_hint && self.ana.mu_hint > 0.0 { Some(self.ana.mu_hint) } else { None },
                 mu_g2_hint: if self.ana.use_g2_hint && self.ana.g2_hint > 0.0 { Some(self.ana.g2_hint) } else { None },
+                ..self.ana.cycle_model.clone()
             };
             cell_cycle(&v, if self.ana.dj_fox { CycleModel::DeanJettFox } else { CycleModel::Watson }, &opt)
         });
@@ -691,7 +695,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(label);
                 super::theme::combo(id.to_string()).width(170.0).selected_text(cur.clone()).show_ui(ui, |ui| {
-                    for c in &chans {
+                    let q = super::theme::param_search(ui, id, chans.len(), true);
+                    for c in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
                         if ui.selectable_label(c == cur, c.as_str()).clicked() {
                             *cur = c.clone();
                         }
@@ -705,6 +710,13 @@ impl App {
                 theme::section(ui, "Model");
                 ui.radio_value(&mut self.ana.dj_fox, true, "Dean–Jett–Fox (G2/M width free)");
                 ui.radio_value(&mut self.ana.dj_fox, false, "Watson pragmatic (G2/M width = 2 × G1)");
+                ui.checkbox(&mut self.ana.cycle_model.free_ratio, "Fit the G2/G1 ratio (1.6–2.4)").on_hover_text("Otherwise G2/M sits at exactly twice G0/G1; dye binding and instrument linearity often make it 1.9–2.1");
+                ui.checkbox(&mut self.ana.cycle_model.poisson_weights, "Poisson weights").on_hover_text("Weight each bin by its counting error, so the tall G0/G1 peak does not drown the S phase");
+                let mut quad = self.ana.cycle_model.s_shape == sf_core::analysis::SShape::Quadratic;
+                if ui.checkbox(&mut quad, "Curved S phase (quadratic)").on_hover_text("S phase as a non-negative second-degree polynomial between the peaks (Dean, Jett & Fox), not a flat plateau").changed() {
+                    self.ana.cycle_model.s_shape = if quad { sf_core::analysis::SShape::Quadratic } else { sf_core::analysis::SShape::Flat };
+                }
+                ui.checkbox(&mut self.ana.cycle_model.debris, "Fit debris").on_hover_text("An exponential debris component falling from zero; it is left out of the phase percentages and reported on its own");
                 ui.checkbox(&mut self.ana.use_hint, "Start from a G0/G1 peak position");
                 if self.ana.use_hint {
                     ui.add(egui::DragValue::new(&mut self.ana.mu_hint).speed(100.0).range(0.0..=1e9));
@@ -798,6 +810,9 @@ impl App {
             frame.line(ui, x, &r.g1, G1, 1.6);
             frame.line(ui, x, &r.s, S_PHASE, 1.6);
             frame.line(ui, x, &r.g2, G2, 1.6);
+            if r.debris_pct.is_some() {
+                frame.line(ui, x, &r.debris, egui::Color32::GRAY, 1.2);
+            }
             frame.line(ui, x, &r.total, FIT, 1.8);
             for (b, name) in [(r.boundaries[1], "G0/G1 | S"), (r.boundaries[2], "S | G2/M")] {
                 frame.vline(ui, b, Color32::from_gray(150), name);
@@ -809,7 +824,7 @@ impl App {
                 phase_card(ui, "G2/M", r.g2_pct, G2, Some(r.cv_g2));
             });
             ui.add_space(6.0);
-            ui.label(format!("G0/G1 peak {:.0} · G2/M peak {:.0} · R² {:.4} · RMSE {:.2}", r.mu_g1, r.mu_g2, r.r2, r.rmse));
+            ui.label(format!("G0/G1 peak {:.0} · G2/M peak {:.0} (ratio {:.2}) · R² {:.4} · RMSE {:.2}{}", r.mu_g1, r.mu_g2, r.ratio, r.r2, r.rmse, r.debris_pct.map(|d| format!(" · debris {d:.1} % of events, left out")).unwrap_or_default()));
             if r.r2 < 0.8 {
                 ui.label(RichText::new(format!("Poor fit (R² {:.2}). This histogram does not look like a DNA-content distribution with a G0/G1 and a G2/M peak, so the phase percentages are not reliable. Check the channel, gate single cells first, or place the G0/G1 peak by hand.", r.r2)).color(theme::warn()));
             }
@@ -843,6 +858,8 @@ impl App {
                 big_number(ui, "Division index", format!("{:.2}", r.di));
                 big_number(ui, "Proliferation index", format!("{:.2}", r.pi));
                 big_number(ui, "% divided", format!("{:.1}", r.pct_divided));
+                big_number(ui, "Expansion index", format!("{:.2}", r.ei));
+                big_number(ui, "Replication index", format!("{:.2}", r.ri));
             });
             ui.add_space(8.0);
             egui::Grid::new("gen_tbl").num_columns(3).spacing([24.0, 4.0]).show(ui, |ui| {
@@ -859,7 +876,7 @@ impl App {
             });
             theme::caption(ui, "Indices use the precursor cohort of each generation (cells ÷ 2^generation), so they are not biased by the doubling in cell number.");
             if ui.button("Copy results").clicked() {
-                let mut t = format!("sample\t{label}\nDI\t{:.3}\nPI\t{:.3}\n% divided\t{:.2}\n", r.di, r.pi, r.pct_divided);
+                let mut t = format!("sample\t{label}\nDI\t{:.3}\nPI\t{:.3}\n% divided\t{:.2}\nEI\t{:.3}\nRI\t{:.3}\n", r.di, r.pi, r.pct_divided, r.ei, r.ri);
                 for g in &r.generations {
                     t += &format!("generation {}\t{:.0}\t{:.2}\n", g.gen, g.count, g.pct);
                 }
@@ -895,7 +912,9 @@ impl App {
                 y0 = y0.min(b);
                 y1 = y1.max(b);
             }
-            let frame = Frame::new(rect, x0, x1.max(x0 + 1e-9), y0, y1.max(y0 + 1e-9));
+            let mut frame = Frame::new(rect, x0, x1.max(x0 + 1e-9), y0, y1.max(y0 + 1e-9));
+            frame.cofactor = cof.max(0.0);
+            frame.titles = Some((app.session.channel_label(&a_ch), app.session.channel_label(&p_ch)));
             frame.draw_axes(ui);
             let (mut tx, mut ty) = (tf(r.annexin_threshold), tf(r.pi_threshold));
             // the two threshold lines can be dragged; percentages are recomputed on all events on release
@@ -955,7 +974,7 @@ impl App {
                 };
                 painter.text(Pos2::new(rect.left() + fx * rect.width(), rect.top() + fy * rect.height()), Align2::CENTER_CENTER, format!("{txt}\n{pct:.1}%"), FontId::proportional(12.0), theme::plot_ink());
             }
-            ui.label(RichText::new(format!("x: {a_ch}   y: {p_ch}   (arcsinh display, {} of {} events drawn)", pts.len(), r.n)).size(11.0).color(theme::muted()));
+            ui.label(RichText::new(format!("x: {a_ch}   y: {p_ch}   (arcsinh display, ticks in data values; {})", super::banner::subsample_text(pts.len(), r.n).unwrap_or_else(|| format!("all {} events drawn", pts.len())))).size(11.0).color(theme::muted()));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 phase_card(ui, "Live", q.live, G1, None);
@@ -1033,11 +1052,16 @@ pub(super) struct Frame {
     pub(super) y0: f64,
     pub(super) y1: f64,
     pub(super) x_ticks: bool,
+    /// The arcsinh cofactor the axes are drawn in (0 = linear): tick labels then show data values, not arcsinh
+    /// numbers (FR-19).
+    pub(super) cofactor: f64,
+    /// Axis titles (x, y), drawn under the x axis and beside the y axis.
+    pub(super) titles: Option<(String, String)>,
 }
 
 impl Frame {
     pub(super) fn new(outer: Rect, x0: f64, x1: f64, y0: f64, y1: f64) -> Frame {
-        Frame { rect: Rect::from_min_max(Pos2::new(outer.left() + 46.0, outer.top() + 10.0), Pos2::new(outer.right() - 12.0, outer.bottom() - 24.0)), x0, x1, y0, y1, x_ticks: true }
+        Frame { rect: Rect::from_min_max(Pos2::new(outer.left() + 46.0, outer.top() + 10.0), Pos2::new(outer.right() - 12.0, outer.bottom() - 24.0)), x0, x1, y0, y1, x_ticks: true, cofactor: 0.0, titles: None }
     }
     /// The data position of a screen point (the inverse of [`Frame::to_screen`]).
     pub(super) fn to_data(&self, p: Pos2) -> (f64, f64) {
@@ -1054,16 +1078,23 @@ impl Frame {
     pub(super) fn draw_axes(&self, ui: &egui::Ui) {
         let p = ui.painter();
         let grid = Stroke::new(1.0_f32, theme::plot_grid());
+        // ticks in data values: on an arcsinh axis, the value each grid line stands for
+        let value = |t: f64| if self.cofactor > 0.0 { self.cofactor * t.sinh() } else { t };
         for k in 0..=4 {
             let f = k as f32 / 4.0;
             let (y, x) = (self.rect.bottom() - f * self.rect.height(), self.rect.left() + f * self.rect.width());
             p.line_segment([Pos2::new(self.rect.left(), y), Pos2::new(self.rect.right(), y)], grid);
-            p.text(Pos2::new(self.rect.left() - 4.0, y), Align2::RIGHT_CENTER, short(self.y0 + (self.y1 - self.y0) * f as f64), FontId::proportional(10.0), theme::muted());
+            p.text(Pos2::new(self.rect.left() - 4.0, y), Align2::RIGHT_CENTER, short(value(self.y0 + (self.y1 - self.y0) * f as f64)), FontId::proportional(10.0), theme::muted());
             if self.x_ticks {
-                p.text(Pos2::new(x, self.rect.bottom() + 3.0), Align2::CENTER_TOP, short(self.x0 + (self.x1 - self.x0) * f as f64), FontId::proportional(10.0), theme::muted());
+                p.text(Pos2::new(x, self.rect.bottom() + 3.0), Align2::CENTER_TOP, short(value(self.x0 + (self.x1 - self.x0) * f as f64)), FontId::proportional(10.0), theme::muted());
             }
         }
         p.rect_stroke(self.rect, 0.0, Stroke::new(1.0_f32, theme::plot_axis()));
+        if let Some((xt, yt)) = &self.titles {
+            // inside the frame's corners: below the axis the tick labels take all the room there is
+            p.text(Pos2::new(self.rect.right() - 4.0, self.rect.bottom() - 3.0), Align2::RIGHT_BOTTOM, xt, FontId::proportional(11.0), theme::plot_ink());
+            p.text(Pos2::new(self.rect.left() + 4.0, self.rect.top() + 2.0), Align2::LEFT_TOP, yt, FontId::proportional(11.0), theme::plot_ink());
+        }
     }
     pub(super) fn bars(&self, ui: &egui::Ui, x: &[f64], y: &[f64], colour: Color32) {
         let p = ui.painter_at(self.rect);

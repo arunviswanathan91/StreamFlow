@@ -50,6 +50,10 @@ pub struct WspSample {
     pub name: String,
     /// File name (not path) of the FCS file, URL-decoded from the workspace's `DataSet uri`.
     pub file_name: Option<String>,
+    /// The full local path FlowJo recorded (`DataSet uri="file:/C:/..."`), when it is a plain absolute path on a local
+    /// drive: no network share, no `..`, no device path. The importer tries it after the workspace's own folder, and
+    /// the agent-folder rules still decide whether it may be opened.
+    pub uri_path: Option<String>,
     pub comp: Option<CompSpec>,
     pub transforms: HashMap<String, TransformSpec>,
     pub tree: GateTree,
@@ -104,6 +108,35 @@ pub fn bare_file_name(s: &str) -> Option<String> {
     } else {
         Some(last.to_string())
     }
+}
+
+/// The local absolute path in a `file:` URI, or None: "file:/C:/data/x.fcs", "file:///C:/data/x.fcs" and
+/// "file:/Users/me/x.fcs" (macOS) give a path; a network share ("file://server/...", a decoded "\\server"), a
+/// relative path, any ".." part or a device path ("\\?\\", "\\.\\") give None.
+pub fn local_uri_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file:")?;
+    // "file://host/path" names a host unless the host is empty ("file:///C:/...")
+    let rest = match rest.strip_prefix("//") {
+        Some(r) if r.starts_with('/') => r,
+        Some(_) => return None,
+        None => rest,
+    };
+    let p = url_decode(rest);
+    if p.contains('\0') || p.starts_with("//") || p.starts_with("\\\\") {
+        return None;
+    }
+    let b = p.as_bytes();
+    // "/C:/x" -> "C:/x"; a drive path, or an absolute POSIX path
+    let p = if b.len() > 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && (b[3] == b'/' || b[3] == b'\\') { p[1..].to_string() } else { p };
+    let b = p.as_bytes();
+    let drive = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\');
+    if !(drive || (cfg!(not(windows)) && p.starts_with('/'))) {
+        return None;
+    }
+    if p.split(['/', '\\']).any(|part| part == ".." || part == ".") || p.chars().skip(2).any(|c| c == ':') {
+        return None;
+    }
+    Some(p)
 }
 
 fn parse_transforms(el: &Element, warnings: &mut Vec<String>) -> (HashMap<String, TransformSpec>, BTreeSet<String>) {
@@ -486,6 +519,7 @@ pub fn parse_wsp(text: &str) -> Result<Vec<WspSample>, WspError> {
             .child("DataSet")
             .and_then(|d| d.attr("uri"))
             .and_then(|u| bare_file_name(&url_decode(u.rsplit('/').next().unwrap_or(u))));
+        let uri_path = sample.child("DataSet").and_then(|d| d.attr("uri")).and_then(local_uri_path);
         let (transforms, unusable) = sample.child("Transformations").map(|t| parse_transforms(t, &mut warnings)).unwrap_or_default();
         let comp = match sample.child("spilloverMatrix") {
             Some(m) => match parse_comp(m) {
@@ -499,7 +533,7 @@ pub fn parse_wsp(text: &str) -> Result<Vec<WspSample>, WspError> {
         };
         let mut ctx = Ctx { transforms: &transforms, unusable: &unusable, built: HashMap::new() };
         let (tree, flowjo_counts, auto_gates) = import_tree(node, &mut ctx, &mut warnings);
-        out.push(WspSample { name, file_name, comp, transforms: transforms.clone(), tree, flowjo_counts, auto_gates, warnings });
+        out.push(WspSample { name, file_name, uri_path, comp, transforms: transforms.clone(), tree, flowjo_counts, auto_gates, warnings });
     }
     Ok(out)
 }
@@ -590,6 +624,15 @@ mod tests {
         assert_eq!(bare_file_name("C:x.fcs").as_deref(), Some("x.fcs"));
         assert_eq!(bare_file_name(".."), None);
         assert_eq!(bare_file_name("dir/"), None);
+    }
+
+    #[test]
+    fn only_a_plain_local_path_in_a_uri_is_kept() {
+        assert_eq!(local_uri_path("file:/C:/data/run%201/x.fcs").as_deref(), Some("C:/data/run 1/x.fcs"));
+        assert_eq!(local_uri_path("file:///D:/x.fcs").as_deref(), Some("D:/x.fcs"));
+        for bad in ["file://server/share/x.fcs", "file:%5C%5Cserver%5Cshare%5Cx.fcs", "file:/C:/a/../b/x.fcs", "file:x.fcs", "http://h/x.fcs", "file:/C:/x.fcs:stream", "file:%2F%2Fserver/x.fcs"] {
+            assert_eq!(local_uri_path(bad), None, "{bad}");
+        }
     }
 
     #[test]

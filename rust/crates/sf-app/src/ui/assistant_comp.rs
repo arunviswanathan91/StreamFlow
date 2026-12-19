@@ -42,6 +42,76 @@ pub fn matrix_table(m: &CompInfo) -> String {
     out
 }
 
+/// The matrix's condition number and its most similar signature pairs (cosine of the spillover rows, 0.8 or more,
+/// most similar first). The Compensation screen and compute_compensation both read this.
+#[derive(Debug, Clone)]
+pub struct Quality {
+    pub condition: f64,
+    pub similar: Vec<(String, String, f64)>,
+}
+
+pub fn quality(spill: &[f64], d: usize, dets: &[String]) -> Quality {
+    let condition = match sf_core::linalg::singular_values(spill, d, d) {
+        Ok(sv) if !sv.is_empty() => {
+            let (mx, mn) = (sv.iter().cloned().fold(f64::MIN, f64::max), sv.iter().cloned().fold(f64::MAX, f64::min));
+            if mn > 0.0 { mx / mn } else { f64::INFINITY }
+        }
+        _ => f64::NAN,
+    };
+    let cos = crate::comp_wizard::cosine_matrix(spill, d);
+    let mut pairs: Vec<(f64, usize, usize)> = (0..d).flat_map(|i| ((i + 1)..d).map(move |j| (i, j))).map(|(i, j)| (cos[i * d + j], i, j)).collect();
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let similar = pairs.iter().take_while(|p| p.0 >= 0.8).map(|(c, i, j)| (short(&dets[*i]), short(&dets[*j]), *c)).collect();
+    Quality { condition, similar }
+}
+
+/// How a condition number reads: under 10 stable, under 30 acceptable, else poorly conditioned.
+pub fn condition_word(c: f64) -> &'static str {
+    if c < 10.0 { "stable" } else if c < 30.0 { "acceptable" } else { "poorly conditioned: compensation will amplify noise" }
+}
+
+fn quality_lines(spill: &[f64], d: usize, dets: &[String]) -> String {
+    let q = quality(spill, d, dets);
+    let similar: Vec<String> = q.similar.iter().map(|(a, b, c)| format!("{a} and {b} {c:.2}")).collect();
+    format!(
+        "Condition number {:.1} ({}). {}",
+        q.condition,
+        condition_word(q.condition),
+        if similar.is_empty() { "No two signatures are similar (all cosines below 0.8).".to_string() } else { format!("Similar signatures (cosine >= 0.8; hard to tell apart): {}.", similar.join(", ")) }
+    )
+}
+
+/// What the last compute_compensation measured, kept for the Compensation screen (its panels read these numbers and
+/// never compute their own).
+#[derive(Debug, Clone, Default)]
+pub struct CompReport {
+    /// The method key compute_compensation was given (refined, huber, ols, medians, slope) and its label.
+    pub method: String,
+    pub method_label: String,
+    pub population: String,
+    /// One row per control; empty for medians and slope, which do not report per control.
+    pub controls: Vec<ControlRow>,
+    pub rounds: usize,
+    pub residual_slope: f64,
+    /// Spillover spreading, from → into and the value, largest first; None when the method does not measure it.
+    pub spreading: Option<Vec<(String, String, f64)>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlRow {
+    pub sample: usize,
+    pub name: String,
+    pub detector: String,
+    pub n_events: usize,
+    pub n_clean: usize,
+    pub n_pos: usize,
+    pub pos_min: f64,
+    pub stain_index: f64,
+    /// Badge labels, and whether one makes the control unusable.
+    pub warnings: Vec<String>,
+    pub blocks: bool,
+}
+
 fn short(d: &str) -> String {
     d.trim_end_matches("-A").to_string()
 }
@@ -79,7 +149,7 @@ impl App {
 
     /// The sample's raw detector values for the events of `input.population`, as a sample of its own
     /// (`None` when no population is given, or it is All Events).
-    fn gated_copy(&mut self, si: usize, input: &Json) -> R<Option<LoadedSample>> {
+    pub(super) fn gated_copy(&mut self, si: usize, input: &Json) -> R<Option<LoadedSample>> {
         let path: Vec<String> = match input.get("population").and_then(Json::as_arr) {
             Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
             _ => return Ok(None),
@@ -89,7 +159,7 @@ impl App {
 
     /// The unstained tube that sets the positive cut: `unstained` (a sample number, or -1 for none), else the first
     /// sample named unstained with the same detectors as `like`. Gated to the same population as the controls.
-    fn unstained_for(&mut self, input: &Json, like: usize) -> R<Option<(usize, LoadedSample)>> {
+    pub(super) fn unstained_for(&mut self, input: &Json, like: usize) -> R<Option<(usize, LoadedSample)>> {
         let n = self.session.samples().len();
         let si = match input.get("unstained").and_then(Json::as_f64) {
             Some(v) if v < 0.0 => return Ok(None),
@@ -152,7 +222,12 @@ impl App {
                 Some(Err(e)) => format!("file matrix unreadable ({e})"),
                 None => "no matrix in the file".into(),
             };
-            let applied = s.comp.as_ref().map_or("not compensated".to_string(), |c| format!("compensated ({}, {} detectors)", c.source, c.detectors.len()));
+            let pre = s.precompensated();
+            let applied = match &s.comp {
+                Some(c) => format!("compensated ({}, {} detectors)", c.source, c.detectors.len()),
+                None if !pre.is_empty() => format!("already compensated in the file ({} channel(s) such as {}; do not compensate again)", pre.len(), pre[0]),
+                None => "not compensated".to_string(),
+            };
             out.push_str(&format!("  {i}: {} - {applied}; {embedded}\n", s.name));
         }
         let s = self.session.sample(si);
@@ -163,7 +238,16 @@ impl App {
         };
         match m {
             Some(m) => out.push_str(&format!("Sample {si} matrix, {what}:\n{}", matrix_table(&m))),
-            None => out.push_str(&format!("Sample {si} has no matrix; detectors that can be compensated: {}\n", detectors(s.base_channels()).join(", "))),
+            None => {
+                let pre = s.precompensated();
+                let raw = detectors(s.base_channels());
+                if !pre.is_empty() {
+                    out.push_str(&format!("Sample {si} has no matrix, and its file already holds {} compensated or unmixed channel(s) ({}): gate on them, do not compensate them again; check_compensation judges them as they are.\n", pre.len(), pre.join(", ")));
+                }
+                if !raw.is_empty() {
+                    out.push_str(&format!("Sample {si}{} raw detectors that can be compensated: {}\n", if pre.is_empty() { " has no matrix;" } else { "'s" }, raw.join(", ")));
+                }
+            }
         }
         if let Some(e) = &self.comp.matrix {
             if s.comp.as_ref() != Some(e) {
@@ -190,6 +274,7 @@ impl App {
             [one] => format!("Detectors: {}\n", one.join(", ")),
             many => format!("The samples have {} different detector sets (panels):\n{}\n", many.len(), many.iter().map(|d| format!("  {}", d.join(", "))).collect::<Vec<_>>().join("\n")),
         };
+        let mut stained_samples: Vec<(usize, String, String)> = Vec::new();
         for i in 0..self.session.samples().len() {
             let s = self.session.sample(i);
             let dets = detectors(s.base_channels());
@@ -197,19 +282,17 @@ impl App {
             let by_signal = detector_from_signal(s, &dets);
             let looks_unstained = { let n = s.name.to_ascii_lowercase(); n.contains("unstain") || n.contains("blank") || n.contains("neg") };
             // an FMO (fluorescence minus one) is a control too, not a sample: it is stained with every dye but one
-            let fmo = s.name.to_ascii_lowercase().contains("fmo");
-            if fmo {
-                // the marker it leaves out, as the name says: "TREG_CD4 FMO_012" -> CD4, "TREG_CD197FMO_011" -> CD197
-                let marker = s
-                    .name
-                    .trim_end_matches(".fcs")
-                    .split(|c: char| c == '_' || c == ' ' || c == '-')
-                    .filter(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()))
-                    .map(|w| if w.to_ascii_lowercase().ends_with("fmo") { w[..w.len() - 3].to_string() } else { w.to_string() })
-                    .filter(|w| !w.is_empty())
-                    .last()
-                    .unwrap_or_default();
+            if crate::positivity::is_fmo_name(&s.name) {
+                // the marker it leaves out, as the name says, matched to the panel's own marker names: "TREG_CD4 FMO_012"
+                // -> CD4, "TREG_CD197FMO_011" -> CD197, "FMO CD25_Unmixed" -> CD25, "FMO live dead_Unmixed" -> live dead
+                let panel: Vec<String> = s.labels.iter().zip(&s.channels).filter(|(l, c)| !l.trim().is_empty() && !l.eq_ignore_ascii_case(c)).map(|(l, _)| l.trim().to_string()).collect();
+                let marker = crate::positivity::fmo_marker(&s.name, &panel).unwrap_or_default();
                 out.push_str(&format!("  {i}: {} - FMO control{} (every dye but one: a threshold control for that marker, not a single stain or a sample)\n", s.name, if marker.is_empty() { String::new() } else { format!(", by its name for {marker}") }));
+                continue;
+            }
+            if crate::positivity::is_fmo_reference_name(&s.name) {
+                // "PBMC multicolor for FMOs": the full stain the FMO tubes are compared with (validation B-1)
+                out.push_str(&format!("  {i}: {} - fully stained sample, named as the reference for the FMO tubes (not a control)\n", s.name));
                 continue;
             }
             let verdict = match (&by_name, &by_signal) {
@@ -217,10 +300,30 @@ impl App {
                 (Some(a), Some(b)) => format!("named for {a}, but its brightest detector is {b}: check"),
                 (Some(a), None) => format!("named for {a}"),
                 (None, _) if looks_unstained => "unstained control".to_string(),
-                (None, Some(b)) => format!("not named as a control (brightest detector {b}); probably a stained sample"),
+                (None, Some(b)) => {
+                    stained_samples.push((i, s.name.clone(), b.clone()));
+                    continue;
+                }
                 (None, None) => "no fluorescence detectors".into(),
             };
             out.push_str(&format!("  {i}: {} - {verdict}\n", s.name));
+        }
+        // the stained samples: listed when few, summed up when many (ALTRA-10: 90 lines for an experiment of samples)
+        match stained_samples.len() {
+            0 => {}
+            k if k <= 6 => {
+                for (i, name, b) in &stained_samples {
+                    out.push_str(&format!("  {i}: {name} - not named as a control (brightest detector {b}); probably a stained sample\n"));
+                }
+            }
+            k => out.push_str(&format!(
+                "  {k} samples are not named as controls and look like stained samples ({}{}).\n",
+                stained_samples.iter().take(5).map(|(i, n, _)| format!("{i} {n}")).collect::<Vec<_>>().join(", "),
+                if k > 5 { ", ..." } else { "" }
+            )),
+        }
+        if !stained_samples.is_empty() && stained_samples.len() == self.session.samples().len() {
+            out.push_str("No single-stain, FMO or unstained tube is among the samples: compensation cannot be computed from controls here (use the files' own matrices, or estimate_spillover from tube pairs).\n");
         }
         Ok(out.trim_end().to_string())
     }
@@ -351,7 +454,10 @@ impl App {
         let est = match input.get("method").and_then(Json::as_str).unwrap_or("medians") {
             "slope" => Estimator::Slope,
             "medians" => Estimator::Medians,
-            m => return Err(format!("unknown method '{m}' (medians or slope)")),
+            "refined" => return self.c_compute_wizard(input, &controls, crate::comp_wizard::Method::Refined),
+            "huber" => return self.c_compute_wizard(input, &controls, crate::comp_wizard::Method::Huber),
+            "ols" | "least_squares" => return self.c_compute_wizard(input, &controls, crate::comp_wizard::Method::LeastSquares),
+            m => return Err(format!("unknown method '{m}' (medians, slope, refined, huber or ols)")),
         };
         // only the detectors that have a control are compensated
         let used: Vec<String> = dets.iter().filter(|d| controls.iter().any(|(_, c)| c == *d)).cloned().collect();
@@ -369,6 +475,7 @@ impl App {
         }
         self.comp.use_matrix(r.matrix.clone(), r.notes.clone());
         self.comp.for_sample = Some(controls[0].0);
+        self.comp.report = Some(CompReport { method: if est == Estimator::Slope { "slope" } else { "medians" }.into(), method_label: est.label().into(), population: population_note(input), ..CompReport::default() });
         match input.get("apply_to").and_then(Json::as_str).unwrap_or("none") {
             "none" => out.push_str("It is in the Compensation editor, not applied. Check it with check_compensation (matrix \"editor\") on the controls, then apply_compensation."),
             target => {
@@ -379,8 +486,126 @@ impl App {
                 out.push_str(&self.apply_matrix(&r.matrix, &samples, Mode::Standard));
             }
         }
+        out.push_str(&format!("\n{}", quality_lines(&r.matrix.spill, r.matrix.detectors.len(), &r.matrix.detectors)));
+        out.push_str(&self.physics_note(&r.matrix));
+        out.push_str(&self.refcheck_line(input, &controls, &r.matrix));
+        out.push_str(" Spillover spreading is measured by methods refined, huber and ols (or see check_compensation).");
         self.status = format!("AI agent computed a {0}×{0} compensation matrix from {1} control(s).", used.len(), controls.len());
         Ok(out)
+    }
+
+    /// compute_compensation with the wizard's regression methods: robust regression with refinement (AutoSpill-style),
+    /// Huber, or least squares; per-control negative/positive limits; and the quality the wizard measures (per-control
+    /// report, spillover spreading, signature similarity, condition number).
+    fn c_compute_wizard(&mut self, input: &Json, controls: &[(usize, String)], method: crate::comp_wizard::Method) -> R<String> {
+        use crate::comp_wizard::{compute, CleanMode, ControlSetup, NegSource, Options, SplitMethod};
+        let n = self.session.samples().len();
+        let dets = detectors(self.session.sample(controls[0].0).base_channels());
+        let used: Vec<String> = dets.iter().filter(|d| controls.iter().any(|(_, c)| c == *d)).cloned().collect();
+        let gated_input = input.get("population").and_then(Json::as_arr).is_some_and(|a| !a.is_empty());
+        // per-control limits set by hand: [{"sample", "detector", "negative_max", "positive_min"}]
+        let manual = |s: usize| -> Option<(f64, f64)> {
+            let c = input.get("controls")?.as_arr()?.iter().find(|c| c.get("sample").and_then(Json::as_f64) == Some(s as f64))?;
+            let (nm, pm) = (c.get("negative_max").and_then(Json::as_f64), c.get("positive_min").and_then(Json::as_f64));
+            match (nm, pm) {
+                (Some(a), Some(b)) => Some((a, b)),
+                (Some(a), None) => Some((a, a)),
+                (None, Some(b)) => Some((b, b)),
+                _ => None,
+            }
+        };
+        let setups: Vec<ControlSetup> = controls.iter().map(|(s, d)| ControlSetup { sample: *s, detector: d.clone(), manual: manual(*s), neg: None, scatter: None }).collect();
+        let mut owned: Vec<Option<LoadedSample>> = (0..n).map(|i| if controls.iter().any(|(c, _)| *c == i) { self.gated_copy(i, input) } else { Ok(None) }).collect::<R<_>>()?;
+        let unst = self.unstained_for(input, controls[0].0)?;
+        if let Some((u, g)) = &unst {
+            owned[*u] = Some(g.clone());
+        }
+        let refs: Vec<&LoadedSample> = (0..n).map(|i| owned[i].as_ref().unwrap_or_else(|| self.session.sample(i))).collect();
+        let opt = Options {
+            method,
+            split: SplitMethod::Auto,
+            // a population given by the agent is already the clean cells; otherwise the wizard keeps the dominant scatter population
+            clean: if gated_input { CleanMode::Off } else { CleanMode::Dominant(0.12) },
+            negative: unst.as_ref().map_or(NegSource::Own, |(u, _)| NegSource::Unstained(*u)),
+            scatter_axes: None,
+        };
+        let r = compute(&refs, &setups, &used, &opt)?;
+        let mut out = format!("Computed from {} control(s) with {}, {}:\n{}", controls.len(), method.label(), population_note(input), matrix_table(&r.matrix));
+        out.push_str("Controls:\n");
+        for c in &r.reports {
+            let badges: Vec<&str> = c.badges.iter().filter(|b| !(gated_input && **b == crate::comp_wizard::Badge::NoScatterCleanup)).map(|b| b.label()).collect();
+            out.push_str(&format!(
+                "  sample {} ({}) on {}: {} of {} events used, {} positive above {}, {} negative up to {}, stain index {:.1}{}\n",
+                c.sample,
+                self.session.sample(c.sample).name,
+                short(&c.detector),
+                c.n_clean,
+                c.n_events,
+                c.n_pos,
+                super::assistant_tools::fmt_val(c.pos_min),
+                c.n_neg,
+                super::assistant_tools::fmt_val(c.neg_max),
+                c.stain_index,
+                if badges.is_empty() { String::new() } else { format!(" — {}", badges.join("; ")) }
+            ));
+        }
+        if r.rounds > 0 {
+            out.push_str(&format!("Refinement: {} round(s); largest slope left on a compensated control {:.4}.\n", r.rounds, r.residual_slope));
+        }
+        out.push_str(&quality_lines(&r.matrix.spill, used.len(), &used));
+        out.push_str(&self.physics_note(&r.matrix));
+        // spillover spreading: the noise each stained detector adds to the others once compensated
+        let d = used.len();
+        let mut top: Vec<(f64, usize, usize)> = (0..d * d).filter(|k| k / d != k % d).map(|k| (r.spread[k], k / d, k % d)).filter(|t| t.0 > 0.0).collect();
+        top.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let rows: Vec<ControlRow> = r
+            .reports
+            .iter()
+            .map(|c| {
+                let badges: Vec<crate::comp_wizard::Badge> = c.badges.iter().copied().filter(|b| !(gated_input && *b == crate::comp_wizard::Badge::NoScatterCleanup)).collect();
+                ControlRow { sample: c.sample, name: self.session.sample(c.sample).name.clone(), detector: short(&c.detector), n_events: c.n_events, n_clean: c.n_clean, n_pos: c.n_pos, pos_min: c.pos_min, stain_index: c.stain_index, warnings: badges.iter().map(|b| b.label().to_string()).collect(), blocks: badges.iter().any(|b| b.blocks()) }
+            })
+            .collect();
+        let key = match method { crate::comp_wizard::Method::Huber => "huber", crate::comp_wizard::Method::LeastSquares => "ols", _ => "refined" };
+        self.comp.report = Some(CompReport { method: key.into(), method_label: method.label().into(), population: population_note(input), controls: rows, rounds: r.rounds, residual_slope: r.residual_slope, spreading: Some(top.iter().map(|(v, i, j)| (short(&used[*i]), short(&used[*j]), *v)).collect()) });
+        if !top.is_empty() {
+            out.push_str(&format!(
+                " Spillover spreading (noise SD added per sqrt of intensity; above about 1 hides dim populations in that detector), largest: {}.",
+                top.iter().take(6).map(|(v, i, j)| format!("{} into {} {v:.2}", short(&used[*i]), short(&used[*j]))).collect::<Vec<_>>().join(", ")
+            ));
+        } else {
+            out.push_str(" Spillover spreading: none measurable (no control adds intensity-dependent noise to another detector).");
+        }
+        if !r.notes.is_empty() {
+            out.push_str(&format!("\nNotes: {}", r.notes.join("; ")));
+        }
+        out.push_str(&self.refcheck_line(input, controls, &r.matrix));
+        self.comp.use_matrix(r.matrix.clone(), r.notes.clone());
+        self.comp.for_sample = Some(controls[0].0);
+        self.session.spread = Some(crate::session::Spread { detectors: used.clone(), values: r.spread.clone(), source: format!("compute_compensation, {} control(s)", controls.len()) });
+        match input.get("apply_to").and_then(Json::as_str).unwrap_or("none") {
+            "none" => out.push_str("\nIt is in the Compensation editor, not applied. Check it with check_compensation (matrix \"editor\") on the controls, then apply_compensation."),
+            target => {
+                let samples: Vec<usize> = if target == "all_samples" || target == "all" { (0..n).collect() } else { self.session.member_indices(target) };
+                if samples.is_empty() {
+                    return Err(format!("no sample group \"{target}\""));
+                }
+                out.push('\n');
+                out.push_str(&self.apply_matrix(&r.matrix, &samples, Mode::Standard));
+            }
+        }
+        self.status = format!("AI agent computed a {0}×{0} compensation matrix from {1} control(s) ({2}).", used.len(), controls.len(), method.label());
+        Ok(out)
+    }
+
+    /// compute_compensation's line on the controls themselves (CompensAID-style reference check).
+    fn refcheck_line(&mut self, input: &Json, controls: &[(usize, String)], m: &CompInfo) -> String {
+        let bad = self.refcheck_summary(input, controls, Some(m));
+        if bad.is_empty() {
+            "\nReference check (CompensAID-style segments): every control's spillover is the same from dim to bright and its negatives match its positives' background.".to_string()
+        } else {
+            format!("\nReference check (CompensAID-style segments) finds {} control(s) that are not good references: {}. Details and pictures: check_compensation_references.", bad.len(), bad.join("; "))
+        }
     }
 
     fn apply_matrix(&mut self, m: &CompInfo, samples: &[usize], mode: Mode) -> String {
@@ -462,8 +687,18 @@ impl App {
         let n = m.detectors.len();
         let old = 100.0 * m.spill[i * n + j];
         let same: Vec<usize> = (0..self.session.samples().len()).filter(|&k| self.session.sample(k).comp.as_ref() == Some(&m)).collect();
+        let before = m.clone();
         m.spill[i * n + j] = pct / 100.0;
         m.source = "edited".into();
+        // the compensation editor follows when it holds the same matrix (FR-4: the edit reached the samples only)
+        let editor = match &self.comp.matrix {
+            Some(e) if e.detectors == before.detectors && e.spill == before.spill => {
+                self.comp.matrix = Some(m.clone());
+                " The compensation editor's matrix was changed the same way."
+            }
+            Some(_) => " The compensation editor holds a different matrix and was left as it is.",
+            None => "",
+        };
         // each sample is re-applied in the mode it was compensated with (a non-negative compensation stays one)
         let modes: Vec<Mode> = same.iter().map(|&k| self.session.sample(k).comp_mode).collect();
         let mut applied = Vec::new();
@@ -474,7 +709,7 @@ impl App {
             }
         }
         let applied = applied.join(" ");
-        Ok(format!("{} into {}: {old:.2} % → {pct:.2} %. {applied}", m.detectors[i], m.detectors[j]))
+        Ok(format!("{} into {}: {old:.2} % → {pct:.2} %. {applied}{editor}", m.detectors[i], m.detectors[j]))
     }
 
     fn c_remove(&mut self, input: &Json) -> R<String> {
@@ -490,6 +725,82 @@ impl App {
         Ok(format!("Removed compensation from {n} sample(s)."))
     }
 
+    /// Coefficients of 5 % or more that the two detectors' dyes cannot produce (ALTRA-8), as a line to append; empty
+    /// when every coefficient is possible or the dyes are not known.
+    pub(super) fn physics_note(&self, m: &CompInfo) -> String {
+        let chans: Vec<(String, Option<String>)> = m.detectors.iter().map(|d| (d.clone(), self.session.marker(d))).collect();
+        let lib = crate::dye_library::loaded();
+        let (matched, _) = crate::panel_check::conflicts(&chans, 30, lib.as_deref());
+        let bad = crate::panel_check::implausible(m, &matched, 0.05);
+        if bad.is_empty() {
+            return String::new();
+        }
+        format!(
+            "
+Physically impossible coefficient(s), likely a control on the wrong detector, a mislabelled or autofluorescent control, or a matrix from another panel: {}.",
+            bad.iter().take(8).map(|x| format!("{} into {} {:.1} % ({})", x.from, x.into, 100.0 * x.value, x.reason)).collect::<Vec<_>>().join("; ")
+        )
+    }
+
+    /// check_compensation without a matrix, on already compensated / unmixed data (ALTRA-5, ALTRA-14).
+    fn c_check_unmixed(&mut self, si: usize, input: &Json) -> R<ToolOutput> {
+        let gated = self.gated_copy(si, input)?;
+        let s: &LoadedSample = gated.as_ref().unwrap_or_else(|| self.session.sample(si));
+        let mut chans = s.precompensated();
+        if chans.is_empty() {
+            chans = s.channels.iter().filter(|c| c.starts_with(crate::sample::UNMIX_PREFIX)).cloned().collect();
+        }
+        // spectral data spread their negatives over thousands: a cut on asinh(x/150) splits the negatives themselves
+        let (cof, cof_note) = match crate::embed::suggest_cofactor(&[s], &chans) {
+            Some((c, why)) => (c, format!("asinh(x/{c}), the spectral cofactor ({why})")),
+            None => (150.0, "asinh(x/150)".to_string()),
+        };
+        // a single-stain control judges the unmixing only through its own dye's channel: the others carry no stain
+        let stained = input.get("control_detector").and_then(Json::as_str).and_then(|d| chans.iter().find(|x| x.eq_ignore_ascii_case(d)).cloned()).or_else(|| detector_from_name(&s.name, &chans));
+        let r = crate::comp_check::unmixed_check(s, &chans, cof, stained.as_deref())?;
+        // the extracted autofluorescence parameter (AF-A, Unmix-AF, AF1-A), not an Alexa Fluor dye (AF647-A)
+        let is_af = |c: &str| {
+            let u = c.to_ascii_uppercase();
+            let base = u.trim_start_matches("UNMIX-").trim_end_matches("-A").trim_end_matches("-H");
+            base == "AF" || base.ends_with("-AF") || (base.len() == 3 && base.starts_with("AF") && base.as_bytes()[2].is_ascii_digit())
+        };
+        let label = |c: &str| {
+            let af = if is_af(c) { " (autofluorescence)" } else { "" };
+            self.session.marker(c).map(|m| format!("{c} ({m}){af}")).unwrap_or_else(|| format!("{c}{af}"))
+        };
+        let mut t = format!(
+            "Sample {si} ({}), {}, {} events: no matrix; the {} channel(s) are already compensated or unmixed, so they are judged as they are. Cuts between negative and positive: Otsu on {cof_note}.\n",
+            s.name,
+            population_note(input),
+            r.n,
+            chans.len()
+        );
+        if let Some(d) = &stained {
+            t.push_str(&format!("This is a single-stain control for {d}: only pairs with {d} as A judge the unmixing (pass control_detector to name another).\n"));
+        }
+        let off: Vec<&crate::comp_check::NegativeLevel> = r.levels.iter().filter(|l| l.offset).collect();
+        if off.is_empty() {
+            t.push_str("Every negative population sits near 0 (within twice its own spread, or under 500).\n");
+        } else {
+            t.push_str(&format!("Negative populations far from 0 ({}): on unmixed data a negative population should centre near 0; an offset usually means autofluorescence not extracted or an unmixing residual, and it moves every positive / negative cut on that channel:\n", off.len()));
+            for l in &off {
+                t.push_str(&format!("  {}: negatives centre at {:.0} (spread {:.0}, {} events)\n", label(&l.channel), l.centre, l.spread, l.n_negative));
+            }
+        }
+        if r.drifts.is_empty() {
+            t.push_str("No marker's negatives drift as another marker rises (drift under half their spread, or under 50): no sign of an unmixing error between any pair.\n");
+        } else {
+            t.push_str(&format!("{} pair(s) where B's NEGATIVE events move as A rises (A-bright against A-negative events; co-expression changes how many B cells are positive, not where B's negatives sit). Up = A's signal left in B, down = too much taken out. Judge each on the picture (view_plot A against B):\n", r.drifts.len()));
+            for x in r.drifts.iter().take(15) {
+                t.push_str(&format!("  {} -> {}: B's negatives {} by {:.0} (their spread {:.0}; {} A-bright events)\n", label(&x.a), label(&x.b), if x.drift > 0.0 { "rise" } else { "fall" }, x.drift.abs(), x.spread, x.n_bright));
+            }
+        }
+        t.push_str("All levels per channel: ");
+        t.push_str(&r.levels.iter().map(|l| format!("{} {:.0}±{:.0}", l.channel, l.centre, l.spread)).collect::<Vec<_>>().join(", "));
+        self.status = format!("AI agent checked the unmixing of sample {si} (no matrix).");
+        Ok(ToolOutput::ok(t))
+    }
+
     fn c_check(&mut self, input: &Json) -> R<ToolOutput> {
         let si = self.comp_sample(input)?;
         let s = self.session.sample(si);
@@ -499,7 +810,13 @@ impl App {
             Some("editor") => self.comp.matrix.clone().ok_or("the Compensation editor holds no matrix")?,
             Some("embedded") => s.embedded_spillover().ok_or(format!("sample {si}'s file has no matrix"))??,
             Some(o) => return Err(format!("matrix must be applied, editor or embedded, not '{o}'")),
-            None => s.comp.clone().or_else(|| self.comp.matrix.clone()).or_else(|| s.embedded_spillover().and_then(Result::ok)).ok_or(format!("sample {si} has no matrix to check"))?,
+            // an identity matrix in an unmixed file (SpectroFlo writes one) is no matrix to check
+            None => match s.comp.clone().or_else(|| self.comp.matrix.clone()).or_else(|| s.embedded_spillover().and_then(Result::ok).filter(|m| !m.is_identity())) {
+                Some(m) => m,
+                // already compensated or unmixed data: judged as they are (ALTRA-5)
+                None if !s.precompensated().is_empty() || s.unmixed => return self.c_check_unmixed(si, input),
+                None => return Err(format!("sample {si} has no matrix to check, and its channels are not marked as already compensated (FJComp-, Comp-, Unmix-)")),
+            },
         };
         let threshold = input.get("threshold").and_then(Json::as_f64).unwrap_or(RESIDUAL_THRESHOLD);
         // the unstained tube's cut on each detector: the bright events are judged above it
@@ -519,6 +836,11 @@ impl App {
         let s: &LoadedSample = gated.as_ref().unwrap_or_else(|| self.session.sample(si));
         let res = residual(s, &m, Mode::Standard, threshold)?;
         let mut text = format!("Sample {si} ({}), {}, {} events, matrix: {}.\n", s.name, population_note(input), res.n, m.source);
+        let physics = self.physics_note(&m);
+        if !physics.is_empty() {
+            text.push_str(physics.trim_start());
+            text.push('\n');
+        }
         // a single-stain control judges the matrix only through pairs with ITS dye's detector: correlation between two
         // unstained detectors comes from dead or autofluorescent events bright in both, not from the matrix
         let stained = input.get("control_detector").and_then(Json::as_str).and_then(|d| m.detectors.iter().find(|x| x.eq_ignore_ascii_case(d)).cloned()).or_else(|| detector_from_name(&s.name, &m.detectors));
@@ -535,26 +857,52 @@ impl App {
                 // population's tilt (CD8 bright cells pulled to -300 in AF700 while |r| stayed under 0.2)
                 let bright = crate::comp_check::bright_residuals(s, &m, Mode::Standard, d, unstained_cut.get(d.as_str()).copied());
                 let mut off: Vec<(String, f64, f64)> = Vec::new();
+                // flat but raised: the positives sit above the negatives by 0.4 % of the stain's rise or more
+                let mut raised: Vec<(String, f64)> = Vec::new();
                 if let Ok((_, rows)) = &bright {
-                    for (det, res, shift, noise) in rows {
+                    for (det, res, shift, noise, offset) in rows {
                         // a tilt of 1 % or more that moves the population by more than half its own spread
                         if res.abs() >= 0.01 && shift.abs() > 0.5 * noise.max(1.0) {
                             off.push((det.clone(), *res, *shift));
+                        } else if *offset >= 0.004 {
+                            raised.push((det.clone(), *offset));
                         }
                     }
                 }
                 match &bright {
                     Ok((nb, _)) if off.is_empty() => text.push_str(&format!("The {nb} positive {d} events lie flat in every other detector after compensation (tilt under 1 %, or a drift within half their own spread). A bright end that only looks WIDER after compensation, reaching further below zero on the logicle axis, is spreading error, not a tilt: judge the middle of the population, not its edge.\n")),
-                    Ok((nb, _)) => {
+                    Ok((nb, rows)) => {
+                        let n = m.detectors.len();
                         let i = m.detectors.iter().position(|x| x == d).unwrap_or(0);
+                        // the stain's true row is its current row plus the residual vector worked back through the
+                        // matrix (compensated = raw x S^-1, so a row error delta shows as delta x S^-1): the value to try
+                        // for d into det is s[d][det] + sum over k of residual[k] x S[k][det]. Adding the pair's own
+                        // residual alone suggested "0.00 %, try 0.00 %" when the tilt came through another row (ALTRA-7)
+                        let r: Vec<f64> = m.detectors.iter().map(|x| rows.iter().find(|row| &row.0 == x).map_or(0.0, |row| row.1)).collect();
                         text.push_str(&format!("The {nb} positive {d} events are NOT flat after compensation (their tilt from dim-positive to bright, as on the picture):\n"));
                         for (det, res, shift) in &off {
                             let jj = m.detectors.iter().position(|x| x == det).unwrap_or(0);
-                            let now = 100.0 * m.spill[i * m.detectors.len() + jj];
-                            text.push_str(&format!("  {det}: tilted {} by {:+.1} % (drifts {shift:+.0} across the population): {}; {d} into {det} is {now:.2} %, try about {:.2} %\n", if *res > 0.0 { "up" } else { "down" }, 100.0 * res, if *res > 0.0 { "under-compensated" } else { "over-compensated" }, (now + 100.0 * res).max(0.0)));
+                            let now = 100.0 * m.spill[i * n + jj];
+                            let worked = now + 100.0 * (0..n).filter(|&k| k != i).map(|k| r[k] * m.spill[k * n + jj]).sum::<f64>();
+                            let advice = if now < 0.005 && worked < 0.005 {
+                                format!("{d} into {det} is already 0.00 %, so a downward tilt cannot be spillover the matrix adds: look for an unmixing or autofluorescence error, or a control whose cells differ from the negatives")
+                            } else if (worked - now).abs() < 0.01 {
+                                format!("{d} into {det} is {now:.2} %, and changing it would not remove the tilt: it is carried through other rows of the matrix (the spillover of the detectors {d} spills into); correct those first")
+                            } else {
+                                format!("{d} into {det} is {now:.2} %, try about {:.2} %", worked.max(0.0))
+                            };
+                            text.push_str(&format!("  {det}: tilted {} by {:+.1} % (drifts {shift:+.0} across the population): {}; {advice}\n", if *res > 0.0 { "up" } else { "down" }, 100.0 * res, if *res > 0.0 { "under-compensated" } else { "over-compensated" }));
                         }
                     }
                     Err(e) => text.push_str(&format!("(The bright population could not be judged: {e}.)\n")),
+                }
+                if raised.len() >= 3 {
+                    raised.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    text.push_str(&format!(
+                        "Autofluorescent positives: the positive {d} events lie flat but sit above the negatives in {} detectors ({}; as % of {d}'s own rise). A level offset without a tilt is the stained cells' own autofluorescence (often activated or larger cells, or another cell type than the negatives), not spillover: do not change the matrix for it. Use negatives of the same cells (an unstained tube of them, or a negative gate matched to the positives) when computing.\n",
+                        raised.len(),
+                        raised.iter().take(6).map(|(det, o)| format!("{det} {:.1} %", 100.0 * o)).collect::<Vec<_>>().join(", ")
+                    ));
                 }
                 if own.is_empty() && off.is_empty() {
                     text.push_str(&format!("No pair with {d} correlates beyond |r| = {threshold}: its spillover is removed.\n"));
@@ -610,8 +958,15 @@ impl App {
             let yi = m.detectors.iter().position(|d| *d == y).unwrap();
             text.push_str(&format!("Picture: {x} (x) against {y} (y), left uncompensated, right compensated. Spillover {x} into {y} = {:.2} %, {y} into {x} = {:.2} %. After good compensation the single-stained population lies flat (horizontal), not tilted up (under) or down (over).", 100.0 * m.spill[xi * n + yi], 100.0 * m.spill[yi * n + xi]));
         }
+        // is the control itself a good reference? (CompensAID-style, see check_compensation_references)
+        if let Some(d) = &stained {
+            let refs = self.refcheck_summary(input, &[(si, d.clone())], Some(&m));
+            if let Some(r) = refs.first() {
+                text.push_str(&format!("\nReference check of this control: {r}. A flat picture cannot fix a bad reference: see check_compensation_references."));
+            }
+        }
         self.status = format!("AI agent checked the compensation of sample {si}.");
-        Ok(ToolOutput { text, png, is_error: false })
+        Ok(ToolOutput { text, png, is_error: false, data: None })
     }
 
     /// Two plots side by side on the same logicle axes: raw and compensated.

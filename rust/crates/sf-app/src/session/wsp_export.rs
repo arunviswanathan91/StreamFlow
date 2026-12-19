@@ -8,7 +8,11 @@
 //! declared for the axis (FlowJo allows one per parameter), its edges are subdivided so the shape survives. Ellipses
 //! are written as polygons (FlowJo turns them into polygons itself), quadrants as four rectangles, and flat AND / OR /
 //! NOT combinations as FlowJo's Boolean nodes. Anything FlowJo cannot hold (event lists, gates on map or unmixed
-//! channels, nested Boolean expressions, arcsinh axes declared as logicle) is skipped and named in the notes.
+//! channels, nested Boolean expressions) is skipped and named in the notes.
+//!
+//! The file is written as FlowJo 10.10 writes its own (plan E2, for FlowJo 11): every node carries a `<Graph>` with
+//! its axes, every gate a `gating:id` (and `gating:parent_id` under another gate), and logicle and arcsinh axes are
+//! declared as FlowJo's default biex, as FlowJo never writes `transforms:logicle` itself.
 
 use super::Session;
 use crate::sample::COMP_PREFIX;
@@ -106,8 +110,15 @@ fn num(v: f64) -> String {
     format!("{v}")
 }
 
-/// The FlowJo transform element for an axis scale (arcsinh has no FlowJo equivalent: logicle is declared and the
-/// gate shapes are carried over by subdivision).
+/// FlowJo's own default biexponential, declared for an axis FlowJo would otherwise be given as `transforms:logicle`
+/// or has no element for (arcsinh). FlowJo writes biex, never logicle, for its own axes (10.10 workspaces); logicle is
+/// reported to stop FlowJo 11 opening the file. Gates are stored in raw units, so the axis display changes, not the
+/// gating: a polygon drawn on another scale has its edges subdivided (see `gate_xml`).
+fn flowjo_biex(range: f64) -> ScaleSpec {
+    ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: range.max(262_144.0) }
+}
+
+/// The FlowJo transform element for an axis scale, as `declared` gives it.
 fn transform_xml(chan: &str, s: &ScaleSpec, range: f64) -> String {
     let p = format!("<data-type:parameter data-type:name=\"{}\"/>", esc(chan));
     match s {
@@ -115,8 +126,7 @@ fn transform_xml(chan: &str, s: &ScaleSpec, range: f64) -> String {
         ScaleSpec::Linear { min, max } => format!("<transforms:linear transforms:minRange=\"{}\" transforms:maxRange=\"{}\">{p}</transforms:linear>", num(*min), num(*max)),
         ScaleSpec::Log { offset, decades } => format!("<transforms:log transforms:offset=\"{}\" transforms:decades=\"{}\">{p}</transforms:log>", num(*offset), num(*decades)),
         ScaleSpec::Biex { neg, width, pos, max } => format!("<transforms:biex transforms:length=\"256\" transforms:maxRange=\"{}\" transforms:neg=\"{}\" transforms:width=\"{}\" transforms:pos=\"{}\">{p}</transforms:biex>", num(*max), num(*neg), num(*width), num(*pos)),
-        ScaleSpec::Logicle { t, w, m, a } => format!("<transforms:logicle transforms:length=\"256\" transforms:T=\"{}\" transforms:W=\"{}\" transforms:M=\"{}\" transforms:A=\"{}\">{p}</transforms:logicle>", num(*t), num(*w), num(*m), num(*a)),
-        ScaleSpec::Arcsinh { .. } => transform_xml(chan, &ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 }, range),
+        ScaleSpec::Logicle { .. } | ScaleSpec::Hyperlog { .. } | ScaleSpec::Arcsinh { .. } => transform_xml(chan, &flowjo_biex(range), range),
     }
 }
 
@@ -124,9 +134,29 @@ fn transform_xml(chan: &str, s: &ScaleSpec, range: f64) -> String {
 fn declared(s: &ScaleSpec, range: f64) -> ScaleSpec {
     match s {
         ScaleSpec::Identity => ScaleSpec::Linear { min: 0.0, max: range.max(1.0) },
-        ScaleSpec::Arcsinh { .. } => ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 },
+        ScaleSpec::Logicle { .. } | ScaleSpec::Hyperlog { .. } | ScaleSpec::Arcsinh { .. } => flowjo_biex(range),
         other => other.clone(),
     }
+}
+
+/// The `<Graph>` FlowJo keeps on every node: the plot a double-click opens, on the axes of the node's own gate (a
+/// histogram for a 1-D gate). Written as FlowJo 10.10 writes it; FlowJo 11 is reported to refuse nodes without one.
+fn graph_xml(x: &str, y: Option<&str>) -> String {
+    let kind = if y.is_some() { "Pseudocolor" } else { "Histogram" };
+    let traits: String = [("12", "Labels", "plain"), ("14", "LayoutGates", "bold"), ("12", "Numbers", "plain"), ("12", "Legend", "plain")]
+        .iter()
+        .map(|(size, name, style)| format!("<TextTraits font=\"SansSerif\" size=\"{size}\" name=\"{name}\" style=\"{style}\" color=\"#000000\" background=\"#00ffffff\" just=\"left\"/>"))
+        .collect();
+    format!(
+        "<Graph smoothing=\"0\" backColor=\"#ffffff\" foreColor=\"#000000\" type=\"{kind}\" fast=\"1\"><Axis dimension=\"x\" name=\"{}\" label=\"\" auto=\"auto\"/><Axis dimension=\"y\" name=\"{}\" label=\"\" auto=\"auto\"/><GraphSettings level=\"5%\" smoothingHighResolution=\"1\" contourHighResolution=\"1\" histogramSmoothingCount=\"0\" graphResolution=\"256\" showOutliers=\"0\" drawLargeDots=\"0\" dotsToDraw=\"8000\"/><GraphEnvironment showGrid=\"0\" showAxes=\"tnlTNL\" showGates=\"1\" showFreqOnPlots=\"1\" showGateNameOnPlots=\"1\" showMedians=\"0\" showUncomped=\"0\" addEventParam=\"0\" lastYAxisName=\"\">{traits}<WindowPosition x=\"0\" y=\"0\" width=\"390\" height=\"582\" displayed=\"0\" panelState=\"---\"/></GraphEnvironment></Graph>",
+        esc(x),
+        esc(y.unwrap_or(""))
+    )
+}
+
+/// FlowJo's id for a gate (`gating:id`, and `gating:parent_id` on the gates below it): unique within the workspace.
+fn gate_id(sample: usize, node: NodeId) -> String {
+    format!("ID{}", (sample as u64 + 1) * 10_000_000 + node as u64)
 }
 
 fn dim(chan: &str, min: Option<f64>, max: Option<f64>) -> String {
@@ -164,7 +194,10 @@ fn gate_xml(g: &Gate, axes: &BTreeMap<String, ScaleSpec>) -> Result<String, Stri
         Ok(format!("<gating:PolygonGate gating:eventsInside=\"{inside}\" quadID=\"-1\" gateResolution=\"256\">{}{}{v}</gating:PolygonGate>", dim(&g.x_chan, None, None), dim(y, None, None)))
     };
     match &g.kind {
-        GateKind::Interval => Ok(rect(dim(&g.x_chan, Some(rawx(mn(&g.xs))), Some(rawx(mx(&g.xs)))))),
+        // a percentile or tethered gate is written at the edges it has on this sample (FlowJo recomputes its own kinds;
+        // this keeps the population exactly as counted here)
+        GateKind::Interval | GateKind::Percentile { .. } | GateKind::Tethered { .. } => Ok(rect(dim(&g.x_chan, Some(rawx(mn(&g.xs))), Some(rawx(mx(&g.xs)))))),
+        GateKind::CurlyQuad(_) => Err("a curly quad is not written to FlowJo workspaces yet".into()),
         GateKind::Rectangle => {
             let y = g.y_chan.as_deref().ok_or("rectangle without a y channel")?;
             Ok(rect(format!("{}{}", dim(&g.x_chan, Some(rawx(mn(&g.xs))), Some(rawx(mx(&g.xs)))), dim(y, Some(rawy(mn(&g.ys))), Some(rawy(mx(&g.ys)))))))
@@ -197,6 +230,8 @@ impl Session {
     /// The FlowJo workspace text for every loaded sample, with notes on anything left out.
     pub fn to_wsp(&mut self) -> (String, Vec<String>) {
         let mut notes = Vec::new();
+        // what was not written, grouped per population and reason: one line for a cluster left out of 90 samples
+        let mut skips: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
         // FlowJo's saved count of every population (it recomputes them; they let a reader check the file)
         let all_counts: Vec<Vec<usize>> = (0..self.samples.len()).map(|si| self.evaluation(si).map(|e| e.counts.clone()).unwrap_or_default()).collect();
         let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Workspace xmlns:gating=\"http://www.isac-net.org/std/Gating-ML/v2.0/gating\" xmlns:data-type=\"http://www.isac-net.org/std/Gating-ML/v2.0/datatypes\" xmlns:transforms=\"http://www.isac-net.org/std/Gating-ML/v2.0/transformations\" version=\"20.0\" flowJoVersion=\"10.6.2\" curGroup=\"All Samples\" creator=\"StreamFLOW\">\n");
@@ -205,7 +240,18 @@ impl Session {
         for id in &ids {
             let _ = write!(x, "<SampleRef sampleID=\"{id}\"/>");
         }
-        x.push_str("</SampleRefs></Group></GroupNode></Groups>\n<SampleList>\n");
+        x.push_str("</SampleRefs></Group></GroupNode>");
+        // the app's sample groups become FlowJo groups (FR-20: they were dropped); members by sample name
+        for g in self.groups.iter().filter(|g| g.name != crate::session::ALL_SAMPLES) {
+            let _ = write!(x, "<GroupNode name=\"{}\" annotation=\"\" owningGroup=\"{}\"><Group name=\"{}\"><SampleRefs>", esc(&g.name), esc(&g.name), esc(&g.name));
+            for (si, s) in self.samples.iter().enumerate() {
+                if g.members.iter().any(|m| m == &s.name) {
+                    let _ = write!(x, "<SampleRef sampleID=\"{}\"/>", ids[si]);
+                }
+            }
+            x.push_str("</SampleRefs></Group></GroupNode>");
+        }
+        x.push_str("</Groups>\n<SampleList>\n");
         for (si, s) in self.samples.iter().enumerate() {
             let tree = &self.states[si].tree;
             let label = &s.name;
@@ -229,7 +275,10 @@ impl Session {
             let _ = write!(x, "<Sample>\n<DataSet uri=\"{}\" sampleID=\"{}\"/>\n", esc(&uri), ids[si]);
             if let Some(c) = &s.comp {
                 let n = c.detectors.len();
-                let _ = write!(x, "<transforms:spilloverMatrix spectral=\"0\" prefix=\"{COMP_PREFIX}\" name=\"Acquisition-defined\" version=\"FlowJo-10.6.2\" suffix=\"\"><data-type:parameters>");
+                // FlowJo's "Acquisition-defined" is the file's own matrix; a computed or edited one keeps its own name (FR-20)
+                let from_file = c.source.contains("$SPILL") || c.source.contains("SPILLOVER") || c.source.to_ascii_lowercase().contains("embedded");
+                let mname = if from_file { "Acquisition-defined".to_string() } else { format!("StreamFLOW: {}", c.source.chars().take(60).collect::<String>()) };
+                let _ = write!(x, "<transforms:spilloverMatrix spectral=\"0\" prefix=\"{COMP_PREFIX}\" name=\"{}\" version=\"FlowJo-10.6.2\" suffix=\"\"><data-type:parameters>", esc(&mname));
                 for d in &c.detectors {
                     let _ = write!(x, "<data-type:parameter data-type:name=\"{}\" userProvidedCompInfix=\"{COMP_PREFIX}{}\"/>", esc(d), esc(d));
                 }
@@ -258,11 +307,18 @@ impl Session {
             x.push_str("</Keywords>\n");
             // FlowJo names a sample node by the file's own $FIL (readers such as FlowKit match on it), else the file name
             let node_name = s.keywords.iter().find(|(k, _)| k.trim().eq_ignore_ascii_case("$FIL")).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| s.name.clone());
-            let _ = write!(x, "<SampleNode name=\"{}\" annotation=\"\" owningGroup=\"\" sampleID=\"{}\" count=\"{}\">", esc(&node_name), ids[si], s.n_events);
+            let _ = write!(x, "<SampleNode name=\"{}\" annotation=\"\" owningGroup=\"\" expanded=\"1\" sortPriority=\"10\" sampleID=\"{}\" count=\"{}\">", esc(&node_name), ids[si], s.n_events);
+            let written = writable(tree, &axes, &usable);
+            let first = tree.children(GateTree::ROOT).unwrap_or_default().iter().find_map(|&c| match tree.kind(c) {
+                Ok(NodeKind::Gate(g)) if written.contains(&c) => Some((g.x_chan.clone(), g.y_chan.clone())),
+                _ => None,
+            });
+            let (gx, gy) = first.unwrap_or_else(|| (base.first().cloned().unwrap_or_default(), base.get(1).cloned()));
+            x.push_str(&graph_xml(&gx, gy.as_deref()));
             // the tree, written depth first with an explicit stack (any depth: no recursion); a population that
             // cannot be written takes what is below it along
             #[allow(clippy::too_many_arguments)]
-            fn write_children(tree: &GateTree, n: NodeId, axes: &BTreeMap<String, ScaleSpec>, usable: &dyn Fn(&str) -> bool, written: &HashSet<NodeId>, out: &mut String, notes: &mut Vec<String>, label: &str, counts: &[usize]) {
+            fn write_children(tree: &GateTree, n: NodeId, axes: &BTreeMap<String, ScaleSpec>, usable: &dyn Fn(&str) -> bool, written: &HashSet<NodeId>, out: &mut String, skips: &mut BTreeMap<(String, String), Vec<String>>, label: &str, counts: &[usize], si: usize) {
                 enum Step {
                     /// Write the `<Subpopulations>` of a node.
                     Kids(NodeId),
@@ -298,11 +354,19 @@ impl Session {
                     let path = || names.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join("/");
                     let count = counts.get(k).copied().unwrap_or(0);
                     let open = match tree.kind(k) {
+                        // an event set (an approved cluster, a rule, a map region, a subsample) is a list of events, which no
+                        // FlowJo gate holds; said as such, not as "a gate on a channel FlowJo cannot see ()" (FR-13)
+                        Ok(NodeKind::Gate(g)) if matches!(g.kind, GateKind::Indexed(_)) => Err("an event set (a cluster, rule, map region or subsample), which a FlowJo gate cannot hold; export_events writes its events".to_string()),
                         Ok(NodeKind::Gate(g)) => {
                             let chans_ok = usable(&g.x_chan) && g.y_chan.as_deref().map_or(true, |y| usable(y));
                             match (chans_ok, gate_xml(g, axes)) {
                                 (false, _) => Err(format!("a gate on a channel FlowJo cannot see ({}{})", g.x_chan, g.y_chan.as_deref().map(|y| format!(" x {y}")).unwrap_or_default())),
-                                (true, Ok(xml)) => Ok(format!("<Population name=\"{}\" annotation=\"\" owningGroup=\"\" count=\"{count}\"><Gate>{xml}</Gate>", esc(name))),
+                                (true, Ok(xml)) => {
+                                    // the gate above it, if that is a gate FlowJo holds (not All Events or a Boolean)
+                                    let parent = tree.parent(k).ok().flatten().filter(|p| matches!(tree.kind(*p), Ok(NodeKind::Gate(_))));
+                                    let pid = parent.map(|p| format!(" gating:parent_id=\"{}\"", gate_id(si, p))).unwrap_or_default();
+                                    Ok(format!("<Population name=\"{}\" annotation=\"\" owningGroup=\"\" expanded=\"1\" sortPriority=\"10\" count=\"{count}\">{}<Gate gating:id=\"{}\"{pid}>{xml}</Gate>", esc(name), graph_xml(&g.x_chan, g.y_chan.as_deref()), gate_id(si, k)))
+                                }
                                 (true, Err(e)) => Err(e),
                             }
                         }
@@ -333,15 +397,25 @@ impl Session {
                             work.push(Step::End(end, true));
                             work.push(Step::Kids(k));
                         }
-                        Err(e) => notes.push(format!("{label}: '{}' not written, with what is below it: {e}", path())),
+                        Err(e) => skips.entry((path(), e)).or_default().push(label.to_string()),
                     }
                 }
             }
-            let written = writable(tree, &axes, &usable);
-            write_children(tree, GateTree::ROOT, &axes, &usable, &written, &mut x, &mut notes, label, &all_counts[si]);
+            write_children(tree, GateTree::ROOT, &axes, &usable, &written, &mut x, &mut skips, label, &all_counts[si], si);
             x.push_str("</SampleNode>\n</Sample>\n");
         }
         x.push_str("</SampleList>\n</Workspace>\n");
+        let total = self.samples.len();
+        for ((path, why), labels) in skips {
+            let whom = if labels.len() == 1 {
+                labels[0].clone()
+            } else if labels.len() == total {
+                format!("all {total} samples")
+            } else {
+                format!("{} samples ({}{})", labels.len(), labels.iter().take(3).cloned().collect::<Vec<_>>().join(", "), if labels.len() > 3 { ", ..." } else { "" })
+            };
+            notes.push(format!("{whom}: '{path}' not written, with what is below it: {why}"));
+        }
         (x, notes)
     }
 }
@@ -395,5 +469,71 @@ mod dangling_tests {
         assert!(!xml.contains("Dependent name=\"Picked\"") && !xml.contains("name=\"A and Picked\"") && !xml.contains("name=\"Below\""), "{xml}");
         assert!(notes.iter().any(|n| n.contains("'A and Picked' not written") && n.contains("'Picked'")), "{notes:?}");
         assert!(xml.contains("<OrNode name=\"A or B\"") && xml.contains("Dependent name=\"B\""), "{xml}");
+        // FR-13: the event set says what it is, never an empty "()"
+        assert!(notes.iter().any(|n| n.contains("'Picked' not written") && n.contains("an event set")) && !notes.iter().any(|n| n.contains("()")), "{notes:?}");
+    }
+
+    #[test]
+    fn groups_and_matrix_names_reach_flowjo_and_skips_are_grouped() {
+        let mut s = Session::new();
+        for name in ["a.fcs", "b.fcs", "c.fcs"] {
+            let ev: Vec<f32> = (0..100).flat_map(|i| [i as f32, (i * 3 % 100) as f32]).collect();
+            let i = s.add_sample(crate::sample::LoadedSample::synthetic(name, &["FSC-A", "SSC-A"], vec![1024.0; 2], ev));
+            s.states[i].tree.add_gate(GateTree::ROOT, "Cluster 1", Gate::indexed(vec![1, 2, 3])).unwrap();
+        }
+        s.create_group("Stim", &[0, 2]).unwrap();
+        let m = crate::sample::CompInfo { detectors: vec!["FSC-A".into(), "SSC-A".into()], spill: vec![1.0, 0.1, 0.0, 1.0], source: "computed from 2 controls".into() };
+        s.set_compensation(0, &m, sf_core::compensation::Mode::Standard).unwrap();
+        let (xml, notes) = s.to_wsp();
+        assert!(xml.contains("<GroupNode name=\"Stim\"") && xml.contains("<Group name=\"Stim\"><SampleRefs><SampleRef sampleID=\"1\"/><SampleRef sampleID=\"3\"/></SampleRefs>"), "{xml}");
+        assert!(xml.contains("name=\"StreamFLOW: computed from 2 controls\"") && !xml.contains("Acquisition-defined"), "{xml}");
+        assert_eq!(notes.len(), 1, "one line for the same population in every sample: {notes:?}");
+        assert!(notes[0].starts_with("all 3 samples: 'Cluster 1' not written"), "{notes:?}");
+    }
+}
+
+#[cfg(test)]
+mod flowjo11_tests {
+    use super::*;
+
+    /// Plan E2: the export has the shape FlowJo itself writes: a `<Graph>` on every node, gate ids linking each gate
+    /// to the one above, and biex (never logicle) axes; an inverted gate on a logicle axis reads back exactly.
+    #[test]
+    fn the_export_is_written_as_flowjo_writes_it_and_reads_back_exactly() {
+        let mut s = Session::new();
+        let mut rng = 7u64;
+        let mut r = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 33) as f32 / (1u64 << 31) as f32
+        };
+        let ev: Vec<f32> = (0..3000).flat_map(|_| [r() * 200_000.0, r() * 100_000.0, r() * 20_000.0 - 500.0]).collect();
+        s.add_sample(crate::sample::LoadedSample::synthetic("x.fcs", &["FSC-A", "SSC-A", "FITC-A"], vec![262_144.0; 3], ev));
+        let logicle = ScaleSpec::Logicle { t: 262_144.0, w: 0.5, m: 4.5, a: 0.0 };
+        let t = &mut s.states[0].tree;
+        let cells = t.add_gate(GateTree::ROOT, "Cells", Gate::polygon("FSC-A", "SSC-A", &[(20_000.0, 5_000.0), (180_000.0, 10_000.0), (150_000.0, 90_000.0)]).unwrap()).unwrap();
+        let mut neg = Gate::interval("FITC-A", logicle.build().unwrap().forward(1_000.0), logicle.build().unwrap().forward(30_000.0)).unwrap();
+        neg.x_scale = logicle.clone();
+        neg.invert = true;
+        let not_bright = t.add_gate(cells, "Not bright", neg).unwrap();
+        let (xml, notes) = s.to_wsp();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(!xml.contains("transforms:logicle") && xml.contains("<transforms:biex"), "logicle axes are declared as biex");
+        assert_eq!(xml.matches("<Graph ").count(), 3, "the sample node and both populations");
+        assert!(xml.contains("type=\"Histogram\"") && xml.contains("<Axis dimension=\"x\" name=\"FITC-A\""));
+        assert!(xml.contains(&format!("<Gate gating:id=\"{}\" gating:parent_id=\"{}\">", gate_id(0, not_bright), gate_id(0, cells))));
+        assert!(xml.contains(&format!("<Gate gating:id=\"{}\">", gate_id(0, cells))));
+        assert!(xml.contains("gating:eventsInside=\"0\""));
+        sf_core::xml::parse(&xml).expect("well-formed XML");
+        // read back into a fresh session holding the same events: every count is the same
+        let before: Vec<usize> = [cells, not_bright].iter().map(|&n| s.count(0, n)).collect();
+        assert!(before[1] > 0 && before[1] < before[0], "{before:?}");
+        let mut b = Session::new();
+        b.add_sample(s.samples[0].clone());
+        let rep = b.import_wsp(&xml, std::path::Path::new(".")).unwrap();
+        assert_eq!(rep.imported.len(), 1, "{:?}", rep.skipped);
+        let tb = b.states[0].tree.clone();
+        let find = |name: &str| tb.self_and_descendants(GateTree::ROOT).unwrap().into_iter().find(|&k| tb.name(k).ok() == Some(name)).unwrap();
+        let after = vec![b.count(0, find("Cells")), b.count(0, find("Not bright"))];
+        assert_eq!(after, before);
     }
 }

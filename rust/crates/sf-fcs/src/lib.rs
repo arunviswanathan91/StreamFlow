@@ -63,6 +63,14 @@ pub struct Param {
     pub exponent: String,
 }
 
+/// A defect the reader worked around (plan E3), with a stable code so a report or an agent can name it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repair {
+    /// `FCS-R1` .. `FCS-R5`; see [`Fcs::parse`].
+    pub code: &'static str,
+    pub message: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Fcs {
     pub version: String,
@@ -72,6 +80,8 @@ pub struct Fcs {
     pub n_events: usize,
     /// Row-major `n_events x params.len()`.
     pub events: Vec<f32>,
+    /// What was repaired to read the file; empty for a file that follows the standard.
+    pub repairs: Vec<Repair>,
 }
 
 impl Fcs {
@@ -94,7 +104,19 @@ impl Fcs {
         Some((0..self.n_events).map(|r| self.events[r * p + c] as f64).collect())
     }
 
+    /// Read an FCS 2.0/3.0/3.1 file. Defects common in real files are repaired rather than refused, each recorded
+    /// in `repairs` with its code; anything else that does not add up is an error:
+    ///
+    /// - `FCS-R1` `$ENDDATA` (or the HEADER's end offset) lies past the end of the file, but every event is there.
+    /// - `FCS-R2` the HEADER's DATA offsets are unusable and `$BEGINDATA`/`$ENDDATA` in TEXT are used instead.
+    /// - `FCS-R3` the file ends inside the DATA segment (an interrupted write): the complete events are kept.
+    /// - `FCS-R4` two parameters share a `$PnN` name: the later ones get `_2`, `_3`.
+    /// - `FCS-R5` `$TOT` is missing: the event count is the DATA length over the bytes per event.
+    ///
+    /// A `$TOT` that contradicts a DATA segment lying wholly inside the file is never repaired: nothing says which
+    /// of the two is right.
     pub fn parse(b: &[u8]) -> Result<Fcs, FcsError> {
+        let mut repairs: Vec<Repair> = Vec::new();
         if b.len() < 58 || &b[0..3] != b"FCS" {
             return bad("missing FCS header");
         }
@@ -121,7 +143,7 @@ impl Fcs {
             return bad(format!("unsupported $MODE '{mode}' (only list mode)"));
         }
         let n_params = kw_usize(&text, "$PAR").ok_or_else(|| FcsError::Format("missing $PAR".into()))?;
-        let n_events = kw_usize(&text, "$TOT").ok_or_else(|| FcsError::Format("missing $TOT".into()))?;
+        let tot = kw_usize(&text, "$TOT");
         let dtype = text.get("$DATATYPE").map(|s| s.trim().to_uppercase()).unwrap_or_default();
 
         // $PAR and $TOT come from the file: check them against what the file can actually hold before
@@ -129,7 +151,7 @@ impl Fcs {
         if n_params > text.len() {
             return bad(format!("$PAR is {n_params} but TEXT holds only {} keywords", text.len()));
         }
-        let mut params = Vec::with_capacity(n_params);
+        let mut params: Vec<Param> = Vec::with_capacity(n_params);
         for i in 1..=n_params {
             let key = |s: &str| format!("$P{i}{s}");
             let range = text.get(&key("R")).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
@@ -151,6 +173,92 @@ impl Fcs {
             Some("1,2,3,4") | Some("1,2") | None => false,
             Some(o) => return bad(format!("unsupported $BYTEORD '{o}'")),
         };
+        // FCS-R4: a name used twice would make every lookup by name find the first
+        // (the new name is one no parameter of the file has and no earlier rename took: A, A, A_2 reads as A, A_3, A_2)
+        {
+            let originals: std::collections::HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+            let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for p in params.iter_mut() {
+                if used.insert(p.name.clone()) {
+                    continue;
+                }
+                let new = (2..).map(|k| format!("{}_{k}", p.name)).find(|c| !used.contains(c) && !originals.contains(c)).expect("an unused name");
+                repairs.push(Repair { code: "FCS-R4", message: format!("two parameters are named '{}': this one is read as '{new}'", p.name) });
+                used.insert(new.clone());
+                p.name = new;
+            }
+        }
+        // FCS 3.2's $PnDATATYPE keyword: a parameter may store its values as I, F or D whatever $DATATYPE
+        // says, so one file can hold integer detector channels beside a float Time or a double index
+        let kinds: Vec<String> = (1..=n_params).map(|i| text.get(&format!("$P{i}DATATYPE")).map(|s| s.trim().to_uppercase()).unwrap_or_else(|| dtype.clone())).collect();
+        let mixed = kinds.iter().any(|k| *k != dtype);
+        let mixed_widths: Option<Vec<usize>> = mixed.then(|| kinds.iter().zip(&params).map(|(k, p)| match k.as_str() {
+            "F" => 4,
+            "D" => 8,
+            "I" => (p.bits as usize).div_ceil(8),
+            _ => 0,
+        }).collect());
+        if let Some(w) = &mixed_widths {
+            if let Some(j) = kinds.iter().zip(w).position(|(k, &x)| ![1, 2, 4, 8].contains(&x) || !["I", "F", "D"].contains(&k.as_str())) {
+                return bad(format!("$P{}DATATYPE '{}' with $P{}B {} is not a width that can be read", j + 1, kinds[j], j + 1, params[j].bits));
+            }
+        }
+        // bytes per event, where the data type fixes it
+        let row: Option<usize> = match (&mixed_widths, dtype.as_str()) {
+            (Some(w), _) => Some(w.iter().sum()),
+            (None, d) => match d {
+            "F" => n_params.checked_mul(4),
+            "D" => n_params.checked_mul(8),
+            "I" => {
+                let w: Vec<usize> = params.iter().map(|p| (p.bits as usize).div_ceil(8)).collect();
+                w.iter().all(|x| [1, 2, 4].contains(x)).then(|| w.iter().sum())
+            }
+            _ => None,
+            },
+        }
+        .filter(|&r| r > 0);
+        let flen = b.len();
+        let inside = |a: usize, z: usize| a > 0 && z >= a && z < flen;
+        // FCS-R2: the HEADER's offsets point nowhere usable; TEXT's own pair does
+        if !inside(d0, d1) && (d0, d1) != (0, 0) {
+            if let (Some(a), Some(z)) = (kw_usize(&text, "$BEGINDATA"), kw_usize(&text, "$ENDDATA")) {
+                if inside(a, z) {
+                    repairs.push(Repair { code: "FCS-R2", message: format!("the HEADER's DATA offsets {d0}..{d1} do not fit the {flen}-byte file; $BEGINDATA/$ENDDATA {a}..{z} were used") });
+                    (d0, d1) = (a, z);
+                }
+            }
+        }
+        // FCS-R5: no $TOT, counted from the DATA segment
+        let mut n_events = match tot {
+            Some(n) => n,
+            None => match row {
+                Some(r) if inside(d0, d1) && (d1 - d0 + 1) % r == 0 => {
+                    let n = (d1 - d0 + 1) / r;
+                    repairs.push(Repair { code: "FCS-R5", message: format!("$TOT is missing: {n} events, from the DATA segment's {} bytes at {r} bytes per event", d1 - d0 + 1) });
+                    n
+                }
+                _ => return bad("missing $TOT"),
+            },
+        };
+        // FCS-R1 / FCS-R3: the DATA segment runs past the end of the file
+        if n_events > 0 && n_params > 0 && d0 > 0 && d0 < flen && d1 >= flen {
+            if let Some(r) = row {
+                let have = flen - d0;
+                match n_events.checked_mul(r) {
+                    Some(need) if need <= have => {
+                        repairs.push(Repair { code: "FCS-R1", message: format!("the DATA segment is said to end at byte {d1}, past the end of the {flen}-byte file; all {n_events} events are there") });
+                        d1 = d0 + need - 1;
+                    }
+                    _ if have >= r => {
+                        let kept = have / r;
+                        repairs.push(Repair { code: "FCS-R3", message: format!("the file ends inside the DATA segment (an interrupted write?): {kept} of the {n_events} events in $TOT are complete and were read") });
+                        n_events = kept;
+                        d1 = d0 + kept * r - 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // a file with no events has no DATA segment: its offsets (commonly 0, 0) point at nothing
         let empty = n_events == 0 || n_params == 0;
@@ -165,11 +273,15 @@ impl Fcs {
         };
         let mut events = Vec::with_capacity(total);
 
+        if let Some(w) = &mixed_widths {
+            read_mixed(data, &params, &kinds, w, n_events, big, &mut events)?;
+        } else {
         match dtype.as_str() {
             "F" => read_floats::<4>(data, total, big, &mut events, |a| f32::from_le_bytes(a))?,
             "D" => read_floats::<8>(data, total, big, &mut events, |a| f64::from_le_bytes(a) as f32)?,
             "I" => read_ints(data, &params, n_events, big, &mut events)?,
             other => return bad(format!("unsupported $DATATYPE '{other}'")),
+        }
         }
         // Time in seconds: stored ticks x $TIMESTEP, for the parameter named "Time" (any case), as FlowKit finds it
         if let Some(step) = text.get("$TIMESTEP").and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0 && *s != 1.0) {
@@ -180,10 +292,13 @@ impl Fcs {
             }
         }
         // log-amplified integer channels back to linear values
-        let mut params = params;
-        if dtype == "I" {
+        if kinds.iter().any(|k| k == "I") {
             let np = params.len();
             for (j, p) in params.iter_mut().enumerate() {
+                // only integer channels are log-encoded; a float or double channel is already linear
+                if kinds[j] != "I" {
+                    continue;
+                }
                 let mut f = p.exponent.split(',').map(|v| v.trim().parse::<f64>().ok());
                 if let (Some(Some(decades)), Some(Some(log0))) = (f.next(), f.next()) {
                     if decades > 0.0 && p.range > 0.0 && decades.is_finite() {
@@ -201,7 +316,7 @@ impl Fcs {
                 }
             }
         }
-        Ok(Fcs { version, text, params, n_events, events })
+        Ok(Fcs { version, text, params, n_events, events, repairs })
     }
 }
 
@@ -223,6 +338,34 @@ fn read_floats<const N: usize>(
             a.reverse();
         }
         out.push(conv(a));
+    }
+    Ok(())
+}
+
+/// FCS 3.2 mixed data types: each parameter read by its own `$PnDATATYPE` (I with its `$PnB` width and `$PnR` mask,
+/// F as float32, D as float64), all in the file's byte order.
+fn read_mixed(data: &[u8], params: &[Param], kinds: &[String], widths: &[usize], n_events: usize, big: bool, out: &mut Vec<f32>) -> Result<(), FcsError> {
+    let row: usize = widths.iter().sum();
+    if data.len() < row * n_events {
+        return bad(format!("DATA segment holds {} bytes, need {}", data.len(), row * n_events));
+    }
+    let masks: Vec<u64> = params.iter().map(|p| if p.range as u64 > 1 { (p.range as u64).checked_next_power_of_two().map_or(u64::MAX, |p2| p2 - 1) } else { u64::MAX }).collect();
+    let mut pos = 0;
+    for _ in 0..n_events {
+        for j in 0..params.len() {
+            let w = widths[j];
+            // the field as a little-endian byte array
+            let mut le = [0u8; 8];
+            for k in 0..w {
+                le[k] = data[pos + if big { w - 1 - k } else { k }];
+            }
+            pos += w;
+            out.push(match kinds[j].as_str() {
+                "F" => f32::from_le_bytes([le[0], le[1], le[2], le[3]]),
+                "D" => f64::from_le_bytes(le) as f32,
+                _ => (u64::from_le_bytes(le) & masks[j]) as f32,
+            });
+        }
     }
     Ok(())
 }
@@ -411,6 +554,80 @@ mod tests {
         assert!(!again.text.contains_key("$TIMESTEP"));
     }
 
+    /// An FCS 3.2 file whose parameters each have `(bits, $PnDATATYPE or None, $PnE)`.
+    fn make_32(dtype: &str, byteord: &str, params: &[(u32, Option<&str>, &str)], data: Vec<u8>, tot: usize) -> Vec<u8> {
+        let d = b'/';
+        let mut t: Vec<u8> = vec![d];
+        let mut kv = |k: &str, v: &str| {
+            t.extend(k.as_bytes());
+            t.push(d);
+            t.extend(v.as_bytes());
+            t.push(d);
+        };
+        kv("$BYTEORD", byteord);
+        kv("$DATATYPE", dtype);
+        kv("$MODE", "L");
+        kv("$PAR", &params.len().to_string());
+        kv("$TOT", &tot.to_string());
+        for (i, (bits, kind, e)) in params.iter().enumerate() {
+            let p = i + 1;
+            kv(&format!("$P{p}N"), &format!("CH{p}"));
+            kv(&format!("$P{p}B"), &bits.to_string());
+            kv(&format!("$P{p}R"), "1024");
+            kv(&format!("$P{p}E"), e);
+            if let Some(k) = kind {
+                kv(&format!("$P{p}DATATYPE"), k);
+            }
+        }
+        let t0 = 256usize;
+        let t1 = t0 + t.len() - 1;
+        let (d0, d1) = (t1 + 1, t1 + data.len());
+        let mut out = format!("FCS3.2    {t0:8}{t1:8}{d0:8}{d1:8}{:8}{:8}", 0, 0).into_bytes();
+        out.resize(t0, b' ');
+        out.extend(t);
+        out.extend(data);
+        out
+    }
+
+    #[test]
+    fn fcs_3_2_mixed_data_types_read_each_parameter_by_its_own_type() {
+        // CH1: 16-bit integer ($DATATYPE I), CH2: float ($P2DATATYPE F), CH3: double ($P3DATATYPE D), CH4: a 4-decade
+        // log integer; two events, little endian
+        let params = [(16, None, "0,0"), (32, Some("F"), "0,0"), (64, Some("d"), "0,0"), (16, None, "4,1")];
+        let mut data = Vec::new();
+        for (a, b, c, l) in [(7u16, 1.5f32, -2.25f64, 0u16), (1023, 1e6, 123456.75, 512)] {
+            data.extend(a.to_le_bytes());
+            data.extend(b.to_le_bytes());
+            data.extend(c.to_le_bytes());
+            data.extend(l.to_le_bytes());
+        }
+        let f = Fcs::parse(&make_32("I", "1,2,3,4", &params, data.clone(), 2)).unwrap();
+        assert_eq!(f.column("CH1").unwrap(), vec![7.0, 1023.0]);
+        assert_eq!(f.column("CH2").unwrap(), vec![1.5, 1e6]);
+        assert_eq!(f.column("CH3").unwrap(), vec![-2.25, 123456.75]);
+        let c4 = f.column("CH4").unwrap();
+        assert!((c4[0] - 1.0).abs() < 1e-6 && (c4[1] - 100.0).abs() < 1e-3, "the integer log channel is decoded: {c4:?}");
+        // the same values big endian
+        let mut be = Vec::new();
+        for (a, b, c, l) in [(7u16, 1.5f32, -2.25f64, 0u16), (1023, 1e6, 123456.75, 512)] {
+            be.extend(a.to_be_bytes());
+            be.extend(b.to_be_bytes());
+            be.extend(c.to_be_bytes());
+            be.extend(l.to_be_bytes());
+        }
+        let g = Fcs::parse(&make_32("I", "4,3,2,1", &params, be, 2)).unwrap();
+        assert_eq!(g.events, f.events);
+        // a float channel's $PnE is never decoded, and an unreadable type is refused, not guessed
+        let flt = [(32, Some("F"), "4,1"), (16, Some("I"), "0,0")];
+        let d2: Vec<u8> = 100.0f32.to_le_bytes().into_iter().chain(5u16.to_le_bytes()).collect();
+        let h = Fcs::parse(&make_32("F", "1,2,3,4", &flt, d2.clone(), 1)).unwrap();
+        assert_eq!(h.events, vec![100.0, 5.0]);
+        let e = Fcs::parse(&make_32("F", "1,2,3,4", &[(32, Some("F"), "0,0"), (16, Some("A"), "0,0")], d2, 1)).unwrap_err();
+        assert!(e.to_string().contains("$P2DATATYPE 'A'"), "{e}");
+        // without $PnDATATYPE a file reads exactly as before
+        assert_eq!(Fcs::parse(&make("F", "1,2,3,4", 32, 1024, 2.5f32.to_le_bytes().to_vec(), 1, 1)).unwrap().events, vec![2.5]);
+    }
+
     #[test]
     fn reads_float32_little_endian() {
         let vals: [f32; 6] = [1.0, 2.5, -3.0, 4.0, 5.0, 6.25];
@@ -462,11 +679,83 @@ mod tests {
     #[test]
     fn rejects_garbage_and_truncation_with_a_message() {
         assert!(matches!(Fcs::parse(b"nope"), Err(FcsError::Format(m)) if m.contains("header")));
+        // a file cut inside its DATA segment keeps its complete events, and says so (FCS-R3)
         let mut f = make("F", "1,2,3,4", 32, 1024, vec![0u8; 8], 1, 2);
         f.truncate(f.len() - 4);
+        let cut = Fcs::parse(&f).unwrap();
+        assert_eq!((cut.n_events, cut.repairs.len(), cut.repairs[0].code), (1, 1, "FCS-R3"));
+        f.truncate(f.len() - 2); // not one whole event left
         assert!(Fcs::parse(&f).is_err());
         let lying = make("F", "1,2,3,4", 32, 1024, vec![0u8; 4], 1, 5); // $TOT lies
         assert!(Fcs::parse(&lying).unwrap_err().to_string().contains("DATA"));
+    }
+
+    /// A float file with the given names, `$TOT` (None leaves it out), extra keywords and, with `text_offsets`,
+    /// `$BEGINDATA`/`$ENDDATA` in TEXT; `header` replaces the HEADER's DATA offsets.
+    fn make_with(names: &[&str], data: &[f32], tot: Option<usize>, text_offsets: bool, header: Option<(&str, &str)>) -> Vec<u8> {
+        let mut t = String::from("/");
+        let mut kv = |k: &str, v: &str| t.push_str(&format!("{k}/{v}/"));
+        kv("$BYTEORD", "1,2,3,4");
+        kv("$DATATYPE", "F");
+        kv("$MODE", "L");
+        kv("$PAR", &names.len().to_string());
+        if let Some(n) = tot {
+            kv("$TOT", &n.to_string());
+        }
+        for (i, n) in names.iter().enumerate() {
+            kv(&format!("$P{}N", i + 1), n);
+            kv(&format!("$P{}B", i + 1), "32");
+            kv(&format!("$P{}R", i + 1), "1024");
+        }
+        if text_offsets {
+            kv("$BEGINDATA", "@@@@@@@@@@");
+            kv("$ENDDATA", "##########");
+        }
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let t0 = 256usize;
+        let t1 = t0 + t.len() - 1;
+        let (d0, d1) = (t1 + 1, t1 + bytes.len());
+        let t = t.replace("@@@@@@@@@@", &format!("{d0:010}")).replace("##########", &format!("{d1:010}"));
+        let (h0, h1) = header.map(|(a, z)| (a.to_string(), z.to_string())).unwrap_or((d0.to_string(), d1.to_string()));
+        let mut out = format!("FCS3.1    {t0:8}{t1:8}{h0:>8}{h1:>8}{:8}{:8}", 0, 0).into_bytes();
+        out.resize(t0, b' ');
+        out.extend(t.bytes());
+        out.extend(bytes);
+        out
+    }
+
+    #[test]
+    fn common_defects_are_repaired_with_a_code_and_the_data_read_exactly() {
+        let data: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        let good = Fcs::parse(&make_with(&["A", "B", "C"], &data, Some(4), false, None)).unwrap();
+        assert!(good.repairs.is_empty());
+        let codes = |f: &Fcs| f.repairs.iter().map(|r| r.code).collect::<Vec<_>>();
+        // R1: the end offset one past the end of the file, every event present
+        let mut past = make_with(&["A", "B", "C"], &data, Some(4), false, None);
+        let end = format!("{:8}", past.len()); // the HEADER's DATA end, bytes 34..42: one past the last byte
+        past[34..42].copy_from_slice(end.as_bytes());
+        let r1 = Fcs::parse(&past).unwrap();
+        assert_eq!((codes(&r1), r1.events.clone()), (vec!["FCS-R1"], data.clone()));
+        // R2: the HEADER's offsets are nonsense, TEXT's are right
+        let r2 = Fcs::parse(&make_with(&["A", "B", "C"], &data, Some(4), true, Some(("99999990", "99999999")))).unwrap();
+        assert_eq!((codes(&r2), r2.events.clone()), (vec!["FCS-R2"], data.clone()));
+        // R4: a name used twice
+        let r4 = Fcs::parse(&make_with(&["A", "B", "A"], &data, Some(4), false, None)).unwrap();
+        assert_eq!(codes(&r4), vec!["FCS-R4"]);
+        assert_eq!(r4.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["A", "B", "A_2"]);
+        // the new name never takes one the file already uses: A, A, A_2 reads as A, A_3, A_2 (all different)
+        let data4: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let taken = Fcs::parse(&make_with(&["A", "A", "A_2", "A"], &data4, Some(4), false, None)).unwrap();
+        let names: Vec<&str> = taken.params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["A", "A_3", "A_2", "A_4"]);
+        assert_eq!(codes(&taken), vec!["FCS-R4", "FCS-R4"]);
+        // R5: no $TOT
+        let r5 = Fcs::parse(&make_with(&["A", "B", "C"], &data, None, false, None)).unwrap();
+        assert_eq!((codes(&r5), r5.n_events, r5.events.clone()), (vec!["FCS-R5"], 4, data.clone()));
+        // no $TOT and a DATA length that is not whole events: refused
+        assert!(Fcs::parse(&make_with(&["A", "B", "C"], &data[..11], None, false, None)).is_err());
+        // a $TOT contradicting a DATA segment inside the file: still refused
+        assert!(Fcs::parse(&make_with(&["A", "B", "C"], &data, Some(5), false, None)).is_err());
     }
 
     #[test]
@@ -513,5 +802,167 @@ mod tests {
         let m = parse_text(b"/$A/x//y/$B/z/").unwrap();
         assert_eq!(m["$A"], "x/y");
         assert_eq!(m["$B"], "z");
+    }
+
+    /// Damaged files never crash the reader (plan E3): thousands of seeded mutations of valid files (bytes flipped,
+    /// cut short, inserted or deleted, offsets and counts in the TEXT rewritten to large, negative or garbled numbers)
+    /// each give either an error or a file whose matrix is exactly events x parameters.
+    #[test]
+    fn damaged_files_give_an_error_or_a_consistent_file_never_a_panic() {
+        let mut seeds: Vec<Vec<u8>> = Vec::new();
+        let params: Vec<Param> = ["FSC-A", "SSC-A", "FITC-A"].iter().map(|n| Param { name: n.to_string(), stain: String::new(), range: 262144.0, bits: 32, exponent: "0,0".into() }).collect();
+        let ev: Vec<f32> = (0..300).map(|i| i as f32 * 1.5).collect();
+        seeds.push(crate::write::to_bytes(&params, &ev, &[("$CYT".into(), "test".into())]).unwrap());
+        let ints: Vec<u8> = (0..200u16).flat_map(|v| v.to_le_bytes()).collect();
+        seeds.push(make("I", "1,2", 16, 1024, ints, 2, 100));
+        // xorshift64*, seeded: the same mutants every run
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let keys = ["$BEGINDATA", "$ENDDATA", "$TOT", "$PAR", "$P1B", "$P2B", "$BYTEORD", "$DATATYPE", "$P1R", "$P1E", "$NEXTDATA"];
+        let values = ["0", "-5", "99999999999999999999", "18446744073709551615", "4294967295", "x", "", "1.5e300", "3,2,1", "64", "0,0", "4,4", "D"];
+        let mut ok = 0;
+        for k in 0..20000 {
+            let mut m = seeds[k % seeds.len()].clone();
+            match next() % 6 {
+                0 => {
+                    for _ in 0..(1 + next() % 8) {
+                        let i = (next() as usize) % m.len();
+                        m[i] = next() as u8;
+                    }
+                }
+                1 => m.truncate((next() as usize) % m.len()),
+                2 => {
+                    let i = (next() as usize) % m.len();
+                    m.insert(i, next() as u8);
+                }
+                3 => {
+                    let i = (next() as usize) % m.len();
+                    m.remove(i);
+                }
+                4 => {
+                    // rewrite one keyword's value in the TEXT segment
+                    let key = keys[(next() as usize) % keys.len()];
+                    let val = values[(next() as usize) % values.len()];
+                    if let Some(at) = m.windows(key.len()).position(|w| w == key.as_bytes()) {
+                        let d = m[at - 1];
+                        let vs = at + key.len() + 1;
+                        if let Some(len) = m[vs..].iter().position(|&b| b == d) {
+                            m.splice(vs..vs + len, val.bytes());
+                        }
+                    }
+                }
+                _ => {
+                    // the HEADER's offsets
+                    let i = 10 + (next() as usize) % 48;
+                    if i < m.len() {
+                        m[i] = b"0123456789 -x"[(next() as usize) % 13];
+                    }
+                }
+            }
+            let r = std::panic::catch_unwind(|| Fcs::parse(&m));
+            let r = r.unwrap_or_else(|_| panic!("mutant {k} made the reader panic"));
+            if let Ok(f) = r {
+                assert_eq!(f.events.len(), f.n_events * f.params.len(), "mutant {k}: matrix shape");
+                ok += 1;
+            }
+        }
+        // most mutations hit the DATA segment (values change, the file still reads), so some files must still read
+        assert!(ok > 500, "{ok} mutants read");
+    }
+
+    /// Plan E3 fuzz test: thousands of seeded mutations of valid files (bytes changed in HEADER and TEXT, numbers
+    /// made huge, negative or zero, delimiters doubled, files cut anywhere) never panic and never hand back an
+    /// inconsistent result: the reader answers Ok with events = n_events x parameters, or Err.
+    #[test]
+    fn mutated_and_cut_files_never_panic_or_read_inconsistently() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let fdata: Vec<f32> = (0..60).map(|i| i as f32 * 1.5).collect();
+        let idata: Vec<u8> = (0..60u16).flat_map(|v| v.to_le_bytes()).collect();
+        let mut bases = vec![
+            make_with(&["FSC-A", "SSC-A", "FL1-A"], &fdata, Some(20), true, None),
+            make("I", "1,2", 16, 1024, idata, 2, 30),
+            make("F", "1,2,3,4", 32, 262144, fdata.iter().flat_map(|v| v.to_le_bytes()).collect(), 3, 20),
+        ];
+        if let Ok(dir) = std::env::var("STREAMFLOW_TEST_ASSETS") {
+            if let Ok(b) = std::fs::read(std::path::Path::new(&dir).join("fcs/multi stain/AF700 alone.fcs")) {
+                bases.push(b);
+            }
+        }
+        let huge = [&b"99999999999999999999"[..], b"-1", b"0", b"18446744073709551615", b"4294967296", b"NaN", b""];
+        let mut checked = 0;
+        for base in &bases {
+            let text_end = base.len().min(4096);
+            for _ in 0..1500 {
+                let mut b = base.clone();
+                match next() % 5 {
+                    0 => {
+                        // change 1-4 bytes in HEADER / TEXT
+                        for _ in 0..1 + next() % 4 {
+                            let at = (next() as usize) % text_end;
+                            b[at] = match next() % 4 {
+                                0 => b'0' + (next() % 10) as u8,
+                                1 => b'/',
+                                2 => b' ',
+                                _ => (next() % 256) as u8,
+                            };
+                        }
+                    }
+                    1 => {
+                        // a number in the TEXT replaced by a hostile one
+                        let digits: Vec<usize> = (0..text_end).filter(|&i| b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_digit())).collect();
+                        if let Some(&at) = digits.get((next() as usize) % digits.len().max(1)) {
+                            let mut end = at;
+                            while end < b.len() && b[end].is_ascii_digit() {
+                                end += 1;
+                            }
+                            let h = huge[(next() as usize) % huge.len()];
+                            b.splice(at..end, h.iter().copied());
+                        }
+                    }
+                    2 => {
+                        // cut anywhere
+                        let at = (next() as usize) % b.len();
+                        b.truncate(at);
+                    }
+                    3 => {
+                        // a delimiter doubled or removed
+                        let slashes: Vec<usize> = (0..text_end).filter(|&i| b[i] == b'/').collect();
+                        if let Some(&at) = slashes.get((next() as usize) % slashes.len().max(1)) {
+                            if next() % 2 == 0 { b.insert(at, b'/') } else { b.remove(at); }
+                        }
+                    }
+                    _ => {
+                        // bytes appended or the DATA segment scrambled
+                        if next() % 2 == 0 {
+                            b.extend((0..(next() % 64)).map(|_| (next() % 256) as u8));
+                        } else {
+                            let n = b.len();
+                            for _ in 0..8 {
+                                let at = n - 1 - (next() as usize) % n.min(512);
+                                b[at] = (next() % 256) as u8;
+                            }
+                        }
+                    }
+                }
+                let r = std::panic::catch_unwind(|| Fcs::parse(&b));
+                let r = r.unwrap_or_else(|_| panic!("the reader panicked on a mutation of a {}-byte file", base.len()));
+                if let Ok(f) = r {
+                    assert_eq!(f.events.len(), f.n_events * f.params.len(), "inconsistent read");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4500);
     }
 }

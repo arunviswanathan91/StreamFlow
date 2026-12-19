@@ -1,0 +1,195 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes" xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations">
+  <transforms:transformation transforms:id="lin_scatter">
+    <transforms:flin transforms:T="262144" transforms:A="0"/>
+  </transforms:transformation>
+  <transforms:transformation transforms:id="logicle">
+    <transforms:logicle transforms:T="262144" transforms:W="0.5" transforms:M="4.5" transforms:A="0"/>
+  </transforms:transformation>
+  <transforms:transformation transforms:id="asinh">
+    <transforms:fasinh transforms:T="262144" transforms:M="4.5" transforms:A="0"/>
+  </transforms:transformation>
+  <transforms:transformation transforms:id="asinh_a1">
+    <transforms:fasinh transforms:T="262144" transforms:M="4.5" transforms:A="1"/>
+  </transforms:transformation>
+  <transforms:transformation transforms:id="log">
+    <transforms:flog transforms:T="262144" transforms:M="4.5"/>
+  </transforms:transformation>
+  <transforms:transformation transforms:id="lin_apc">
+    <transforms:flin transforms:T="10000" transforms:A="500"/>
+  </transforms:transformation>
+  <transforms:transformation transforms:id="hyperlog">
+    <transforms:hyperlog transforms:T="262144" transforms:W="0.5" transforms:M="4.5" transforms:A="0"/>
+  </transforms:transformation>
+  <transforms:transformation transforms:id="hyperlog_a">
+    <transforms:hyperlog transforms:T="262144" transforms:W="1.0" transforms:M="4.5" transforms:A="0.5"/>
+  </transforms:transformation>
+  <gating:RectangleGate gating:id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:min="20000.0" gating:max="200000.0">
+      <data-type:fcs-dimension data-type:name="FSC-A"/>
+    </gating:dimension>
+    <gating:dimension gating:compensation-ref="uncompensated" gating:min="5000.0" gating:max="150000.0">
+      <data-type:fcs-dimension data-type:name="SSC-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+  <gating:RectangleGate gating:id="AF700pos" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="logicle" gating:min="0.55">
+      <data-type:fcs-dimension data-type:name="Alexa Fluor 700-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+  <gating:RectangleGate gating:id="FITCmid" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="log" gating:min="0.15" gating:max="0.3">
+      <data-type:fcs-dimension data-type:name="FITC-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+  <gating:RectangleGate gating:id="FITClow" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="log" gating:max="0.2">
+      <data-type:fcs-dimension data-type:name="FITC-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+  <gating:PolygonGate gating:id="APC_BV711" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="asinh">
+      <data-type:fcs-dimension data-type:name="APC-A"/>
+    </gating:dimension>
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="logicle">
+      <data-type:fcs-dimension data-type:name="BV711-A"/>
+    </gating:dimension>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.45"/>
+      <gating:coordinate data-type:value="0.25"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.75"/>
+      <gating:coordinate data-type:value="0.25"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.8"/>
+      <gating:coordinate data-type:value="0.6"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.5"/>
+      <gating:coordinate data-type:value="0.7"/>
+    </gating:vertex>
+  </gating:PolygonGate>
+  <gating:RectangleGate gating:id="APC_BV711_hiFSC" gating:parent_id="APC_BV711">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:min="60000.0">
+      <data-type:fcs-dimension data-type:name="FSC-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+  <gating:PolygonGate gating:id="AF700_APC" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="asinh_a1">
+      <data-type:fcs-dimension data-type:name="Alexa Fluor 700-A"/>
+    </gating:dimension>
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="lin_apc">
+      <data-type:fcs-dimension data-type:name="APC-A"/>
+    </gating:dimension>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.2"/>
+      <gating:coordinate data-type:value="0.05"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.55"/>
+      <gating:coordinate data-type:value="0.05"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.6"/>
+      <gating:coordinate data-type:value="0.45"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.25"/>
+      <gating:coordinate data-type:value="0.6"/>
+    </gating:vertex>
+  </gating:PolygonGate>
+  <gating:EllipsoidGate gating:id="Blob" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="lin_scatter">
+      <data-type:fcs-dimension data-type:name="FSC-A"/>
+    </gating:dimension>
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="lin_scatter">
+      <data-type:fcs-dimension data-type:name="SSC-A"/>
+    </gating:dimension>
+    <gating:mean>
+      <gating:coordinate data-type:value="0.18"/>
+      <gating:coordinate data-type:value="0.13"/>
+    </gating:mean>
+    <gating:covarianceMatrix>
+      <gating:row>
+        <gating:entry data-type:value="0.004"/>
+        <gating:entry data-type:value="0.0015"/>
+      </gating:row>
+      <gating:row>
+        <gating:entry data-type:value="0.0015"/>
+        <gating:entry data-type:value="0.002"/>
+      </gating:row>
+    </gating:covarianceMatrix>
+    <gating:distanceSquare data-type:value="1"/>
+  </gating:EllipsoidGate>
+  <gating:EllipsoidGate gating:id="BlobLogicle" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="logicle">
+      <data-type:fcs-dimension data-type:name="Alexa Fluor 700-A"/>
+    </gating:dimension>
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="logicle">
+      <data-type:fcs-dimension data-type:name="BV711-A"/>
+    </gating:dimension>
+    <gating:mean>
+      <gating:coordinate data-type:value="0.6"/>
+      <gating:coordinate data-type:value="0.35"/>
+    </gating:mean>
+    <gating:covarianceMatrix>
+      <gating:row>
+        <gating:entry data-type:value="0.01"/>
+        <gating:entry data-type:value="0.004"/>
+      </gating:row>
+      <gating:row>
+        <gating:entry data-type:value="0.004"/>
+        <gating:entry data-type:value="0.006"/>
+      </gating:row>
+    </gating:covarianceMatrix>
+    <gating:distanceSquare data-type:value="1.5"/>
+  </gating:EllipsoidGate>
+  <gating:RectangleGate gating:id="AF700hyper" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="hyperlog" gating:min="0.05" gating:max="0.6">
+      <data-type:fcs-dimension data-type:name="Alexa Fluor 700-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+  <gating:PolygonGate gating:id="Hyper_poly" gating:parent_id="Cells">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="hyperlog_a">
+      <data-type:fcs-dimension data-type:name="APC-A"/>
+    </gating:dimension>
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="hyperlog">
+      <data-type:fcs-dimension data-type:name="BV711-A"/>
+    </gating:dimension>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.15"/>
+      <gating:coordinate data-type:value="0.05"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.6"/>
+      <gating:coordinate data-type:value="0.1"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.65"/>
+      <gating:coordinate data-type:value="0.55"/>
+    </gating:vertex>
+    <gating:vertex>
+      <gating:coordinate data-type:value="0.2"/>
+      <gating:coordinate data-type:value="0.5"/>
+    </gating:vertex>
+  </gating:PolygonGate>
+  <gating:BooleanGate gating:id="AF700_not_Blob" gating:parent_id="Cells">
+    <gating:and>
+      <gating:gateReference gating:ref="AF700pos"/>
+      <gating:gateReference gating:ref="Blob" gating:use-as-complement="true"/>
+    </gating:and>
+  </gating:BooleanGate>
+  <gating:BooleanGate gating:id="FITCmid_or_poly" gating:parent_id="Cells">
+    <gating:or>
+      <gating:gateReference gating:ref="FITCmid"/>
+      <gating:gateReference gating:ref="APC_BV711"/>
+    </gating:or>
+  </gating:BooleanGate>
+  <gating:BooleanGate gating:id="not_AF700" gating:parent_id="Cells">
+    <gating:not>
+      <gating:gateReference gating:ref="AF700pos"/>
+    </gating:not>
+  </gating:BooleanGate>
+</gating:Gating-ML>

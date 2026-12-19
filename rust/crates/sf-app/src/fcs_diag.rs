@@ -67,7 +67,12 @@ pub fn saturated_fraction(s: &LoadedSample, c: usize) -> f64 {
 /// The verdict for a sample; `median_events` is the median event count of all loaded samples (0 = unknown).
 pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
     let mut f: Vec<(Status, String)> = Vec::new();
-    if median_events > 0.0 {
+    // a file exported from an analysis (FlowJo's FJComp- channels: an already gated, compensated population) holds
+    // as many events as the population had, which is biology (cells dying in culture), not acquisition (ALTRA-4)
+    let exported = s.channels.iter().any(|c| c.starts_with("FJComp-"));
+    if exported && median_events > 0.0 {
+        f.push((Status::Pass, format!("{} events; the event count is not judged: an exported, already gated population (FJComp- channels), so its size is the population's", s.n_events)));
+    } else if median_events > 0.0 {
         let dev = (s.n_events as f64 - median_events) / median_events;
         let text = format!("{} events, {:.0} % {} the median of the samples ({:.0})", s.n_events, 100.0 * dev.abs(), if dev < 0.0 { "below" } else { "above" }, median_events);
         if dev <= -0.5 {
@@ -76,7 +81,7 @@ pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
             f.push((Status::Warn, text));
         }
     }
-    if s.n_events < 1000 {
+    if s.n_events < 1000 && !exported {
         f.push((Status::Warn, format!("only {} events", s.n_events)));
     }
     // the run over time: measured on 57 real files, 0-15 % of time slices ran outside half..twice the median rate
@@ -98,6 +103,32 @@ pub fn verdict(s: &LoadedSample, median_events: f64) -> Verdict {
             f.push((Status::Fail, format!("{:.1} % of events saturated on {name}", 100.0 * sat)));
         } else if sat >= 0.05 {
             f.push((Status::Warn, format!("{:.1} % of events saturated on {name}", 100.0 * sat)));
+        }
+    }
+    // values far outside the channel's declared range ($PnR): a -5.5 M event on a 4 M-range channel is a decoding
+    // or acquisition fault, not a cell, and stretched every default axis (FR-16). Unmixed data run negative, but not
+    // below minus the whole range
+    for c in 0..s.n_base {
+        let name = &s.channels[c];
+        let top = s.ranges.get(c).copied().unwrap_or(0.0);
+        if !(top > 0.0) || name.to_ascii_uppercase().contains("TIME") {
+            continue;
+        }
+        let d = s.channels.len();
+        let (mut n, mut worst) = (0usize, 0.0f64);
+        for r in 0..s.n_events {
+            let v = s.events[r * d + c] as f64;
+            if v > 2.0 * top || v < -top || !v.is_finite() {
+                n += 1;
+                if !v.is_finite() || v.abs() > worst.abs() {
+                    worst = v;
+                }
+            }
+        }
+        if n > 0 {
+            let share = n as f64 / s.n_events.max(1) as f64;
+            let text = format!("{n} event(s) on {name} lie far outside its range 0..{top:.0} (most extreme {worst:.0}): a decoding or acquisition fault; they are left out of default axis ranges");
+            f.push((if share >= 0.01 { Status::Fail } else { Status::Warn }, text));
         }
     }
     f.sort_by(|a, b| b.0.cmp(&a.0));
@@ -139,6 +170,202 @@ pub fn flow_rate(s: &LoadedSample, slices: usize) -> Option<FlowRate> {
     Some(FlowRate { counts, flagged, unstable })
 }
 
+/// Flow rate judged by the generalized ESD test (Rosner 1983) on events per time slice, with a robust centre and
+/// scale (median, 1.4826 MAD) so a long clog cannot hide itself; alpha 0.01, at most a fifth of the slices.
+/// Slices are 0.1 s when `$TIMESTEP` gives the time unit, widened until the median slice holds 20 events; the
+/// first and last slice (usually partial) are not judged. A slice the test flags counts only when its rate is also
+/// at least 25 % away from the median: with thousands of events per slice the test alone calls small, harmless
+/// wobbles significant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateEsd {
+    pub slice_seconds: Option<f64>,
+    pub slices: usize,
+    pub slow: usize,
+    pub fast: usize,
+    /// Share of the events acquired in the flagged slices.
+    pub events_flagged: f64,
+    /// Per slice: flagged or not (first and last never).
+    pub flagged: Vec<bool>,
+}
+
+pub fn flow_rate_esd(s: &LoadedSample) -> Option<RateEsd> {
+    let t = (0..s.n_base).find(|&c| s.channels[c].trim().eq_ignore_ascii_case("time"))?;
+    let d = s.channels.len();
+    let v: Vec<f64> = (0..s.n_events).map(|r| s.events[r * d + t] as f64).filter(|x| x.is_finite()).collect();
+    if v.len() < 1000 {
+        return None;
+    }
+    let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x)));
+    if !(hi > lo) {
+        return None;
+    }
+    // with a $TIMESTEP the reader has already turned Time into seconds (stored ticks x $TIMESTEP), so the values are
+    // seconds and must not be scaled again; a run that then lasts under half a second or over a day is not in seconds
+    let has_step = kw(s, "timestep").and_then(|x| x.trim().parse::<f64>().ok()).is_some_and(|x| x.is_finite() && x > 0.0);
+    let step = Some(1.0).filter(|_| has_step && (hi - lo) >= 0.5 && (hi - lo) <= 86_400.0);
+    // slices of 0.1 s when the time unit is known, else 200 equal slices; widened to a median of 20 events per slice
+    let mut slices = match step {
+        Some(st) => (((hi - lo) * st) / 0.1).ceil().clamp(20.0, 5000.0) as usize,
+        None => 200,
+    };
+    let count = |k: usize| {
+        let mut c = vec![0usize; k];
+        for x in &v {
+            c[(((x - lo) / (hi - lo)) * k as f64).min(k as f64 - 1.0) as usize] += 1;
+        }
+        c
+    };
+    let mut counts = count(slices);
+    let med = sf_core::stats::median(&counts.iter().map(|&c| c as f64).collect::<Vec<_>>());
+    if med < 20.0 && slices > 20 {
+        slices = ((slices as f64 * med.max(1.0) / 20.0).floor() as usize).max(20);
+        counts = count(slices);
+    }
+    let inner: Vec<f64> = counts[1..slices - 1].iter().map(|&c| c as f64).collect();
+    let out = sf_core::esd::generalized_esd(&inner, 0.01, inner.len() / 5, true);
+    let m = sf_core::stats::median(&inner);
+    let mut flagged = vec![false; slices];
+    let (mut slow, mut fast, mut ev) = (0, 0, 0usize);
+    // statistically AND practically off: at least 25 % away from the median rate
+    for &i in out.iter().filter(|&&i| (inner[i] - m).abs() >= 0.25 * m) {
+        flagged[i + 1] = true;
+        ev += counts[i + 1];
+        if inner[i] < m { slow += 1 } else { fast += 1 }
+    }
+    let slice_seconds = step.map(|st| (hi - lo) * st / slices as f64);
+    Some(RateEsd { slice_seconds, slices, slow, fast, events_flagged: ev as f64 / v.len() as f64, flagged })
+}
+
+/// Per event: whether it was acquired in a slice that [`flow_rate_esd`] flagged (same slices, same time range).
+pub fn esd_flagged_events(s: &LoadedSample, r: &RateEsd) -> Vec<bool> {
+    let Some(t) = (0..s.n_base).find(|&c| s.channels[c].trim().eq_ignore_ascii_case("time")) else { return vec![false; s.n_events] };
+    let d = s.channels.len();
+    let time: Vec<f64> = (0..s.n_events).map(|row| s.events[row * d + t] as f64).collect();
+    let (lo, hi) = time.iter().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x)));
+    if !(hi > lo) {
+        return vec![false; s.n_events];
+    }
+    let k = r.slices;
+    time.iter().map(|&x| x.is_finite() && r.flagged[(((x - lo) / (hi - lo)) * k as f64).min(k as f64 - 1.0) as usize]).collect()
+}
+
+/// One acquisition's quality as a 0-100 score with its main cause (our own summary, its formula stated):
+/// 100 - % margin/saturated events - % events in flow-rate slices the ESD test flags - 5 per drifting channel
+/// (at most 20), floored at 0.
+#[derive(Debug, Clone)]
+pub struct QcScore {
+    pub score: f64,
+    pub margin: f64,
+    pub flow: f64,
+    pub slow: usize,
+    pub fast: usize,
+    pub drifting: Vec<String>,
+    /// The largest deduction in words, or "none".
+    pub cause: String,
+    /// Events that pass (not margin, not in a flagged slice).
+    pub keep: Vec<bool>,
+    /// The flow rate could not be judged (no Time channel or too few events).
+    pub no_time: bool,
+}
+
+pub fn qc_score(s: &LoadedSample) -> QcScore {
+    let n = s.n_events.max(1) as f64;
+    let (mut keep, steps) = crate::qc_clean::keep_mask(s, &crate::qc_clean::CleanSpec { margins: true, ..Default::default() });
+    let margin = steps.first().map_or(0.0, |x| x.1 as f64 / n);
+    let esd = flow_rate_esd(s);
+    let (mut flow, mut slow, mut fast) = (0.0, 0, 0);
+    if let Some(r) = &esd {
+        let bad = esd_flagged_events(s, r);
+        let mut removed = 0usize;
+        for (k, b) in keep.iter_mut().zip(&bad) {
+            if *k && *b {
+                *k = false;
+                removed += 1;
+            }
+        }
+        flow = removed as f64 / n;
+        (slow, fast) = (r.slow, r.fast);
+    }
+    let drifting: Vec<String> = signal_drift(s, 20).into_iter().map(|d| d.channel).collect();
+    let drift_pen = (5.0 * drifting.len() as f64).min(20.0);
+    let score = (100.0 - 100.0 * margin - 100.0 * flow - drift_pen).max(0.0);
+    let mut causes = vec![(100.0 * margin, "margin / saturated events (the detector or digitiser ran out of range: lower the voltage, or dilute)".to_string())];
+    let flow_why = if slow >= fast { "flow rate: slow stretches (a partial clog or a drop in pressure is the usual cause)" } else { "flow rate: fast stretches (a burst after a clog, or a bubble)" };
+    causes.push((100.0 * flow, flow_why.to_string()));
+    causes.push((drift_pen, format!("signal drift over the run on {} (warming lasers, a settling sample, or a slow clog)", drifting.join(", "))));
+    causes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let cause = if causes[0].0 >= 1.0 { causes[0].1.clone() } else { "none".to_string() };
+    QcScore { score, margin, flow, slow, fast, drifting, cause, keep, no_time: esd.is_none() }
+}
+
+/// Theil-Sen line through `(x, y)`: the median of all pairwise slopes, intercept the median of `y - slope x`
+/// (Theil 1950; Sen 1968). Robust to a few odd points, such as one time bin hit by a clog.
+pub fn theil_sen(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
+    let n = x.len().min(y.len());
+    let mut slopes = Vec::with_capacity(n * n.saturating_sub(1) / 2);
+    for i in 0..n {
+        for j in i + 1..n {
+            if x[j] != x[i] {
+                slopes.push((y[j] - y[i]) / (x[j] - x[i]));
+            }
+        }
+    }
+    if slopes.is_empty() {
+        return None;
+    }
+    let b = sf_core::stats::median(&slopes);
+    let a = sf_core::stats::median(&(0..n).map(|i| y[i] - b * x[i]).collect::<Vec<_>>());
+    Some((a, b))
+}
+
+/// A channel whose signal drifts during the run: the median of each of `bins` equal stretches of acquisition time,
+/// a Theil-Sen line through them, and the fitted level at the start and the end. Flagged when the end differs from
+/// the start by 1.2-fold or more AND by more than a quarter of the channel's robust SD (so a dim channel's noise
+/// around a small number is not called drift). Causes: a warming laser, a settling fluidics, dye leaving the cells.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drift {
+    pub channel: String,
+    pub start: f64,
+    pub end: f64,
+    /// `end / start`.
+    pub fold: f64,
+}
+
+pub fn signal_drift(s: &LoadedSample, bins: usize) -> Vec<Drift> {
+    let Some(t) = (0..s.n_base).find(|&c| s.channels[c].trim().eq_ignore_ascii_case("time")) else { return vec![] };
+    let d = s.channels.len();
+    let time: Vec<f64> = (0..s.n_events).map(|r| s.events[r * d + t] as f64).collect();
+    let (lo, hi) = time.iter().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x)));
+    if !(hi > lo) || s.n_events < 50 * bins || bins < 5 {
+        return vec![];
+    }
+    let bin_of = |x: f64| (((x - lo) / (hi - lo)) * bins as f64).min(bins as f64 - 1.0) as usize;
+    let mut out = Vec::new();
+    for c in (0..s.n_base).filter(|&c| c != t) {
+        let mut per: Vec<Vec<f64>> = vec![Vec::new(); bins];
+        let mut all = Vec::with_capacity(s.n_events);
+        for r in 0..s.n_events {
+            let (x, v) = (time[r], s.events[r * d + c] as f64);
+            if x.is_finite() && v.is_finite() {
+                per[bin_of(x)].push(v);
+                all.push(v);
+            }
+        }
+        let (xs, ys): (Vec<f64>, Vec<f64>) = per.iter().enumerate().filter(|(_, v)| v.len() >= 20).map(|(i, v)| (i as f64, sf_core::stats::median(v))).unzip();
+        if xs.len() < bins / 2 {
+            continue;
+        }
+        let Some((a, b)) = theil_sen(&xs, &ys) else { continue };
+        let (start, end) = (a + b * xs[0], a + b * xs[xs.len() - 1]);
+        let m = sf_core::stats::median(&all);
+        let rsd = 1.4826 * sf_core::stats::median(&all.iter().map(|v| (v - m).abs()).collect::<Vec<_>>());
+        if start > 0.0 && end > 0.0 && (end / start).max(start / end) >= 1.2 && (end - start).abs() > 0.25 * rsd {
+            out.push(Drift { channel: s.channels[c].clone(), start, end, fold: end / start });
+        }
+    }
+    out
+}
+
 pub fn median_events(samples: &[LoadedSample]) -> f64 {
     let v: Vec<f64> = samples.iter().map(|s| s.n_events as f64).collect();
     if v.len() < 2 {
@@ -154,6 +381,18 @@ fn norm(k: &str) -> String {
 
 fn kw<'a>(s: &'a LoadedSample, key: &str) -> Option<&'a str> {
     s.keywords.iter().find(|(k, _)| norm(k) == key).map(|(_, v)| v.as_str()).filter(|v| !v.trim().is_empty())
+}
+
+/// The run batches of `samples`, read from each file's instrument ($CYT) and acquisition date ($DATE): one batch per
+/// instrument and day, named "{instrument}, {date}", sorted by name (the order check_batches lists them in).
+pub fn run_batches(all: &[LoadedSample], samples: &[usize]) -> Vec<(String, Vec<usize>)> {
+    let mut by: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+    for &i in samples {
+        let Some(s) = all.get(i) else { continue };
+        let key = format!("{}, {}", kw(s, "cyt").map(str::trim).unwrap_or("instrument not recorded"), kw(s, "date").map(str::trim).unwrap_or("date not recorded"));
+        by.entry(key).or_default().push(i);
+    }
+    by.into_iter().collect()
 }
 
 /// The acquisition keywords worth showing first.
@@ -206,30 +445,35 @@ fn voltages(s: &LoadedSample) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The detectors recorded at different voltages in `other` than in `mine`, each named once ("FSC 150 V (here 120)",
+/// `other`'s value first). None when the two files are not of the same panel (exactly the same parameters with a
+/// voltage) or `mine` records no voltages, so there is nothing to compare; an empty list when every voltage agrees.
+pub fn settings_differ(mine: &LoadedSample, other: &LoadedSample) -> Option<Vec<String>> {
+    let (a, b) = (voltages(mine), voltages(other));
+    if a.is_empty() || a.iter().map(|(n, _)| n).ne(b.iter().map(|(n, _)| n)) {
+        return None;
+    }
+    // one detector records -A, -H and -W at one voltage: name it once
+    let mut d: Vec<String> = Vec::new();
+    for (x, y) in a.iter().zip(&b).filter(|(x, y)| x.1 != y.1) {
+        let det = detector_base(&x.0);
+        if !d.iter().any(|e| e.starts_with(&format!("{det} "))) {
+            d.push(format!("{det} {} V (here {})", y.1, x.1));
+        }
+    }
+    Some(d)
+}
+
 /// The other samples of the same panel (exactly the same parameters) that were recorded at different detector
 /// voltages, with the voltages that differ. Their scatter and fluorescence are on different scales, so one gate
 /// or threshold does not fit them all, and controls recorded at other voltages do not describe them.
 pub fn voltage_note(all: &[LoadedSample], si: usize) -> Option<String> {
-    let mine = voltages(&all[si]);
-    if mine.is_empty() {
-        return None;
-    }
-    let names: Vec<&String> = mine.iter().map(|(n, _)| n).collect();
     let mut differ = Vec::new();
     for (i, o) in all.iter().enumerate() {
-        let theirs = voltages(o);
-        if i == si || theirs.iter().map(|(n, _)| n).collect::<Vec<_>>() != names {
+        if i == si {
             continue;
         }
-        // one detector records -A, -H and -W at one voltage: name it once
-        let mut d: Vec<String> = Vec::new();
-        for (a, b) in mine.iter().zip(&theirs).filter(|(a, b)| a.1 != b.1) {
-            let det = detector_base(&a.0);
-            if !d.iter().any(|x| x.starts_with(&format!("{det} "))) {
-                d.push(format!("{det} {} V (here {})", b.1, a.1));
-            }
-        }
-        if !d.is_empty() {
+        if let Some(d) = settings_differ(&all[si], o).filter(|d| !d.is_empty()) {
             differ.push(format!("{i} {} ({})", o.name, d.join(", ")));
         }
     }
@@ -256,11 +500,39 @@ pub fn keywords(s: &LoadedSample) -> Vec<(String, String)> {
 pub fn report(s: &LoadedSample, median: f64) -> String {
     let v = verdict(s, median);
     let mut out = format!("{}\n", v.line());
+    // what the reader had to repair comes first: it qualifies everything below
+    for r in &s.repairs {
+        out.push_str(&format!("File repaired on reading, {r}\n"));
+    }
     for (k, val) in summary(s) {
         out.push_str(&format!("{k}: {val}\n"));
     }
     if let Some(fr) = flow_rate(s, RATE_SLICES) {
         out.push_str(&format!("Flow rate: {:.0} % of the run outside half to twice the median rate ({RATE_SLICES} time slices)\n", 100.0 * fr.unstable));
+        if let Some(e) = flow_rate_esd(s) {
+            let width = e.slice_seconds.map(|w| format!("{w:.2} s slices")).unwrap_or_else(|| format!("{} equal slices, no $TIMESTEP", e.slices));
+            if e.slow + e.fast == 0 {
+                out.push_str(&format!("Flow rate by generalized ESD (Rosner 1983, robust, alpha 0.01, {width}): no slice stands out\n"));
+            } else {
+                out.push_str(&format!(
+                    "Flow rate by generalized ESD (Rosner 1983, robust, alpha 0.01, {width}): {} of {} slices stand out, {} slow (a clog or air) and {} fast (a burst), holding {:.1} % of the events; gate them out on Time if they matter\n",
+                    e.slow + e.fast,
+                    e.slices - 2,
+                    e.slow,
+                    e.fast,
+                    100.0 * e.events_flagged
+                ));
+            }
+        }
+        let drift = signal_drift(s, 20);
+        if drift.is_empty() {
+            out.push_str("Signal drift: no channel's median moves 1.2-fold or more from the start of the run to its end (Theil-Sen line through 20 time bins)\n");
+        } else {
+            out.push_str(&format!(
+                "Signal drift (Theil-Sen line through the medians of 20 time bins; a warming laser, settling fluidics or dye leaving the cells): {}. Compare samples acquired at different points of such a run with care, or gate on a stable stretch of Time\n",
+                drift.iter().map(|x| format!("{} {} from {:.0} to {:.0} ({:.2}-fold)", x.channel, if x.fold > 1.0 { "rises" } else { "falls" }, x.start, x.end, x.fold)).collect::<Vec<_>>().join("; ")
+            ));
+        }
     }
     out.push_str("Parameters (n, name, marker, range, bits, amplification, voltage):\n");
     for p in parameters(s) {
@@ -297,6 +569,71 @@ pub fn report_among(all: &[LoadedSample], si: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clog_and_a_burst_are_found_by_the_esd_flow_rate_check() {
+        // a steady run over 0..100 time units; 30..33 nearly stops (a clog), 70..71 runs four times as fast (a burst)
+        let mut rng = sf_core::rng::Rng::new(8);
+        let mut times = Vec::new();
+        while times.len() < 40_000 {
+            let t = 100.0 * rng.next_f64();
+            let keep = if (30.0..33.0).contains(&t) { 0.05 } else if (70.0..71.0).contains(&t) { 1.0 } else { 0.25 };
+            if rng.next_f64() < keep {
+                times.push(t);
+            }
+        }
+        let ev: Vec<f32> = times.iter().flat_map(|&t| [t as f32, 1000.0]).collect();
+        let mut s = LoadedSample::synthetic("rate.fcs", &["Time", "FITC-A"], vec![262_144.0; 2], ev);
+        let e = flow_rate_esd(&s).unwrap();
+        assert_eq!(e.slices, 200, "no $TIMESTEP: 200 equal slices");
+        assert!(e.slow >= 5 && e.slow <= 7, "the clog spans 6 slices: {e:?}");
+        assert!(e.fast >= 2 && e.fast <= 3, "the burst spans 2 slices: {e:?}");
+        assert!(report(&s, 40_000.0).contains("slow (a clog or air)"));
+        // with a $TIMESTEP the reader has already made Time seconds: this 100 s run gets 0.1 s slices (1,000, a median
+        // of 40 events each), not the 20 that scaling Time by $TIMESTEP a second time gave (a "1 s" run)
+        s.keywords.insert("$TIMESTEP".into(), "0.01".into());
+        let e = flow_rate_esd(&s).unwrap();
+        assert!(e.slices == 1000 && e.slice_seconds.is_some_and(|w| (w - 0.1).abs() < 1e-3), "{e:?}");
+        assert!(e.slow >= 25 && e.fast >= 8, "the clog (3 s) and the burst (1 s) at 0.1 s resolution: {e:?}");
+    }
+
+    /// A real Aria file ($TIMESTEP 0.01, about 212 s): Time comes from the reader in seconds, so the flow rate is
+    /// judged in 0.1 s slices (about 2,100), not in the ~21 a second scaling by $TIMESTEP gave.
+    #[test]
+    fn a_real_run_is_judged_in_tenth_of_a_second_slices() {
+        let p = sf_fcs::test_assets().join("fcs/multi stain/multistain-bv421-pe-fitc-apc-bv711-AF700.fcs");
+        if !p.exists() {
+            eprintln!("SKIPPED: fixture missing");
+            return;
+        }
+        let s = LoadedSample::from_fcs(&p).unwrap();
+        let e = flow_rate_esd(&s).unwrap();
+        assert!((1_800..=2_400).contains(&e.slices), "{} slices", e.slices);
+        assert!(e.slice_seconds.is_some_and(|w| (w - 0.1).abs() < 0.005), "{:?}", e.slice_seconds);
+    }
+
+    #[test]
+    fn a_drifting_channel_is_found_and_a_stable_one_is_not() {
+        let mut rng = sf_core::rng::Rng::new(3);
+        let n = 20_000;
+        let ev: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let t = i as f64 / n as f64;
+                let z = |r: &mut sf_core::rng::Rng| (r.next_f64() - 0.5) * 400.0;
+                // FITC drifts from 1000 to 1500 over the run (with one odd stretch a third of the way); PE stays at 2000
+                let fitc = if (6000..6400).contains(&i) { 5000.0 } else { 1000.0 + 500.0 * t } + z(&mut rng);
+                [(100.0 * t) as f32, fitc as f32, (2000.0 + z(&mut rng)) as f32]
+            })
+            .collect();
+        let s = LoadedSample::synthetic("drift.fcs", &["Time", "FITC-A", "PE-A"], vec![262_144.0; 3], ev);
+        let d = signal_drift(&s, 20);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].channel, "FITC-A");
+        assert!((d[0].fold - 1.5).abs() < 0.08, "{d:?}");
+        assert!(report(&s, 20_000.0).contains("FITC-A rises from"), "{}", report(&s, 20_000.0));
+        let (a, b) = theil_sen(&[0.0, 1.0, 2.0, 3.0, 4.0], &[1.0, 3.0, 5.0, 100.0, 9.0]).unwrap();
+        assert!((b - 2.0).abs() < 1e-12 && (a - 1.0).abs() < 1e-12, "one outlier does not move the line: {a} {b}");
+    }
 
     fn sample(n: usize, saturate_every: usize) -> LoadedSample {
         let ev: Vec<f32> = (0..n).flat_map(|i| [if saturate_every > 0 && i % saturate_every == 0 { 262_143.9 } else { 50_000.0 }, 1000.0]).collect();
@@ -390,5 +727,24 @@ mod rate_tests {
         assert!(v.status >= Status::Warn && v.line().contains("event rate was unstable"), "{}", v.line());
         let no_time = LoadedSample::synthetic("n.fcs", &["FSC-A"], vec![262_144.0], vec![1.0; 2000]);
         assert!(flow_rate(&no_time, RATE_SLICES).is_none());
+    }
+
+    #[test]
+    fn events_far_outside_the_declared_range_are_flagged() {
+        let mut ev: Vec<f32> = (0..2000).flat_map(|i| [1000.0 + i as f32, 500.0]).collect();
+        ev[2 * 7] = -5_500_000.0; // one event of FSC-A at -5.5 M on a 262144 range
+        let s = LoadedSample::synthetic("x.fcs", &["FSC-A", "FITC-A"], vec![262_144.0; 2], ev);
+        let v = verdict(&s, 0.0);
+        assert_eq!(v.status, Status::Warn, "{}", v.line());
+        assert!(v.line().contains("1 event(s) on FSC-A lie far outside") && v.line().contains("-5500000"), "{}", v.line());
+    }
+
+    #[test]
+    fn an_exported_gated_population_is_not_judged_by_its_event_count() {
+        let ev: Vec<f32> = (0..300).flat_map(|i| [i as f32, 10.0]).collect();
+        let s = LoadedSample::synthetic("x.fcs", &["FSC-A", "FJComp-PE-A"], vec![262_144.0; 2], ev);
+        let v = verdict(&s, 5000.0);
+        assert_eq!(v.status, Status::Pass, "{}", v.line());
+        assert!(v.line().contains("not judged"), "{}", v.line());
     }
 }

@@ -44,7 +44,9 @@ fn sample_title(session: &Session, s: usize) -> String {
 
 /// Assign every pooled event to a partition. Partitions that hold no pooled event are left out; fewer than two
 /// remaining is an error that says what to do.
-pub fn labels(session: &mut Session, input: &EmbedInput, by: Partition, clusters: Option<(&ClusterResult, &[String])>) -> Result<Labels, String> {
+/// `groups`: the sample groups to compare (by group), as the user or agent named them; `None` takes every group that
+/// shares no pooled sample with a group before it (a sample counted in two groups makes the tests invalid, ALTRA-30).
+pub fn labels(session: &mut Session, input: &EmbedInput, by: Partition, clusters: Option<(&ClusterResult, &[String])>, groups: Option<&[String]>) -> Result<Labels, String> {
     let n = input.n();
     let mut notes = Vec::new();
     let (mut names, mut label): (Vec<String>, Vec<Option<usize>>) = match by {
@@ -53,12 +55,39 @@ pub fn labels(session: &mut Session, input: &EmbedInput, by: Partition, clusters
             (order.iter().map(|&s| sample_title(session, s)).collect(), input.rows.iter().map(|r| order.iter().position(|s| *s == r.0)).collect())
         }
         Partition::Group => {
-            let groups: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name))).collect();
+            let all: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name))).collect();
+            let pooled = &input.request.samples;
+            let shared = |a: &[usize], b: &[usize]| a.iter().copied().find(|s| pooled.contains(s) && b.contains(s));
+            let groups: Vec<(String, Vec<usize>)> = match groups {
+                Some(want) => {
+                    let mut v: Vec<(String, Vec<usize>)> = Vec::new();
+                    for w in want {
+                        let g = all.iter().find(|g| &g.0 == w).ok_or_else(|| format!("no sample group '{w}'; groups: {}", all.iter().map(|g| g.0.clone()).collect::<Vec<_>>().join(", ")))?;
+                        if let Some((o, s)) = v.iter().find_map(|o| shared(&o.1, &g.1).map(|s| (o.0.clone(), s))) {
+                            return Err(format!("sample {} is in both '{o}' and '{w}': a sample counted in two groups makes the test invalid; name groups that share no pooled sample", sample_title(session, s)));
+                        }
+                        if !v.iter().any(|x| x.0 == g.0) {
+                            v.push(g.clone());
+                        }
+                    }
+                    v
+                }
+                None => {
+                    let mut v: Vec<(String, Vec<usize>)> = Vec::new();
+                    let mut left = Vec::new();
+                    for g in all {
+                        match v.iter().find(|o| shared(&o.1, &g.1).is_some()) {
+                            Some(o) => left.push(format!("{} (shares samples with {})", g.0, o.0)),
+                            None => v.push(g),
+                        }
+                    }
+                    if !left.is_empty() {
+                        notes.push(format!("Groups compared: {}. Left out, because a sample counted in two groups makes the test invalid: {}. Name the groups to compare (groups) to choose others.", v.iter().map(|g| g.0.clone()).collect::<Vec<_>>().join(", "), left.join(", ")));
+                    }
+                    v
+                }
+            };
             let group_of = |s: usize| groups.iter().position(|g| g.1.contains(&s));
-            let twice: Vec<String> = input.request.samples.iter().filter(|s| groups.iter().filter(|g| g.1.contains(s)).count() > 1).map(|&s| sample_title(session, s)).collect();
-            if !twice.is_empty() {
-                notes.push(format!("In more than one group, counted in the first only: {}.", twice.join(", ")));
-            }
             let loose = input.request.samples.iter().filter(|s| group_of(**s).is_none()).count();
             if loose > 0 {
                 notes.push(format!("{loose} pooled sample(s) belong to no group and are left out."));
@@ -150,7 +179,7 @@ pub fn point_cross_entropy(emb: &Embedding) -> Result<PointCe, String> {
         return Err("the map does not match its events; run the map again".into());
     }
     match &input.request.method {
-        Method::Tsne { perplexity } => {
+        Method::Tsne { perplexity, .. } => {
             let p = sf_core::tsne::affinities(&input.feats, n, d, *perplexity)?;
             let (z, exact) = ce::tsne_normaliser(&emb.xy, n, input.request.seed)?;
             let method = format!(
@@ -160,12 +189,17 @@ pub fn point_cross_entropy(emb: &Embedding) -> Result<PointCe, String> {
             );
             Ok(PointCe { ce: ce::tsne_point_cross_entropy(&p, &emb.xy, z)?, method })
         }
-        Method::Umap { n_neighbors, min_dist } => {
+        Method::Umap { n_neighbors, min_dist } | Method::Densmap { n_neighbors, min_dist } => {
             let g = sf_core::umap::fuzzy_graph(&input.feats, n, d, *n_neighbors)?;
             let (a, b) = sf_core::umap::find_ab(*min_dist, 1.0)?;
-            let method = format!("UMAP fuzzy point cross entropy (Roca et al. 2023), {n_neighbors} neighbours, min_dist {min_dist}");
+            let dens = if matches!(input.request.method, Method::Densmap { .. }) { " (of the densMAP map's UMAP graph; the density term is not part of it)" } else { "" };
+            let method = format!("UMAP fuzzy point cross entropy (Roca et al. 2023){dens}, {n_neighbors} neighbours, min_dist {min_dist}");
             Ok(PointCe { ce: ce::umap_point_cross_entropy(&g, &emb.xy, 2, a, b)?, method })
         }
+        Method::Pacmap { .. } | Method::Trimap | Method::EmbedSom => Err(format!(
+            "point cross entropy is defined for the affinities of t-SNE and UMAP maps; this map is {}, which has none: make a UMAP or t-SNE map to compare groups by cross entropy (inside_clusters and changed_regions work on any map)",
+            input.request.method.label()
+        )),
     }
 }
 
@@ -298,7 +332,7 @@ pub fn test_inside_clusters(input: &EmbedInput, cluster_of: &[Option<usize>], na
                 return Err("only one group has events in this cluster".to_string());
             }
             let xy = crate::embed::run_embedding(&sub)?;
-            let emb = Embedding { input: sub.clone(), xy };
+            let emb = Embedding { input: sub.clone(), xy, quality: None };
             let values = point_cross_entropy(&emb)?;
             compare(&sub, &values, &sub_labels, Partition::Group)
         })();
@@ -408,10 +442,10 @@ mod tests {
 
     #[test]
     fn tsne_and_umap_maps_both_give_a_comparison_and_replicate_samples_look_alike() {
-        for method in [Method::Tsne { perplexity: 20.0 }, Method::Umap { n_neighbors: 15, min_dist: 0.1 }] {
+        for method in [Method::Tsne { perplexity: 20.0, opt_sne: false }, Method::Umap { n_neighbors: 15, min_dist: 0.1 }] {
             let input = pooled(method.clone());
             let xy = crate::embed::run_embedding(&input).unwrap();
-            let emb = Embedding { input: input.clone(), xy };
+            let emb = Embedding { input: input.clone(), xy, quality: None };
             let values = point_cross_entropy(&emb).unwrap();
             assert_eq!(values.ce.len(), 800);
             assert!(values.ce.iter().all(|v| v.is_finite()), "{method:?}");
@@ -437,7 +471,7 @@ mod tests {
 
     #[test]
     fn stale_values_missing_groups_and_single_samples_are_reported_not_guessed() {
-        let input = pooled(Method::Tsne { perplexity: 20.0 });
+        let input = pooled(Method::Tsne { perplexity: 20.0, opt_sne: false });
         let values = PointCe { ce: vec![1.0; 10], method: String::new() };
         assert!(compare(&input, &values, &by_pairs_of_samples(&input), Partition::Group).unwrap_err().contains("earlier map"));
         // one sample per group: the cell-level comparison still runs, the sample-level one explains itself
@@ -449,7 +483,7 @@ mod tests {
 
     #[test]
     fn changed_regions_follow_the_group_that_owns_a_region_and_colours_are_centred_on_the_expectation() {
-        let input = pooled(Method::Tsne { perplexity: 20.0 });
+        let input = pooled(Method::Tsne { perplexity: 20.0, opt_sne: false });
         let labels = by_pairs_of_samples(&input);
         let r = changed_regions(&labels, &input, 0, 1, 30).unwrap();
         assert!((r.expected - 0.5).abs() < 1e-12);

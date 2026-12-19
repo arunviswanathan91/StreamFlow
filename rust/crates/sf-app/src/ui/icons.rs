@@ -9,6 +9,7 @@ pub enum Icon {
     Workstation,
     Compensation,
     Statistics,
+    Qc,
     DimReduction,
     Clustering,
     Spectral,
@@ -17,6 +18,8 @@ pub enum Icon {
     Apoptosis,
     StatsComparison,
     Kinetic,
+    Assays,
+    Panel,
     Classifier,
     CrossSample,
     Longitudinal,
@@ -30,6 +33,8 @@ pub enum Icon {
     Ellipse,
     Interval,
     Quadrant,
+    Wand,
+    Lasso,
     Undo,
     Redo,
     Fit,
@@ -99,6 +104,7 @@ fn shapes(i: Icon) -> &'static [P] {
         Icon::Workstation => &[P::Rect(7.5, 2.5, 5.0, 4.0, 1.0, false, false), P::Rect(2.5, 13.5, 5.0, 4.0, 1.0, false, false), P::Rect(12.5, 13.5, 5.0, 4.0, 1.0, false, false), P::Line(&[(10.0, 6.5), (10.0, 10.0)], false, false), P::Line(&[(5.0, 13.5), (5.0, 10.0), (15.0, 10.0), (15.0, 13.5)], false, false)],
         Icon::Compensation => &[P::Rect(2.5, 2.5, 15.0, 15.0, 1.5, false, false), P::Line(&[(7.5, 2.5), (7.5, 17.5)], false, false), P::Line(&[(12.5, 2.5), (12.5, 17.5)], false, false), P::Line(&[(2.5, 7.5), (17.5, 7.5)], false, false), P::Line(&[(2.5, 12.5), (17.5, 12.5)], false, false), P::Rect(4.0, 4.0, 2.0, 2.0, 0.0, false, true), P::Rect(9.0, 9.0, 2.0, 2.0, 0.0, false, true), P::Rect(14.0, 14.0, 2.0, 2.0, 0.0, false, true)],
         Icon::Statistics => &[P::Line(&[(14.5, 4.0), (5.5, 4.0), (10.5, 10.0), (5.5, 16.0), (14.5, 16.0)], false, false)],
+        Icon::Qc => &[P::Rect(2.5, 2.5, 15.0, 15.0, 1.5, false, false), P::Line(&[(5.0, 12.5), (8.0, 9.5), (10.5, 11.5), (15.0, 6.5)], false, false)],
         Icon::DimReduction => &[P::Line(&[(3.0, 2.5), (3.0, 17.0), (17.5, 17.0)], false, false), P::Circle(7.5, 12.0, 1.2, true), P::Circle(9.5, 9.5, 1.2, true), P::Circle(7.0, 8.0, 1.2, true), P::Circle(14.0, 6.0, 1.2, true), P::Circle(15.5, 8.5, 1.2, true), P::Circle(13.0, 9.0, 1.2, true)],
         Icon::Clustering => &[P::Circle(6.0, 6.5, 3.5, false), P::Circle(14.5, 7.5, 2.5, false), P::Circle(9.5, 14.5, 3.0, false), P::Circle(6.0, 6.5, 0.9, true), P::Circle(14.5, 7.5, 0.9, true), P::Circle(9.5, 14.5, 0.9, true)],
         Icon::Spectral => &[P::Line(&[(2.5, 17.0), (17.5, 17.0)], false, false), P::Line(&[(2.5, 15.5), (3.06, 15.25), (3.55, 14.56), (3.99, 13.56), (4.4, 12.33), (4.81, 11.0), (5.24, 9.67), (5.7, 8.44), (6.21, 7.44), (6.81, 6.75), (7.5, 6.5), (8.18, 6.67), (8.74, 7.12), (9.2, 7.8), (9.59, 8.61), (9.94, 9.5), (10.27, 10.39), (10.62, 11.2), (11.0, 11.88), (11.46, 12.33), (12.0, 12.5), (12.54, 12.39), (12.98, 12.08), (13.34, 11.64), (13.63, 11.09), (13.88, 10.5), (14.09, 9.91), (14.29, 9.36), (14.5, 8.92), (14.73, 8.61), (15.0, 8.5), (15.29, 8.7), (15.55, 9.23), (15.79, 10.01), (16.02, 10.96), (16.25, 12.0), (16.48, 13.04), (16.71, 13.99), (16.95, 14.77), (17.21, 15.3), (17.5, 15.5)], false, false)],
@@ -107,6 +113,8 @@ fn shapes(i: Icon) -> &'static [P] {
         Icon::Apoptosis => &[P::Rect(2.5, 2.5, 15.0, 15.0, 1.5, false, false), P::Line(&[(8.0, 2.5), (8.0, 17.5)], false, false), P::Line(&[(2.5, 12.0), (17.5, 12.0)], false, false), P::Circle(5.2, 14.8, 1.0, true), P::Circle(12.5, 15.0, 1.0, true), P::Circle(13.0, 7.0, 1.0, true)],
         Icon::StatsComparison => &[P::Rect(3.0, 7.0, 5.0, 6.0, 0.8, false, false), P::Line(&[(5.5, 3.0), (5.5, 7.0)], false, false), P::Line(&[(5.5, 13.0), (5.5, 17.0)], false, false), P::Line(&[(3.0, 10.0), (8.0, 10.0)], false, false), P::Rect(12.0, 5.0, 5.0, 5.0, 0.8, false, false), P::Line(&[(14.5, 2.5), (14.5, 5.0)], false, false), P::Line(&[(14.5, 10.0), (14.5, 14.5)], false, false), P::Line(&[(12.0, 7.5), (17.0, 7.5)], false, false)],
         Icon::Kinetic => &[P::Line(&[(2.5, 2.5), (2.5, 17.5), (17.5, 17.5)], false, false), P::Line(&[(5.0, 13.0), (8.0, 9.0), (11.0, 11.0), (14.0, 6.0), (17.0, 8.0)], false, false)],
+        Icon::Panel => &[P::Line(&[(2.0, 15.5), (18.0, 15.5)], false, false), P::Line(&[(2.5, 15.5), (3.6, 12.0), (4.8, 8.9), (6.0, 6.9), (7.0, 6.5), (8.0, 6.9), (9.2, 8.9), (10.4, 12.0), (11.5, 15.5)], false, false), P::Line(&[(8.5, 15.5), (9.6, 11.3), (10.9, 7.7), (12.0, 5.5), (13.0, 5.0), (14.0, 5.6), (15.2, 8.0), (16.3, 11.5), (17.5, 15.5)], false, false)],
+        Icon::Assays => &[P::Line(&[(2.5, 2.5), (2.5, 17.5), (17.5, 17.5)], false, false), P::Line(&[(4.5, 14.5), (7.5, 14.0), (9.5, 12.5), (11.0, 10.0), (12.5, 7.5), (14.5, 6.0), (17.5, 5.5)], false, false), P::Line(&[(11.0, 15.5), (11.0, 17.5)], false, false)],
         Icon::Classifier => &[P::Circle(10.0, 4.0, 1.8, false), P::Circle(5.0, 10.5, 1.8, false), P::Circle(15.0, 10.5, 1.8, false), P::Circle(3.5, 16.2, 1.3, false), P::Circle(7.5, 16.2, 1.3, false), P::Line(&[(8.8, 5.4), (6.2, 9.0)], false, false), P::Line(&[(11.2, 5.4), (13.8, 9.0)], false, false), P::Line(&[(4.5, 12.3), (3.9, 14.9)], false, false), P::Line(&[(5.6, 12.3), (6.9, 14.9)], false, false)],
         Icon::CrossSample => &[P::Rect(2.5, 2.5, 6.0, 6.0, 1.0, false, false), P::Rect(11.5, 2.5, 6.0, 6.0, 1.0, false, false), P::Rect(2.5, 11.5, 6.0, 6.0, 1.0, false, false), P::Rect(11.5, 11.5, 6.0, 6.0, 1.0, false, false), P::Line(&[(4.5, 6.5), (6.5, 4.5)], false, false), P::Line(&[(13.5, 6.5), (15.5, 4.5)], false, false), P::Line(&[(4.5, 15.5), (6.5, 13.5)], false, false), P::Line(&[(13.5, 15.5), (15.5, 13.5)], false, false)],
         Icon::Longitudinal => &[P::Line(&[(6.3, 12.7), (8.2, 11.8)], false, false), P::Line(&[(11.7, 9.8), (13.8, 8.2)], false, false), P::Circle(4.5, 13.5, 2.0, false), P::Circle(10.0, 11.0, 2.0, false), P::Circle(15.5, 7.0, 2.0, false), P::Line(&[(2.5, 17.5), (17.5, 17.5)], false, false)],
@@ -120,6 +128,8 @@ fn shapes(i: Icon) -> &'static [P] {
         Icon::Ellipse => &[P::Line(&[(16.8, 6.83), (17.05, 7.82), (16.95, 8.91), (16.5, 10.06), (15.72, 11.21), (14.66, 12.3), (13.37, 13.27), (11.9, 14.08), (10.34, 14.68), (8.76, 15.05), (7.25, 15.16), (5.87, 15.02), (4.7, 14.63), (3.8, 14.0), (3.2, 13.17), (2.95, 12.18), (3.05, 11.09), (3.5, 9.94), (4.28, 8.79), (5.34, 7.7), (6.63, 6.73), (8.1, 5.92), (9.66, 5.32), (11.24, 4.95), (12.75, 4.84), (14.13, 4.98), (15.3, 5.37), (16.2, 6.0)], true, false)],
         Icon::Interval => &[P::Line(&[(3.0, 5.0), (3.0, 15.0)], false, false), P::Line(&[(17.0, 5.0), (17.0, 15.0)], false, false), P::Line(&[(3.0, 10.0), (17.0, 10.0)], false, false)],
         Icon::Quadrant => &[P::Rect(2.5, 2.5, 15.0, 15.0, 1.5, true, false), P::Line(&[(10.0, 2.5), (10.0, 17.5)], false, false), P::Line(&[(2.5, 10.0), (17.5, 10.0)], false, false)],
+        Icon::Wand => &[P::Line(&[(3.5, 16.5), (12.5, 7.5)], false, false), P::Line(&[(11.0, 6.0), (14.0, 9.0)], false, false), P::Line(&[(15.0, 2.5), (15.0, 4.5)], false, false), P::Line(&[(15.0, 7.5), (15.0, 9.5)], false, false), P::Line(&[(12.5, 5.0), (11.0, 5.0)], false, false), P::Line(&[(19.0, 5.0), (17.5, 5.0)], false, false), P::Line(&[(17.0, 2.8), (16.1, 3.7)], false, false), P::Line(&[(17.0, 7.2), (16.1, 6.3)], false, false)],
+        Icon::Lasso => &[P::Line(&[(5.0, 11.5), (4.17, 10.64), (3.69, 9.6), (3.56, 8.47), (3.81, 7.33), (4.46, 6.25), (5.5, 5.3), (7.18, 4.5), (9.11, 4.08), (11.14, 4.04), (13.09, 4.35), (14.79, 5.01), (16.1, 6.0), (16.7, 7.07), (16.73, 8.21), (16.23, 9.35), (15.24, 10.39), (13.82, 11.23), (12.0, 11.8), (11.0, 11.95), (10.02, 12.01), (9.08, 11.98), (8.18, 11.86), (7.35, 11.67), (6.6, 11.4)], false, false), P::Line(&[(6.6, 11.4), (6.37, 12.3), (6.39, 13.2), (6.39, 14.1), (6.1, 15.0), (5.73, 15.49), (5.27, 15.9), (4.78, 16.24), (4.3, 16.5)], false, false)],
         Icon::Undo => &[P::Line(&[(7.0, 4.5), (3.5, 8.0), (7.0, 11.5)], false, false), P::Line(&[(3.5, 8.0), (12.0, 8.0), (13.39, 8.22), (14.65, 8.86), (15.64, 9.85), (16.28, 11.11), (16.5, 12.5), (16.28, 13.89), (15.64, 15.15), (14.65, 16.14), (13.39, 16.78), (12.0, 17.0), (9.0, 17.0)], false, false)],
         Icon::Redo => &[P::Line(&[(13.0, 4.5), (16.5, 8.0), (13.0, 11.5)], false, false), P::Line(&[(16.5, 8.0), (8.0, 8.0), (6.61, 8.22), (5.35, 8.86), (4.36, 9.85), (3.72, 11.11), (3.5, 12.5), (3.72, 13.89), (4.36, 15.15), (5.35, 16.14), (6.61, 16.78), (8.0, 17.0), (11.0, 17.0)], false, false)],
         Icon::Fit => &[P::Line(&[(3.0, 7.0), (3.0, 3.0), (7.0, 3.0)], false, false), P::Line(&[(13.0, 3.0), (17.0, 3.0), (17.0, 7.0)], false, false), P::Line(&[(17.0, 13.0), (17.0, 17.0), (13.0, 17.0)], false, false), P::Line(&[(7.0, 17.0), (3.0, 17.0), (3.0, 13.0)], false, false), P::Rect(7.0, 7.0, 6.0, 6.0, 0.8, false, false)],
@@ -222,8 +232,11 @@ pub fn paint(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
 
 /// An icon-only button of `size` points with a hover fill; `on` draws it as pressed.
 pub fn button(ui: &mut Ui, icon: Icon, size: f32, on: bool, tip: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    // the hit area is never under 24 points (WCAG 2.5.8); the drawn icon keeps its size
+    let (hit, resp) = ui.allocate_exact_size(Vec2::splat(size.max(24.0)), Sense::click());
+    let rect = Rect::from_center_size(hit.center(), Vec2::splat(size));
     let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip));
     if on {
         ui.painter().rect_filled(rect, 4.0, super::theme::accent_dim());
         ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0_f32, super::theme::accent()));
@@ -237,7 +250,9 @@ pub fn button(ui: &mut Ui, icon: Icon, size: f32, on: bool, tip: &str) -> Respon
 
 /// A small close button (tabs, graph headers): it turns red on hover so it is clear what a click will do.
 pub fn close_button(ui: &mut Ui, tip: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let (hit, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let rect = Rect::from_center_size(hit.center(), Vec2::splat(20.0));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
     let hot = resp.hovered();
     if hot {
         let fill = if super::theme::is_dark() { Color32::from_rgb(0x5A, 0x27, 0x30) } else { Color32::from_rgb(0xF6, 0xD6, 0xD9) };
@@ -249,4 +264,4 @@ pub fn close_button(ui: &mut Ui, tip: &str) -> Response {
 }
 
 /// Every icon (for the icon sheet and tests).
-pub const ALL: [Icon; 77] = [Icon::Workstation, Icon::Compensation, Icon::Statistics, Icon::DimReduction, Icon::Clustering, Icon::Spectral, Icon::CellCycle, Icon::Proliferation, Icon::Apoptosis, Icon::StatsComparison, Icon::Kinetic, Icon::Classifier, Icon::CrossSample, Icon::Longitudinal, Icon::N3dScatter, Icon::Export, Icon::Audit, Icon::Tokens, Icon::Pointer, Icon::Polygon, Icon::Rectangle, Icon::Ellipse, Icon::Interval, Icon::Quadrant, Icon::Undo, Icon::Redo, Icon::Fit, Icon::Axes, Icon::Compare, Icon::Fmo, Icon::Options, Icon::Detach, Icon::More, Icon::Groups, Icon::Markers, Icon::Keywords, Icon::ChevronRight, Icon::ChevronLeft, Icon::ChevronDown, Icon::Lock, Icon::Check, Icon::Warning, Icon::Negative, Icon::Unusable, Icon::Edited, Icon::Trash, Icon::Search, Icon::Menu, Icon::Sidebar, Icon::Copy, Icon::Close, Icon::Help, Icon::Job, Icon::Workspace, Icon::Refresh, Icon::LayoutN1, Icon::LayoutN2, Icon::LayoutN4, Icon::LayoutN6, Icon::LayoutN9, Icon::LayoutTabs, Icon::DockLeft, Icon::DockRight, Icon::DockBottom, Icon::Focus, Icon::Restore, Icon::Maximize, Icon::Sun, Icon::Moon, Icon::Open, Icon::Save, Icon::Plus, Icon::Grip, Icon::GateRoot, Icon::Page, Icon::Plugin, Icon::Log];
+pub const ALL: [Icon; 82] = [Icon::Workstation, Icon::Compensation, Icon::Statistics, Icon::Qc, Icon::DimReduction, Icon::Clustering, Icon::Spectral, Icon::CellCycle, Icon::Proliferation, Icon::Apoptosis, Icon::StatsComparison, Icon::Kinetic, Icon::Assays, Icon::Panel, Icon::Classifier, Icon::CrossSample, Icon::Longitudinal, Icon::N3dScatter, Icon::Export, Icon::Audit, Icon::Tokens, Icon::Pointer, Icon::Polygon, Icon::Rectangle, Icon::Ellipse, Icon::Interval, Icon::Quadrant, Icon::Wand, Icon::Lasso, Icon::Undo, Icon::Redo, Icon::Fit, Icon::Axes, Icon::Compare, Icon::Fmo, Icon::Options, Icon::Detach, Icon::More, Icon::Groups, Icon::Markers, Icon::Keywords, Icon::ChevronRight, Icon::ChevronLeft, Icon::ChevronDown, Icon::Lock, Icon::Check, Icon::Warning, Icon::Negative, Icon::Unusable, Icon::Edited, Icon::Trash, Icon::Search, Icon::Menu, Icon::Sidebar, Icon::Copy, Icon::Close, Icon::Help, Icon::Job, Icon::Workspace, Icon::Refresh, Icon::LayoutN1, Icon::LayoutN2, Icon::LayoutN4, Icon::LayoutN6, Icon::LayoutN9, Icon::LayoutTabs, Icon::DockLeft, Icon::DockRight, Icon::DockBottom, Icon::Focus, Icon::Restore, Icon::Maximize, Icon::Sun, Icon::Moon, Icon::Open, Icon::Save, Icon::Plus, Icon::Grip, Icon::GateRoot, Icon::Page, Icon::Plugin, Icon::Log];

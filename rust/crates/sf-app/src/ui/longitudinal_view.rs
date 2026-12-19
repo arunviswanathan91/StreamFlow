@@ -70,7 +70,8 @@ impl App {
                         let chans = app.session.sample(0).channels.clone();
                         let shown = if app.long.channel.is_empty() { "channel…".to_string() } else { app.session.channel_label(&app.long.channel) };
                         super::theme::combo("long_chan").width(150.0).selected_text(shown).show_ui(ui, |ui| {
-                            for c in &chans {
+                            let q = super::theme::param_search(ui, "long_chan", chans.len(), true);
+                            for c in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str(), &app.session.channel_label(c)])) {
                                 ui.selectable_value(&mut app.long.channel, c.clone(), app.session.channel_label(c));
                             }
                         });

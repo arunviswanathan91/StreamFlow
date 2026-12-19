@@ -1,0 +1,10 @@
+[package]
+name = "sf-deep"
+description = "StreamFLOW deep image classifier (a small ResNet on burn's pure-Rust CPU backend)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sf-core = { path = "../sf-core" }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "optim", "flex"] }

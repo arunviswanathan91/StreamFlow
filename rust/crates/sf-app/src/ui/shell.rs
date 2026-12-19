@@ -17,14 +17,17 @@ impl Module {
             Module::Workstation => Icon::Workstation,
             Module::Compensation => Icon::Compensation,
             Module::Statistics => Icon::Statistics,
+            Module::Qc => Icon::Qc,
             Module::DimReduction => Icon::DimReduction,
             Module::Clustering => Icon::Clustering,
             Module::Spectral => Icon::Spectral,
+            Module::PanelDesigner => Icon::Panel,
             Module::CellCycle => Icon::CellCycle,
             Module::Proliferation => Icon::Proliferation,
             Module::Apoptosis => Icon::Apoptosis,
             Module::StatsComparison => Icon::StatsComparison,
             Module::Kinetic => Icon::Kinetic,
+            Module::Assays => Icon::Assays,
             Module::Classifier => Icon::Classifier,
             Module::CrossSample => Icon::CrossSample,
             Module::Longitudinal => Icon::Longitudinal,
@@ -99,6 +102,22 @@ impl App {
                         ui.close_menu();
                         self.open_folder(true);
                     }
+                    if item(ui, !self.session.samples().is_empty(), "Link images…", "") {
+                        ui.close_menu();
+                        self.link_images_dialog();
+                    }
+                    if item(ui, !self.session.samples().is_empty(), "Link Amnis .cif to this sample…", "") {
+                        ui.close_menu();
+                        self.link_cif_dialog();
+                    }
+                    if item(ui, true, "Open images as a sample…", "") {
+                        ui.close_menu();
+                        self.open_images_dialog(false);
+                    }
+                    if item(ui, true, "Open Amnis .cif / .rif…", "") {
+                        ui.close_menu();
+                        self.open_images_dialog(true);
+                    }
                     ui.separator();
                     if item(ui, true, "New workspace", "") {
                         ui.close_menu();
@@ -161,14 +180,27 @@ impl App {
                 });
 
                 ui.menu_button("Edit", |ui| {
-                    let sample = w.as_ref().map(|w| w.sample);
-                    if item(ui, sample.is_some_and(|s| self.session.can_undo(s)), "Undo", "Ctrl+Z") {
-                        ui.close_menu();
-                        self.do_undo(sample.unwrap());
-                    }
-                    if item(ui, sample.is_some_and(|s| self.session.can_redo(s)), "Redo", "Ctrl+Y") {
-                        ui.close_menu();
-                        self.do_redo(sample.unwrap());
+                    // in the Layout editor, Undo / Redo are the layout's (as Ctrl+Z / Ctrl+Y are there)
+                    if self.layout_editor_active() {
+                        let (u, r) = (self.lay.ed.history.can_undo(), self.lay.ed.history.can_redo());
+                        if item(ui, u, "Undo layout change", "Ctrl+Z") {
+                            ui.close_menu();
+                            self.editor_undo(false);
+                        }
+                        if item(ui, r, "Redo layout change", "Ctrl+Y") {
+                            ui.close_menu();
+                            self.editor_undo(true);
+                        }
+                    } else {
+                        let sample = w.as_ref().map(|w| w.sample);
+                        if item(ui, sample.is_some_and(|s| self.session.can_undo(s)), "Undo", "Ctrl+Z") {
+                            ui.close_menu();
+                            self.do_undo(sample.unwrap());
+                        }
+                        if item(ui, sample.is_some_and(|s| self.session.can_redo(s)), "Redo", "Ctrl+Y") {
+                            ui.close_menu();
+                            self.do_redo(sample.unwrap());
+                        }
                     }
                     ui.separator();
                     let gated = self.session.selected.filter(|(_, n)| *n != GateTree::ROOT);
@@ -211,6 +243,10 @@ impl App {
                         ui.close_menu();
                         self.toggle_focus();
                     }
+                    if item(ui, true, "Agent activity", "") {
+                        ui.close_menu();
+                        self.open_activity(None);
+                    }
                     if check(ui, self.ai.open, "Connect an AI agent", "F2") {
                         ui.close_menu();
                         self.ai.open = !self.ai.open;
@@ -236,8 +272,13 @@ impl App {
                         ui.label(RichText::new("Open a population in the Workstation first.").color(theme::muted()));
                         return;
                     };
-                    for (t, key) in [(Tool::Pointer, "N"), (Tool::Polygon, "P"), (Tool::Rectangle, "R"), (Tool::Ellipse, "E"), (Tool::Interval, "I"), (Tool::Quadrant, "Q"), (Tool::Bisector, "B")] {
-                        let usable = w.kind != PlotKind::Histogram || matches!(t, Tool::Interval | Tool::Pointer | Tool::Bisector);
+                    if ui.button("Range gate from percentiles…").on_hover_text("A range gate on one channel whose edges are percentiles of this population, or a factor times one (2 × median); worked out again on every sample").clicked() {
+                        ui.close_menu();
+                        self.open_range_gate(id);
+                    }
+                    ui.separator();
+                    for (t, key) in [(Tool::Pointer, "N"), (Tool::Polygon, "P"), (Tool::Rectangle, "R"), (Tool::Ellipse, "E"), (Tool::Interval, "I"), (Tool::Quadrant, "Q"), (Tool::Bisector, "B"), (Tool::Wand, "W"), (Tool::Lasso, "L")] {
+                        let usable = w.kind != PlotKind::Histogram || matches!(t, Tool::Interval | Tool::Pointer | Tool::Bisector | Tool::Wand);
                         let b = egui::Button::new(format!("{}  {}", if w.tool == t { "●" } else { "    " }, t.label())).shortcut_text(key).min_size(Vec2::new(230.0, 0.0));
                         if ui.add_enabled(usable, b).clicked() {
                             ui.close_menu();
@@ -393,6 +434,7 @@ impl App {
 
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.agent_badge(ui);
                     if let Some(job) = self.disc.job_label() {
                         ui.label(RichText::new(format!("⏳ {job}")).color(theme::warn()).size(12.0));
                         ui.add(egui::Spinner::new().size(14.0));
@@ -421,7 +463,7 @@ impl App {
                         ui.add_space(4.0);
                     }
                     if names {
-                        ui.label(RichText::new(*group).size(10.5).color(theme::muted()));
+                        ui.label(RichText::new(*group).size(11.0).color(theme::muted()));
                     }
                     for &m in items.iter() {
                         if module_button(ui, m, self.module == m, names).clicked() {

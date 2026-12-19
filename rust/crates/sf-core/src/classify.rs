@@ -263,6 +263,63 @@ impl Forest {
         (seen > 0).then(|| (hit as f64 / seen as f64, seen))
     }
 
+    /// Each training row's out-of-bag class (the vote of the trees that never saw it; `None` when every tree saw it):
+    /// for an honest confusion matrix of the training data.
+    pub fn oob_predictions(&self, x: &[f64], n: usize) -> Vec<Option<usize>> {
+        (0..n)
+            .map(|i| {
+                let row = &x[i * self.p..(i + 1) * self.p];
+                let mut acc = vec![0.0; self.k];
+                let mut votes = 0;
+                for (t, bag) in self.trees.iter().zip(&self.in_bag) {
+                    if !bag[i] {
+                        votes += 1;
+                        for (a, v) in acc.iter_mut().zip(t.proba(row)) {
+                            *a += v;
+                        }
+                    }
+                }
+                (votes > 0).then(|| argmax(&acc))
+            })
+            .collect()
+    }
+
+    /// Breiman's (2001) importance: for every tree, its accuracy on its own out-of-bag rows minus its accuracy on them
+    /// once feature `f` is shuffled among those rows (seeded), averaged over the trees (randomForest's unscaled
+    /// MeanDecreaseAccuracy). Each tree is judged only on rows it never saw, and a tree that split on `f` loses
+    /// accuracy even when other features carry the same signal, so redundant features do not all read 0 the way a
+    /// drop in training accuracy does.
+    pub fn oob_permutation_importance(&self, x: &[f64], y: &[usize], seed: u64) -> Vec<f64> {
+        let n = y.len();
+        let mut rng = Rng::new(seed);
+        let mut sum = vec![0.0; self.p];
+        let mut counted = 0usize;
+        let mut row = vec![0.0; self.p];
+        for (t, bag) in self.trees.iter().zip(&self.in_bag) {
+            let oob: Vec<usize> = (0..n).filter(|&i| !bag[i]).collect();
+            if oob.len() < 2 {
+                continue;
+            }
+            counted += 1;
+            let right = |r: &[f64], i: usize| (argmax(&t.proba(r)) == y[i]) as usize;
+            let base: usize = oob.iter().map(|&i| right(&x[i * self.p..(i + 1) * self.p], i)).sum();
+            for (f, s) in sum.iter_mut().enumerate() {
+                let mut perm = oob.clone();
+                for k in (1..perm.len()).rev() {
+                    perm.swap(k, rng.below(k + 1));
+                }
+                let mut hit = 0usize;
+                for (&i, &j) in oob.iter().zip(&perm) {
+                    row.copy_from_slice(&x[i * self.p..(i + 1) * self.p]);
+                    row[f] = x[j * self.p + f];
+                    hit += right(&row, i);
+                }
+                *s += (base as f64 - hit as f64) / oob.len() as f64;
+            }
+        }
+        sum.iter().map(|s| if counted > 0 { s / counted as f64 } else { 0.0 }).collect()
+    }
+
     fn accuracy(&self, x: &[f64], y: &[usize]) -> f64 {
         let n = y.len();
         (0..n).filter(|&i| self.predict(&x[i * self.p..(i + 1) * self.p]) == y[i]).count() as f64 / n as f64
@@ -486,5 +543,48 @@ mod tests {
         assert_eq!(r.scores.len(), 12);
         assert!(classify(&names("s", 1), &names("f", p), &x[..p], &g[..1], 1).is_err());
         assert!(classify(&names("s", 4), &[], &[], &vec![None; 4], 1).unwrap_err().contains("gate at least one"));
+    }
+
+    #[test]
+    fn out_of_bag_importance_finds_the_feature_that_carries_the_signal_and_its_copies() {
+        // 300 rows, 6 features: feature 0 decides the class, features 1 and 2 are noisy copies of it, 3-5 are noise
+        let (n, p) = (300, 6);
+        let mut r = Rng::new(11);
+        let mut x = vec![0.0; n * p];
+        let mut y = vec![0usize; n];
+        for i in 0..n {
+            let s = r.next_f64() * 2.0 - 1.0;
+            y[i] = (s > 0.0) as usize;
+            x[i * p] = s;
+            x[i * p + 1] = s + 0.05 * (r.next_f64() - 0.5);
+            x[i * p + 2] = s + 0.05 * (r.next_f64() - 0.5);
+            for f in 3..p {
+                x[i * p + f] = r.next_f64();
+            }
+        }
+        let forest = Forest::fit(&x, n, p, &y, 2, 200, 5);
+        let imp = forest.oob_permutation_importance(&x, &y, 9);
+        // the drop in training accuracy reads about 0 for each of the three redundant signal features
+        let train = forest.permutation_importance(&x, &y, 3, 9);
+        assert!(train[..3].iter().all(|&v| v < 0.03), "{train:?}");
+        // out of bag, each tree that split on one of them loses accuracy when it is shuffled
+        for f in 0..3 {
+            assert!(imp[f] > 0.03, "feature {f}: {imp:?}");
+        }
+        for f in 3..p {
+            assert!(imp[f].abs() < 0.01, "noise feature {f}: {imp:?}");
+        }
+        // seeded: the same answer again
+        assert_eq!(imp, forest.oob_permutation_importance(&x, &y, 9));
+        // one feature alone carrying the signal stands far above the rest
+        let mut x1 = x.clone();
+        for i in 0..n {
+            x1[i * p + 1] = r.next_f64();
+            x1[i * p + 2] = r.next_f64();
+        }
+        let f1 = Forest::fit(&x1, n, p, &y, 2, 200, 5);
+        let imp1 = f1.oob_permutation_importance(&x1, &y, 9);
+        assert!(imp1[0] > 0.2, "{imp1:?}");
+        assert!(imp1[1..].iter().all(|&v| v.abs() < 0.02), "{imp1:?}");
     }
 }

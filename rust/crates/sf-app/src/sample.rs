@@ -9,6 +9,16 @@ use std::path::{Path, PathBuf};
 
 pub const COMP_PREFIX: &str = "Comp-";
 pub const UNMIX_PREFIX: &str = "Unmix-";
+
+/// Name prefixes of channels whose values were ALREADY compensated or unmixed by the software that wrote the file
+/// (FlowJo exports `FJComp-`; StreamFLOW's own derived channels use `Comp-` / `Unmix-`). Compensating them again would
+/// compensate twice (ALTRA-2).
+pub const PRECOMPENSATED_PREFIXES: [&str; 3] = ["FJComp-", COMP_PREFIX, UNMIX_PREFIX];
+
+/// The channel name says its values are already compensated or unmixed.
+pub fn is_precompensated_name(c: &str) -> bool {
+    PRECOMPENSATED_PREFIXES.iter().any(|p| c.len() > p.len() && c.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+}
 /// Prefix of the two channels holding an event's position on a pooled map (t-SNE / UMAP).
 pub const MAP_PREFIX: &str = "Map-";
 
@@ -32,9 +42,11 @@ impl CompInfo {
         CompInfo { detectors, spill, source: "identity".into() }
     }
 
+    /// No spillover recorded: every coefficient within 1e-4 of the identity's. SpectroFlo writes 1e-6 off the diagonal
+    /// of an unmixed file's matrix, which is an identity for every purpose (0.0001 %).
     pub fn is_identity(&self) -> bool {
         let n = self.detectors.len();
-        (0..n * n).all(|q| self.spill[q] == if q / n == q % n { 1.0 } else { 0.0 })
+        (0..n * n).all(|q| (self.spill[q] - if q / n == q % n { 1.0 } else { 0.0 }).abs() <= 1e-4)
     }
 }
 
@@ -57,6 +69,34 @@ pub fn parse_spillover(text: &str) -> Result<(Vec<String>, Vec<f64>), String> {
     Ok((names, vals))
 }
 
+/// A dye-by-detector unmixing (signature) matrix stored in a file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcqMatrix {
+    pub fluors: Vec<String>,
+    pub detectors: Vec<String>,
+    /// `f x d`, row `k` the signature of `fluors[k]`.
+    pub m: Vec<f64>,
+    /// The keyword it was read from.
+    pub keyword: String,
+}
+
+/// Parse `f,dye1..dyef,d,det1..detd,v11..vfd` (row-major, one dye per row).
+pub fn parse_signature_matrix(text: &str) -> Result<(Vec<String>, Vec<String>, Vec<f64>), String> {
+    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    let f: usize = parts.first().and_then(|p| p.parse().ok()).filter(|&f| f > 0 && f <= 1000).ok_or("the matrix does not start with a dye count")?;
+    let d: usize = parts.get(f + 1).and_then(|p| p.parse().ok()).filter(|&d| d > 0 && d <= 1000).ok_or("no detector count after the dye names")?;
+    if parts.len() != 2 + f + d + f * d {
+        return Err(format!("{f} dyes x {d} detectors need {} fields, the keyword has {}", 2 + f + d + f * d, parts.len()));
+    }
+    let fluors: Vec<String> = parts[1..=f].iter().map(|s| s.to_string()).collect();
+    let detectors: Vec<String> = parts[f + 2..f + 2 + d].iter().map(|s| s.to_string()).collect();
+    let m: Vec<f64> = parts[f + 2 + d..].iter().map(|v| v.parse::<f64>().map_err(|_| format!("bad matrix value '{v}'"))).collect::<Result<_, _>>()?;
+    if m.iter().any(|v| !v.is_finite()) {
+        return Err("the matrix holds a value that is not a finite number".into());
+    }
+    Ok((fluors, detectors, m))
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedSample {
     pub name: String,
@@ -76,12 +116,15 @@ pub struct LoadedSample {
     pub comp_mode: Mode,
     /// True while `Unmix-` channels from spectral unmixing are present.
     pub unmixed: bool,
+    /// Defects the FCS reader repaired to read the file, as "FCS-Rn: what" (plan E3); empty for a sound file.
+    pub repairs: Vec<String>,
 }
 
 impl LoadedSample {
     pub fn from_fcs(path: &Path) -> Result<LoadedSample, String> {
         let f = sf_fcs::Fcs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let n_base = f.params.len();
+        let repairs = f.repairs.iter().map(|r| format!("{}: {}", r.code, r.message)).collect();
         Ok(LoadedSample {
             name: path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
             path: Some(path.to_path_buf()),
@@ -95,6 +138,7 @@ impl LoadedSample {
             comp: None,
             comp_mode: Mode::Standard,
             unmixed: false,
+            repairs,
         })
     }
 
@@ -114,6 +158,7 @@ impl LoadedSample {
             comp: None,
             comp_mode: Mode::Standard,
             unmixed: false,
+            repairs: Vec::new(),
         }
     }
 
@@ -175,6 +220,58 @@ impl LoadedSample {
         // keys differ between writers (`$SPILLOVER`, `$SPILL`, `SPILL`, ...); match on the bare name
         let v = self.keywords.iter().find(|(k, _)| matches!(k.trim().trim_start_matches('$'), "SPILLOVER" | "SPILL")).map(|(_, v)| v)?;
         Some(parse_spillover(v).map(|(detectors, spill)| CompInfo { detectors, spill, source: "embedded $SPILLOVER".into() }))
+    }
+
+    /// The file's OWN channels holding already compensated or unmixed values (e.g. FlowJo's `FJComp-` export of an
+    /// unmixed Aurora file); empty for raw data.
+    pub fn precompensated(&self) -> Vec<String> {
+        let fl = |c: &str| {
+            let u = c.to_ascii_uppercase();
+            !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
+        };
+        // a spectral cytometer's unmixed file names its channels by dye, with no prefix: all of them are unmixed
+        let whole = self.unmixed_in_file();
+        self.base_channels().iter().filter(|c| (whole || is_precompensated_name(c)) && fl(c)).cloned().collect()
+    }
+
+    /// The file was written already unmixed by a spectral cytometer: its embedded matrix is the identity (Cytek's
+    /// SpectroFlo writes one over the unmixed dye channels) and $CYT names a spectral instrument. Compensating such a
+    /// file with its identity matrix changes nothing, and its checks must be those for unmixed data.
+    pub fn unmixed_in_file(&self) -> bool {
+        let cyt = self.keywords.iter().find(|(k, _)| k.trim().trim_start_matches('$').eq_ignore_ascii_case("CYT")).map(|(_, v)| v.to_ascii_lowercase()).unwrap_or_default();
+        let spectral = ["aurora", "northern lights", "id7000", "sp6800", "discover s8", "facsdiscover"].iter().any(|k| cyt.contains(k));
+        spectral && self.embedded_spillover().and_then(Result::ok).is_some_and(|m| m.is_identity())
+    }
+
+    /// The instrument (`$CYT`), empty when the file does not say.
+    pub fn cytometer(&self) -> String {
+        self.keywords.iter().find(|(k, _)| k.trim().trim_start_matches('$').eq_ignore_ascii_case("CYT")).map(|(_, v)| v.trim().to_string()).unwrap_or_default()
+    }
+
+    /// Every channel's kind (plan I5): scatter, time, unmixed by software or by the instrument, raw detector, plain
+    /// fluorescence, imaging, derived. See `sf_core::paramclass`.
+    pub fn param_classes(&self) -> Vec<sf_core::paramclass::ParamClass> {
+        let cyt = self.cytometer();
+        let whole = self.unmixed_in_file();
+        self.channels.iter().enumerate().map(|(c, name)| sf_core::paramclass::classify(name, &cyt, whole && c < self.n_base)).collect()
+    }
+
+    /// The raw detectors are hidden from parameter lists by default: the file also has unmixed parameters.
+    pub fn hides_raw_detectors(&self) -> bool {
+        sf_core::paramclass::hide_raw_by_default(&self.param_classes())
+    }
+
+    /// The unmixing matrix the instrument recorded at acquisition, when the file carries one: dye signatures over the
+    /// raw detectors, so the raw detectors can be unmixed again by OLS (plan I5). Read from a keyword whose name holds
+    /// UNMIX, or SPECTR with MATRIX/SIGNATURE (any `$` prefix, any case), written `f,dye1..dyef,d,det1..detd,` then
+    /// the `f x d` values row by row (one dye's signature per row). This layout is our reading of how such a matrix
+    /// would be stored and must be confirmed with a real FACSDiscover S8 file: none was available when it was written.
+    pub fn acquisition_matrix(&self) -> Option<Result<AcqMatrix, String>> {
+        let (key, v) = self.keywords.iter().filter(|(k, _)| {
+            let u = k.trim().trim_start_matches('$').to_ascii_uppercase();
+            u.contains("UNMIX") || (u.contains("SPECTR") && (u.contains("MATRIX") || u.contains("SIGNATURE")))
+        }).min_by(|a, b| a.0.cmp(b.0))?;
+        Some(parse_signature_matrix(v).map(|(fluors, detectors, m)| AcqMatrix { fluors, detectors, m, keyword: key.clone() }).map_err(|e| format!("keyword {key}: {e}")))
     }
 
     /// Fluorescence detectors that are not already derived `Comp-` channels.
@@ -274,6 +371,68 @@ impl LoadedSample {
         self.drop_derived(MAP_PREFIX);
     }
 
+    /// Attach batch-normalised channels (names already carry the `Norm-` prefix), replacing earlier ones. They are
+    /// computed from the channels as they were at that moment: re-run the normalisation after changing compensation.
+    pub fn set_normalized(&mut self, names: Vec<String>, data: Vec<Vec<f32>>, ranges: Vec<f64>) -> Result<(), String> {
+        if names.len() != data.len() || names.len() != ranges.len() || data.iter().any(|c| c.len() != self.n_events) {
+            return Err("normalised columns do not match the sample's event count".into());
+        }
+        self.drop_derived(crate::batch_norm::NORM_PREFIX);
+        let k = names.len();
+        self.append_derived(names, vec![String::new(); k], ranges, &data);
+        Ok(())
+    }
+
+    pub fn clear_normalized(&mut self) {
+        self.drop_derived(crate::batch_norm::NORM_PREFIX);
+    }
+
+    /// Replace the image-feature channels (`Img-...`; `names` carry the prefix) with these columns (`cols[c][event]`).
+    /// Each channel's range is its largest magnitude plus 5%.
+    pub fn set_image_features(&mut self, names: Vec<String>, cols: Vec<Vec<f32>>) -> Result<(), String> {
+        if names.len() != cols.len() || cols.iter().any(|c| c.len() != self.n_events) {
+            return Err("image-feature columns do not match the sample's event count".into());
+        }
+        if let Some(n) = names.iter().find(|n| !n.starts_with(crate::imaging::IMG_PREFIX)) {
+            return Err(format!("{n} is not an image-feature channel name"));
+        }
+        self.drop_derived(crate::imaging::IMG_PREFIX);
+        let ranges = cols
+            .iter()
+            .map(|c| {
+                let top = c.iter().filter(|v| v.is_finite()).fold(0f32, |m, v| m.max(v.abs())) as f64;
+                if top > 0.0 {
+                    top * 1.05
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let k = names.len();
+        self.append_derived(names, vec![String::new(); k], ranges, &cols);
+        Ok(())
+    }
+
+    pub fn clear_image_features(&mut self) {
+        self.drop_derived(crate::imaging::IMG_PREFIX);
+    }
+
+    /// Remove every formula channel (`Fx-`).
+    pub fn clear_formulas(&mut self) {
+        self.drop_derived(crate::formula::FX_PREFIX);
+    }
+
+    /// Append one formula channel (computed by the session, which removes the old ones first).
+    pub fn push_formula(&mut self, name: String, label: String, data: Vec<f32>) -> Result<(), String> {
+        if data.len() != self.n_events {
+            return Err("the formula column does not match the sample's event count".into());
+        }
+        let top = data.iter().filter(|v| v.is_finite()).fold(0f32, |m, v| m.max(v.abs())) as f64;
+        let range = if top > 0.0 { top * 1.05 } else { 1.0 };
+        self.append_derived(vec![name], vec![label], vec![range], &[data]);
+        Ok(())
+    }
+
     pub fn has_map(&self) -> bool {
         self.channels.iter().any(|c| c.starts_with(MAP_PREFIX))
     }
@@ -287,6 +446,16 @@ impl LoadedSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A non-ASCII character where a prefix would end (IFN-γ: γ is bytes 4-5, "Comp-" is 5 bytes) must not panic.
+    #[test]
+    fn precompensated_names_with_non_ascii_characters_do_not_panic() {
+        for name in ["IFN-γ", "CD45ε", "γδ TCR", "Unmix", "FJCo€"] {
+            assert!(!is_precompensated_name(name), "{name}");
+        }
+        assert!(is_precompensated_name("comp-IFN-γ") && is_precompensated_name("FJComp-PE-A") && is_precompensated_name("Unmix-γδ"));
+        assert!(!is_precompensated_name("Comp-"), "the prefix alone is not a channel");
+    }
 
     fn two_color() -> LoadedSample {
         // FITC and PE with 30% of FITC spilling into PE: PE_measured = PE_true + 0.3 * FITC_true

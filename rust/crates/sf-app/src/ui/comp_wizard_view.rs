@@ -347,7 +347,9 @@ impl App {
         }
         if use_it {
             if let Some(Ok(r)) = &self.comp.wiz.result {
+                let spread = crate::session::Spread { detectors: r.matrix.detectors.clone(), values: r.spread.clone(), source: "compensation wizard".into() };
                 self.comp.use_matrix(r.matrix.clone(), r.notes.clone());
+                self.session.spread = Some(spread);
                 self.comp.for_sample = Some(self.comp.sample);
                 self.status = "The calculated matrix is in the Compensation screen: review it, then apply it.".into();
                 open = false;
@@ -397,7 +399,8 @@ impl App {
                                     }
                                 }
                                 ui.separator();
-                                for d in dets {
+                                let q = super::theme::param_search(ui, ("wiz_det", i), dets.len(), true);
+                                for d in dets.iter().filter(|d| super::theme::param_matches(&q, &[d.as_str()])) {
                                     if ui.selectable_label(wiz.rows[i].detector.as_deref() == Some(d.as_str()), d).clicked() {
                                         wiz.rows[i] = WizRow { detector: Some(d.clone()), ..Default::default() };
                                         if is_un {
@@ -538,7 +541,8 @@ impl App {
                     ui.label("Scatter");
                     for (id, v) in [("wiz_sx", &mut sx), ("wiz_sy", &mut sy)] {
                         super::theme::combo(id).width(92.0).selected_text(v.clone()).show_ui(ui, |ui| {
-                            for c in &chans {
+                            let q = super::theme::param_search(ui, id, chans.len(), true);
+                            for c in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
                                 ui.selectable_value(v, c.clone(), c);
                             }
                         });

@@ -57,6 +57,9 @@ pub struct State {
     /// A graph header being dragged onto another, and a finished drop (from, onto).
     pub dragging: Option<u64>,
     pub drop: Option<(u64, u64)>,
+    /// The right dock shows Gate review instead of the Inspector.
+    pub review_tab: bool,
+    pub review: super::gate_review::Review,
 }
 
 impl Default for State {
@@ -68,6 +71,8 @@ impl Default for State {
             maxed: None,
             dragging: None,
             drop: None,
+            review_tab: false,
+            review: Default::default(),
             detached: HashSet::new(),
             tab: Tab::Overview,
             graphs: HashMap::new(),
@@ -103,6 +108,7 @@ impl State {
         self.stat_cache.clear();
         self.rename = None;
         self.thumbs.clear();
+        self.review = Default::default();
     }
 }
 
@@ -155,13 +161,15 @@ impl App {
             }
             theme::caption(ui, "Type the marker measured on each channel. It is shown as  channel :: marker  on axes, in menus and on exports, for every sample, and is saved with the workspace. Compensated channels share the name.");
             ui.add_space(4.0);
+            let q = theme::param_search(ui, "marker_grid", channels.len(), false);
+            let visible: Vec<String> = channels.iter().filter(|c| theme::param_matches(&q, &[c.as_str(), &self.session.marker(c).unwrap_or_default()])).cloned().collect();
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 egui::Grid::new("marker_grid").num_columns(3).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
                     ui.label(RichText::new("Channel").strong().color(theme::muted()));
                     ui.label(RichText::new("Marker").strong().color(theme::muted()));
                     ui.label("");
                     ui.end_row();
-                    for c in &channels {
+                    for c in &visible {
                         ui.label(c);
                         let typed = self.session.marker_override(c).is_some();
                         let mut text = self.session.marker(c).unwrap_or_default();
@@ -175,7 +183,7 @@ impl App {
                                 self.session.set_marker(c, None);
                             }
                         } else {
-                            ui.label(RichText::new(if before.is_empty() { "" } else { "from file" }).size(10.5).color(theme::muted()));
+                            ui.label(RichText::new(if before.is_empty() { "" } else { "from file" }).size(11.0).color(theme::muted()));
                         }
                         ui.end_row();
                     }
@@ -635,7 +643,8 @@ impl App {
 
 fn axis_pick(ui: &mut egui::Ui, id: &str, channels: &[String], value: &mut String) {
     super::theme::combo(id).width(110.0).selected_text(value.clone()).show_ui(ui, |ui| {
-        for c in channels {
+        let q = super::theme::param_search(ui, id, channels.len(), true);
+        for c in channels.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
             ui.selectable_value(value, c.clone(), c);
         }
     });

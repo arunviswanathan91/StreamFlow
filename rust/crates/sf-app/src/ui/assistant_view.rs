@@ -16,6 +16,17 @@ pub struct Activity {
     pub input: String,
     pub result: String,
     pub is_error: bool,
+    /// Step number, counted from 1 over the session (stays when old steps are dropped from the list).
+    pub n: usize,
+    /// Local time it ran, "HH:MM:SS".
+    pub time: String,
+    pub kind: crate::assist::modes::Kind,
+    /// The session's undo step number just before it ran: undo steps newer than this are its own.
+    pub seq_before: u64,
+    /// `(sample, undo steps)` it made on each sample it changed.
+    pub touched: Vec<(usize, usize)>,
+    /// Taken back from the Activity tab (Restore puts it back).
+    pub undone: bool,
 }
 
 pub struct State {
@@ -47,6 +58,12 @@ pub struct State {
     /// The commands come from `streamflow run`, typed by the user in a terminal, not from an agent: its file paths are
     /// the user's own (relative paths, any folder, replacing results of an earlier run).
     pub script: bool,
+    /// The MCP client of the command being run, as it named itself ("claude-code 2.1.3"), when it said.
+    pub client: Option<String>,
+    /// Every MCP client that ran a command in this session, in order of first use (for the Analysis Log).
+    pub clients: Vec<String>,
+    /// Every agent command with its full arguments, for replay_analysis (saved in the log and the workspace).
+    pub steps: Vec<crate::assist::replay::Step>,
 }
 
 struct AppRow {
@@ -67,7 +84,7 @@ fn scan_apps() -> Vec<AppRow> {
 impl Default for State {
     fn default() -> Self {
         let (hub, inbox) = channel();
-        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None, headless: false, job_note: None, folders: None, created: Default::default(), default_folders: None, script: false }
+        State { open: false, hub, inbox, server: None, server_error: None, enabled: true, started: false, shot: None, activity: Vec::new(), apps: None, app_msg: None, headless: false, job_note: None, folders: None, created: Default::default(), default_folders: None, script: false, client: None, clients: Vec::new(), steps: Vec::new() }
     }
 }
 
@@ -165,7 +182,7 @@ impl App {
             match image {
                 Some(img) => {
                     let _ = reply.send(match screenshot_png(&img) {
-                        Ok(png) => ToolOutput { text: format!("The StreamFLOW window, {}×{} pixels.", img.width(), img.height()), png: Some(png), is_error: false },
+                        Ok(png) => ToolOutput { text: format!("The StreamFLOW window, {}×{} pixels.", img.width(), img.height()), png: Some(png), is_error: false, data: None },
                         Err(e) => ToolOutput::err(e),
                     });
                 }
@@ -186,12 +203,29 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
                     ctx.request_repaint();
                     self.ai.shot = Some((req.reply, 0));
-                    self.log_agent("screenshot", "{}", &ToolOutput::ok("taken"));
+                    let seq = self.session.undo_seq();
+                    self.log_agent("screenshot", "{}", &ToolOutput::ok("taken"), seq);
                 }
                 continue;
             }
-            let out = self.run_tool(&req.tool, &req.input);
-            self.log_agent(&req.tool, &req.input.write(), &out);
+            if req.mode.is_some() {
+                self.agent.mode = req.mode;
+            }
+            // the agent's MCP server asking what became of a proposal (it can read or withdraw one, never accept)
+            if req.tool == crate::assist::PROPOSAL_REQUEST {
+                let _ = req.reply.send(self.proposal_request(&req.input));
+                continue;
+            }
+            // ask before each change: held for the user, answered at once with the proposal's number
+            if let Some(held) = self.maybe_hold(&req.tool, &req.input, req.mode, req.client.clone()) {
+                let _ = req.reply.send(held);
+                continue;
+            }
+            self.ai.client = req.client.clone();
+            let seq = self.session.undo_seq();
+            let step = Some(self.agent.next_step());
+            let out = crate::jobs::with_origin(step, || self.run_tool(&req.tool, &req.input));
+            self.log_agent(&req.tool, &req.input.write(), &out, seq);
             let _ = req.reply.send(out);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2)) && !ctx.wants_keyboard_input() {
@@ -209,8 +243,22 @@ impl App {
         self.ai.headless = true;
     }
 
-    fn log_agent(&mut self, command: &str, input: &str, out: &ToolOutput) {
-        self.ai.activity.push(Activity { command: command.to_string(), input: short(input, 200), result: short(&out.text, 400), is_error: out.is_error });
+    /// Add a step to the activity list; `seq_before` is the session's undo step number before it ran.
+    pub(crate) fn log_agent(&mut self, command: &str, input: &str, out: &ToolOutput, seq_before: u64) {
+        // wait_for_job asks job_status every second: one row for a run of them, not one per second
+        if command == "job_status" {
+            if let Some(last) = self.ai.activity.last_mut().filter(|a| a.command == "job_status" && a.input == short(input, 200)) {
+                last.result = short(&out.text, 400);
+                last.is_error = out.is_error;
+                last.time = super::agent_dock::clock();
+                return;
+            }
+        }
+        let n = self.agent.take_step();
+        let touched: Vec<(usize, usize)> = (0..self.session.samples().len()).map(|s| (s, self.session.undo_steps_after(s, seq_before))).filter(|&(_, k)| k > 0).collect();
+        let time = super::agent_dock::clock();
+        let kind = crate::assist::modes::kind(command);
+        self.ai.activity.push(Activity { command: command.to_string(), input: short(input, 200), result: short(&out.text, 400), is_error: out.is_error, n, time, kind, seq_before, touched, undone: false });
         if self.ai.activity.len() > 500 {
             self.ai.activity.remove(0);
         }
@@ -275,13 +323,14 @@ impl App {
             })
             .response
             .on_hover_text("What happens when an AI app sends a command and no StreamFLOW window is open: open one, work on a copy of the data with no window, or answer that StreamFLOW is closed.");
+            ui.horizontal(|ui| self.ask_first_switch(ui));
             ui.separator();
             egui::ScrollArea::vertical().id_salt("agents_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 self.ai_apps_section(ui);
                 ui.separator();
                 self.ai_folders_section(ui);
                 egui::CollapsingHeader::new(RichText::new("Without a window (scripts, batches)").strong()).default_open(false).show(ui, |ui| {
-                    ui.label(RichText::new("streamflow mcp --headless [files]   an MCP server on its own copy of the data\nstreamflow run files.fcs --cmd NAME --params JSON ... --out result.sfw\nstreamflow commands   lists every command and its parameters").monospace().size(10.5));
+                    ui.label(RichText::new("streamflow mcp --headless [files]   an MCP server on its own copy of the data\nstreamflow run files.fcs --cmd NAME --params JSON ... --out result.sfw\nstreamflow commands   lists every command and its parameters").monospace().size(11.0));
                 });
                 ui.separator();
                 ui.label(RichText::new("What agents did").strong());
@@ -291,8 +340,8 @@ impl App {
                 for a in self.ai.activity.iter().rev().take(200) {
                     let head = RichText::new(format!("{} {}", if a.is_error { "⚠" } else { "▸" }, a.command)).size(11.0).color(if a.is_error { theme::warn() } else { theme::text() });
                     egui::CollapsingHeader::new(head).id_salt(ui.next_auto_id()).default_open(false).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(&a.input).monospace().size(10.0)).wrap());
-                        ui.add(egui::Label::new(RichText::new(&a.result).size(10.5)).wrap());
+                        ui.add(egui::Label::new(RichText::new(&a.input).monospace().size(11.0)).wrap());
+                        ui.add(egui::Label::new(RichText::new(&a.result).size(11.0)).wrap());
                     });
                 }
             });
@@ -301,7 +350,7 @@ impl App {
 }
 
 fn copy_block(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).monospace().size(10.0)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0)).wrap());
     if ui.small_button("Copy").clicked() {
         ui.ctx().copy_text(text.to_string());
     }
@@ -324,9 +373,9 @@ impl App {
                 }
             });
         });
-        ui.label(RichText::new("Works with any model the app uses: Claude, GPT, Gemini, Qwen, DeepSeek, Kimi, or a local one in LM Studio. Each button adds one entry to that app's settings (the rest of the file is left as it was) and takes it out again.").size(10.5).color(theme::muted()));
+        ui.label(RichText::new("Works with any model the app uses: Claude, GPT, Gemini, Qwen, DeepSeek, Kimi, or a local one in LM Studio. Each button adds one entry to that app's settings (the rest of the file is left as it was) and takes it out again.").size(11.0).color(theme::muted()));
         if let Some((msg, err)) = &self.ai.app_msg {
-            ui.label(RichText::new(msg).size(10.5).color(if *err { theme::warn() } else { theme::good() }));
+            ui.label(RichText::new(msg).size(11.0).color(if *err { theme::warn() } else { theme::good() }));
         }
         let mut action: Option<(Client, bool)> = None;
         let rows = self.ai.apps.as_ref().map(|v| v.iter().map(|r| (r.client, r.found, r.files.clone())).collect::<Vec<_>>()).unwrap_or_default();
@@ -345,7 +394,7 @@ impl App {
                         if ui.small_button("Remove").clicked() {
                             *action = Some((c, false));
                         }
-                        ui.label(RichText::new("✔ added").size(10.5).color(theme::good()));
+                        ui.label(RichText::new("✔ added").size(11.0).color(theme::good()));
                     } else if moved {
                         if ui.small_button("Update").on_hover_text("It points at another copy of StreamFLOW; point it at this one").clicked() {
                             *action = Some((c, true));
@@ -355,9 +404,9 @@ impl App {
                     }
                 });
             });
-            ui.label(RichText::new(c.note()).size(10.0).color(theme::muted()));
+            ui.label(RichText::new(c.note()).size(11.0).color(theme::muted()));
             if let Some(p) = problem {
-                ui.label(RichText::new(p).size(10.0).color(theme::warn()));
+                ui.label(RichText::new(p).size(11.0).color(theme::warn()));
             }
             ui.add_space(3.0);
         };
@@ -382,11 +431,11 @@ impl App {
             self.ai.apps = Some(scan_apps());
         }
         egui::CollapsingHeader::new(RichText::new("Set up by hand (copy and paste)").strong()).id_salt("ai_manual").default_open(false).show(ui, |ui| {
-            ui.label(RichText::new("If a button above does not suit you, or the app is not listed: open the app, find its MCP settings, and paste these lines yourself.").size(10.5).color(theme::muted()));
+            ui.label(RichText::new("If a button above does not suit you, or the app is not listed: open the app, find its MCP settings, and paste these lines yourself.").size(11.0).color(theme::muted()));
             for c in Client::ALL {
                 egui::CollapsingHeader::new(RichText::new(c.name()).size(11.5)).id_salt(("ai_manual", c.name())).default_open(false).show(ui, |ui| {
                     for s in clients::manual(c, &exe) {
-                        ui.label(RichText::new(&s.what).size(10.5));
+                        ui.label(RichText::new(&s.what).size(11.0));
                         if !s.text.is_empty() {
                             copy_block(ui, &s.text);
                         }
@@ -396,24 +445,24 @@ impl App {
             }
         });
         egui::CollapsingHeader::new(RichText::new("Any other MCP app: lines to paste").strong()).id_salt("ai_paste").default_open(false).show(ui, |ui| {
-            ui.label(RichText::new("Cline, Roo Code, Cherry Studio (DeepSeek, Kimi, Qwen …), Windsurf / Devin, Kimi, Antigravity and most others take this (Cherry Studio: MCP ▸ Add ▸ Import from JSON):").size(10.5));
+            ui.label(RichText::new("Cline, Roo Code, Cherry Studio (DeepSeek, Kimi, Qwen …), Windsurf / Devin, Kimi, Antigravity and most others take this (Cherry Studio: MCP ▸ Add ▸ Import from JSON):").size(11.0));
             copy_block(ui, &clients::mcp_servers_json(&exe));
-            ui.label(RichText::new("Jan, AnythingLLM and apps with a form: type  stdio, command:").size(10.5));
+            ui.label(RichText::new("Jan, AnythingLLM and apps with a form: type  stdio, command:").size(11.0));
             copy_block(ui, &exe);
-            ui.label(RichText::new("and the argument  mcp").size(10.5));
-            ui.label(RichText::new("Zed (settings.json):").size(10.5));
+            ui.label(RichText::new("and the argument  mcp").size(11.0));
+            ui.label(RichText::new("Zed (settings.json):").size(11.0));
             copy_block(ui, &clients::zed_json(&exe));
-            ui.label(RichText::new("Continue (~/.continue/config.yaml):").size(10.5));
+            ui.label(RichText::new("Continue (~/.continue/config.yaml):").size(11.0));
             copy_block(ui, &clients::continue_yaml(&exe));
-            ui.label(RichText::new("Goose: open this link").size(10.5));
+            ui.label(RichText::new("Goose: open this link").size(11.0));
             copy_block(ui, &clients::goose_link(&exe));
-            ui.label(RichText::new("Claude Code by hand:").size(10.5));
+            ui.label(RichText::new("Claude Code by hand:").size(11.0));
             copy_block(ui, &format!("claude mcp add -s user streamflow -- \"{exe}\" mcp"));
         });
         egui::CollapsingHeader::new(RichText::new("ChatGPT, DeepSeek or Kimi websites?").strong()).id_salt("ai_web").default_open(false).show(ui, |ui| {
-            ui.label(RichText::new("Chat websites run in the provider's cloud and cannot start a program on your computer, so they cannot use StreamFLOW. Use a desktop app instead: the ChatGPT desktop app (via Codex above), or Cherry Studio, Qwen Code, Cline or LM Studio with a DeepSeek, Kimi or Qwen model.").size(10.5));
+            ui.label(RichText::new("Chat websites run in the provider's cloud and cannot start a program on your computer, so they cannot use StreamFLOW. Use a desktop app instead: the ChatGPT desktop app (via Codex above), or Cherry Studio, Qwen Code, Cline or LM Studio with a DeepSeek, Kimi or Qwen model.").size(11.0));
         });
-        ui.label(RichText::new(format!("The entry starts {exe}. If you move StreamFLOW, press Update.")).size(10.0).color(theme::muted()));
+        ui.label(RichText::new(format!("The entry starts {exe}. If you move StreamFLOW, press Update.")).size(11.0).color(theme::muted()));
     }
 }
 
@@ -424,7 +473,7 @@ impl App {
         let before = f.clone();
         let defaults = self.ai.default_folders.get_or_insert_with(crate::assist::folders::Folders::defaults).clone();
         ui.label(RichText::new("Folders AI apps may use").strong());
-        ui.label(RichText::new("Every command that opens or saves a file is checked against these. AI apps cannot change them. By default they read from your user folder and write only to Documents\\StreamFLOW.").size(10.5).color(theme::muted()));
+        ui.label(RichText::new("Every command that opens or saves a file is checked against these. AI apps cannot change them. By default they read from your user folder and write only to Documents\\StreamFLOW.").size(11.0).color(theme::muted()));
         for (title, write) in [("Read files from", false), ("Write files to", true)] {
             let list = if write { &mut f.write } else { &mut f.read };
             ui.horizontal(|ui| {
@@ -445,14 +494,14 @@ impl App {
                         if ui.small_button("✕").on_hover_text("Remove").clicked() {
                             gone = Some(i);
                         }
-                        ui.label(RichText::new(p.display().to_string()).size(10.5).monospace());
+                        ui.label(RichText::new(p.display().to_string()).size(11.0).monospace());
                     });
                 }
                 if let Some(i) = gone {
                     v.remove(i);
                 }
                 if v.is_empty() {
-                    ui.label(RichText::new("No folder: AI apps cannot read or write any file.").size(10.5).color(theme::warn()));
+                    ui.label(RichText::new("No folder: AI apps cannot read or write any file.").size(11.0).color(theme::warn()));
                 }
                 if ui.small_button("Add folder…").clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {

@@ -51,9 +51,30 @@ pub enum CycleModel {
     DeanJettFox,
 }
 
-#[derive(Debug, Clone, Default)]
+/// The shape of the S-phase component between the G0/G1 and G2/M means, broadened by the G0/G1 sigma.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SShape {
+    /// A flat plateau (the pragmatic models).
+    #[default]
+    Flat,
+    /// A second-degree polynomial (Dean, Jett & Fox 1974), written in Bernstein form with non-negative
+    /// coefficients so it never dips below zero.
+    Quadratic,
+}
+
+/// Optional parts of the cell-cycle model (plan D6). The default is the model as it was: G2/M at exactly twice
+/// G0/G1, unweighted least squares, a flat S phase and no debris.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CycleOptions {
     pub bins: Option<usize>,
+    /// Fit the G2/G1 ratio of means within 1.6-2.4 instead of fixing it at 2 (dye binding and instrument
+    /// linearity make it 1.9-2.1 in practice).
+    pub free_ratio: bool,
+    /// Weight each histogram bin by its Poisson error (1 / sqrt(count)), so tall peaks do not drown the S phase.
+    pub poisson_weights: bool,
+    pub s_shape: SShape,
+    /// Fit an exponential debris component that falls away from zero; it is left out of the phase percentages.
+    pub debris: bool,
     /// Seed the G0/G1 peak mean from a user-placed anchor.
     pub mu_g1_hint: Option<f64>,
     /// Seed it from the G2/M anchor (`mu = hint / 2`).
@@ -71,6 +92,10 @@ pub struct CycleResult {
     pub mu_g2: f64,
     pub r2: f64,
     pub rmse: f64,
+    /// G2/M mean over G0/G1 mean (2 unless `free_ratio`).
+    pub ratio: f64,
+    /// Debris as a percentage of all fitted events, when the model has it.
+    pub debris_pct: Option<f64>,
     pub n: usize,
     /// `[lo, g1_hi, g2_lo, hi]` phase boundaries in data units.
     pub boundaries: [f64; 4],
@@ -79,7 +104,35 @@ pub struct CycleResult {
     pub g1: Vec<f64>,
     pub s: Vec<f64>,
     pub g2: Vec<f64>,
+    /// The debris component (zeros when the model has none).
+    pub debris: Vec<f64>,
     pub total: Vec<f64>,
+}
+
+/// Standard normal density and distribution.
+fn phi(u: f64) -> f64 {
+    (-0.5 * u * u).exp() / (2.0 * std::f64::consts::PI).sqrt()
+}
+fn big_phi(u: f64) -> f64 {
+    0.5 * (1.0 + erf(u / std::f64::consts::SQRT_2))
+}
+
+/// A quadratic S phase `B(t)` (Bernstein coefficients `h0, hc, h1` over `m1..m2`) broadened by a normal of `sig`:
+/// `integral over m1..m2 of B(t) N(x; t, sig) dt`, in closed form from the truncated-normal moments. With
+/// `h0 = hc = h1 = h` it is exactly [`sbox`] with height `h`.
+fn s_quadratic(x: f64, h0: f64, hc: f64, h1: f64, m1: f64, m2: f64, sig: f64) -> f64 {
+    let len = m2 - m1;
+    let (a, b) = ((m1 - x) / sig, (m2 - x) / sig);
+    let (i0, pa, pb) = (big_phi(b) - big_phi(a), phi(a), phi(b));
+    let i1 = pa - pb;
+    let i2 = i0 + a * pa - b * pb;
+    // B(s) with s = (x - m1)/len + (sig/len) u, expanded in u
+    let s0 = (x - m1) / len;
+    let k = sig / len;
+    let c2 = h0 - 2.0 * hc + h1;
+    let bern = h0 + s0 * (2.0 * (hc - h0)) + s0 * s0 * c2;
+    let slope = 2.0 * (hc - h0) + 2.0 * s0 * c2;
+    bern * i0 + k * slope * i1 + k * k * c2 * i2
 }
 
 pub fn cell_cycle(values: &[f64], model: CycleModel, opt: &CycleOptions) -> Result<CycleResult, String> {
@@ -144,31 +197,73 @@ pub fn cell_cycle(values: &[f64], model: CycleModel, opt: &CycleOptions) -> Resu
     let (lo_frac, hi_frac) = if hint { (0.90, 1.10) } else { (0.6, 1.4) };
 
     let watson = model == CycleModel::Watson;
-    let (mut p0, mut lb, mut ub): (Vec<f64>, Vec<f64>, Vec<f64>) = if watson {
-        (vec![a1_seed, mu1_seed, s1_seed, a2_seed, as_seed], vec![0.0, mu1_seed * lo_frac, dx, 0.0, 0.0], vec![a1_seed * 3.0, mu1_seed * hi_frac, mu1_seed * 0.2, a1_seed * 3.0, a1_seed])
-    } else {
-        (vec![a1_seed, mu1_seed, s1_seed, a2_seed, s1_seed * 1.2, as_seed], vec![0.0, mu1_seed * lo_frac, dx, 0.0, dx, 0.0], vec![a1_seed * 3.0, mu1_seed * hi_frac, mu1_seed * 0.2, a1_seed * 3.0, mu1_seed * 0.3, a1_seed])
-    };
+    // the parameter vector: a1, mu1, sig1, a2, [sig2], S (1 or 3), [ratio], [debris amplitude, rate]
+    let i_sig2 = (!watson).then_some(4);
+    let i_s = if watson { 4 } else { 5 };
+    let n_s = if opt.s_shape == SShape::Quadratic { 3 } else { 1 };
+    let i_r = opt.free_ratio.then_some(i_s + n_s);
+    let i_d = opt.debris.then_some(i_s + n_s + usize::from(opt.free_ratio));
+    let (mut p0, mut lb, mut ub): (Vec<f64>, Vec<f64>, Vec<f64>) = (vec![a1_seed, mu1_seed, s1_seed, a2_seed], vec![0.0, mu1_seed * lo_frac, dx, 0.0], vec![a1_seed * 3.0, mu1_seed * hi_frac, mu1_seed * 0.2, a1_seed * 3.0]);
+    if !watson {
+        p0.push(s1_seed * 1.2);
+        lb.push(dx);
+        ub.push(mu1_seed * 0.3);
+    }
+    for _ in 0..n_s {
+        p0.push(as_seed);
+        lb.push(0.0);
+        ub.push(a1_seed);
+    }
+    if opt.free_ratio {
+        p0.push(2.0);
+        lb.push(1.6);
+        ub.push(2.4);
+    }
+    if opt.debris {
+        // seeded from the lowest bins, falling by e over half the G0/G1 mean
+        let low = y.iter().take((nbins / 20).max(1)).cloned().fold(0.0, f64::max);
+        p0.push(low.max(1.0));
+        lb.push(0.0);
+        ub.push(ymax.max(1.0) * 10.0);
+        p0.push(2.0 / mu1_seed);
+        lb.push(0.1 / mu1_seed);
+        ub.push(50.0 / mu1_seed);
+    }
     sanitize(&mut lb, &mut ub, &mut p0);
-    let f = move |p: &[f64], xs: &[f64], out: &mut [f64]| {
-        for (o, &xx) in out.iter_mut().zip(xs) {
-            *o = if watson {
-                gauss(xx, p[0], p[1], p[2]) + gauss(xx, p[3], 2.0 * p[1], 2.0 * p[2]) + sbox(xx, p[4], p[1], 2.0 * p[1], p[2])
-            } else {
-                gauss(xx, p[0], p[1], p[2]) + gauss(xx, p[3], 2.0 * p[1], p[4]) + sbox(xx, p[5], p[1], 2.0 * p[1], p[2])
-            };
+    let quad = opt.s_shape == SShape::Quadratic;
+    let parts = move |p: &[f64], xx: f64| -> (f64, f64, f64, f64) {
+        let (a1, mu1, sig1, a2) = (p[0], p[1], p[2], p[3]);
+        let sig2 = i_sig2.map_or(2.0 * sig1, |i| p[i]);
+        let mu2 = i_r.map_or(2.0, |i| p[i]) * mu1;
+        let sph = if quad { s_quadratic(xx, p[i_s], p[i_s + 1], p[i_s + 2], mu1, mu2, sig1) } else { sbox(xx, p[i_s], mu1, mu2, sig1) };
+        let deb = i_d.map_or(0.0, |i| p[i] * (-p[i + 1] * xx).exp());
+        (gauss(xx, a1, mu1, sig1), sph, gauss(xx, a2, mu2, sig2), deb)
+    };
+    // Poisson weights: fit y / sd against model / sd, sd = sqrt(max(count, 1))
+    let sd: Vec<f64> = if opt.poisson_weights { y.iter().map(|&c| c.max(1.0).sqrt()).collect() } else { vec![1.0; nbins] };
+    let yw: Vec<f64> = y.iter().zip(&sd).map(|(a, s)| a / s).collect();
+    let idx: Vec<f64> = (0..nbins).map(|i| i as f64).collect();
+    let (xc, sdc) = (x.clone(), sd.clone());
+    let f = move |p: &[f64], is: &[f64], out: &mut [f64]| {
+        for (o, &fi) in out.iter_mut().zip(is) {
+            let i = fi as usize;
+            let (g1, sp, g2, d) = parts(p, xc[i]);
+            *o = (g1 + sp + g2 + d) / sdc[i];
         }
     };
-    let fit = curve_fit_bounded(&f, &x, &y, &p0, &lb, &ub, 400).map_err(|e| format!("Cell-cycle fit did not converge: {e}"))?;
+    let fit = curve_fit_bounded(&f, &idx, &yw, &p0, &lb, &ub, 400).map_err(|e| format!("Cell-cycle fit did not converge: {e}"))?;
     let p = &fit.params;
-    let (a1, mu1, sig1, a2) = (p[0], p[1], p[2], p[3]);
-    let (sig2, a_s) = if watson { (2.0 * sig1, p[4]) } else { (p[4], p[5]) };
-    let mu2 = 2.0 * mu1;
-    let g1: Vec<f64> = x.iter().map(|&v| gauss(v, a1, mu1, sig1)).collect();
-    let g2: Vec<f64> = x.iter().map(|&v| gauss(v, a2, mu2, sig2)).collect();
-    let s: Vec<f64> = x.iter().map(|&v| sbox(v, a_s, mu1, mu2, sig1)).collect();
-    let total: Vec<f64> = (0..nbins).map(|i| g1[i] + g2[i] + s[i]).collect();
-    let (ag1, ag2, as_) = (g1.iter().sum::<f64>() * dx, g2.iter().sum::<f64>() * dx, s.iter().sum::<f64>() * dx);
+    let (mu1, sig1) = (p[1], p[2]);
+    let sig2 = i_sig2.map_or(2.0 * sig1, |i| p[i]);
+    let ratio = i_r.map_or(2.0, |i| p[i]);
+    let mu2 = ratio * mu1;
+    let comps: Vec<(f64, f64, f64, f64)> = x.iter().map(|&v| parts(p, v)).collect();
+    let g1: Vec<f64> = comps.iter().map(|c| c.0).collect();
+    let s: Vec<f64> = comps.iter().map(|c| c.1).collect();
+    let g2: Vec<f64> = comps.iter().map(|c| c.2).collect();
+    let debris: Vec<f64> = comps.iter().map(|c| c.3).collect();
+    let total: Vec<f64> = comps.iter().map(|c| c.0 + c.1 + c.2 + c.3).collect();
+    let (ag1, ag2, as_, ad) = (g1.iter().sum::<f64>() * dx, g2.iter().sum::<f64>() * dx, s.iter().sum::<f64>() * dx, debris.iter().sum::<f64>() * dx);
     let tot = ag1 + ag2 + as_;
     if !(tot > 0.0) {
         return Err("Cell-cycle fit produced no area — check the channel selection.".into());
@@ -198,6 +293,8 @@ pub fn cell_cycle(values: &[f64], model: CycleModel, opt: &CycleOptions) -> Resu
         mu_g2: mu2,
         r2,
         rmse,
+        ratio,
+        debris_pct: opt.debris.then(|| 100.0 * ad / (tot + ad)),
         n: vals.len(),
         boundaries: [vmin, g1_hi, g2_lo, vmax],
         x,
@@ -205,6 +302,7 @@ pub fn cell_cycle(values: &[f64], model: CycleModel, opt: &CycleOptions) -> Resu
         g1,
         s,
         g2,
+        debris,
         total,
     })
 }
@@ -223,6 +321,10 @@ pub struct ProliferationResult {
     pub pi: f64,
     pub di: f64,
     pub pct_divided: f64,
+    /// Expansion index: cells now per precursor, the fold-expansion of the whole culture (Roederer 2011).
+    pub ei: f64,
+    /// Replication index: cells now per precursor that divided, the fold-expansion of the responders.
+    pub ri: f64,
     pub generations: Vec<Generation>,
     pub n: usize,
     pub x: Vec<f64>,
@@ -296,6 +398,9 @@ pub fn proliferation(values: &[f64], max_generations: usize, bins: Option<usize>
     let pi = if sum_p_div > 0.0 { gens.iter().filter(|&&g| g >= 1).map(|&g| g as f64 * p_of(g)).sum::<f64>() / sum_p_div } else { 0.0 };
     let pct_divided = if sum_p > 0.0 { 100.0 * sum_p_div / sum_p } else { 0.0 };
     let total_cells: f64 = gens.iter().map(|&g| areas[g]).sum();
+    let divided_cells: f64 = gens.iter().filter(|&&g| g >= 1).map(|&g| areas[g]).sum();
+    let ei = if sum_p > 0.0 { total_cells / sum_p } else { 1.0 };
+    let ri = if sum_p_div > 0.0 { divided_cells / sum_p_div } else { 0.0 };
     let generations = gens.iter().map(|&g| Generation { gen: g, count: (areas[g] / dx).round(), pct: 100.0 * areas[g] / total_cells }).collect();
     let mut total = vec![0.0; nbins];
     let curves: Vec<Vec<f64>> = gens
@@ -308,7 +413,7 @@ pub fn proliferation(values: &[f64], max_generations: usize, bins: Option<usize>
             c
         })
         .collect();
-    Ok(ProliferationResult { pi, di, pct_divided, generations, n: vals.len(), x, hist: y, curves, total })
+    Ok(ProliferationResult { pi, di, pct_divided, ei, ri, generations, n: vals.len(), x, hist: y, curves, total })
 }
 
 // ---- apoptosis ------------------------------------------------------------------------------------------------
@@ -555,6 +660,8 @@ mod tests {
         }
         let r = proliferation(&v, 8, None).unwrap();
         assert!((r.pct_divided - 33.3).abs() < 3.0 && (r.pi - 2.5).abs() < 0.15 && (r.di - 0.833).abs() < 0.1, "divided {} PI {} DI {}", r.pct_divided, r.pi, r.di);
+        // expansion 20000 / 7500, replication 15000 / 2500
+        assert!((r.ei - 2.667).abs() < 0.15 && (r.ri - 6.0).abs() < 0.4, "EI {} RI {}", r.ei, r.ri);
         assert_eq!(r.generations.iter().map(|g| g.gen).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
         assert!(r.generations[1].pct < 2.0, "the depleted generation is reported as (nearly) empty: {}", r.generations[1].pct);
     }
@@ -636,6 +743,8 @@ mod tests {
         }
         // equal precursor cohorts for g = 0..3: DI = (0+1+2+3)/4 = 1.5, PI = (1+2+3)/3 = 2, divided = 3/4
         assert!((r.di - 1.5).abs() < 0.12 && (r.pi - 2.0).abs() < 0.12 && (r.pct_divided - 75.0).abs() < 4.0, "DI {} PI {} divided {}", r.di, r.pi, r.pct_divided);
+        // 15 cells from 4 precursors, 14 from the 3 that divided
+        assert!((r.ei - 3.75).abs() < 0.2 && (r.ri - 14.0 / 3.0).abs() < 0.25, "EI {} RI {}", r.ei, r.ri);
         assert_eq!(r.curves.len(), 4);
         assert!(proliferation(&[1.0; 20], 8, None).is_err());
     }
@@ -689,5 +798,66 @@ mod tests {
         assert!((q.live + q.early + q.late + q.necrotic - 100.0).abs() < 1e-9);
         assert!(r.annexin_threshold > 200.0 && r.annexin_threshold < 4000.0, "{}", r.annexin_threshold);
         assert!(apoptosis(&a[..50], &p[..50], 150.0).is_err() && apoptosis(&a, &p[..10], 150.0).is_err());
+    }
+
+    #[test]
+    fn the_quadratic_s_phase_is_the_broadened_polynomial_and_flat_is_the_plateau() {
+        let (m1, m2, sig) = (200.0, 400.0, 12.0);
+        for &x in &[150.0, 205.0, 300.0, 390.0, 450.0] {
+            // flat: the plateau exactly
+            assert!((s_quadratic(x, 3.0, 3.0, 3.0, m1, m2, sig) - sbox(x, 3.0, m1, m2, sig)).abs() < 1e-12);
+            // quadratic: against a midpoint-rule integral of B(t) N(x; t, sig) over m1..m2
+            let (h0, hc, h1) = (5.0, 1.0, 2.0);
+            let n = 200_000;
+            let num: f64 = (0..n)
+                .map(|k| {
+                    let t = m1 + (k as f64 + 0.5) * (m2 - m1) / n as f64;
+                    let u = (t - m1) / (m2 - m1);
+                    let b = h0 * (1.0 - u) * (1.0 - u) + 2.0 * hc * u * (1.0 - u) + h1 * u * u;
+                    b * (-0.5 * ((x - t) / sig).powi(2)).exp() / (sig * (2.0 * std::f64::consts::PI).sqrt())
+                })
+                .sum::<f64>()
+                * (m2 - m1)
+                / n as f64;
+            assert!((s_quadratic(x, h0, hc, h1, m1, m2, sig) - num).abs() < 1e-6 * num.max(1e-3), "x {x}: {} vs {num}", s_quadratic(x, h0, hc, h1, m1, m2, sig));
+        }
+    }
+
+    /// Plan D6: on a sample with debris, a G2/G1 ratio of 1.96 and an S phase that thins towards G2/M, the full model
+    /// (free ratio, Poisson weights, quadratic S, debris) recovers the phases and the ratio; the plain model reads
+    /// the debris as G0/G1 and S.
+    #[test]
+    fn the_full_model_recovers_phases_ratio_and_debris() {
+        let mut rng = Rng::new(17);
+        let vals: Vec<f64> = (0..120_000)
+            .map(|_| {
+                let u = rng.next_f64();
+                if u < 0.10 {
+                    -60.0 * (1.0 - rng.next_f64()).ln()
+                } else if u < 0.60 {
+                    200.0 + 9.0 * normal(&mut rng)
+                } else if u < 0.78 {
+                    392.0 + 15.0 * normal(&mut rng)
+                } else {
+                    // density (1 - 0.6 s) / 0.7 on 0..1: CDF (s - 0.3 s^2) / 0.7, inverted
+                    let v = rng.next_f64();
+                    let s = (1.0 - (1.0 - 0.84 * v).sqrt()) / 0.6;
+                    200.0 + 192.0 * s.min(1.0) + 9.0 * normal(&mut rng)
+                }
+            })
+            .collect();
+        let full = CycleOptions { free_ratio: true, poisson_weights: true, s_shape: SShape::Quadratic, debris: true, ..Default::default() };
+        let r = cell_cycle(&vals, CycleModel::DeanJettFox, &full).unwrap();
+        // of the cells (debris left out): G0/G1 55.6 %, S 24.4 %, G2/M 20.0 %
+        assert!((r.g1_pct - 55.6).abs() < 2.0 && (r.s_pct - 24.4).abs() < 2.5 && (r.g2_pct - 20.0).abs() < 2.0, "G1 {:.1} S {:.1} G2 {:.1}", r.g1_pct, r.s_pct, r.g2_pct);
+        assert!((r.ratio - 1.96).abs() < 0.01, "ratio {}", r.ratio);
+        let d = r.debris_pct.unwrap();
+        assert!((d - 10.0).abs() < 2.0, "debris {d:.1} %");
+        assert!(r.r2 > 0.99, "R2 {}", r.r2);
+        // the default model has no debris and a fixed ratio: it is further off
+        let plain = cell_cycle(&vals, CycleModel::DeanJettFox, &CycleOptions::default()).unwrap();
+        assert!(plain.debris_pct.is_none() && plain.ratio == 2.0);
+        let err = |r: &CycleResult| (r.g1_pct - 55.6).abs() + (r.s_pct - 24.4).abs() + (r.g2_pct - 20.0).abs();
+        assert!(err(&r) < err(&plain), "full {:.2} vs plain {:.2}", err(&r), err(&plain));
     }
 }

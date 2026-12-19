@@ -37,11 +37,41 @@ pub struct State {
     pub log: Vec<String>,
     /// Samples that were unmixed by the last run (each gets a "Show plot" button).
     pub done: Vec<usize>,
+    /// What the last compare_unmixing measured (the Models tab reads it).
+    pub compare: Option<UnmixCompare>,
+    /// The right dock's tab: false = Models, true = Panel diagnostics.
+    pub panel_tab: bool,
+}
+
+/// compare_unmixing's result as the Models tab shows it: one row per model, best (lowest spread of absent dyes
+/// relative to OLS) first.
+#[derive(Debug, Clone, Default)]
+pub struct UnmixCompare {
+    pub tubes: usize,
+    pub rows: Vec<UnmixModelRow>,
+    /// The best model's spread per dye against OLS: (its label, [(dye, OLS, it)]), when the best is not OLS.
+    pub per_dye: Option<(String, Vec<(String, f64, f64)>)>,
+    /// How many autofluorescence signatures were chosen and why (empty without an unstained tube).
+    pub af: String,
+    pub verdict: String,
+    pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnmixModelRow {
+    pub label: String,
+    /// Spread of absent dyes relative to OLS (geometric mean over dyes).
+    pub ratio: f64,
+    /// Largest median offset from 0.
+    pub offset: f64,
+    pub caveats: Vec<String>,
+    /// The best among models that report negatives as measured.
+    pub recommended: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { roles: vec![], model: None, method: Method::Wls, use_af: true, sig: SigMethod::default(), af_k: 4, unmix_sel: vec![], log: vec![], done: vec![] }
+        State { roles: vec![], model: None, method: Method::Wls, use_af: true, sig: SigMethod::default(), af_k: 4, unmix_sel: vec![], log: vec![], done: vec![], compare: None, panel_tab: false }
     }
 }
 
@@ -82,7 +112,19 @@ impl App {
             match unmix_sample(&mut self.session, i, &model, method, self.spec.use_af && model.af_possible()) {
                 Ok(r) => {
                     done.push(i);
-                    lines.push(format!("{}: {} events, median residual {:.1}{}", r.sample, r.n_events, r.median_residual, if r.used_af { ", per-cell autofluorescence" } else { "" }))
+                    let mut line = format!("{}: {} events, median residual {:.1}{}", r.sample, r.n_events, r.median_residual, if r.used_af { ", per-cell autofluorescence" } else { "" });
+                    if let Some(rs) = &r.residuals {
+                        line.push_str(&format!(" ({:.1}% of the brighter events' signal unexplained", 100.0 * rs.relative_median));
+                        let mut by: Vec<(f64, usize)> = rs.per_detector.iter().copied().zip(0..).collect();
+                        by.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+                        let big: Vec<String> = by.iter().filter(|(v, _)| v.abs() >= 0.05).take(3).map(|(v, j)| format!("{} {:+.0}%", model.detectors[*j], 100.0 * v)).collect();
+                        if big.is_empty() {
+                            line.push_str("; no detector left with 5% or more of its light)");
+                        } else {
+                            line.push_str(&format!("; light the model does not account for: {} of the detector's signal; + = more light than the dyes explain: a dye without a control, or autofluorescence; - = the model expects light that is not there)", big.join(", ")));
+                        }
+                    }
+                    lines.push(line)
                 }
                 Err(e) => lines.push(format!("{}: {e}", self.session.samples()[i].name)),
             }
@@ -185,7 +227,8 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("Signatures from");
-                    super::theme::combo("sig_method").width(250.0).selected_text(app.spec.sig.label()).show_ui(ui, |ui| {
+                    // no wider than the panel: a wider row would widen every caption below past the panel's edge
+                    super::theme::combo("sig_method").width((ui.available_width() - 4.0).clamp(140.0, 250.0)).selected_text(app.spec.sig.label()).show_ui(ui, |ui| {
                         for m in SigMethod::ALL {
                             ui.selectable_value(&mut app.spec.sig, m, m.label());
                         }
@@ -248,6 +291,7 @@ impl App {
             });
         });
         });
+        self.dock(ui, super::docks::Side::Right, 320.0, |app, ui| app.spectral_doctor(ui));
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(16.0))).show_inside(ui, |ui| {
             let mut show_plot: Option<usize> = None;
             let Some(m) = &self.spec.model else {
@@ -380,5 +424,183 @@ impl App {
                 }
             }
         });
+    }
+}
+
+/// compare_unmixing's / spectral_unmix's name for a signature method.
+pub fn sig_key(s: SigMethod) -> &'static str {
+    match s {
+        SigMethod::Medians => "medians",
+        SigMethod::Slope => "slope",
+        SigMethod::Brightest => "brightest",
+        SigMethod::AfMatched => "af_matched",
+    }
+}
+
+impl App {
+    /// compare_unmixing's input from the control table as it stands (the tool would otherwise re-guess the roles).
+    pub(super) fn spectral_compare_input(&self) -> sf_core::json::Json {
+        use sf_core::json::Json;
+        let controls: Vec<Json> = self.spec.roles.iter().enumerate().filter_map(|(i, r)| if let Assign::Single(l) = r { Some(Json::obj().with("sample", Json::Num(i as f64)).with("dye", Json::Str(l.clone()))) } else { None }).collect();
+        let unstained = self.spec.roles.iter().position(|r| *r == Assign::Unstained).map_or(Json::Null, |i| Json::Num(i as f64));
+        Json::obj().with("controls", Json::Arr(controls)).with("unstained", unstained).with("signature", Json::Str(sig_key(self.spec.sig).into()))
+    }
+
+    /// The sample the Panel diagnostics tab reads: the first that is not a control, else the first.
+    pub(super) fn spectral_panel_sample(&self) -> usize {
+        self.spec.roles.iter().position(|r| *r == Assign::None).unwrap_or(0)
+    }
+
+    /// The right dock: Models (compare_unmixing) and Panel diagnostics (check_panel).
+    fn spectral_doctor(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.spec.panel_tab, false, "Models");
+                ui.selectable_value(&mut self.spec.panel_tab, true, "Panel diagnostics");
+            });
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().id_salt("spec_doctor").auto_shrink([false, false]).show(ui, |ui| {
+                if self.spec.panel_tab {
+                    self.spectral_panel_tab(ui);
+                } else {
+                    self.spectral_models_tab(ui);
+                }
+            });
+        });
+    }
+
+    fn spectral_models_tab(&mut self, ui: &mut egui::Ui) {
+        let singles = self.spec.roles.iter().filter(|r| matches!(r, Assign::Single(_))).count();
+        let can = singles >= 2 && !self.is_busy();
+        if ui.add_enabled(can, egui::Button::new("Compare models")).on_disabled_hover_text("Assign at least two single-stain controls.").clicked() {
+            self.run_busy("Comparing unmixing models…", |app| {
+                let input = app.spectral_compare_input();
+                let out = app.run_tool("compare_unmixing", &input);
+                app.status = if out.is_error { format!("Cannot compare: {}", out.text) } else { "Compared the unmixing models on the controls; nothing was changed.".into() };
+            });
+        }
+        let Some(c) = self.spec.compare.clone() else {
+            theme::caption(ui, "Unmixes every single-stain control with each model and measures how widely the dyes that are not in the tube spread around 0. Nothing is changed.");
+            return;
+        };
+        super::App::qc_panel(ui, "Spread of absent dyes, relative to OLS", "compare_unmixing", |ui| {
+            egui::Grid::new("unmix_models").num_columns(3).spacing([14.0, 4.0]).striped(true).show(ui, |ui| {
+                ui.label(RichText::new("Model").color(theme::muted()));
+                ui.label(RichText::new("× OLS").color(theme::muted()));
+                ui.label(RichText::new("Offset").color(theme::muted()));
+                ui.end_row();
+                for r in &c.rows {
+                    ui.horizontal(|ui| {
+                        let l = ui.label(&r.label);
+                        if !r.caveats.is_empty() {
+                            l.on_hover_text(r.caveats.join("; "));
+                            ui.label(RichText::new("⚠").color(theme::warn()));
+                        }
+                        if r.recommended {
+                            theme::pill(ui, theme::Pill::Ok, "Recommended");
+                        }
+                    });
+                    ui.label(format!("{:.2}", r.ratio));
+                    ui.label(super::assistant_tools::fmt_val(r.offset));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            theme::caption(ui, format!("{} control tube(s). {}", c.tubes, c.verdict));
+            if !c.skipped.is_empty() {
+                theme::caption(ui, format!("Not compared: {}.", c.skipped.join("; ")));
+            }
+        });
+        if let Some((label, per)) = &c.per_dye {
+            super::App::qc_panel(ui, &format!("Per dye, OLS → {label} spread"), "compare_unmixing", |ui| {
+                egui::Grid::new("unmix_per_dye").num_columns(3).spacing([14.0, 2.0]).show(ui, |ui| {
+                    for (dye, a, b) in per {
+                        ui.label(dye);
+                        ui.label(super::assistant_tools::fmt_val(*a));
+                        ui.label(super::assistant_tools::fmt_val(*b));
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+        if !c.af.is_empty() {
+            super::App::qc_panel(ui, "Autofluorescence", "compare_unmixing", |ui| theme::caption(ui, c.af.trim_start_matches("Autofluorescence: ")));
+        }
+        theme::caption(ui, "Residual-by-detector plots, dim/bright splits and TRU-OLS are not built yet.");
+    }
+
+    fn spectral_panel_tab(&mut self, ui: &mut egui::Ui) {
+        let si = self.spectral_panel_sample();
+        let s = self.session.sample(si);
+        let chans: Vec<(String, Option<String>)> = s.base_channels().iter().map(|c| (c.clone(), self.session.marker(c))).collect();
+        let m = s.comp.clone().or_else(|| s.embedded_spillover().and_then(Result::ok));
+        let name = s.name.clone();
+        let lib = crate::dye_library::loaded();
+        let (matched, conf) = crate::panel_check::conflicts(&chans, 30, lib.as_deref());
+        theme::caption(ui, format!("Sample {si} ({name})"));
+        let mut go_comp = false;
+        super::App::qc_panel(ui, "Dyes on this panel", "check_panel", |ui| {
+            if matched.is_empty() {
+                theme::caption(ui, "No channel matches a known fluorochrome.");
+            }
+            egui::Grid::new("panel_dyes").num_columns(3).spacing([14.0, 2.0]).striped(true).show(ui, |ui| {
+                if !matched.is_empty() {
+                    ui.label(RichText::new("Dye").color(theme::muted()));
+                    ui.label(RichText::new("Peak").color(theme::muted()));
+                    ui.label(RichText::new("Channel").color(theme::muted()));
+                    ui.end_row();
+                }
+                for x in &matched {
+                    let r = ui.label(x.dye.as_str());
+                    if let Some(d) = &x.record {
+                        r.on_hover_text(format!("From the dye library ({})", d.source));
+                    }
+                    ui.label(format!("{} nm", x.em));
+                    ui.label(x.channel.as_str());
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            if conf.is_empty() {
+                theme::caption(ui, "No two dyes are likely to spill into each other.");
+            }
+            for c in &conf {
+                ui.label(RichText::new(format!("{} and {}: {}. Expect spillover between them.", c.fluor_a, c.fluor_b, c.why())).color(theme::warn()).size(12.0));
+            }
+            theme::caption(ui, match &lib {
+                Some(l) => l.summary(),
+                None => format!("Built-in dye table; {}.", crate::dye_library::where_text()),
+            });
+        });
+        super::App::qc_panel(ui, "Measured spillover above 10%", "check_panel", |ui| match &m {
+            Some(m) if m.is_identity() => theme::caption(ui, format!("The matrix ({}) is the identity: it records no spillover.", m.source)),
+            Some(m) => {
+                let top = crate::panel_check::measured(m, 0.10);
+                if top.is_empty() {
+                    theme::caption(ui, format!("No dye spills more than 10% into another detector ({}).", m.source));
+                } else {
+                    egui::Grid::new("panel_measured").num_columns(2).spacing([14.0, 2.0]).striped(true).show(ui, |ui| {
+                        ui.label(RichText::new("From → into").color(theme::muted()));
+                        ui.label(RichText::new("%").color(theme::muted()));
+                        ui.end_row();
+                        for (a, b, v) in top.iter().take(12) {
+                            ui.label(format!("{a} → {b}"));
+                            ui.label(format!("{:.1}", 100.0 * v));
+                            ui.end_row();
+                        }
+                    });
+                }
+                let d = m.detectors.len();
+                let q = super::assistant_comp::quality(&m.spill, d, &m.detectors);
+                ui.add_space(4.0);
+                if ui.link(format!("Condition number {:.1} ({}): Compensation ▸ Spillover estimate", q.condition, super::assistant_comp::condition_word(q.condition))).clicked() {
+                    go_comp = true;
+                }
+            }
+            None => theme::caption(ui, "No spillover matrix to measure against (apply compensation, or use a file with $SPILLOVER)."),
+        });
+        if go_comp {
+            self.set_module(super::Module::Compensation);
+        }
     }
 }

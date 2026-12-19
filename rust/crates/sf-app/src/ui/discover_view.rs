@@ -17,7 +17,7 @@ use sf_core::discovery::Rule;
 use sf_core::stats;
 use std::collections::BTreeMap;
 
-const PALETTE: [Color32; 12] = [
+pub(super) const PALETTE: [Color32; 12] = [
     Color32::from_rgb(0x1F, 0x77, 0xB4),
     Color32::from_rgb(0xFF, 0x7F, 0x0E),
     Color32::from_rgb(0x2C, 0xA0, 0x2C),
@@ -45,6 +45,8 @@ pub enum ColorBy {
     Population,
     /// Every rule at once: each event in the colour of the first rule it matches (grey: none).
     AllRules,
+    /// How well each event's map neighbours match its neighbours in the marker data (red: unreliable).
+    Reliability,
 }
 
 pub struct RuleUi {
@@ -58,17 +60,26 @@ pub struct State {
     pub features: Vec<(String, bool)>,
     features_for: Option<usize>,
     pub cofactor: f64,
+    /// How `cofactor` was chosen when StreamFLOW chose it from the data (spectral data, ALTRA-28); None when typed or
+    /// the default.
+    pub cofactor_basis: Option<String>,
     /// Map on the standard logicle instead of arcsinh (`cofactor` is then not used).
     pub logicle: bool,
     pub umap: bool,
+    /// Which map of the UMAP family when `umap` is set.
+    pub variant: MapVariant,
     pub n_neighbors: usize,
     pub min_dist: f64,
     pub perplexity: f64,
+    /// t-SNE with opt-SNE stopping (Belkina et al. 2019) instead of the fixed 250 + 500 iterations.
+    pub opt_sne: bool,
     pub seed: u64,
     pub restrict: Vec<String>,
     pub clean: crate::qc_clean::CleanSpec,
     pub cluster_method: ClusterMethod,
     pub k: usize,
+    /// FlowSOM: choose the number of metaclusters by consensus (lowest PAC) instead of `k`.
+    pub k_auto: bool,
     /// Give every marker the same weight (z-score) before clustering. Off = cluster on the transformed values,
     /// the same distances the map is drawn from.
     pub zscore: bool,
@@ -80,6 +91,8 @@ pub struct State {
     pub thr_basis: BTreeMap<String, String>,
     /// Thresholds set from controls ("From controls…"), kept when the map is made again with the same transform.
     pub control_thr: BTreeMap<String, super::positivity_view::ControlThreshold>,
+    /// The sample groups the by-group tables compare, as an agent named them (None: groups sharing no sample).
+    pub test_groups: Option<Vec<String>>,
     /// The "From controls…" window.
     pub pos: super::positivity_view::PosUi,
     pub rules: Vec<RuleUi>,
@@ -120,6 +133,18 @@ pub struct State {
     pub drawing: Drawing,
     pub region_count: usize,
     new_rule: String,
+    /// Dim. Reduction's right dock shows the Quality tab instead of Clusters.
+    pub quality_tab: bool,
+    /// Clustering's right dock shows the Stability tab instead of Clusters.
+    pub stability_tab: bool,
+    /// check_cluster_stability's last result, for the clustering it was run on.
+    pub stability: Option<super::discover_panels::StabilityReport>,
+    /// MEM labels of the current clustering (its key, one label per cluster), as describe_clusters prints them.
+    pub mem: Option<(u64, Option<Vec<String>>)>,
+    /// The colouring to go back to when "Shade unreliable regions" is turned off.
+    pub shade_prev: Option<ColorBy>,
+    /// add_to_map's answer for the last sample added from the Quality tab.
+    pub added: Option<String>,
 }
 
 impl Default for State {
@@ -130,22 +155,27 @@ impl Default for State {
             features: vec![],
             features_for: None,
             cofactor: 150.0,
+            cofactor_basis: None,
             logicle: false,
             umap: true,
+            variant: MapVariant::Standard,
             n_neighbors: 15,
             min_dist: 0.1,
             perplexity: 30.0,
+            opt_sne: false,
             seed: 42,
             restrict: vec![],
             clean: Default::default(),
             cluster_method: ClusterMethod::FlowSom,
             k: 8,
+            k_auto: false,
             zscore: false,
             minmax: false,
             name_method: NameMethod::ZScore,
             thresholds: BTreeMap::new(),
             thr_basis: BTreeMap::new(),
             control_thr: BTreeMap::new(),
+            test_groups: None,
             pos: Default::default(),
             rules: vec![],
             input: None,
@@ -176,6 +206,12 @@ impl Default for State {
             drawing: Drawing::default(),
             region_count: 0,
             new_rule: String::new(),
+            quality_tab: false,
+            stability_tab: false,
+            stability: None,
+            mem: None,
+            shade_prev: None,
+            added: None,
         }
     }
 }
@@ -188,10 +224,14 @@ impl State {
     /// the same transform; otherwise a marker's FMO line from the graph windows (`fmo_of`, raw units) is used; otherwise
     /// the marker has NO threshold, and a rule or name that needs it calls nothing positive. Nothing is guessed: an
     /// automatic split is only ever set by the user pressing "auto".
+    ///
+    /// A threshold the user or an agent set on the previous map is kept when the new map uses the same transform
+    /// (ALTRA-35: a new map dropped them while the rules stayed, and every cluster then met "IgD- CD27-").
     pub fn thresholds_for(&mut self, input: &EmbedInput, fmo_of: &dyn Fn(&str) -> Option<f64>) -> BTreeMap<String, f64> {
         let mut t = BTreeMap::new();
-        self.thr_basis.clear();
+        let old_basis = std::mem::take(&mut self.thr_basis);
         let tf = input.request.transform;
+        let same_transform = self.input.as_ref().map_or(false, |i| i.request.transform == tf);
         for ch in &input.request.features {
             if let Some(c) = self.control_thr.get(ch).filter(|c| c.transform == tf) {
                 t.insert(ch.clone(), c.value);
@@ -199,6 +239,10 @@ impl State {
             } else if let Some(level) = fmo_of(ch).filter(|l| l.is_finite()) {
                 t.insert(ch.clone(), tf.apply(level));
                 self.thr_basis.insert(ch.clone(), format!("FMO line set in a graph window ({level:.0})"));
+            } else if let Some(&v) = self.thresholds.get(ch).filter(|v| same_transform && v.is_finite()) {
+                t.insert(ch.clone(), v);
+                let was = old_basis.get(ch).cloned().unwrap_or_else(|| "set by hand".into());
+                self.thr_basis.insert(ch.clone(), if was.contains("previous map") { was } else { format!("{was}, kept from the previous map") });
             }
         }
         t
@@ -211,9 +255,25 @@ impl State {
         self.control_thr.get(ch).filter(|c| c.value == *t && c.transform == transform)
     }
 
+    /// The agent step that started the running map or clustering, if an agent did.
+    pub fn job_origin(&self) -> Option<usize> {
+        self.embed_job.as_ref().map(|j| j.origin).or_else(|| self.cluster_job.as_ref().map(|j| j.origin)).flatten()
+    }
+
     pub fn job_label(&self) -> Option<String> {
         self.embed_job.as_ref().map(|j| format!("{} {}s", j.label, j.elapsed().as_secs())).or_else(|| self.cluster_job.as_ref().map(|j| format!("{} {}s", j.label, j.elapsed().as_secs())))
     }
+}
+
+/// The map of the UMAP family chosen on the Dim. Reduction screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapVariant {
+    Standard,
+    Densmap,
+    Pacmap,
+    Localmap,
+    Trimap,
+    EmbedSom,
 }
 
 /// Default markers: unmixed channels if the sample has them, else compensated, else raw fluorescence.
@@ -259,10 +319,13 @@ impl App {
         // collect finished jobs
         if let Some(job) = self.disc.embed_job.as_mut() {
             if let Some(r) = job.poll() {
+                let (label, secs, by) = (job.label.clone(), job.elapsed().as_secs_f32(), job.origin);
                 self.disc.embed_job = None;
+                // the map's method is what ran: an embedding never substitutes another
+                let m = r.as_ref().ok().map(|e| e.input.request.method.label().to_string());
                 match r {
                     Ok(e) => {
-                        self.status = format!("Embedded {} events with {}.", e.input.n(), e.input.request.method.label());
+                        self.status = format!("Embedded {} events with {}.{}", e.input.n(), e.input.request.method.label(), e.quality.as_ref().map(|q| format!(" {}", embed::quality_text(q))).unwrap_or_default());
                         { let session = &self.session; self.disc.thresholds = self.disc.thresholds_for(&e.input, &|c| session.fmo(c).map(|f| f.level)); }
                         self.disc.input = Some(e.input.clone());
                         self.disc.range = None;
@@ -276,11 +339,15 @@ impl App {
                     }
                     Err(e) => self.status = format!("Embedding failed: {e}"),
                 }
+                let (st, ok) = (self.status.clone(), m.is_some());
+                self.record_job(&label, secs, by, &st, ok, m.clone(), m);
             }
         }
         if let Some(job) = self.disc.cluster_job.as_mut() {
             if let Some(r) = job.poll() {
+                let (label, secs, by) = (job.label.clone(), job.elapsed().as_secs_f32(), job.origin);
                 self.disc.cluster_job = None;
+                let backend = r.as_ref().ok().map(|c| (c.requested.label().to_string(), c.actual.label().to_string()));
                 match r {
                     Ok(c) => {
                         self.status = format!("{} made {} clusters. Separation {:.2} ({}).{}", c.actual.label(), c.n_clusters, c.separation, embed::separation_verdict(c.separation), c.notes.iter().map(|n| format!(" {n}.")).collect::<String>());
@@ -292,6 +359,9 @@ impl App {
                     }
                     Err(e) => self.status = format!("Clustering failed: {e}"),
                 }
+                let (st, ok) = (self.status.clone(), backend.is_some());
+                let (rq, ac) = backend.unzip();
+                self.record_job(&label, secs, by, &st, ok, rq, ac);
             }
         }
     }
@@ -311,7 +381,15 @@ impl App {
             per_sample: self.disc.per_sample,
             features,
             transform: if self.disc.logicle { FeatureTransform::Logicle } else if self.disc.cofactor > 0.0 { FeatureTransform::Arcsinh(self.disc.cofactor) } else { FeatureTransform::None },
-            method: if self.disc.umap { Method::Umap { n_neighbors: self.disc.n_neighbors, min_dist: self.disc.min_dist } } else { Method::Tsne { perplexity: self.disc.perplexity } },
+            method: match (self.disc.umap, self.disc.variant) {
+                (false, _) => Method::Tsne { perplexity: self.disc.perplexity, opt_sne: self.disc.opt_sne },
+                (true, MapVariant::Standard) => Method::Umap { n_neighbors: self.disc.n_neighbors, min_dist: self.disc.min_dist },
+                (true, MapVariant::Densmap) => Method::Densmap { n_neighbors: self.disc.n_neighbors, min_dist: self.disc.min_dist },
+                (true, MapVariant::Pacmap) => Method::Pacmap { local: false },
+                (true, MapVariant::Localmap) => Method::Pacmap { local: true },
+                (true, MapVariant::Trimap) => Method::Trimap,
+                (true, MapVariant::EmbedSom) => Method::EmbedSom,
+            },
             seed: self.disc.seed,
             clean: self.disc.clean.clone(),
         })
@@ -335,7 +413,7 @@ impl App {
                     self.session.log.push(n.clone());
                 }
                 let label = input.request.method.label().to_string();
-                self.disc.embed_job = Some(jobs::spawn(label, move || embed::run_embedding(&input).map(|xy| Embedding { input, xy })));
+                self.disc.embed_job = Some(jobs::spawn(label, move || embed::run_embedding(&input).map(|xy| Embedding::assessed(input, xy))));
                 self.status = "Embedding… (the interface stays usable)".into();
             }
             Err(e) => self.status = format!("Cannot embed: {e}"),
@@ -386,7 +464,8 @@ impl App {
             return;
         }
         let input = self.disc.input.clone().unwrap();
-        let req = ClusterRequest { method: self.disc.cluster_method, k: self.disc.k, scale: if self.disc.zscore { Scale::ZScore } else if self.disc.minmax { Scale::MinMax } else { Scale::None }, seed: self.disc.seed };
+        let auto = self.disc.k_auto && self.disc.cluster_method == ClusterMethod::FlowSom;
+        let req = ClusterRequest { method: self.disc.cluster_method, k: if auto { 0 } else { self.disc.k }, scale: if self.disc.zscore { Scale::ZScore } else if self.disc.minmax { Scale::MinMax } else { Scale::None }, seed: self.disc.seed };
         let label = req.method.label().to_string();
         self.disc.cluster_job = Some(jobs::spawn(label, move || embed::cluster(&input, &req)));
         self.status = "Clustering…".into();
@@ -434,7 +513,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.disc.sel[i], name);
                     if ctl {
-                        ui.label(RichText::new("control tube").size(10.0).color(theme::muted())).on_hover_text("Left out of the map by default: control tubes form islands of their own. Tick it to include it.");
+                        ui.label(RichText::new("control tube").size(11.0).color(theme::muted())).on_hover_text("Left out of the map by default: control tubes form islands of their own. Tick it to include it.");
                     }
                 });
             }
@@ -481,7 +560,8 @@ impl App {
                 ui.horizontal(|ui| {
                     let shown = if d.channel.is_empty() { "choose the channel…".to_string() } else { self.session.channel_label(&d.channel) };
                     super::theme::combo("disc_dead_chan").width(150.0).selected_text(shown).show_ui(ui, |ui| {
-                        for ch in &chans {
+                        let q = super::theme::param_search(ui, "disc_dead_chan", chans.len(), true);
+                        for ch in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str(), &self.session.channel_label(c)])) {
                             ui.selectable_value(&mut d.channel, ch.clone(), self.session.channel_label(ch));
                         }
                     });
@@ -497,8 +577,9 @@ impl App {
             }
         }
         theme::section(ui, "Markers");
+        let q = theme::param_search(ui, "disc_feats", self.disc.features.len(), false);
         egui::ScrollArea::vertical().id_salt("disc_feats").max_height(150.0).show(ui, |ui| {
-            for (c, on) in self.disc.features.iter_mut() {
+            for (c, on) in self.disc.features.iter_mut().filter(|(c, _)| theme::param_matches(&q, &[c.as_str()])) {
                 ui.checkbox(on, c.as_str());
             }
         });
@@ -510,17 +591,27 @@ impl App {
         if !self.disc.logicle {
             ui.horizontal(|ui| {
                 ui.label("arcsinh cofactor");
-                ui.add(egui::DragValue::new(&mut self.disc.cofactor).range(0.0..=100_000.0).speed(1.0));
+                if ui.add(egui::DragValue::new(&mut self.disc.cofactor).range(0.0..=100_000.0).speed(1.0)).changed() {
+                    self.disc.cofactor_basis = None; // typed by the user: no longer the one chosen from the data
+                }
             });
             theme::caption(ui, "0 = no transform");
         }
         if with_embedding {
             theme::section(ui, "Method");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut self.disc.umap, true, "UMAP");
-                ui.radio_value(&mut self.disc.umap, false, "t-SNE");
+            ui.horizontal_wrapped(|ui| {
+                for (umap, variant, name) in [(true, MapVariant::Standard, "UMAP"), (true, MapVariant::Densmap, "densMAP"), (true, MapVariant::Pacmap, "PaCMAP"), (true, MapVariant::Localmap, "LocalMAP"), (false, MapVariant::Standard, "t-SNE")] {
+                    let on = self.disc.umap == umap && (!umap || self.disc.variant == variant);
+                    if ui.radio(on, name).clicked() {
+                        (self.disc.umap, self.disc.variant) = (umap, variant);
+                    }
+                }
             });
-            if self.disc.umap {
+            if self.disc.umap && matches!(self.disc.variant, MapVariant::Trimap | MapVariant::EmbedSom) {
+                theme::caption(ui, "TriMap and EmbedSOM choose their own neighbours");
+            } else if self.disc.umap && matches!(self.disc.variant, MapVariant::Pacmap | MapVariant::Localmap) {
+                theme::caption(ui, "PaCMAP chooses its own neighbours (10 up to 10 000 events)");
+            } else if self.disc.umap {
                 ui.horizontal(|ui| {
                     ui.label("neighbours");
                     ui.add(egui::DragValue::new(&mut self.disc.n_neighbors).range(3..=200));
@@ -532,6 +623,7 @@ impl App {
                     ui.label("perplexity");
                     ui.add(egui::DragValue::new(&mut self.disc.perplexity).range(2.0..=200.0).speed(0.5));
                 });
+                ui.checkbox(&mut self.disc.opt_sne, "opt-SNE stopping").on_hover_text("Belkina et al. 2019: early exaggeration ends when the KL divergence stops falling faster, and the run ends when it stops improving (up to 3000 iterations), instead of a fixed 250 + 500. Better for large maps.");
             }
         }
         ui.horizontal(|ui| {
@@ -574,7 +666,11 @@ impl App {
             });
             if self.disc.cluster_method.uses_k() {
                 ui.label("k");
-                ui.add(egui::DragValue::new(&mut self.disc.k).range(2..=100));
+                let auto = self.disc.k_auto && self.disc.cluster_method == ClusterMethod::FlowSom;
+                ui.add_enabled(!auto, egui::DragValue::new(&mut self.disc.k).range(2..=100));
+                if self.disc.cluster_method == ClusterMethod::FlowSom {
+                    ui.checkbox(&mut self.disc.k_auto, "auto").on_hover_text("Choose the number of metaclusters by consensus clustering (lowest proportion of ambiguous pairs, PAC; Şenbabaoğlu et al. 2014), from 2 to 20");
+                }
             }
         });
         ui.horizontal(|ui| {
@@ -647,13 +743,14 @@ impl App {
                 }
             });
             let can_full = self.disc.clus.as_ref().unwrap().model.is_some();
+            let how = self.disc.clus.as_ref().unwrap().model.as_ref().map(|m| m.how()).unwrap_or_default();
             if ui.button("Compare clusters between groups…").on_hover_text("How common each cluster is in every sample, by sample group, with a test between the groups").clicked() {
                 self.disc.by_group_open = true;
             }
             if ui.add(egui::Button::new("Approve selected → populations (pooled events)").min_size(egui::vec2(260.0, 26.0))).clicked() {
                 self.disc_approve_clusters(Scope::Embedded);
             }
-            if ui.add_enabled(can_full, egui::Button::new("Approve selected → populations (whole files)").min_size(egui::vec2(260.0, 26.0))).on_hover_text(if can_full { "Every event of each sample is assigned by the trained FlowSOM map" } else { "Only FlowSOM can place events that were not clustered" }).clicked() {
+            if ui.add_enabled(can_full, egui::Button::new("Approve selected → populations (whole files)").min_size(egui::vec2(260.0, 26.0))).on_hover_text(if can_full { format!("Every event of each sample is placed: {how}") } else { "These clusters cannot place events that were not clustered".to_string() }).clicked() {
                 self.disc_approve_clusters(Scope::FullFile);
             }
         }
@@ -744,7 +841,8 @@ impl App {
                         r.clauses.remove(ci);
                     }
                     ui.menu_button("+ marker", |ui| {
-                        for f in &feats {
+                        let q = theme::param_search(ui, "rule_marker", feats.len(), true);
+                        for f in feats.iter().filter(|f| theme::param_matches(&q, &[f.as_str(), &label_of(f)])) {
                             if ui.button(label_of(f)).on_hover_text(f.as_str()).clicked() {
                                 r.clauses.push((f.clone(), true));
                                 ui.close_menu();
@@ -800,7 +898,7 @@ impl App {
     /// The cluster-by-group table as tab-separated text (what "Copy" puts on the clipboard).
     pub fn clusters_by_group_text(&self) -> Option<String> {
         let (input, res) = (self.disc.input.as_ref()?, self.disc.clus.as_ref()?);
-        let (groups, rows) = embed::clusters_by_group(&self.session, input, res);
+        let (groups, rows) = embed::clusters_by_group_in(&self.session, input, res, self.disc.test_groups.as_deref());
         let mut t = format!("cluster\t{}\tp\tp x clusters\n", groups.iter().map(|g| format!("{g} mean %\t{g} SD\t{g} n")).collect::<Vec<_>>().join("\t"));
         for r in &rows {
             let name = self.disc.names.get(r.cluster).cloned().unwrap_or_else(|| format!("Cluster {}", r.cluster + 1));
@@ -819,9 +917,10 @@ impl App {
         for g in &self.session.groups {
             (g.name.as_str(), self.session.member_indices(&g.name)).hash(&mut h);
         }
+        self.disc.test_groups.hash(&mut h);
         let key = h.finish();
         if self.disc.marker_rows.as_ref().map(|c| c.0) != Some(key) {
-            let (g, r) = embed::markers_by_group(&self.session, input, res);
+            let (g, r) = embed::markers_by_group_in(&self.session, input, res, self.disc.test_groups.as_deref());
             self.disc.marker_rows = Some((key, g, r));
         }
         self.disc.marker_rows.as_ref().map(|c| (c.1.clone(), c.2.clone()))
@@ -829,7 +928,26 @@ impl App {
 
     /// The marker-level table as tab-separated text (every cluster and marker; what "Copy" puts on the clipboard).
     pub fn markers_by_group_text(&mut self) -> Option<String> {
-        let (groups, rows) = self.markers_by_group()?;
+        self.markers_by_group_text_for(true)
+    }
+
+    /// The marker levels by group; with `all` false only the rows whose group difference passes p x tests < 0.05
+    /// (else the 10 smallest p), and a line saying how many were left out (ALTRA-29: 180 rows for 12 x 15 x 4).
+    pub fn markers_by_group_text_for(&mut self, all: bool) -> Option<String> {
+        let (groups, mut rows) = self.markers_by_group()?;
+        let total = rows.len();
+        if !all {
+            let signif: Vec<_> = rows.iter().filter(|r| r.p_adjusted.is_some_and(|p| p < 0.05)).cloned().collect();
+            rows = if signif.is_empty() {
+                let mut tested: Vec<_> = rows.iter().filter(|r| r.p.is_some()).cloned().collect();
+                tested.sort_by(|a, b| a.p.unwrap_or(1.0).total_cmp(&b.p.unwrap_or(1.0)));
+                tested.truncate(10);
+                tested
+            } else {
+                signif
+            };
+        }
+        let shown = rows.len();
         let feats = self.disc.input.as_ref()?.request.features.clone();
         let mut t = format!("cluster\tmarker\t{}\tp\tp x tests\n", groups.iter().map(|g| format!("{g} mean of sample medians\t{g} SD\t{g} n\t{g} left out")).collect::<Vec<_>>().join("\t"));
         for r in &rows {
@@ -853,6 +971,9 @@ impl App {
             odd.truncate(6);
             t += &format!("Caution: {n} cluster/marker level(s) differ 2-fold or more between the groups — such a cluster may hold different cells in each group (look with view_map split by group, or cluster with more clusters): {}{}\n", odd.join("; "), if n > 6 { "; ..." } else { "" });
         }
+        if shown < total {
+            t += &format!("{shown} of {total} cluster/marker rows shown ({}); all_markers true lists every row.\n", if rows.iter().all(|r| r.p_adjusted.is_some_and(|p| p < 0.05)) && shown > 0 { "those with p x tests < 0.05" } else { "none passes p x tests < 0.05: the smallest p" });
+        }
         Some(t)
     }
 
@@ -865,7 +986,8 @@ impl App {
             let shown = self.disc.by_group_marker.and_then(|j| feats.get(j)).map_or("All markers".to_string(), |f| short_name(f));
             super::theme::combo("bg_marker").width(160.0).selected_text(shown).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.disc.by_group_marker, None, "All markers");
-                for (j, f) in feats.iter().enumerate() {
+                let q = super::theme::param_search(ui, "bg_marker", feats.len(), true);
+                for (j, f) in feats.iter().enumerate().filter(|(_, f)| super::theme::param_matches(&q, &[f.as_str(), &short_name(f)])) {
                     ui.selectable_value(&mut self.disc.by_group_marker, Some(j), short_name(f));
                 }
             });
@@ -1045,6 +1167,18 @@ impl App {
                     (format!("more {b}"), [0xEF, 0x8A, 0x62]),
                     (format!("mostly {b}"), [0xB2, 0x18, 0x2B]),
                 ],
+                None => vec![],
+            },
+            ColorBy::Reliability => match self.disc.emb.as_ref().and_then(|e| e.quality.as_ref()) {
+                Some(q) => {
+                    let n = q.reliability.len().max(1) as f64;
+                    let bad = q.reliability.iter().filter(|&&r| r < sf_core::embedmetrics::UNRELIABLE).count();
+                    vec![
+                        (format!("unreliable: under {:.0}% of neighbours kept ({bad} events, {:.1}%)", 100.0 * sf_core::embedmetrics::UNRELIABLE, 100.0 * bad as f64 / n), reliability_colour(0.0)),
+                        ("partly kept".into(), reliability_colour(0.7)),
+                        ("neighbours kept".into(), reliability_colour(1.0)),
+                    ]
+                }
                 None => vec![],
             },
             // the colour scale of a marker: its 1st to 99th percentile on the map's transform
@@ -1271,6 +1405,32 @@ impl App {
         });
     }
 
+    /// Take a map that has had samples added ([`embed::extend_map`]): the same map, more events. Comparisons made on
+    /// the earlier events are dropped; the map is attached again when it is open for gating.
+    pub(super) fn disc_take_extended(&mut self, emb: embed::Embedding, clus: Option<ClusterResult>) -> Result<(), String> {
+        for &s in &emb.input.request.samples {
+            if let Some(x) = self.disc.sel.get_mut(s) {
+                *x = true;
+            }
+        }
+        self.disc.input = Some(emb.input.clone());
+        self.disc.range = None;
+        self.disc.tex = None;
+        self.disc.cmp.reset();
+        if self.disc.color == ColorBy::Changed {
+            self.disc.color = ColorBy::Density;
+        }
+        if clus.is_some() {
+            self.disc.clus = clus;
+        }
+        let attached = (0..self.session.samples().len()).any(|s| self.session.sample(s).has_map());
+        self.disc.emb = Some(emb.clone());
+        if attached {
+            embed::attach_map(&mut self.session, &emb)?;
+        }
+        Ok(())
+    }
+
     /// Hand the current map to the gating system and show it as an ordinary plot in the Workstation.
     pub fn disc_open_map(&mut self) {
         let Some(emb) = self.disc.emb.clone() else {
@@ -1376,6 +1536,7 @@ impl App {
             ColorBy::Changed => self.disc.cmp.changed.as_ref().map_or("Changed regions".into(), |c| format!("Changed: {} (blue) vs {} (red)", c.1, c.2)),
             ColorBy::Population => "Gated populations (backgate)".into(),
             ColorBy::AllRules => "All rules (first match)".into(),
+            ColorBy::Reliability => "Neighbourhood reliability".into(),
         }
     }
 
@@ -1448,7 +1609,11 @@ impl App {
             if !self.rules_core().is_empty() {
                 ui.selectable_value(&mut next, ColorBy::AllRules, "All rules (first match)").on_hover_text("Every rule at once: each event takes the colour of the first rule it matches; grey matches none");
             }
-            for (j, f) in feats.iter().enumerate() {
+            if self.disc.emb.as_ref().is_some_and(|e| e.quality.is_some()) {
+                ui.selectable_value(&mut next, ColorBy::Reliability, "Neighbourhood reliability").on_hover_text("How many of each event's nearest neighbours in the marker data are also its neighbours on the map (red: an island or a placement the data do not support)");
+            }
+            let q = theme::param_search(ui, "color_marker", feats.len(), true);
+            for (j, f) in feats.iter().enumerate().filter(|(_, f)| theme::param_matches(&q, &[f.as_str(), &short_name(f)])) {
                 ui.selectable_value(&mut next, ColorBy::Marker(j), format!("Marker: {}", short_name(f)));
             }
         });
@@ -1506,6 +1671,13 @@ impl App {
                 let member = crate::embed::rule_membership(input, &self.rules_core(), &self.disc.thresholds);
                 (0..n).map(|e| member.iter().position(|m| m.get(e).copied().unwrap_or(false)).map_or(Color32::from_gray(200), |k| PALETTE[k % PALETTE.len()])).collect()
             }
+            ColorBy::Reliability => match &emb.quality {
+                Some(q) if q.reliability.len() == n => q.reliability.iter().map(|&r| {
+                    let [r, g, b] = reliability_colour(r);
+                    Color32::from_rgb(r, g, b)
+                }).collect(),
+                _ => vec![Color32::GRAY; n],
+            },
             ColorBy::Rule(i) => {
                 let rules = self.rules_core();
                 match rules.get(i) {
@@ -1529,6 +1701,10 @@ impl App {
                 }
             }
             theme::caption(ui, "Draw a region to turn the events inside it into a population.");
+            // a combo box does not wrap by itself in a wrapping row: start a new row when it would not fit
+            if ui.available_size_before_wrap().x < 140.0 {
+                ui.end_row();
+            }
             super::theme::combo("map_split").width(130.0).selected_text(self.disc.split.label()).show_ui(ui, |ui| {
                 for s in crate::map_split::SplitBy::ALL {
                     ui.selectable_value(&mut self.disc.split, s, s.label());
@@ -1553,7 +1729,7 @@ impl App {
         let Some(emb) = self.disc.emb.clone() else {
             ui.centered_and_justified(|ui| {
                 let msg = if self.disc.embed_job.is_some() { "Embedding…" } else { "Choose samples and markers, then press “Run embedding”." };
-                ui.label(RichText::new(msg).color(theme::muted()).size(15.0))
+                ui.add(egui::Label::new(RichText::new(msg).color(theme::muted()).size(15.0)).wrap())
             });
             return;
         };
@@ -1625,7 +1801,7 @@ impl App {
             painter.image(t.id(), plot, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
         painter.rect_stroke(plot, 0.0, Stroke::new(1.0_f32, Color32::from_gray(150)));
-        painter.text(Pos2::new(plot.left() + 6.0, plot.top() + 4.0), Align2::LEFT_TOP, format!("{} · {} events", emb.input.request.method.label(), n), FontId::proportional(11.0), Color32::from_gray(60));
+        painter.text(Pos2::new(plot.left() + 6.0, plot.top() + 4.0), Align2::LEFT_TOP, self.map_label(&emb.input), FontId::proportional(11.0), Color32::from_gray(60));
         // zoom / pan
         let hov = resp.hover_pos().filter(|p| plot.contains(*p));
         if let Some(p) = hov {
@@ -1763,6 +1939,7 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.disc_discovery(ui));
         });
         });
+        self.dock(ui, super::docks::Side::Bottom, 230.0, |app, ui| app.cluster_table(ui));
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             let (Some(input), Some(res)) = (&self.disc.input, &self.disc.clus) else {
                 ui.centered_and_justified(|ui| ui.label(RichText::new(if self.disc.cluster_job.is_some() { "Clustering…" } else { "Pool events, then cluster them." }).color(theme::muted()).size(15.0)));
@@ -1868,5 +2045,17 @@ impl App {
     /// The cluster legend (colour per name), for agents' descriptions of the map.
     pub(crate) fn disc_legend(&self) -> Vec<(String, [u8; 3])> {
         self.legend_entries()
+    }
+}
+
+/// Red (unreliable, below [`sf_core::embedmetrics::UNRELIABLE`]) through amber to grey-blue (reliable).
+pub fn reliability_colour(r: f32) -> [u8; 3] {
+    let cut = sf_core::embedmetrics::UNRELIABLE;
+    if r < cut {
+        [0xD6, 0x27, 0x28]
+    } else {
+        let t = ((r - cut) / (1.0 - cut)).clamp(0.0, 1.0);
+        let mix = |a: f32, b: f32| (a + (b - a) * t).round() as u8;
+        [mix(255.0, 0x9E as f32), mix(0xB0 as f32, 0xAE as f32), mix(0x40 as f32, 0xC8 as f32)]
     }
 }

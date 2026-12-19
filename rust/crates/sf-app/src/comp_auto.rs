@@ -288,7 +288,14 @@ pub fn spillover_from_controls_with(samples: &[&LoadedSample], controls: &[(usiz
             notes.push(format!("{}: {saturated} saturated event(s) (at a detector's maximum) left out", s.name));
         }
         if let (Some(c), None) = (cut, from_unstained) {
-            notes.push(format!("{}: the unstained tube's {UNSTAINED_PERCENTILE}th percentile on {det} ({c:.0}) leaves too few positive events, or under a quarter negative (the unstained tube is dimmer than this tube's background); the control's own split was used", s.name));
+            // say which way it failed (ALTRA-9: "dimmer" was printed when the unstained tube was brighter)
+            let above = primary.iter().filter(|&&v| v > c).count();
+            let why = if above < 100 {
+                format!("only {above} event(s) of this control lie above it: the unstained tube is BRIGHTER than this control's positives (another cell type, more autofluorescent, or a weak stain)")
+            } else {
+                format!("{:.0} % of this control lies above it, leaving too few negatives: the unstained tube is DIMMER than this tube's own background", 100.0 * above as f64 / primary.len().max(1) as f64)
+            };
+            notes.push(format!("{}: the unstained tube's {UNSTAINED_PERCENTILE}th percentile on {det} ({c:.0}) does not split this control: {why}; the control's own split was used", s.name));
         }
         notes.push(match (from_unstained, refined) {
             (Some(c), _) => format!("{}: {det} — {n_pos} positive of {} events (above the unstained tube's {UNSTAINED_PERCENTILE}th percentile, {c:.0})", s.name, valid.len()),

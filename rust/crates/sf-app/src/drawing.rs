@@ -14,10 +14,15 @@ pub enum Tool {
     Quadrant,
     /// One click splits the population on the X axis into a "-" and a "+" population (FlowJo's bisector).
     Bisector,
+    /// One click: the region around the clicked point outlined from the density (`sf_core::wand`, the same method as
+    /// the agents' auto_gate); on a histogram, the valley threshold on the clicked side.
+    Wand,
+    /// Freehand: hold the button and draw round the cells; the path closes into a polygon on release.
+    Lasso,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 7] = [Tool::Pointer, Tool::Polygon, Tool::Rectangle, Tool::Ellipse, Tool::Interval, Tool::Quadrant, Tool::Bisector];
+    pub const ALL: [Tool; 9] = [Tool::Pointer, Tool::Polygon, Tool::Rectangle, Tool::Ellipse, Tool::Interval, Tool::Quadrant, Tool::Bisector, Tool::Wand, Tool::Lasso];
     pub fn label(self) -> &'static str {
         match self {
             Tool::Pointer => "Pointer",
@@ -27,6 +32,8 @@ impl Tool {
             Tool::Interval => "Interval",
             Tool::Quadrant => "Quadrant",
             Tool::Bisector => "Bisector",
+            Tool::Wand => "Auto gate (magic wand)",
+            Tool::Lasso => "Lasso",
         }
     }
 }
@@ -38,7 +45,12 @@ pub struct Drawing {
     /// Current mouse position (for rubber-banding).
     hover: Option<(f64, f64)>,
     dragging: bool,
+    /// The lasso: every mouse position while the button is down is a vertex.
+    freehand: bool,
 }
+
+/// The most vertices a lasso keeps (every k-th point of the path, so the outline stays a usable gate).
+const LASSO_MAX: usize = 200;
 
 /// What the user has drawn, in display space.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +82,11 @@ impl Drawing {
 
     pub fn move_to(&mut self, p: (f64, f64)) {
         self.hover = Some(p);
-        if self.dragging && self.pts.len() >= 2 {
+        if self.dragging && self.freehand {
+            if self.pts.last() != Some(&p) {
+                self.pts.push(p);
+            }
+        } else if self.dragging && self.pts.len() >= 2 {
             self.pts[1] = p;
         }
     }
@@ -78,7 +94,12 @@ impl Drawing {
     /// Mouse down. Drag tools start a drag; the polygon tool adds a vertex.
     pub fn press(&mut self, tool: Tool, p: (f64, f64)) {
         match tool {
-            Tool::Pointer => {}
+            Tool::Pointer | Tool::Wand => {}
+            Tool::Lasso => {
+                self.pts = vec![p];
+                self.dragging = true;
+                self.freehand = true;
+            }
             Tool::Polygon => {
                 self.pts.push(p);
                 self.dragging = false;
@@ -95,6 +116,14 @@ impl Drawing {
     pub fn release(&mut self, tool: Tool, p: (f64, f64)) -> Option<Shape> {
         if !self.dragging {
             return None;
+        }
+        if self.freehand {
+            self.move_to(p);
+            let path = std::mem::take(&mut self.pts);
+            self.cancel();
+            let k = path.len().div_ceil(LASSO_MAX).max(1);
+            self.pts = path.into_iter().step_by(k).collect();
+            return self.finish_polygon();
         }
         self.pts[1] = p;
         let (a, b) = (self.pts[0], self.pts[1]);
@@ -124,6 +153,7 @@ impl Drawing {
                 }
                 (v.len() >= 3).then_some(Shape::Polygon(v))
             }
+            Tool::Lasso if self.freehand && self.pts.len() >= 3 => Some(Shape::Polygon(self.pts.clone())),
             Tool::Rectangle | Tool::Ellipse | Tool::Interval if self.dragging && self.pts.len() == 2 => {
                 let (a, b) = (self.pts[0], self.pts[1]);
                 match tool {
@@ -183,6 +213,28 @@ mod tests {
             assert_eq!(s, Shape::Rect { x0: 1.0, x1: 5.0, y0: 2.0, y1: 8.0 });
             assert!(!d.is_active(), "state resets after a gate is made");
         }
+    }
+
+    #[test]
+    fn a_lasso_closes_its_freehand_path_into_a_polygon() {
+        let mut d = Drawing::default();
+        d.press(Tool::Lasso, (0.0, 0.0));
+        for k in 1..=1000 {
+            let t = k as f64 / 1000.0 * std::f64::consts::TAU;
+            d.move_to((t.cos() - 1.0, t.sin()));
+            d.move_to((t.cos() - 1.0, t.sin())); // a repeated position adds nothing
+        }
+        assert!(matches!(d.preview(Tool::Lasso), Some(Shape::Polygon(_))));
+        let Some(Shape::Polygon(v)) = d.release(Tool::Lasso, (0.0, 0.0)) else { panic!("a polygon") };
+        assert!(v.len() >= 100 && v.len() <= LASSO_MAX, "{} vertices", v.len());
+        assert_ne!(v.first(), v.last(), "the closing point is not repeated");
+        assert!(!d.is_active());
+        // a click without a path makes nothing
+        d.press(Tool::Lasso, (1.0, 1.0));
+        assert_eq!(d.release(Tool::Lasso, (1.0, 1.0)), None);
+        // the wand draws nothing itself (a click runs it)
+        d.press(Tool::Wand, (1.0, 1.0));
+        assert!(!d.is_active());
     }
 
     #[test]

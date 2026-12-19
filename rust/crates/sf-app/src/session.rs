@@ -22,10 +22,13 @@ use std::path::Path;
 
 pub use crate::sample::LoadedSample;
 
+mod gate_tools;
 mod groups;
+mod naming;
 pub mod legacy_log;
 pub mod template;
 pub mod wsp_export;
+pub use gate_tools::CurlyMade;
 pub use groups::{Applied, DrawTarget, GateOwner, Group, GroupDelete, ALL_SAMPLES};
 
 /// A short display name for a channel: `Comp-BV421-A` -> `BV421`, `FITC-A` -> `FITC`.
@@ -45,10 +48,11 @@ pub fn short_name(channel: &str) -> String {
     c.strip_suffix("-A").or_else(|| c.strip_suffix("-H")).or_else(|| c.strip_suffix("-W")).unwrap_or(c).to_string()
 }
 
-/// The scale a channel is shown on by default: scatter/time linear, fluorescence logicle.
+/// The scale a channel is shown on by default: scatter/time and numbers that name something (image and object
+/// numbers, a class) linear, fluorescence logicle.
 pub fn default_scale(channel: &str, range: f64) -> ScaleSpec {
     let up = channel.to_ascii_uppercase();
-    if up.starts_with("MAP-") || up.contains("FSC") || up.contains("SSC") || up.contains("TIME") || up.contains("WIDTH") || up.ends_with("-W") || up.ends_with("-H") && up.starts_with("FSC") {
+    if matches!(up.as_str(), "IMAGE NUMBER" | "OBJECT NUMBER" | "CLASS") || up.starts_with("MAP-") || up.starts_with(&crate::imaging::IMG_PREFIX.to_ascii_uppercase()) || up.contains("FSC") || up.contains("SSC") || up.contains("TIME") || up.contains("WIDTH") || up.ends_with("-W") || up.ends_with("-H") && up.starts_with("FSC") {
         ScaleSpec::Identity
     } else {
         ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 }
@@ -63,6 +67,9 @@ struct Snap {
     /// For a step that also changed the sample's compensation: the compensation to go back to (`None` inside =
     /// not compensated). Steps that leave compensation alone carry `None`.
     comp: Option<Option<(CompInfo, Mode)>>,
+    /// When the step was made, counted across every sample: the newest step of the whole session is the one with the
+    /// largest number (what an agent's undo without a sample takes back).
+    seq: u64,
 }
 
 const HISTORY: usize = 60;
@@ -146,6 +153,35 @@ pub struct Session {
     /// Asked before any file a workspace (`.sfw` / `.wsp`) refers to is touched; set while an AI agent opens a
     /// workspace so the files it names stay inside the folders the user allows agents to read.
     pub load_guard: Option<LoadGuard>,
+    /// The batch normalisation whose `Norm-` channels the samples carry (saved with the workspace).
+    pub norm: Option<crate::batch_norm::NormSetup>,
+    /// Formula channels (`Fx-`), computed on every sample in this order (one may read an earlier one).
+    pub formulas: Vec<crate::formula::Formula>,
+    /// The spillover spreading last measured from single-stain controls (the compensation wizard), for virtual FMOs.
+    /// Kept for this session only.
+    pub spread: Option<Spread>,
+    /// The number of the last undo step made on any sample (see `Snap::seq`).
+    undo_seq: u64,
+    /// Per-event images linked to the samples, image sets and trained image classifiers (plan I1, I7, I8).
+    pub images: crate::imaging::Images,
+    /// Default scales the scaling rules gave channels of this workspace (plan I4), by channel name; saved with the
+    /// workspace so it reopens the same whatever the rules are by then. A channel not here gets [`default_scale`].
+    pub scale_defaults: BTreeMap<String, ScaleSpec>,
+    /// What applying the rules worked out or assumed (W from the negatives, a rule skipped), for the user to read.
+    pub scale_notes: Vec<String>,
+    /// Fitting a plot uses the robust range (0.1-99.9 % of the events, widened) instead of every event's full extent:
+    /// one far-off event then no longer squeezes the rest (FR-16). On by default; off shows every event. Saved with
+    /// the workspace as `auto_range` ("robust" or "all").
+    pub robust_range: bool,
+}
+
+/// Spillover spreading coefficients: `values[k * d + j]` is the noise SD detector `k`'s dye adds to detector `j`
+/// per square root of its intensity, after compensation (Nguyen et al. 2013).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spread {
+    pub detectors: Vec<String>,
+    pub values: Vec<f64>,
+    pub source: String,
 }
 
 /// Allows (`Ok`) or refuses (`Err(reason)`) a file a workspace refers to.
@@ -184,7 +220,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: true }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -194,13 +230,195 @@ impl Session {
     pub fn add_sample(&mut self, s: LoadedSample) -> usize {
         self.samples.push(s);
         self.states.push(SampleState { tree: GateTree::new("All Events"), meta: HashMap::new(), version: 0, cache: None, undo: vec![], redo: vec![], snaps: 0 });
-        self.samples.len() - 1
+        let i = self.samples.len() - 1;
+        if !self.formulas.is_empty() {
+            let _ = self.refresh_formulas(i);
+        }
+        // the user's scaling rules decide the default scale of channels this workspace has not seen yet
+        let rules = crate::scale_rules::current();
+        if !rules.is_empty() {
+            let notes = self.apply_scale_rules(&rules, i, true);
+            self.scale_notes.extend(notes);
+        }
+        i
+    }
+
+    /// Apply scaling rules to sample `i`'s channels (only those without a decided default when `only_new`): the first
+    /// matching rule gives each its default scale (with W estimated from that sample's values when the rule asks).
+    /// Returns what was worked out, one line per channel.
+    pub fn apply_scale_rules(&mut self, rules: &[sf_core::scalerules::ScaleRule], i: usize, only_new: bool) -> Vec<String> {
+        let s = &self.samples[i];
+        let cyt = s.cytometer();
+        let classes = s.param_classes();
+        let d = s.channels.len();
+        let mut out = Vec::new();
+        for (c, name) in s.channels.iter().enumerate() {
+            if only_new && self.scale_defaults.contains_key(name) {
+                continue;
+            }
+            let values: Vec<f64> = (0..s.n_events).map(|r| s.events[r * d + c] as f64).collect();
+            if let Some(r) = sf_core::scalerules::resolve(rules, name, &cyt, classes[c], s.ranges[c], Some(&values)) {
+                out.push(format!("{name}: rule {} -> {}{}", r.rule + 1, r.spec.to_text(), if r.notes.is_empty() { String::new() } else { format!(" ({})", r.notes.join("; ")) }));
+                self.scale_defaults.insert(name.clone(), r.spec);
+            }
+        }
+        out
+    }
+
+    /// The scale a channel of sample `i` opens on: the one the scaling rules gave this workspace, else the built-in
+    /// [`default_scale`].
+    pub fn default_scale_of(&self, i: usize, channel: &str) -> ScaleSpec {
+        if let Some(s) = self.scale_defaults.get(channel) {
+            return s.clone();
+        }
+        let range = self.samples.get(i).map_or(262_144.0, |s| s.range_of(channel));
+        default_scale(channel, range)
+    }
+
+    /// A formula's reference as a column of sample `i`: a channel by name (any case), else the channel of that
+    /// marker, preferring the compensated (`Comp-`) or unmixed (`Unmix-`) one when the detector has several.
+    pub fn formula_column(&self, i: usize, r: &str) -> Result<usize, String> {
+        let s = &self.samples[i];
+        if let Some(c) = s.channels.iter().position(|c| c.eq_ignore_ascii_case(r)) {
+            return Ok(c);
+        }
+        let hits: Vec<usize> = (0..s.channels.len()).filter(|&c| self.marker(&s.channels[c]).is_some_and(|m| m.eq_ignore_ascii_case(r))).collect();
+        let pick = |pre: &str| hits.iter().copied().filter(|&c| s.channels[c].starts_with(pre)).collect::<Vec<_>>();
+        for set in [pick(crate::sample::COMP_PREFIX), pick("Unmix-"), hits.clone()] {
+            match set.len() {
+                0 => continue,
+                1 => return Ok(set[0]),
+                _ => return Err(format!("[{r}] is the marker of several channels in {} ({}); name the channel", s.name, set.iter().map(|&c| s.channels[c].as_str()).collect::<Vec<_>>().join(", "))),
+            }
+        }
+        Err(format!("{} has no channel or marker [{r}]", s.name))
+    }
+
+    /// Recompute every formula channel of sample `i` from its current channels. Returns one note per formula
+    /// that could not be made there (a channel the sample does not have).
+    pub fn refresh_formulas(&mut self, i: usize) -> Vec<String> {
+        self.samples[i].clear_formulas();
+        let mut notes = Vec::new();
+        for f in self.formulas.clone() {
+            let col = f.evaluate(&self.samples[i], &|r| self.formula_column(i, r));
+            match col.and_then(|v| self.samples[i].push_formula(f.channel(), f.expression.clone(), v)) {
+                Ok(()) => {}
+                Err(e) => notes.push(format!("{}: {} not made: {e}", self.samples[i].name, f.channel())),
+            }
+        }
+        self.touch(i);
+        notes
+    }
+
+    /// Replace the formula channels of every sample. Returns notes for samples where one could not be made.
+    pub fn set_formulas(&mut self, formulas: Vec<crate::formula::Formula>) -> Vec<String> {
+        self.formulas = formulas;
+        (0..self.samples.len()).flat_map(|i| self.refresh_formulas(i)).collect()
+    }
+
+    /// Attach image-feature channels (`Img-...`, names already prefixed) to sample `i`, replacing earlier ones; gates
+    /// and formula channels on them follow.
+    pub fn set_image_features(&mut self, i: usize, names: Vec<String>, cols: Vec<Vec<f32>>) -> Result<(), String> {
+        self.samples[i].set_image_features(names, cols)?;
+        self.columns_changed(i);
+        Ok(())
+    }
+
+    /// Event `row`'s image of sample `i` (cached; "No image data: ..." when it has none).
+    pub fn event_image(&mut self, i: usize, row: usize) -> Result<std::sync::Arc<crate::imaging::EventImage>, String> {
+        let s = self.samples.get(i).ok_or("no such sample")?;
+        self.images.image(s, row)
+    }
+
+    /// A second window on the same population and axes as `from` (an Image Wall beside its plot).
+    pub fn open_window_like(&mut self, from: &GraphWindow) -> u64 {
+        let id = self.next_window;
+        self.next_window += 1;
+        self.windows.push(GraphWindow { id, drawing: Drawing::default(), status: String::new(), ..from.clone() });
+        id
+    }
+
+    /// The image links, sets and every sample's `Img-` channels, for the workspace file.
+    fn images_json(&self) -> Json {
+        let mut feats = Json::obj();
+        for s in &self.samples {
+            let cols: Vec<usize> = (0..s.channels.len()).filter(|&c| c >= s.n_base && s.channels[c].starts_with(crate::imaging::IMG_PREFIX)).collect();
+            if cols.is_empty() {
+                continue;
+            }
+            let d = s.channels.len();
+            let list: Vec<Json> = cols.iter().map(|&c| Json::obj().with("name", Json::Str(s.channels[c].clone())).with("f32le", Json::Str(crate::imaging::encode_f32((0..s.n_events).map(|r| s.events[r * d + c]))))).collect();
+            feats = feats.with(&s.name, Json::Arr(list));
+        }
+        self.images.to_json().with("features", feats)
+    }
+
+    /// Restore what [`Session::images_json`] wrote; notes for what could not be.
+    fn read_images_json(&mut self, doc: Option<&Json>) -> Vec<String> {
+        let Some(doc) = doc else {
+            self.images = Default::default();
+            for i in 0..self.samples.len() {
+                self.samples[i].clear_image_features();
+            }
+            return vec![];
+        };
+        let mut notes = self.images.read_json(doc, &self.samples);
+        for i in 0..self.samples.len() {
+            self.samples[i].clear_image_features();
+            let name = self.samples[i].name.clone();
+            let Some(list) = doc.get("features").and_then(|f| f.get(&name)).and_then(Json::as_arr) else { continue };
+            let (mut names, mut cols) = (Vec::new(), Vec::new());
+            for c in list {
+                let col = c.get("f32le").and_then(Json::as_str).and_then(crate::imaging::decode_f32);
+                match (c.get("name").and_then(Json::as_str), col) {
+                    (Some(n), Some(v)) if v.len() == self.samples[i].n_events => {
+                        names.push(n.to_string());
+                        cols.push(v);
+                    }
+                    _ => notes.push(format!("{name}: a saved image-feature channel does not fit this file and was left out")),
+                }
+            }
+            if let Err(e) = self.samples[i].set_image_features(names, cols) {
+                notes.push(format!("{name}: {e}"));
+            }
+            self.touch(i);
+        }
+        notes
+    }
+
+    /// After a sample's channels change: its formula channels follow, then its gates are re-evaluated.
+    fn columns_changed(&mut self, i: usize) {
+        if self.formulas.is_empty() {
+            self.touch(i);
+        } else {
+            let _ = self.refresh_formulas(i);
+        }
+    }
+
+    /// Load an FCS file, or open a folder of images / an Amnis `.cif` or `.rif` as a sample of its own.
+    pub fn load_any(&mut self, path: &Path) -> Result<usize, String> {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !path.is_dir() && ext != "cif" && ext != "rif" {
+            return self.load_fcs(path);
+        }
+        let is = crate::imaging::open_image_sample(path, &[])?;
+        if let Some(i) = self.samples.iter().position(|x| x.name == is.sample.name) {
+            return Err(format!("a sample named '{}' is already loaded (#{i})", is.sample.name));
+        }
+        let name = is.sample.name.clone();
+        let i = self.add_sample(is.sample);
+        self.images.links.insert(name, is.link);
+        Ok(i)
     }
 
     pub fn load_fcs(&mut self, path: &Path) -> Result<usize, String> {
         let s = LoadedSample::from_fcs(path)?;
         if let Some(i) = self.samples.iter().position(|x| x.name == s.name) {
             return Err(format!("a sample named '{}' is already loaded (#{i})", s.name));
+        }
+        // a repaired file is read, and the repair is said where every later step can see it (plan E3)
+        for r in &s.repairs {
+            self.log.push(format!("{}: {r}", s.name));
         }
         Ok(self.add_sample(s))
     }
@@ -228,6 +446,18 @@ impl Session {
             let ev = self.states[sample].tree.evaluate(&view).map_err(|e| e.to_string())?;
             for w in &ev.warnings {
                 self.log.push(format!("{}: {} — {}", self.samples[sample].name, w.name, w.message));
+            }
+            // percentile and tethered gates: keep the edges they have on this sample's parent in the gate, so it is
+            // drawn, hit-tested and exported where it really is (not a change of the gating: no version bump)
+            for (node, b) in ev.bounds.iter().enumerate() {
+                let Some((lo, hi)) = *b else { continue };
+                if let Ok(sf_gating::NodeKind::Gate(g)) = self.states[sample].tree.kind(node) {
+                    if g.xs != [lo, hi] {
+                        let mut g = g.clone();
+                        g.xs = vec![lo, hi];
+                        let _ = self.states[sample].tree.set_gate(node, g);
+                    }
+                }
             }
             let v = self.states[sample].version;
             self.states[sample].cache = Some((v, ev));
@@ -265,9 +495,7 @@ impl Session {
             Some(m) => (m.view_x.clone().filter(|c| self.samples[sample].channel_index(c).is_some()).unwrap_or(dx), m.view_y.clone().filter(|c| self.samples[sample].channel_index(c).is_some()).unwrap_or(dy)),
             None => (dx, dy),
         };
-        let s = &self.samples[sample];
-        let rng = |c: &str| s.channel_index(c).map_or(262_144.0, |i| s.ranges[i]);
-        let (x_scale, y_scale) = (default_scale(&x_chan, rng(&x_chan)), default_scale(&y_chan, rng(&y_chan)));
+        let (x_scale, y_scale) = (self.default_scale_of(sample, &x_chan), self.default_scale_of(sample, &y_chan));
         let id = self.next_window;
         self.next_window += 1;
         self.windows.push(GraphWindow { id, sample, node, x_chan, y_chan, x_scale, y_scale, tool: Tool::Pointer, drawing: Drawing::default(), status: String::new(), kind: PlotKind::Pseudocolor });
@@ -373,8 +601,19 @@ impl Session {
         if finite.is_empty() {
             return None;
         }
-        let (x0, x1) = finite.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0.min(p.0), a.1.max(p.0)));
-        let (y0, y1) = finite.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0.min(p.1), a.1.max(p.1)));
+        // the whole population, except a few events far beyond the rest (FR-16: one event at -5.5 M squeezed every
+        // cell into a line): the 0.1..99.9 % range widened by half its span, capped at the real min and max
+        let robust = |mut v: Vec<f64>| -> (f64, f64) {
+            v.sort_by(f64::total_cmp);
+            let n = v.len();
+            let (q0, q1) = (v[(n - 1) / 1000], v[(n - 1) - (n - 1) / 1000]);
+            let span = (q1 - q0).max(f64::MIN_POSITIVE);
+            ((q0 - 0.5 * span).max(v[0]), (q1 + 0.5 * span).min(v[n - 1]))
+        };
+        let full = |v: Vec<f64>| -> (f64, f64) { v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x))) };
+        let fit = |v: Vec<f64>| if self.robust_range { robust(v) } else { full(v) };
+        let (x0, x1) = fit(finite.iter().map(|p| p.0).collect());
+        let (y0, y1) = fit(finite.iter().map(|p| p.1).collect());
         let pad = |lo: f64, hi: f64| {
             let span = if hi > lo { hi - lo } else { 1.0 };
             (lo - 0.01 * span, hi + 0.01 * span)
@@ -479,8 +718,10 @@ impl Session {
 
     /// Record the sample's current gating so the next change can be undone. Any redo history is dropped.
     fn snapshot(&mut self, sample: usize) {
+        self.undo_seq += 1;
+        let seq = self.undo_seq;
         let st = &mut self.states[sample];
-        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp: None });
+        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp: None, seq });
         st.snaps += 1;
         if st.undo.len() > HISTORY {
             st.undo.remove(0);
@@ -523,9 +764,19 @@ impl Session {
     pub fn squash_undo(&mut self, sample: usize, steps: usize) {
         let st = &mut self.states[sample];
         if steps > 1 && st.undo.len() >= steps {
+            // the folded step is as new as the newest step folded into it
+            let newest = st.undo[st.undo.len() - steps..].iter().map(|s| s.seq).max().unwrap_or(0);
             st.undo.truncate(st.undo.len() - (steps - 1));
+            if let Some(last) = st.undo.last_mut() {
+                last.seq = newest;
+            }
             st.snaps = st.snaps.saturating_sub(steps as u64 - 1);
         }
+    }
+
+    /// The sample whose last undo step is the newest of the session, if any sample has one.
+    pub fn last_changed_sample(&self) -> Option<usize> {
+        self.states.iter().enumerate().filter_map(|(i, s)| s.undo.last().map(|u| (u.seq, i))).max().map(|(_, i)| i)
     }
 
     pub fn can_undo(&self, sample: usize) -> bool {
@@ -536,6 +787,21 @@ impl Session {
         self.states.get(sample).map_or(false, |s| !s.redo.is_empty())
     }
 
+    /// The number of the newest undo step made on any sample (it only grows; undo never lowers it).
+    pub fn undo_seq(&self) -> u64 {
+        self.undo_seq
+    }
+
+    /// How many of a sample's undo steps were made after undo step number `seq`.
+    pub fn undo_steps_after(&self, sample: usize, seq: u64) -> usize {
+        self.states.get(sample).map_or(0, |s| s.undo.iter().filter(|u| u.seq > seq).count())
+    }
+
+    /// How many steps a sample has to redo.
+    pub fn redo_len(&self, sample: usize) -> usize {
+        self.states.get(sample).map_or(0, |s| s.redo.len())
+    }
+
     fn restore(&mut self, sample: usize, snap: Snap) {
         match snap.comp {
             Some(Some((info, mode))) => {
@@ -544,6 +810,9 @@ impl Session {
             }
             Some(None) => self.samples[sample].clear_compensation(),
             None => {}
+        }
+        if !self.formulas.is_empty() {
+            let _ = self.refresh_formulas(sample);
         }
         self.states[sample].tree = snap.tree;
         self.states[sample].meta = snap.meta;
@@ -557,6 +826,19 @@ impl Session {
     }
 
     // ---- gate operations from the right-click menus ------------------------------------------------
+
+    /// The settings a population was found with (a HyperFinder `HyFi-` gate's search), if any.
+    pub fn node_settings(&self, sample: usize, node: NodeId) -> Option<String> {
+        self.states.get(sample)?.meta.get(&node).and_then(|m| m.settings.clone())
+    }
+
+    /// Keep the settings a population was found with on it (saved with the workspace). Part of the step that made it:
+    /// no undo step of its own.
+    pub fn set_node_settings(&mut self, sample: usize, node: NodeId, settings: Option<String>) {
+        if let Some(st) = self.states.get_mut(sample) {
+            st.meta.entry(node).or_default().settings = settings;
+        }
+    }
 
     /// The gate of a population, if it is a real gate (not the root, a Boolean or a quadrant sector).
     pub fn gate_of(&self, sample: usize, node: NodeId) -> Option<sf_gating::Gate> {
@@ -714,6 +996,38 @@ impl Session {
         }
     }
 
+    /// A chain of gates, each under the one before, starting under `parent`: ONE undo step. A population of the same
+    /// name already at a place in the chain is replaced. Returns the new populations, outermost first.
+    pub fn paste_gate_chain(&mut self, sample: usize, parent: NodeId, chain: &[(String, sf_gating::Gate)]) -> Result<Vec<NodeId>, String> {
+        if !self.states[sample].tree.is_alive(parent) {
+            return Err("That population no longer exists".into());
+        }
+        let have = self.sample(sample).channels.clone();
+        for (_, g) in chain {
+            if let Some(c) = std::iter::once(&g.x_chan).chain(g.y_chan.iter()).find(|c| !have.contains(c)) {
+                return Err(format!("This file has no channel '{c}'"));
+            }
+        }
+        self.snapshot(sample);
+        let mut at = parent;
+        let mut made = Vec::new();
+        for (name, g) in chain {
+            match self.states[sample].tree.replace_gate(at, name, g.clone()) {
+                Ok(n) => {
+                    made.push(n);
+                    at = n;
+                }
+                Err(e) => {
+                    self.undo(sample);
+                    self.states[sample].redo.clear();
+                    return Err(e.to_string());
+                }
+            }
+        }
+        self.touch(sample);
+        Ok(made)
+    }
+
     /// A random subsample of `n` events of a population, as a new population named `name` (seeded, so the same
     /// request gives the same events). One undo step.
     pub fn subsample(&mut self, sample: usize, node: NodeId, n: usize, seed: u64, name: &str) -> Result<NodeId, String> {
@@ -783,7 +1097,7 @@ impl Session {
         let comp = prev.comp.as_ref().map(|_| self.comp_state(sample));
         let st = &mut self.states[sample];
         st.snaps = st.snaps.saturating_sub(1);
-        st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp });
+        st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp, seq: prev.seq });
         self.restore(sample, prev);
         true
     }
@@ -791,9 +1105,11 @@ impl Session {
     pub fn redo(&mut self, sample: usize) -> bool {
         let Some(next) = self.states.get_mut(sample).and_then(|s| s.redo.pop()) else { return false };
         let comp = next.comp.as_ref().map(|_| self.comp_state(sample));
+        self.undo_seq += 1;
+        let seq = self.undo_seq;
         let st = &mut self.states[sample];
         st.snaps += 1;
-        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp });
+        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp, seq });
         self.restore(sample, next);
         true
     }
@@ -968,14 +1284,14 @@ impl Session {
     /// Apply a spillover matrix to one sample. Gates and windows that use `Comp-` channels follow.
     pub fn set_compensation(&mut self, sample: usize, info: &CompInfo, mode: Mode) -> Result<(), String> {
         self.samples[sample].set_compensation(info, mode)?;
-        self.touch(sample);
+        self.columns_changed(sample);
         Ok(())
     }
 
     /// Attach `Unmix-` channels (`data[c][event]`) to a sample, replacing earlier ones. Gates and axes on them follow.
     pub fn set_unmixed(&mut self, sample: usize, names: Vec<String>, data: Vec<Vec<f32>>, range: f64) -> Result<(), String> {
         self.samples[sample].set_unmixed(names, data, range)?;
-        self.touch(sample);
+        self.columns_changed(sample);
         Ok(())
     }
 
@@ -1017,23 +1333,57 @@ impl Session {
     /// Attach a pooled map's coordinates to a sample as `Map-1` / `Map-2` (see [`LoadedSample::set_map`]).
     pub fn set_map(&mut self, sample: usize, x: Vec<f32>, y: Vec<f32>, range: f64) -> Result<(), String> {
         self.samples[sample].set_map(x, y, range)?;
-        self.touch(sample);
+        self.columns_changed(sample);
         Ok(())
     }
 
     pub fn clear_map(&mut self, sample: usize) {
         self.samples[sample].clear_map();
-        self.touch(sample);
+        self.columns_changed(sample);
     }
 
     pub fn clear_unmixed(&mut self, sample: usize) {
         self.samples[sample].clear_unmixed();
-        self.touch(sample);
+        self.columns_changed(sample);
+    }
+
+    /// Put a batch normalisation's `Norm-` channels on every sample of its batches (other samples lose theirs).
+    /// Returns notes (events left unchanged, samples that could not be normalised).
+    pub fn set_normalization(&mut self, setup: crate::batch_norm::NormSetup) -> Vec<String> {
+        let mut notes = Vec::new();
+        for i in 0..self.samples.len() {
+            let res = setup.columns_for(&self.samples[i]);
+            match res {
+                Ok(Some((names, cols, n))) => {
+                    let ranges: Vec<f64> = setup.channels.iter().map(|c| self.samples[i].channel_index(c).map_or(262_144.0, |k| self.samples[i].ranges[k])).collect();
+                    if let Err(e) = self.samples[i].set_normalized(names, cols, ranges) {
+                        notes.push(format!("{}: {e}", self.samples[i].name));
+                    }
+                    notes.extend(n);
+                }
+                Ok(None) => self.samples[i].clear_normalized(),
+                Err(e) => {
+                    self.samples[i].clear_normalized();
+                    notes.push(e);
+                }
+            }
+            self.columns_changed(i);
+        }
+        self.norm = Some(setup);
+        notes
+    }
+
+    pub fn clear_normalization(&mut self) {
+        for i in 0..self.samples.len() {
+            self.samples[i].clear_normalized();
+            self.columns_changed(i);
+        }
+        self.norm = None;
     }
 
     pub fn clear_compensation(&mut self, sample: usize) {
         self.samples[sample].clear_compensation();
-        self.touch(sample);
+        self.columns_changed(sample);
     }
 
     /// Apply the same matrix to every sample that has all its detectors; returns the names of the samples
@@ -1074,7 +1424,8 @@ impl Session {
                 }
             }
         }
-        None
+        // no $PnS: a marker written into the channel's own name ("CD8 PerCP-Cy55 FLR-A", S08-3)
+        crate::panel_check::marker_in_name(base)
     }
 
     /// What the user typed for a channel, if anything (see [`Session::marker`] for what is shown).
@@ -1164,6 +1515,13 @@ impl Session {
         Ok(level)
     }
 
+    /// Record a level computed elsewhere (a virtual FMO) as the channel's FMO level.
+    pub fn set_fmo_level(&mut self, channel: &str, level: f64, source: String, n: usize, percentile: f64) {
+        if level.is_finite() {
+            self.fmo.insert(channel.to_string(), Fmo { level, source, n, percentile });
+        }
+    }
+
     /// Fraction (0..=1) of a population's events at or above the channel's FMO level.
     pub fn fraction_above_fmo(&mut self, sample: usize, node: NodeId, channel: &str) -> Option<f64> {
         let level = self.fmo.get(channel)?.level;
@@ -1216,7 +1574,9 @@ impl Session {
                 .map(|(p, (dx, dy))| Json::obj().with("population", Json::Arr(p.iter().map(|n| Json::Str(n.clone())).collect())).with("dx", Json::num(*dx as f64)).with("dy", Json::num(*dy as f64)))
                 .collect(),
         );
-        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json())
+        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json())).with("formulas", Json::Arr(self.formulas.iter().map(|f| Json::obj().with("name", Json::Str(f.name.clone())).with("expression", Json::Str(f.expression.clone()))).collect())).with("images", self.images_json())
+            .with("scale_defaults", Json::Obj(self.scale_defaults.iter().map(|(c, s)| (c.clone(), Json::Str(s.to_text()))).collect()))
+            .with("auto_range", Json::Str(if self.robust_range { "robust" } else { "all" }.into()))
     }
 
     fn gate_stats_json(&self) -> Json {
@@ -1301,6 +1661,26 @@ impl Session {
                 }
             }
         }
+        // batch normalisation after compensation (it may be computed on Comp- channels), before the gates on Norm- channels
+        match doc.get("normalization") {
+            Some(n @ Json::Obj(_)) => match crate::batch_norm::NormSetup::from_json(n) {
+                Ok(setup) => notes.extend(self.set_normalization(setup)),
+                Err(e) => notes.push(format!("the saved batch normalisation could not be restored: {e}")),
+            },
+            _ => self.clear_normalization(),
+        }
+        // linked images and the Img- feature channels: before the formulas (which may read them) and the gates
+        notes.extend(self.read_images_json(doc.get("images")));
+        // formula channels last: they may read Comp-, Unmix- or Norm- channels; before the gates drawn on them
+        let mut fx = Vec::new();
+        for f in doc.get("formulas").and_then(Json::as_arr).unwrap_or(&[]) {
+            let (n, e) = (f.get("name").and_then(Json::as_str).unwrap_or(""), f.get("expression").and_then(Json::as_str).unwrap_or(""));
+            match crate::formula::Formula::parse(n, e) {
+                Ok(f) => fx.push(f),
+                Err(err) => notes.push(format!("the saved formula channel {n} ({e}) could not be read: {err}")),
+            }
+        }
+        notes.extend(self.set_formulas(fx));
         let (mut loaded, mut warnings) = workspace_from_json(gates, "All Events").map_err(|e| e.to_string())?;
         warnings.extend(notes);
         self.markers.clear();
@@ -1312,6 +1692,19 @@ impl Session {
             }
         }
         self.read_gate_stats(doc);
+        self.scale_defaults.clear();
+        if let Some(Json::Obj(sd)) = doc.get("scale_defaults") {
+            for (ch, t) in sd {
+                match t.as_str().map(ScaleSpec::parse) {
+                    Some(Ok((spec, _))) => {
+                        self.scale_defaults.insert(ch.clone(), spec);
+                    }
+                    _ => warnings.push(format!("the saved default scale of {ch} could not be read")),
+                }
+            }
+        }
+        // the older "robust_range" key was saved but never read (always false, the robust range was used anyway): ignored
+        self.robust_range = doc.get("auto_range").and_then(Json::as_str) != Some("all");
         self.label_offsets.clear();
         for l in doc.get("label_offsets").and_then(Json::as_arr).unwrap_or(&[]) {
             let path: Vec<String> = l.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -1475,6 +1868,14 @@ impl Session {
         let wsamples = sf_gating::wsp::parse_wsp(text).map_err(|e| e.to_string())?;
         let mut rep = ImportReport::default();
         let mut diff_sum = 0.0;
+        // the folders searched: the workspace's own, then each folder directly inside it (FlowKit keeps the files in
+        // `fcs_files/`, a lab often in a run folder); never a folder the workspace's text names
+        let mut folders = vec![dir.to_path_buf()];
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut subs: Vec<std::path::PathBuf> = rd.filter_map(Result::ok).filter(|e| e.file_type().map_or(false, |t| t.is_dir())).map(|e| e.path()).collect();
+            subs.sort();
+            folders.extend(subs);
+        }
         for ws in wsamples {
             // Only a bare file name, looked for next to the workspace: the workspace's own text (a URI with a
             // decoded `%5C`, a sample name with a drive or `..`) never chooses a folder, let alone a network share.
@@ -1487,16 +1888,31 @@ impl Session {
             let idx = match self.samples.iter().position(|s| s.name.eq_ignore_ascii_case(&label) || s.name.eq_ignore_ascii_case(&ws.name) || s.name.eq_ignore_ascii_case(&spaced)) {
                 Some(i) => i,
                 None => {
-                    let (plain, alt) = (dir.join(&label), dir.join(&spaced));
-                    if let Err(e) = self.guard_load(&plain).and_then(|_| self.guard_load(&alt)) {
+                    // next to the workspace first; else the one folder directly inside it that holds the file
+                    let found: Vec<std::path::PathBuf> = folders.iter().filter_map(|f| [f.join(&label), f.join(&spaced)].into_iter().find(|c| c.is_file())).collect();
+                    // which rule found it is said in the report (VAL-M1): beside the workspace, a folder inside its
+                    // folder, or the full path FlowJo recorded (a plain local path only; the agent-folder rules apply)
+                    let from_uri = ws.uri_path.as_ref().map(std::path::PathBuf::from).filter(|u| u.is_file() && u.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(&label) || f.to_string_lossy().eq_ignore_ascii_case(&spaced)));
+                    let (p, rule) = match (found.first(), found.len()) {
+                        (Some(first), _) if first.parent() == Some(dir) => (first.clone(), "beside the workspace".to_string()),
+                        (Some(only), 1) => (only.clone(), format!("in {}", only.parent().map(|f| f.display().to_string()).unwrap_or_default())),
+                        (Some(_), n) => {
+                            rep.skipped.push(format!("{label}: {n} folders inside the workspace's folder hold a file of this name; move the right one next to the workspace"));
+                            continue;
+                        }
+                        (None, _) => match &from_uri {
+                            Some(u) => (u.clone(), "at the path the workspace recorded".to_string()),
+                            None => (dir.join(&label), String::new()),
+                        },
+                    };
+                    if let Err(e) = self.guard_load(&p) {
                         rep.skipped.push(format!("{label}: not opened: {e}"));
                         continue;
                     }
-                    let p = if plain.is_file() { plain } else { alt };
                     if p.is_file() {
                         match self.load_fcs(&p) {
                             Ok(i) => {
-                                rep.opened.push(label.clone());
+                                rep.opened.push(if rule.is_empty() { label.clone() } else { format!("{label} ({rule})") });
                                 i
                             }
                             Err(e) => {
@@ -1505,7 +1921,7 @@ impl Session {
                             }
                         }
                     } else {
-                        rep.skipped.push(format!("{label}: FCS file not found next to the workspace"));
+                        rep.skipped.push(format!("{label}: FCS file not found next to the workspace, in a folder directly inside its folder, or at the path the workspace recorded{}", ws.uri_path.as_ref().map(|u| format!(" ({u})")).unwrap_or_default()));
                         continue;
                     }
                 }
@@ -1577,6 +1993,7 @@ mod tests {
     fn default_scales_follow_the_channel_kind() {
         assert!(default_scale("FSC-A", 262144.0).is_identity() && default_scale("SSC-H", 1.0).is_identity() && default_scale("Time", 1.0).is_identity());
         assert!(matches!(default_scale("FITC-A", 262144.0), ScaleSpec::Logicle { .. }));
+        assert!(default_scale("Image Number", 5e4).is_identity() && default_scale("Class", 7.0).is_identity() && default_scale("Object Number", 420.0).is_identity());
     }
 
     #[test]
@@ -1732,6 +2149,32 @@ mod tests {
         let w4 = s3.apply_workspace_json(&Json::parse(&text).unwrap()).unwrap();
         assert!(w4.iter().any(|m| m.contains("a.fcs") && m.contains("not loaded")), "{w4:?}");
         assert!(s3.apply_workspace_json(&Json::parse("{}").unwrap()).is_err());
+    }
+
+    #[test]
+    fn auto_range_leaves_out_an_event_far_beyond_the_rest() {
+        let mut ev: Vec<f32> = (0..5000).flat_map(|i| [1000.0 + (i % 100) as f32 * 10.0, 2000.0 + (i % 37) as f32 * 10.0]).collect();
+        ev[0] = -5_500_000.0;
+        let mut s = Session::new();
+        let i = s.add_sample(crate::sample::LoadedSample::synthetic("x.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+        let w = s.open_population(i, GateTree::ROOT).unwrap();
+        let r = s.auto_range(w).unwrap();
+        assert!(r.x0 > -10_000.0 && r.x1 >= 1990.0, "{:?}", (r.x0, r.x1));
+        // turned off (scale_rules robust_range on=false), the range covers every event, and that is saved
+        s.robust_range = false;
+        let all = s.auto_range(w).unwrap();
+        assert!(all.x0 <= -5_500_000.0, "{:?}", (all.x0, all.x1));
+        let doc = s.to_workspace_json();
+        let mut back = Session::new();
+        back.add_sample(crate::sample::LoadedSample::synthetic("x.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], vec![0.0; 2]));
+        back.apply_workspace_json(&Json::parse(&doc.write()).unwrap()).unwrap();
+        assert!(!back.robust_range);
+        // a workspace saved before the setting worked ("robust_range": false, never read) opens on the robust range
+        let mut old = Session::new();
+        old.add_sample(crate::sample::LoadedSample::synthetic("x.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], vec![0.0; 2]));
+        let legacy = Json::parse(&doc.write().replace("\"auto_range\":\"all\"", "\"robust_range\":false")).unwrap();
+        old.apply_workspace_json(&legacy).unwrap();
+        assert!(old.robust_range);
     }
 
     #[test]
@@ -2007,7 +2450,7 @@ mod navigation_and_plot_tests {
         assert_eq!(d.release(Tool::Quadrant, (3.0, 4.0)), Some(Shape::Quadrant { cx: 3.0, cy: 4.0 }));
         let e = crate::drawing::to_gate(&Shape::Quadrant { cx: 0.0, cy: 0.0 }, "X", "Y", &ScaleSpec::Identity, &ScaleSpec::Identity);
         assert!(e.is_err());
-        assert_eq!(Tool::ALL.len(), 7, "the six drawing tools and the bisector");
+        assert_eq!(Tool::ALL.len(), 9, "the six drawing tools, the bisector, the wand and the lasso");
     }
 
     #[test]

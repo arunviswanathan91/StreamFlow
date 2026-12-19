@@ -212,6 +212,14 @@ pub fn consensus_cluster(x: &[f64], n: usize, d: usize, k: usize, reps: usize, p
     if k == n {
         return average_linkage_cut(&full, n, k);
     }
+    let c = consensus_from(&full, n, k, reps, p_item, seed)?;
+    let dist: Vec<f64> = (0..n * n).map(|q| if q / n == q % n { 0.0 } else { 1.0 - c[q] }).collect();
+    average_linkage_cut(&dist, n, k)
+}
+
+/// The consensus (co-association) matrix: for every pair, the share of the subsamples holding both in which they
+/// fell in the same cluster (0 when no subsample held both; 1 on the diagonal).
+fn consensus_from(full: &[f64], n: usize, k: usize, reps: usize, p_item: f64, seed: u64) -> Result<Vec<f64>, String> {
     let mut rng = Rng::new(seed);
     let m = ((n as f64 * p_item).round() as usize).clamp(k.max(2), n);
     let (mut together, mut both) = (vec![0u32; n * n], vec![0u32; n * n]);
@@ -233,19 +241,116 @@ pub fn consensus_cluster(x: &[f64], n: usize, d: usize, k: usize, reps: usize, p
             }
         }
     }
-    let dist: Vec<f64> = (0..n * n)
+    Ok((0..n * n)
         .map(|q| {
-            let (i, j) = (q / n, q % n);
-            if i == j {
-                0.0
-            } else if both[q] == 0 {
+            if q / n == q % n {
                 1.0
+            } else if both[q] == 0 {
+                0.0
             } else {
-                1.0 - together[q] as f64 / both[q] as f64
+                together[q] as f64 / both[q] as f64
             }
         })
-        .collect();
-    average_linkage_cut(&dist, n, k)
+        .collect())
+}
+
+/// How many consensus clusters? Monti et al. (Machine Learning 52:91-118, 2003) consensus clustering for every
+/// k in 2..=`k_max`, read two ways:
+/// * PAC, the proportion of ambiguous clustering (Şenbabaoğlu, Michailidis & Li, Sci Rep 4:6207, 2014): the share
+///   of pairs whose consensus lies in (0.1, 0.9]. Clean clusters put every pair near 0 or 1; the k with the lowest
+///   PAC is the chosen one (the paper shows it beats the area rule); ties are broken with the area (see best_pac).
+/// * Monti's CDF area A(k) and its relative gain delta(k) = (A(k) - A(k-1)) / A(k-1): `delta_k` is the last k
+///   whose next step still adds 1% or more.
+/// `weights` (e.g. the events in each SOM node) weight every pair by w_i w_j, so big nodes count for more.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsensusK {
+    pub ks: Vec<usize>,
+    pub pac: Vec<f64>,
+    pub area: Vec<f64>,
+    pub delta: Vec<f64>,
+    /// The k with the lowest PAC; on a tie (within 0.001), the largest tied k reached from the smallest by steps
+    /// that each add at least 1% to the CDF area per added cluster.
+    pub best_pac: usize,
+    pub delta_k: usize,
+}
+
+pub fn consensus_k(x: &[f64], n: usize, d: usize, weights: Option<&[f64]>, k_max: usize, reps: usize, p_item: f64, seed: u64) -> Result<ConsensusK, String> {
+    if n < 4 {
+        return Err(format!("{n} points: too few to choose a number of clusters"));
+    }
+    if !(p_item > 0.0 && p_item <= 1.0) || reps == 0 {
+        return Err("consensus needs reps >= 1 and 0 < p_item <= 1".into());
+    }
+    let w: Vec<f64> = match weights {
+        Some(w) if w.len() == n => w.iter().map(|v| v.max(0.0)).collect(),
+        Some(w) => return Err(format!("{} weights for {n} points", w.len())),
+        None => vec![1.0; n],
+    };
+    let full = euclid_matrix(x, n, d);
+    let k_max = k_max.clamp(2, n - 1);
+    let (mut ks, mut pac, mut area, mut delta) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for k in 2..=k_max {
+        let c = consensus_from(&full, n, k, reps, p_item, seed ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))?;
+        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(n * (n - 1) / 2);
+        for i in 0..n {
+            for j in i + 1..n {
+                pairs.push((c[i * n + j], w[i] * w[j]));
+            }
+        }
+        let total: f64 = pairs.iter().map(|p| p.1).sum::<f64>().max(1e-300);
+        let amb: f64 = pairs.iter().filter(|p| p.0 > 0.1 && p.0 <= 0.9).map(|p| p.1).sum::<f64>() / total + 0.0;
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // A = sum over the sorted values of (x_i - x_{i-1}) CDF(x_i) (Monti 2003)
+        let (mut cum, mut a, mut prev) = (0.0, 0.0, None::<f64>);
+        for &(v, wt) in &pairs {
+            cum += wt / total;
+            if let Some(p) = prev {
+                a += (v - p) * cum;
+            }
+            prev = Some(v);
+        }
+        let dl = match area.last() {
+            None => a,
+            Some(&prev_a) => if prev_a > 0.0 { (a - prev_a) / prev_a } else { 0.0 },
+        };
+        ks.push(k);
+        pac.push(amb);
+        area.push(a);
+        delta.push(dl);
+    }
+    // lowest PAC. Merging two separate groups is as reproducible as keeping them apart (both give consensus 0 or
+    // 1), and so is splitting off a few nodes, so PAC often ties over several k. Among the tied k, go up from the
+    // smallest only while every added cluster separates at least 1% more of the (event-weighted) pairs, Monti's
+    // CDF area: real groups do, splinters of a few small nodes do not.
+    let low = pac.iter().cloned().fold(f64::INFINITY, f64::min);
+    let tied: Vec<usize> = (0..ks.len()).filter(|&i| pac[i] <= low + 1e-3).collect();
+    let mut best = tied[0];
+    for &i in &tied[1..] {
+        if area[best] > 0.0 && (area[i] - area[best]) / area[best] >= 0.01 * (ks[i] - ks[best]) as f64 {
+            best = i;
+        } else {
+            break;
+        }
+    }
+    let delta_k = (0..ks.len()).find(|&i| i + 1 < ks.len() && delta[i + 1] < 0.01).map_or(*ks.last().unwrap(), |i| ks[i]);
+    Ok(ConsensusK { best_pac: ks[best], delta_k, ks, pac, area, delta })
+}
+
+/// [`flowsom`] with the number of metaclusters chosen by [`consensus_k`] (lowest PAC over 2..=`k_max`, pairs of
+/// nodes weighted by their events).
+pub fn flowsom_auto(data: &[f64], n: usize, d: usize, xdim: usize, ydim: usize, k_max: usize, rlen: usize, seed: u64) -> Result<(FlowSom, ConsensusK), String> {
+    let nodes = xdim * ydim;
+    let som = Som::train(data, n, d, xdim, ydim, rlen, seed)?;
+    let node_of_event = som.assign(data, n);
+    let mut counts = vec![0.0; nodes];
+    for &nd in &node_of_event {
+        counts[nd] += 1.0;
+    }
+    let ck = consensus_k(&som.codebook, nodes, d, Some(&counts), k_max.min(nodes - 1), 100, 0.9, seed ^ 0x51ED_270B_27F4_A7C1)?;
+    let k = ck.best_pac;
+    let meta_of_node = consensus_cluster(&som.codebook, nodes, d, k, 100, 0.9, seed ^ 0x9E37_79B9_7F4A_7C15)?;
+    let labels = node_of_event.iter().map(|&nd| meta_of_node[nd]).collect();
+    Ok((FlowSom { som, node_of_event, meta_of_node, labels, n_clusters: k }, ck))
 }
 
 #[derive(Debug, Clone)]
@@ -278,7 +383,10 @@ fn nearest(codebook: &[f64], nodes: usize, d: usize, row: &[f64]) -> usize {
 
 impl Som {
     /// Train a SOM: codebook initialised from random events, `rlen` passes over the data, learning rate
-    /// 0.05 -> 0.01 and bubble-neighbourhood radius (67th percentile of grid distances) -> 0, both linear.
+    /// 0.05 -> 0.01 and bubble-neighbourhood radius (0.67 quantile, type 7, of all node-to-node grid distances) -> 0,
+    /// both linear. Grid distance is Euclidean and start events are drawn with replacement: Chebyshev grid distance
+    /// and distinct start events were tried (plan B8) and, over 30 seeds on the cluster reference data, both lowered
+    /// the agreement with the truth (ARI 0.949 -> 0.919 and 0.941) and with Python FlowSOM (0.928 -> 0.904, 0.921).
     pub fn train(data: &[f64], n: usize, d: usize, xdim: usize, ydim: usize, rlen: usize, seed: u64) -> Result<Som, String> {
         let nodes = xdim * ydim;
         if n == 0 || d == 0 || nodes == 0 || rlen == 0 {
@@ -303,8 +411,7 @@ impl Som {
                 all.push(gd(a, b));
             }
         }
-        all.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let r0 = all[((all.len() - 1) as f64 * 0.67).floor() as usize];
+        let r0 = crate::stats::percentile(&all, 67.0);
         let (a0, a1) = (0.05f64, 0.01f64);
         let total = (rlen * n) as f64;
         let mut order: Vec<usize> = (0..n).collect();
@@ -468,6 +575,22 @@ mod tests {
         assert!(adjusted_rand_index(&c.labels, &truth) > 0.95, "different seed must still find the clusters");
         // every node got a metacluster and every event a node
         assert!(a.meta_of_node.iter().all(|&m| m < 4) && a.node_of_event.iter().all(|&nd| nd < 64));
+    }
+
+    #[test]
+    fn consensus_chooses_the_number_of_separated_groups() {
+        let centres = [[0.0, 0.0, 0.0, 0.0], [6.0, 0.0, 6.0, 0.0], [0.0, 6.0, 0.0, 6.0], [6.0, 6.0, -6.0, 6.0]];
+        let (x, truth) = blobs(15, &centres, 0.5, 5);
+        let ck = consensus_k(&x, truth.len(), 4, None, 8, 50, 0.9, 3).unwrap();
+        assert_eq!(ck.best_pac, 4, "{ck:?}");
+        assert!(ck.pac[2] < 0.02 && ck.pac[5] > ck.pac[2], "splitting a group is ambiguous: {ck:?}");
+        assert_eq!(ck.ks, (2..=8).collect::<Vec<_>>());
+        // the whole pipeline on events
+        let (x, truth) = blobs(400, &centres, 1.0, 12);
+        let (fs, ck) = flowsom_auto(&x, truth.len(), 4, 8, 8, 12, 10, 1).unwrap();
+        assert_eq!(fs.n_clusters, 4, "{ck:?}");
+        assert!(adjusted_rand_index(&fs.labels, &truth) > 0.95);
+        assert!(consensus_k(&x[..8], 2, 4, None, 5, 10, 0.9, 1).is_err());
     }
 
     #[test]

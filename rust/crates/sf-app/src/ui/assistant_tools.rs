@@ -7,7 +7,6 @@ use crate::assist::ToolOutput;
 use crate::density::{PlotKind, PlotStyle};
 use crate::layout::{collect, BatchRequest, View};
 use crate::plot_figure::{plot_figure, PlotSpec};
-use crate::session::default_scale;
 use crate::stats_table::{node_stat, Metric};
 use sf_core::json::Json;
 use sf_core::scale::ScaleSpec;
@@ -28,7 +27,7 @@ fn text<'a>(input: &'a Json, key: &str) -> Option<&'a str> {
 }
 
 /// A population path: an array of names (a string is read as one name, or as "A/B" when it has slashes).
-fn path_arg(input: &Json, key: &str) -> R<Vec<String>> {
+pub(super) fn path_arg(input: &Json, key: &str) -> R<Vec<String>> {
     match input.get(key) {
         None | Some(Json::Null) => Ok(vec![]),
         Some(Json::Arr(a)) => a.iter().map(|v| v.as_str().map(|s| s.trim().to_string()).ok_or_else(|| format!("'{key}' must be a list of population names"))).collect::<R<Vec<_>>>().map(|v| v.into_iter().filter(|s| !s.is_empty() && s != "All Events").collect()),
@@ -41,7 +40,7 @@ fn text_path(input: &Json) -> Option<std::path::PathBuf> {
     text(input, "path").map(std::path::PathBuf::from)
 }
 
-fn path_text(p: &[String]) -> String {
+pub(super) fn path_text(p: &[String]) -> String {
     if p.is_empty() {
         "All Events".into()
     } else {
@@ -114,7 +113,7 @@ impl StatRows {
     }
 }
 
-fn fmt_count(n: usize) -> String {
+pub(super) fn fmt_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -127,7 +126,7 @@ fn fmt_count(n: usize) -> String {
 }
 
 /// A raw value as a person would write it on an axis.
-fn fmt_val(v: f64) -> String {
+pub(crate) fn fmt_val(v: f64) -> String {
     if v.abs() >= 1000.0 {
         format!("{v:.0}")
     } else if v.abs() >= 10.0 {
@@ -137,10 +136,24 @@ fn fmt_val(v: f64) -> String {
     }
 }
 
+/// How a curly quadrant was bent, for a reply.
+fn curly_note(m: &crate::session::CurlyMade) -> String {
+    match m.fitted {
+        Some((sx, sy)) => format!(
+            "Curliness fitted from the data: {} (upper arm, from {sx} slices) and {} (right arm, from {sy} slices): the arms follow the spread of the negatives as the other marker brightens{}. Change with edit_gate curliness_x / curliness_y (0 = straight).",
+            fmt_val(m.kx),
+            fmt_val(m.ky),
+            if sx < 2 || sy < 2 { "; an arm with fewer than 2 usable slices stays straight" } else { "" }
+        ),
+        None => format!("Curliness {} (upper arm) and {} (right arm), as given.", fmt_val(m.kx), fmt_val(m.ky)),
+    }
+}
+
 fn describe_gate(g: &Gate) -> String {
     // a set of events (an approved cluster or rule, a subsample, an imported list) has no axes: say what it is
     if let GateKind::Indexed(rows) = &g.kind {
-        return format!("event set of {} event(s): a cluster, rule, map region, subsample or import, not a drawn gate", rows.len());
+        // short: it is repeated on every cluster line of a tree (ALTRA-36); the population name says which cluster
+        return format!("event set, {} events (not a drawn gate)", rows.len());
     }
     let kind = match g.kind {
         GateKind::Rectangle => "rectangle",
@@ -148,6 +161,9 @@ fn describe_gate(g: &Gate) -> String {
         GateKind::Ellipse => "ellipse",
         GateKind::Polygon => "polygon",
         GateKind::Quadrant(_) => "quadrant",
+        GateKind::CurlyQuad(_) => "curly quadrant",
+        GateKind::Percentile { .. } => "percentile range",
+        GateKind::Tethered { .. } => "tethered range",
         GateKind::Indexed(_) => "event list",
     };
     let axes = match &g.y_chan {
@@ -183,6 +199,12 @@ impl App {
         if name == "agent_folders" {
             return ToolOutput::ok(fs.describe());
         }
+        // samples by name and population paths as one string, as an agent may write them (plan E7)
+        let normalized = match self.normalize_input(name, input) {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let input = &normalized;
         if self.ai.script {
             // `streamflow run` in the user's own terminal: whoever typed it can write any file anyway
             return self.dispatch_tool(name, input);
@@ -207,7 +229,18 @@ impl App {
             let args = if args.chars().count() > 160 { format!("{}…", args.chars().take(160).collect::<String>()) } else { args };
             let first = out.text.lines().next().unwrap_or("").chars().take(160).collect::<String>();
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) % 86_400;
-            self.journal.push((format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60), format!("Agent · {name} {args} → {}{first}", if out.is_error { "ERROR: " } else { "" })));
+            // which AI app ran it, as its MCP client named itself (clientInfo)
+            let who = match &self.ai.client {
+                Some(c) => {
+                    if !self.ai.clients.contains(c) {
+                        self.ai.clients.push(c.clone());
+                    }
+                    format!("Agent ({c})")
+                }
+                None => "Agent".to_string(),
+            };
+            self.record_step(name, &checked.input, &out);
+            self.journal.push((format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60), format!("{who} · {name} {args} → {}{first}", if out.is_error { "ERROR: " } else { "" })));
         }
         for (p, existed) in checked.writes.iter().zip(existed) {
             if p.is_file() && (!out.is_error || !existed) {
@@ -218,12 +251,15 @@ impl App {
     }
 
     fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_module_tool(name, input)) {
+        if let Some(out) = self.run_investigate_tool(name, input) {
+            return out;
+        }
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_refcheck_tool(name, input)).or_else(|| self.run_indexsort_tool(name, input)).or_else(|| self.run_edges_tool(name, input)).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_deep_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_hyperfinder_tool(name, input)).or_else(|| self.run_scaling_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)).or_else(|| self.run_annotate_tool(name, input)).or_else(|| self.run_autogate_tool(name, input)) {
             return out;
         }
         let r = match name {
-            "get_overview" => self.t_overview().map(ToolOutput::ok),
-            "get_gating_tree" => self.t_tree(input).map(ToolOutput::ok),
+            "get_overview" => self.t_overview().map(|t| ToolOutput::ok(t).with_data(self.overview_data())),
+            "get_gating_tree" => self.t_tree(input).and_then(|t| Ok(ToolOutput::ok(t).with_data(self.tree_data(input)?))),
             "view_plot" => self.t_view(input),
             "channel_summary" => self.t_channels(input).map(ToolOutput::ok),
             "create_gate" => self.t_create(input).map(ToolOutput::ok),
@@ -231,7 +267,8 @@ impl App {
             "rename_population" => self.t_rename(input).map(ToolOutput::ok),
             "delete_population" => self.t_delete(input).map(ToolOutput::ok),
             "apply_to_samples" => self.t_apply(input).map(ToolOutput::ok),
-            "population_stats" => self.t_stats(input).map(ToolOutput::ok),
+            "population_stats" => self.t_stats(input),
+            "review_gate" => self.t_review_gate(input).map(ToolOutput::ok),
             "open_in_app" => self.t_open(input).map(ToolOutput::ok),
             "undo" => self.t_undo(input).map(ToolOutput::ok),
             "open_files" => self.t_open_files(input).map(ToolOutput::ok),
@@ -240,8 +277,11 @@ impl App {
             "export_statistics" => self.t_export_stats(input).map(ToolOutput::ok),
             "set_marker" => self.t_set_marker(input).map(ToolOutput::ok),
             "set_fmo_threshold" => self.t_set_fmo(input).map(ToolOutput::ok),
+            "threshold_from_group" => self.t_threshold_group(input).map(ToolOutput::ok),
             "set_panel" => self.t_set_panel(input).map(ToolOutput::ok),
             "save_analysis_log" => self.t_save_log(input).map(ToolOutput::ok),
+            "read_analysis_steps" => self.t_read_steps(input),
+            "replay_analysis" => self.t_replay(input),
             "new_workspace" => self.t_new_workspace(input).map(ToolOutput::ok),
             "create_boolean" => self.t_boolean(input).map(ToolOutput::ok),
             "fcs_diagnostics" => self.sample_arg(input).map(|si| ToolOutput::ok(crate::fcs_diag::report_among(self.session.samples(), si))),
@@ -254,9 +294,12 @@ impl App {
                     Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_f64()).filter(|&v| v >= 0.0 && (v as usize) < n).map(|v| v as usize).collect(),
                     _ => (0..n).collect(),
                 };
-                self.apply_gating_template(&text_path(input).ok_or("'path' is required")?, &samples, input.get("compensation").and_then(Json::as_bool).unwrap_or(true))
+                let map: std::collections::HashMap<String, String> = input.get("channel_map").and_then(Json::as_obj).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
+                self.apply_gating_template_mapped(&text_path(input).ok_or("'path' is required")?, &samples, input.get("compensation").and_then(Json::as_bool).unwrap_or(true), &map)
             })()
             .map(ToolOutput::ok),
+            "save_certificate" => text_path(input).ok_or_else(|| "'path' is required (.json)".to_string()).and_then(|p| self.write_certificate(&p)).map(ToolOutput::ok),
+            "verify_certificate" => self.t_verify_certificate(input).map(ToolOutput::ok),
             "export_flowjo_workspace" => text_path(input).ok_or_else(|| "'path' is required".to_string()).and_then(|p| self.export_flowjo_workspace(&p)).map(ToolOutput::ok),
             "check_panel" => self.sample_arg(input).map(|si| ToolOutput::ok(self.panel_report(si))),
             "screenshot" => Err("there is no window to take a picture of (headless session); use view_plot".into()),
@@ -285,7 +328,7 @@ impl App {
         }
     }
 
-    fn node_at(&self, sample: usize, path: &[String]) -> R<NodeId> {
+    pub(super) fn node_at(&self, sample: usize, path: &[String]) -> R<NodeId> {
         if path.is_empty() {
             return Ok(GateTree::ROOT);
         }
@@ -341,13 +384,11 @@ impl App {
     }
 
     pub(super) fn scale_of(&self, sample: usize, chan: &str) -> ScaleSpec {
-        let s = self.session.sample(sample);
-        let range = s.channels.iter().position(|c| c == chan).map_or(262_144.0, |i| s.ranges[i]);
-        default_scale(chan, range)
+        self.session.default_scale_of(sample, chan)
     }
 
     /// How cleanly a 2-D gate's outline separates, on its parent's events: " Outline: clean (0.04)." or "".
-    fn outline_note(&mut self, si: usize, node: NodeId) -> String {
+    pub(super) fn outline_note(&mut self, si: usize, node: NodeId) -> String {
         let Some(g) = self.session.gate_of(si, node) else { return String::new() };
         let (Some(y), Some(parent)) = (g.y_chan.clone(), self.session.tree(si).parent(node).ok().flatten()) else { return String::new() };
         let Ok(pts) = self.session.population_points(si, parent, &g.x_chan, &y, &g.x_scale, &g.y_scale) else { return String::new() };
@@ -365,7 +406,7 @@ impl App {
         }
     }
 
-    fn pct_of_parent(&mut self, sample: usize, node: NodeId) -> (usize, f64) {
+    pub(super) fn pct_of_parent(&mut self, sample: usize, node: NodeId) -> (usize, f64) {
         let c = self.session.count(sample, node);
         let parent = self.session.tree(sample).parent(node).ok().flatten().map(|p| self.session.count(sample, p)).unwrap_or(self.session.sample(sample).n_events).max(1);
         (c, 100.0 * c as f64 / parent as f64)
@@ -388,6 +429,30 @@ impl App {
                 if groups.is_empty() { String::new() } else { format!(", groups: {}", groups.join(", ")) }
             ));
         }
+        // FlowJo applies a file's own $SPILLOVER on opening; StreamFLOW does not, so say so where it is seen first
+        // files whose channels are already compensated or unmixed (FlowJo's FJComp- export) are not raw (ALTRA-2)
+        let pre: Vec<usize> = (0..self.session.samples().len()).filter(|&i| self.session.sample(i).comp.is_none() && !self.session.sample(i).precompensated().is_empty()).collect();
+        if let Some(&p0) = pre.first() {
+            let ch = self.session.sample(p0).precompensated();
+            out.push_str(&format!(
+                "ALREADY COMPENSATED: {} of {} sample(s) carry channels compensated or unmixed by the software that wrote them ({} channel(s) such as {}). Gate on those; do not compensate them again. check_compensation judges them as they are (no matrix needed): where each negative population sits and whether it drifts as another marker rises.\n",
+                pre.len(),
+                self.session.samples().len(),
+                ch.len(),
+                ch.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        // a sample made from images alone has no fluorescence to compensate
+        let raw: Vec<usize> = (0..self.session.samples().len()).filter(|&i| self.session.sample(i).comp.is_none() && !self.session.sample(i).unmixed && !pre.contains(&i) && !self.session.sample(i).keywords.contains_key(crate::imaging::IMAGE_SOURCE_KEY)).collect();
+        let with_matrix = raw.iter().filter(|&&i| matches!(self.session.sample(i).embedded_spillover(), Some(Ok(_)))).count();
+        if !raw.is_empty() {
+            out.push_str(&format!(
+                "NOT COMPENSATED: {} of {} sample(s) show raw fluorescence{}. Compensate before gating on fluorescence (apply_compensation embedded uses the files' own matrices; compute_compensation builds one from single-stain controls).\n",
+                raw.len(),
+                self.session.samples().len(),
+                if with_matrix > 0 { format!("; {with_matrix} of them carry a matrix in the file ($SPILLOVER) that is not applied") } else { String::new() }
+            ));
+        }
         let s0 = self.ws.tree_sample.min(self.session.samples().len() - 1);
         let (chs, ranges) = (self.session.sample(s0).channels.clone(), self.session.sample(s0).ranges.clone());
         if let Some(p) = self.panels_text() {
@@ -395,12 +460,22 @@ impl App {
             out.push('\n');
         }
         out.push_str(&format!("Channels (sample {s0}; name, marker, scale used for plots and gates):\n"));
+        let classes = self.session.sample(s0).param_classes();
+        let hide_raw = sf_core::paramclass::hide_raw_by_default(&classes);
         for (i, c) in chs.iter().enumerate() {
-            let scale = match default_scale(c, ranges[i]) {
-                ScaleSpec::Identity => "linear",
-                _ => "logicle",
+            let scale = match self.session.default_scale_of(s0, c) {
+                ScaleSpec::Identity => "linear".to_string(),
+                ScaleSpec::Logicle { .. } if !self.session.scale_defaults.contains_key(c) => "logicle".to_string(),
+                other => other.to_text(),
             };
-            out.push_str(&format!("  {c}{} - {scale}, range {}\n", self.session.marker(c).map(|m| format!(" ({m})")).unwrap_or_default(), fmt_val(ranges[i])));
+            use sf_core::paramclass::ParamClass as P;
+            let kind = match classes.get(i) {
+                Some(P::HwUnmixed) => " [unmixed by the instrument (BD), as written]",
+                Some(P::RawDetector) if hide_raw => " [raw detector, hidden from parameter lists]",
+                Some(P::Imaging) => " [imaging]",
+                _ => "",
+            };
+            out.push_str(&format!("  {c}{} - {scale}, range {}{kind}\n", self.session.marker(c).map(|m| format!(" ({m})")).unwrap_or_default(), fmt_val(ranges[i])));
         }
         if !self.session.fmo_all().is_empty() {
             out.push_str("FMO / control thresholds set: ");
@@ -455,25 +530,15 @@ impl App {
             Some(y) => Some(self.channel_arg(si, y)?),
             None => None,
         };
+        let own = self.axes_arg(input)?;
         let hist = y.is_none();
-        let yc = y.clone().unwrap_or_else(|| x.clone());
-        let (xs, ys) = (self.scale_of(si, &x), self.scale_of(si, &yc));
-        let req = BatchRequest {
-            population: path.clone(),
-            x_chan: x.clone(),
-            y_chan: yc.clone(),
-            x_scale: xs.clone(),
-            y_scale: ys,
-            kind: if hist { PlotKind::Histogram } else { PlotKind::Pseudocolor },
-            style: PlotStyle::default(),
-            samples: vec![si],
-            view: View::FitAll,
-            show_gates: input.get("show_gates").and_then(Json::as_bool).unwrap_or(true),
-            show_fmo: true,
-        };
-        let (common, cells) = collect(&mut self.session, &req)?;
-        let cell = &cells[0];
+        let (req, common, cell, shared_note) = self.view_data(si, &path, &x, y.as_deref(), own, input.get("show_gates").and_then(Json::as_bool).unwrap_or(true))?;
+        let yc = req.y_chan.clone();
+        let xs = req.x_scale.clone();
+        let cell = &cell;
         let pts = cell.points.as_ref().ok_or_else(|| cell.note.clone().unwrap_or_else(|| "nothing to plot".into()))?;
+        // events piled on the chart's edges (FlowJo's "n % of events are on the chart edges")
+        let (edge_text, edge_json) = self.edge_words(si, &path, &x, y.as_deref(), pts, &common.range, hist)?;
         let fig = plot_figure(&PlotSpec {
             width: 420.0,
             height: 380.0,
@@ -504,8 +569,62 @@ impl App {
             t.push_str(&format!("{x} ({} axis) × {yc} ({} axis). ", scale(&xs), scale(&req.y_scale)));
         }
         t.push_str(&gates);
+        t.push_str(&shared_note);
+        t.push('\n');
+        t.push_str(&edge_text);
         self.status = format!("AI agent looked at sample {si} {} ({x}{})", path_text(&path), y.map(|y| format!(" × {y}")).unwrap_or_default());
-        Ok(ToolOutput { text: t, png: Some(png), is_error: false })
+        Ok(ToolOutput { text: t, png: Some(png), is_error: false, data: Some(Json::obj().with("sample", Json::num(si as f64)).with("events", Json::num(cell.events as f64)).with("edges", edge_json)) })
+    }
+
+    /// view_plot's "axes" argument: shared (false, the default) or own (true).
+    pub(super) fn axes_arg(&self, input: &Json) -> R<bool> {
+        match text(input, "axes") {
+            None | Some("shared") => Ok(false),
+            Some("own") => Ok(true),
+            Some(o) => Err(format!("'axes' is \"shared\" or \"own\", not \"{o}\"")),
+        }
+    }
+
+    /// What view_plot draws for one sample: the request, the shared axes, the sample's points and gates, and a note
+    /// on the shared range. One range per channel pair across the samples that have the population (ALTRA-13: each
+    /// sample picked its own, so the same value sat at a different place on each picture); `own` fits this sample.
+    pub(super) fn view_data(&mut self, si: usize, path: &[String], x: &str, y: Option<&str>, own: bool, show_gates: bool) -> R<(BatchRequest, crate::layout::PlotCommon, crate::layout::CellData, String)> {
+        let hist = y.is_none();
+        let yc = y.unwrap_or(x).to_string();
+        let x = x.to_string();
+        let (xs, ys) = (self.scale_of(si, &x), self.scale_of(si, &yc));
+        let mut req = BatchRequest {
+            population: path.to_vec(),
+            x_chan: x.clone(),
+            y_chan: yc.clone(),
+            x_scale: xs,
+            y_scale: ys,
+            kind: if hist { PlotKind::Histogram } else { PlotKind::Pseudocolor },
+            style: PlotStyle::default(),
+            samples: vec![si],
+            view: View::FitAll,
+            show_gates,
+            show_fmo: true,
+        };
+        let mut shared_note = String::new();
+        if !own {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            let has = |s: &crate::sample::LoadedSample| s.channels.contains(&x) && s.channels.contains(&yc);
+            let with: Vec<usize> = (0..self.session.samples().len()).filter(|&s| s != si && has(self.session.sample(s)) && (refs.is_empty() || self.session.tree(s).find(&refs).is_some())).collect();
+            if !with.is_empty() {
+                // at most 24 others, spread over the list, so a 90-sample workspace stays quick
+                let step = with.len().div_ceil(24);
+                let mut pick: Vec<usize> = with.iter().step_by(step).copied().collect();
+                pick.push(si);
+                let all = BatchRequest { samples: pick.clone(), show_gates: false, show_fmo: false, ..req.clone() };
+                if let Ok((c, _)) = collect(&mut self.session, &all) {
+                    req.view = View::Fixed(c.range);
+                    shared_note = format!(" Axes shared with {} other sample(s) of the workspace (axes \"own\" fits this sample alone).", pick.len() - 1);
+                }
+            }
+        }
+        let (common, mut cells) = collect(&mut self.session, &req)?;
+        Ok((req, common, cells.remove(0), shared_note))
     }
 
     fn t_channels(&mut self, input: &Json) -> R<String> {
@@ -545,12 +664,182 @@ impl App {
                 let above = 100.0 * v.iter().filter(|&&x| x > f.level).count() as f64 / v.len() as f64;
                 out.push_str(&format!("    control threshold {} ({}): {above:.1}% above\n", fmt_val(f.level), f.source));
             }
+            // the distribution's shape on the plot's scale: peaks, the valleys between them and how deep they are
+            if let Ok(t) = scale.build() {
+                let d: Vec<f64> = v.iter().map(|&x| t.forward(x)).collect();
+                let min_share = num(input, "min_peak_share").unwrap_or(1.0).clamp(0.0, 50.0) / 100.0;
+                if let Ok(sh) = sf_core::shape::shape(&d, 1.0, min_share, 0.1) {
+                    out.push_str(&format!("    {}\n", shape_text(&sh, &|x| fmt_val(t.inverse(x)))));
+                }
+            }
         }
         Ok(out.trim_end().to_string())
     }
 
-    fn t_stats(&mut self, input: &Json) -> R<String> {
+    /// How much a gate's count depends on exactly where its edge was drawn, its count's confidence interval, and
+    /// (with the same population in other samples) whether this sample's frequency stands out.
+    fn t_review_gate(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let path = path_arg(input, "population")?;
+        let r = self.review_report(si, &path)?;
+        let mut out = format!(
+            "{} in sample {si}: {} of {} parent events = {:.2}% of parent (95% CI {:.2}-{:.2}%, Clopper-Pearson: the counting error alone).\n",
+            path_text(&path),
+            fmt_count(r.n_in),
+            fmt_count(r.n_parent),
+            r.pct,
+            r.ci.0,
+            r.ci.1
+        );
+        out.push_str(&format!("Edge: {}.\n", r.verdict));
+        let moved: Vec<String> = r.moved.iter().map(|&(m, p)| format!("{}{:.0}%: {:.2}%", if m > 0.0 { "out " } else { "in " }, 100.0 * m.abs(), p)).collect();
+        out.push_str(&format!("Count with the edge moved (by % of the axis span; result as % of parent): {}.\n", moved.join(" | ")));
+        out.push_str(&format!(
+            "Within 1% of the edge: {:.2}% of parent events just inside, {:.2}% just outside{}.\n",
+            r.edge_inside,
+            r.edge_outside,
+            if r.looked_at < r.parent_events { format!(" (from a seeded sample of {} of {} events)", fmt_count(r.looked_at), fmt_count(r.parent_events)) } else { String::new() }
+        ));
+        if let Some((med, mad)) = r.spread {
+            let mine = r.freqs.iter().find(|f| f.0 == si).map_or(0.0, |f| f.2);
+            let odd: Vec<String> = r.freqs.iter().filter(|f| f.2.abs() > 3.0).map(|f| format!("sample {} ({:.2}%, robust z {:+.1})", f.0, f.1, f.2)).collect();
+            out.push_str(&format!(
+                "Across {} samples with this population: median {:.2}% of parent (robust SD {:.2}); this sample's robust z {:+.1}. {}",
+                r.freqs.len(),
+                med,
+                mad,
+                mine,
+                if odd.is_empty() { "No sample stands out (|z| > 3).".to_string() } else { format!("Standing out (|z| > 3): {}: look at their plots: the gate may not fit them.", odd.join(", ")) }
+            ));
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    /// The numbers behind `review_gate` for the gate of `path` in sample `si`.
+    pub(crate) fn review_report(&mut self, si: usize, path: &[String]) -> R<GateReview> {
+        if path.is_empty() {
+            return Err("All Events has no gate: name a gated population".into());
+        }
+        let node = self.node_at(si, path)?;
+        let (gate, parent) = {
+            let tree = self.session.tree(si);
+            let gate = match tree.kind(node).map_err(|e| e.to_string())? {
+                NodeKind::Gate(g) => g.clone(),
+                NodeKind::Boolean(_) => return Err(format!("{} is a Boolean combination of other populations: review the gates it combines", path_text(path))),
+                NodeKind::Root => return Err("All Events has no gate".into()),
+            };
+            (gate, tree.parent(node).map_err(|e| e.to_string())?.unwrap_or(GateTree::ROOT))
+        };
+        let on_scale = |app: &mut Self, chan: &str, spec: &ScaleSpec| -> R<Vec<f64>> {
+            let t = spec.build()?;
+            Ok(app.session.population_values(si, parent, chan)?.into_iter().map(|v| t.forward(v)).collect())
+        };
+        let xs = on_scale(self, &gate.x_chan, &gate.x_scale)?;
+        let ys = match &gate.y_chan {
+            Some(y) => Some(on_scale(self, y, &gate.y_scale)?),
+            None => None,
+        };
+        let spread = |v: &[f64]| {
+            let f: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+            if f.is_empty() { 0.0 } else { sf_core::stats::percentile(&f, 99.5) - sf_core::stats::percentile(&f, 0.5) }
+        };
+        let span = (spread(&xs), ys.as_deref().map_or(1.0, spread));
+        let margins = [-0.04, -0.02, -0.01, 0.01, 0.02, 0.04];
+        let r = sf_gating::review::review(&gate, &xs, ys.as_deref(), span, &margins, 200_000, 1)?;
+        let (n_in, n_parent) = (self.session.count(si, node), self.session.count(si, parent));
+        let pct = |c: f64| if n_parent > 0 { 100.0 * c / n_parent as f64 } else { 0.0 };
+        let (lo, hi) = sf_core::ptest::clopper_pearson(n_in as u64, n_parent as u64, 0.95);
+        let share = |c: usize| 100.0 * c as f64 / r.looked_at.max(1) as f64;
+        // the same population across samples: does this one stand out?
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let mut freqs: Vec<(usize, f64, f64)> = Vec::new();
+        for s in 0..self.session.samples().len() {
+            let Some(n) = self.session.tree(s).find(&refs) else { continue };
+            let p = self.session.tree(s).parent(n).ok().flatten().unwrap_or(GateTree::ROOT);
+            let (c, cp) = (self.session.count(s, n), self.session.count(s, p));
+            if cp > 0 {
+                freqs.push((s, 100.0 * c as f64 / cp as f64, 0.0));
+            }
+        }
+        let mut spread = None;
+        if freqs.len() >= 3 {
+            let v: Vec<f64> = freqs.iter().map(|f| f.1).collect();
+            let med = sf_core::stats::median(&v);
+            let mad = 1.4826 * sf_core::stats::median(&v.iter().map(|x| (x - med).abs()).collect::<Vec<_>>());
+            freqs.iter_mut().for_each(|f| f.2 = if mad > 0.0 { (f.1 - med) / mad } else { 0.0 });
+            spread = Some((med, mad));
+        }
+        Ok(GateReview {
+            n_in,
+            n_parent,
+            pct: pct(n_in as f64),
+            ci: (100.0 * lo, 100.0 * hi),
+            verdict: sf_gating::review::verdict(&r).to_string(),
+            moved: r.moved.iter().map(|&(m, c)| (m, pct(c))).collect(),
+            edge_inside: share(r.edge_inside),
+            edge_outside: share(r.edge_outside),
+            looked_at: r.looked_at,
+            parent_events: r.parent_events,
+            freqs,
+            spread,
+        })
+    }
+
+    /// The samples as numbers (structuredContent of get_overview).
+    fn overview_data(&self) -> Json {
+        let samples = (0..self.session.samples().len())
+            .map(|i| {
+                let s = self.session.sample(i);
+                let groups = self.session.groups_of(i).into_iter().filter(|g| g != crate::session::ALL_SAMPLES).map(Json::Str).collect();
+                Json::obj()
+                    .with("index", Json::num(i as f64))
+                    .with("name", Json::Str(s.name.clone()))
+                    .with("events", Json::num(s.n_events as f64))
+                    .with("compensated", Json::Bool(s.comp.is_some()))
+                    .with("unmixed", Json::Bool(s.unmixed))
+                    .with("groups", Json::Arr(groups))
+            })
+            .collect();
+        Json::obj().with("samples", Json::Arr(samples))
+    }
+
+    /// Every population of a sample as numbers (structuredContent of get_gating_tree): path, events, % of parent.
+    fn tree_data(&mut self, input: &Json) -> R<Json> {
+        let si = self.sample_arg(input)?;
+        let nodes = self.session.tree(si).self_and_descendants(GateTree::ROOT).map_err(|e| e.to_string())?;
+        let mut pops = Vec::new();
+        for n in nodes.into_iter().filter(|&n| n != GateTree::ROOT) {
+            let path = self.session.tree(si).path(n).map_err(|e| e.to_string())?;
+            let gate = match self.session.tree(si).kind(n) {
+                Ok(NodeKind::Gate(g)) => describe_gate(g),
+                Ok(_) => "boolean combination".into(),
+                Err(_) => String::new(),
+            };
+            let (c, pct) = self.pct_of_parent(si, n);
+            pops.push(Json::obj().with("path", Json::Arr(path.into_iter().map(Json::Str).collect())).with("events", Json::num(c as f64)).with("pct_parent", Json::num(pct)).with("gate", Json::Str(gate)));
+        }
+        Ok(Json::obj().with("sample", Json::num(si as f64)).with("events", Json::num(self.session.sample(si).n_events as f64)).with("populations", Json::Arr(pops)))
+    }
+
+    fn t_stats(&mut self, input: &Json) -> R<ToolOutput> {
         let t = self.stats_rows(input)?;
+        // the table as numbers too: undefined values are null, a population a sample lacks is "absent"
+        let rows = t
+            .rows
+            .iter()
+            .map(|(sample, pop, cells)| {
+                let mut values = Json::obj();
+                for (h, c) in t.header.iter().zip(cells) {
+                    values = values.with(h, match c {
+                        StatCell::Absent => Json::Str("absent".into()),
+                        StatCell::Undefined => Json::Null,
+                        StatCell::Value(v) => Json::num(*v),
+                    });
+                }
+                Json::obj().with("sample", Json::Str(sample.clone())).with("population", Json::Str(pop.clone())).with("values", values)
+            })
+            .collect();
+        let data = Json::obj().with("columns", Json::Arr(t.header.iter().cloned().map(Json::Str).collect())).with("rows", Json::Arr(rows));
         let mut out = format!("sample\tpopulation\t{}\n", t.header.join("\t"));
         for (sample, pop, cells) in &t.rows {
             let cells: Vec<String> = cells
@@ -565,7 +854,7 @@ impl App {
                 .collect();
             out.push_str(&format!("{sample}\t{pop}\t{}\n", cells.join("\t")));
         }
-        Ok(out.trim_end().to_string())
+        Ok(ToolOutput::ok(out.trim_end()).with_data(data))
     }
 
     /// The numbers behind `population_stats` / `export_statistics`, unformatted.
@@ -711,8 +1000,8 @@ impl App {
         let saved = std::mem::replace(&mut self.session.draw_target, crate::session::DrawTarget::ThisSample);
         let made = self.create_nodes(si, parent, &parent_path, &kind, &x, y.as_deref(), input);
         self.session.draw_target = saved;
-        let made = made?;
-        let mut out = String::new();
+        let (made, note) = made?;
+        let mut out = note.map(|n| format!("{n}\n")).unwrap_or_default();
         for &n in &made {
             let (c, pct) = self.pct_of_parent(si, n);
             let name = self.session.tree(si).name(n).unwrap_or("?").to_string();
@@ -737,8 +1026,10 @@ impl App {
 
     /// The populations one create_gate call makes, in its own sample.
     #[allow(clippy::too_many_arguments)]
-    fn create_nodes(&mut self, si: usize, parent: NodeId, parent_path: &[String], kind: &str, x: &str, y: Option<&str>, input: &Json) -> R<Vec<NodeId>> {
-        Ok(if kind == "bisector" {
+    fn create_nodes(&mut self, si: usize, parent: NodeId, parent_path: &[String], kind: &str, x: &str, y: Option<&str>, input: &Json) -> R<(Vec<NodeId>, Option<String>)> {
+        // what the reply adds about how the gate was placed (fitted curliness, peaks, percentile edges)
+        let mut note: Option<String> = None;
+        let ids = if kind == "bisector" {
             let xs = self.scale_of(si, x);
             let cx = xs.build()?.forward(need(input, "x")?);
             self.session.add_bisector(si, parent, x, &xs, cx)?
@@ -747,6 +1038,63 @@ impl App {
             let (xs, ys) = (self.scale_of(si, x), self.scale_of(si, yc));
             let (cx, cy) = (xs.build()?.forward(need(input, "x")?), ys.build()?.forward(need(input, "y")?));
             self.session.add_quadrants(si, parent, (x, &xs), (yc, &ys), cx, cy)?
+        } else if kind == "curly_quadrant" {
+            let yc = y.ok_or("a curly quadrant needs 'y_channel'")?;
+            let (xs, ys) = (self.scale_of(si, x), self.scale_of(si, yc));
+            let (cx, cy) = (xs.build()?.forward(need(input, "x")?), ys.build()?.forward(need(input, "y")?));
+            let made = self.session.add_curly_quads(si, parent, (x, &xs), (yc, &ys), cx, cy, num(input, "curliness_x"), num(input, "curliness_y"))?;
+            note = Some(curly_note(&made));
+            made.nodes
+        } else if kind == "auto_quadrant" {
+            let yc = y.ok_or("an automatic quadrant needs 'y_channel'")?;
+            let (xs, ys) = (self.scale_of(si, x), self.scale_of(si, yc));
+            let curly = input.get("curly").and_then(Json::as_bool).unwrap_or(false);
+            let (ids, (dx, dy), made) = self.session.auto_quadrant(si, parent, (x, &xs), (yc, &ys), curly)?;
+            note = Some(format!("Crosshair at the valleys: {x} = {}, {yc} = {}.{}", fmt_val(dx), fmt_val(dy), made.as_ref().map(curly_note).map(|n| format!(" {n}")).unwrap_or_default()));
+            ids
+        } else if kind == "merged_quadrant" {
+            let pair = input.get("bisectors").and_then(Json::as_arr).filter(|a| a.len() == 2).ok_or("a merged quadrant needs 'bisectors': [[path of a half of the x bisector], [path of a half of the y bisector]]")?;
+            let mut nodes = Vec::new();
+            for p in pair {
+                let path: Vec<String> = p.as_arr().ok_or("each bisector is a population path (a list of names)")?.iter().filter_map(|s| s.as_str().map(str::to_string)).collect();
+                nodes.push(self.node_at(si, &path)?);
+            }
+            let curly = input.get("curly").and_then(Json::as_bool).unwrap_or(false);
+            let (ids, made) = self.session.merge_bisectors(si, nodes[0], nodes[1], curly)?;
+            if let Some(m) = made {
+                note = Some(curly_note(&m));
+            }
+            ids
+        } else if kind == "peaks" {
+            let xs = self.scale_of(si, x);
+            let max = num(input, "max_peaks").unwrap_or(8.0).clamp(2.0, 32.0) as usize;
+            let (ids, peaks) = self.session.add_peak_gates(si, parent, x, &xs, max)?;
+            note = Some(format!("{} peak(s) at {} (data values); gates meet at the valleys between them and hold every event.", peaks.len(), peaks.iter().map(|&p| fmt_val(p)).collect::<Vec<_>>().join(", ")));
+            ids
+        } else if kind == "percentile" || kind == "tethered" {
+            let name = text(input, "name").ok_or("'name' is required")?.to_string();
+            let xs = self.scale_of(si, x);
+            let id = if kind == "percentile" {
+                self.session.add_percentile_gate(si, parent, x, &xs, num(input, "low_percentile").unwrap_or(0.0), num(input, "high_percentile").unwrap_or(100.0), &name)?
+            } else {
+                self.session.add_tethered_gate(si, parent, x, &xs, need(input, "percentile")?, num(input, "factor").unwrap_or(1.0), &name)?
+            };
+            let g = self.session.gate_of(si, id).ok_or("the gate is gone")?;
+            let t = g.x_scale.build()?;
+            let edge = |v: f64| if v.abs() >= 1e250 { "open".to_string() } else { fmt_val(t.inverse(v)) };
+            let mut n = format!("Edges on this sample: {} to {} (data values); they are recomputed from the parent on every sample it is applied to.", edge(g.xs[0]), edge(g.xs[1]));
+            // a factor times a percentile at or below zero moves the edge the wrong way: 2 x a median of -31.6 is -63.2,
+            // below the median, and the gate keeps more than half the events, not fewer (uncompensated BV421 on a
+            // Treg tube, 2026-12-10)
+            if kind == "tethered" {
+                let factor = num(input, "factor").unwrap_or(1.0);
+                let lo = g.xs[0];
+                if lo.abs() < 1e250 && factor != 1.0 && t.inverse(lo) <= 0.0 {
+                    n.push_str(&format!(" Note: the parent's P{} on this sample is at or below zero, so {factor} x it lies {} it, not {}; a tethered gate is meant for a percentile above zero (compensate first, or tie it to a higher percentile).", fmt_val(num(input, "percentile").unwrap_or(50.0)), if factor > 1.0 { "below" } else { "above" }, if factor > 1.0 { "above" } else { "below" }));
+                }
+            }
+            note = Some(n);
+            vec![id]
         } else {
             let name = text(input, "name").ok_or("'name' is required")?.to_string();
             let taken = self.session.tree(si).children(parent).map(|c| c.iter().any(|&k| self.session.tree(si).name(k).ok() == Some(name.as_str()))).unwrap_or(false);
@@ -755,7 +1103,53 @@ impl App {
             }
             let gate = self.gate_from(si, kind, x, y, input)?;
             vec![self.session.paste_gate(si, parent, gate, &name)?]
-        })
+        };
+        Ok((ids, note))
+    }
+
+    /// A curly quad moves by its centre (`x`, `y`, data values) and re-bends by `curliness_x` / `curliness_y`; its
+    /// four populations change together (one undo step). Other samples' copies are left as they are.
+    fn edit_curly(&mut self, si: usize, node: NodeId, path: &[String], old: &Gate, input: &Json) -> R<String> {
+        let (tx, ty) = (old.x_scale.build()?, old.y_scale.build()?);
+        let (cx, cy) = (num(input, "x").map(|v| tx.forward(v)), num(input, "y").map(|v| ty.forward(v)));
+        let (kx, ky) = (num(input, "curliness_x"), num(input, "curliness_y"));
+        if [cx, cy, kx, ky].iter().all(Option::is_none) {
+            return Err("a curly quadrant is changed by its centre 'x', 'y' (data values) and/or 'curliness_x', 'curliness_y' (0 = straight)".into());
+        }
+        let set = self.session.curly_set(si, node);
+        let before: Vec<usize> = set.iter().map(|&k| self.session.count(si, k)).collect();
+        self.session.edit_curly_quads(si, node, cx, cy, kx, ky)?;
+        let now = self.session.gate_of(si, node).ok_or("the curly quadrant is gone")?;
+        let parent = path[..path.len().saturating_sub(1)].to_vec();
+        let mut out = format!("Changed the curly quadrant under \"{}\" on sample {si}: centre {} = {}, {} = {}; curliness {} (upper arm), {} (right arm).\n", path_text(&parent), old.x_chan, fmt_val(tx.inverse(now.xs[0])), old.y_chan.clone().unwrap_or_default(), fmt_val(ty.inverse(now.ys[0])), fmt_val(now.xs[1]), fmt_val(now.ys[1]));
+        for (&k, b) in set.iter().zip(before) {
+            let name = self.session.tree(si).name(k).unwrap_or("?").to_string();
+            let (_, pct) = self.pct_of_parent(si, k);
+            out.push_str(&format!("  \"{name}\": {} → {} events ({pct:.2}% of parent)\n", fmt_count(b), fmt_count(self.session.count(si, k))));
+        }
+        self.status = format!("AI agent changed a curly quadrant under '{}' on sample {si}. Ctrl+Z to undo.", path_text(&parent));
+        Ok(out.trim_end().to_string())
+    }
+
+    /// A percentile gate takes new `low_percentile` / `high_percentile`; a tethered gate a new `percentile` / `factor`.
+    fn edit_dynamic(&mut self, si: usize, node: NodeId, path: &[String], old: &Gate, input: &Json) -> R<String> {
+        let mut g = old.clone();
+        g.kind = match old.kind {
+            GateKind::Percentile { lo, hi } => GateKind::Percentile { lo: num(input, "low_percentile").unwrap_or(lo), hi: num(input, "high_percentile").unwrap_or(hi) },
+            GateKind::Tethered { pct, factor } => GateKind::Tethered { pct: num(input, "percentile").unwrap_or(pct), factor: num(input, "factor").unwrap_or(factor) },
+            _ => unreachable!(),
+        };
+        if g.kind == old.kind {
+            return Err("give the new 'low_percentile' / 'high_percentile' (percentile gate) or 'percentile' / 'factor' (tethered gate)".into());
+        }
+        let before = self.session.count(si, node);
+        let after = self.session.edit_gate(si, node, g)?;
+        let (_, pct) = self.pct_of_parent(si, node);
+        let now = self.session.gate_of(si, node).ok_or("the gate is gone")?;
+        let t = now.x_scale.build()?;
+        let edge = |v: f64| if v.abs() >= 1e250 { "open".to_string() } else { fmt_val(t.inverse(v)) };
+        self.status = format!("AI agent changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(path));
+        Ok(format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent); edges here {} to {} (data values).", path_text(path), fmt_count(before), fmt_count(after), edge(now.xs[0]), edge(now.xs[1])))
     }
 
     fn t_edit(&mut self, input: &Json) -> R<String> {
@@ -763,12 +1157,34 @@ impl App {
         let path = path_arg(input, "population")?;
         let node = self.node_at(si, &path)?;
         let old = self.session.gate_of(si, node).ok_or("that population has no gate to edit (All Events or a boolean)")?;
+        if input.get("clone_same_named").and_then(Json::as_bool) == Some(true) {
+            let geometry = ["x", "y", "x_min", "x_max", "y_min", "y_max", "vertices", "angle_degrees", "curliness_x", "curliness_y", "low_percentile", "high_percentile", "percentile", "factor"];
+            if geometry.iter().any(|k| input.get(k).is_some()) {
+                return Err("clone_same_named copies the gate as it is now: call edit_gate once to change it, then again with only clone_same_named".into());
+            }
+            let changed = self.session.sync_same_named(si, node)?;
+            if changed.is_empty() {
+                return Ok(format!("No other gate named \"{}\" with the same type and channels differs from it in sample {si}; nothing changed.", path.last().map_or("", String::as_str)));
+            }
+            let lines: Vec<String> = changed
+                .iter()
+                .map(|&k| {
+                    let p = self.session.tree(si).path(k).unwrap_or_default();
+                    let (c, pct) = self.pct_of_parent(si, k);
+                    format!("  {}: {} events ({pct:.2}% of parent)", path_text(&p), fmt_count(c))
+                })
+                .collect();
+            self.status = format!("AI agent cloned '{}' onto {} same-named gate(s) on sample {si}. Ctrl+Z to undo.", path_text(&path), changed.len());
+            return Ok(format!("Cloned \"{}\" onto {} same-named gate(s) in sample {si} (one undo step):\n{}", path_text(&path), changed.len(), lines.join("\n")));
+        }
         let kind = match old.kind {
             GateKind::Rectangle => "rectangle",
             GateKind::Interval => "interval",
             GateKind::Ellipse => "ellipse",
             GateKind::Polygon => "polygon",
             GateKind::Quadrant(_) => return self.edit_quadrant(si, node, &path, &old, input),
+            GateKind::CurlyQuad(_) => return self.edit_curly(si, node, &path, &old, input),
+            GateKind::Percentile { .. } | GateKind::Tethered { .. } => return self.edit_dynamic(si, node, &path, &old, input),
             GateKind::Indexed(_) => return Err("an event-list population has no geometry to edit".into()),
         };
         let mut g = self.gate_from(si, kind, &old.x_chan.clone(), old.y_chan.clone().as_deref(), input)?;
@@ -784,6 +1200,10 @@ impl App {
         let (_, pct) = self.pct_of_parent(si, node);
         self.status = format!("AI agent changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(&path));
         let mut out = format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent).{}", path_text(&path), fmt_count(before), fmt_count(after), self.outline_note(si, node));
+        if let Some(note) = self.edit_through_group(si, node, input)? {
+            out.push_str(&note);
+            return Ok(out);
+        }
         if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) {
             let mut done = Vec::new();
             for (s, n) in copies {
@@ -804,16 +1224,40 @@ impl App {
 
     /// Other samples holding a copy of the gate at `path` (same population path, same gate type, same channels),
     /// e.g. made by apply_to_samples: an edit on one sample does not reach them unless the agent asks for it.
+    ///
+    /// A group-owned gate's copies are that group's members only; a sample whose gate another group owns keeps its
+    /// own on purpose (batch-specific positions) and is never a "copy left" (ALTRA-23).
     fn gate_copies(&self, si: usize, path: &[String], old: &Gate) -> Vec<(usize, NodeId)> {
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let owner = self.session.tree(si).find(&refs).and_then(|n| self.session.gate_owner(si, n)).map(|o| o.group);
+        let members = owner.as_deref().map(|g| self.session.member_indices(g));
         (0..self.session.samples().len())
             .filter(|&s| s != si)
+            .filter(|s| members.as_ref().map_or(true, |m| m.contains(s)))
+            .filter(|&s| match self.session.tree(s).find(&refs).and_then(|n| self.session.gate_owner(s, n)) {
+                Some(o) => Some(&o.group) == owner.as_ref(),
+                None => owner.is_none(),
+            })
             .filter_map(|s| {
                 let n = self.session.tree(s).find(&refs)?;
                 let g = self.session.gate_of(s, n)?;
                 (std::mem::discriminant(&g.kind) == std::mem::discriminant(&old.kind) && g.x_chan == old.x_chan && g.y_chan == old.y_chan).then_some((s, n))
             })
             .collect()
+    }
+
+    /// A gate a group owns follows an edit through the group (every member gets it, ALTRA-22), unless the agent asked
+    /// for this sample only. Returns the line to add to the answer.
+    fn edit_through_group(&mut self, si: usize, node: NodeId, input: &Json) -> R<Option<String>> {
+        let Some(o) = self.session.gate_owner(si, node) else { return Ok(None) };
+        if input.get("only_this_sample").and_then(Json::as_bool).unwrap_or(false) {
+            return Ok(Some(format!("
+Only sample {si} changed (only_this_sample): its copy now differs from the group '{}' version; revert or update the group in the app, or edit again without only_this_sample.", o.group)));
+        }
+        let n = self.session.update_group_from(si, node)?;
+        let name = if o.group == crate::session::ALL_SAMPLES { "all samples".to_string() } else { format!("group '{}'", o.group) };
+        Ok(Some(format!("
+The gate belongs to {name}: the same change was made on its {n} other member(s). Read their counts with population_stats.")))
     }
 
     /// "Only sample N changed": the copies on other samples that still differ from the edited gate.
@@ -846,6 +1290,10 @@ impl App {
         }
         self.status = format!("AI agent moved a quadrant under '{}' on sample {si}. Ctrl+Z to undo.", path_text(&parent));
         let now = self.session.gate_of(si, node).ok_or("the quadrant is gone")?;
+        if let Some(note) = self.edit_through_group(si, node, input)? {
+            out.push_str(note.trim_start());
+            return Ok(out.trim_end().to_string());
+        }
         if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) {
             let mut done = Vec::new();
             for (s, n) in copies {
@@ -883,20 +1331,20 @@ impl App {
                 return Err("All Events cannot be deleted".into());
             }
             let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-            let mut gone = Vec::new();
-            for s in 0..self.session.samples().len() {
+            // counted before and after: deleting a group-owned copy removes it from the whole group at once, and
+            // counting the calls reported 3 samples for a gate on 90 (ALTRA-24)
+            let had: Vec<usize> = (0..self.session.samples().len()).filter(|&s| self.session.tree(s).find(&refs).is_some()).collect();
+            for s in had.clone() {
                 let Some(node) = self.session.tree(s).find(&refs) else { continue };
-                let r = match self.session.gate_owner(s, node) {
+                let _ = match self.session.gate_owner(s, node) {
                     Some(_) => self.session.delete_from_group(s, node, crate::session::GroupDelete::Entirely).map(|_| ()),
                     None => self.session.delete(s, node).map(|_| ()),
                 };
-                if r.is_ok() {
-                    gone.push(s);
-                }
             }
-            if gone.is_empty() {
+            if had.is_empty() {
                 return Err(format!("no sample has \"{}\"", path_text(&path)));
             }
+            let gone: Vec<usize> = had.into_iter().filter(|&s| self.session.tree(s).find(&refs).is_none()).collect();
             self.status = format!("AI agent deleted '{}' from {} sample(s).", path_text(&path), gone.len());
             return Ok(format!("Deleted \"{}\" (and what was gated below it) from {} sample(s): {:?}. Each sample can undo its own.", path_text(&path), gone.len(), gone));
         }
@@ -952,7 +1400,64 @@ impl App {
         if !skipped.is_empty() {
             out.push_str(&format!(" Not placed: {}.", skipped.join("; ")));
         }
+        // members that did not receive it: they lack the parent population (ALTRA-37: skipped silently)
+        let parent = &path[..path.len().saturating_sub(1)];
+        let missing: Vec<String> = self.session.member_indices(&group).into_iter().filter(|&s| s != si && self.node_at(s, path).is_err()).map(|s| format!("{s} {}", self.session.sample(s).name)).collect();
+        if !missing.is_empty() {
+            out.push_str(&format!(
+                " {} member(s) did not receive it because they have no \"{}\" to put it under: {}{}. Apply the parent first (apply_to_samples with include_children), or gate them on their own.",
+                missing.len(),
+                if parent.is_empty() { "All Events".to_string() } else { path_text(parent) },
+                missing.iter().take(10).cloned().collect::<Vec<_>>().join(", "),
+                if missing.len() > 10 { ", ..." } else { "" }
+            ));
+        }
+        // the copies whose share of the parent is far from the source's: a control tube, another panel, or a gate
+        // that does not fit that sample (validation 2026-12-06: CD69 tubes at 9% against 65% went unnoticed)
+        let mut paths = vec![path.to_vec()];
+        if children {
+            let tree = self.session.tree(si);
+            let mut stack = tree.children(node).map(|c| c.to_vec()).unwrap_or_default();
+            while let Some(c) = stack.pop() {
+                if let Ok(p) = tree.path(c) {
+                    paths.push(p);
+                }
+                stack.extend(tree.children(c).map(|k| k.to_vec()).unwrap_or_default());
+            }
+        }
+        let members = self.session.member_indices(&group);
+        let far = self.share_outliers(si, &paths, &members);
+        if !far.is_empty() {
+            const SHOWN: usize = 12;
+            let more = if far.len() > SHOWN { format!(" and {} more", far.len() - SHOWN) } else { String::new() };
+            out.push_str(&format!(
+                " Check these copies: their share of the parent is far from sample {si}'s (20 points or 3-fold apart): {}{more}. A control tube, another panel or a gate that does not fit the sample are the usual causes; view_plot them.",
+                far.into_iter().take(SHOWN).collect::<Vec<_>>().join("; ")
+            ));
+        }
         Ok(out)
+    }
+
+    /// For each population path, the member samples where it holds a share of its parent far from the source
+    /// sample's: 20 percentage points apart, or 3-fold apart when the larger share is at least 1%.
+    fn share_outliers(&mut self, si: usize, paths: &[Vec<String>], members: &[usize]) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in paths {
+            let Ok(src) = self.node_at(si, p) else { continue };
+            let (_, ref_pct) = self.pct_of_parent(si, src);
+            for &s in members {
+                if s == si {
+                    continue;
+                }
+                let Ok(n) = self.node_at(s, p) else { continue };
+                let (_, pct) = self.pct_of_parent(s, n);
+                let (hi, lo) = (pct.max(ref_pct), pct.min(ref_pct));
+                if (pct - ref_pct).abs() >= 20.0 || (hi >= 1.0 && hi / lo.max(0.01) >= 3.0) {
+                    out.push(format!("sample {s} ({}) {} {pct:.1}% against {ref_pct:.1}%", self.session.sample(s).name, path_text(p)));
+                }
+            }
+        }
+        out
     }
 
     fn t_apply(&mut self, input: &Json) -> R<String> {
@@ -1083,6 +1588,111 @@ impl App {
 
     /// An FMO tube's percentile as the channel's positivity threshold, recorded for the app (plots draw it, get_overview
     /// lists it, cluster naming uses it), with the share above it in the same population of every stained sample.
+    /// A positivity threshold from a group of control tubes pooled (e.g. the unstimulated tubes), per stratum (e.g. per
+    /// batch), and optionally a bisector at it in every sample of that stratum (ALTRA-16: done by hand per tube).
+    fn t_threshold_group(&mut self, input: &Json) -> R<String> {
+        let group = text(input, "group").ok_or("'group' is required: the sample group of control tubes (e.g. the unstimulated tubes)")?.to_string();
+        if self.session.group(&group).is_none() {
+            return Err(format!("there is no sample group '{group}'"));
+        }
+        let controls = self.session.member_indices(&group);
+        if controls.is_empty() {
+            return Err(format!("the group '{group}' has no loaded samples"));
+        }
+        let path = path_arg(input, "population")?;
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let ch = self.channel_arg(controls[0], text(input, "channel").ok_or("'channel' is required")?)?;
+        let pct = input.get("percentile").and_then(Json::as_f64).unwrap_or(99.0);
+        if !(0.0..=100.0).contains(&pct) {
+            return Err("the percentile must be between 0 and 100".into());
+        }
+        let place = input.get("place_bisectors").and_then(Json::as_bool).unwrap_or(false);
+        let all: Vec<usize> = (0..self.session.samples().len()).collect();
+        let strata: Vec<(String, Vec<usize>)> = match input.get("strata").and_then(Json::as_arr) {
+            Some(a) if !a.is_empty() => a
+                .iter()
+                .map(|v| {
+                    let g = v.as_str().ok_or("strata are sample group names")?;
+                    if self.session.group(g).is_none() {
+                        return Err(format!("there is no sample group '{g}'"));
+                    }
+                    Ok((g.to_string(), self.session.member_indices(g)))
+                })
+                .collect::<R<_>>()?,
+            _ => vec![("all samples".to_string(), all.clone())],
+        };
+        for i in 0..strata.len() {
+            for j in i + 1..strata.len() {
+                if let Some(s) = strata[i].1.iter().find(|s| strata[j].1.contains(s)) {
+                    return Err(format!("sample {s} is in both '{}' and '{}': strata must not overlap", strata[i].0, strata[j].0));
+                }
+            }
+        }
+        let label = self.session.channel_label(&ch);
+        let mut out = format!("{label} threshold = the {pct}th percentile of \"{}\" pooled over the '{group}' tubes{}:\n", path_text(&path), if strata.len() > 1 { ", per stratum" } else { "" });
+        let mut placed = 0;
+        let mut problems: Vec<String> = Vec::new();
+        for (name, members) in &strata {
+            let tubes: Vec<usize> = controls.iter().copied().filter(|c| members.contains(c)).collect();
+            let mut pooled = Vec::new();
+            let mut used = 0;
+            for &t in &tubes {
+                if !self.session.sample(t).channels.contains(&ch) {
+                    continue;
+                }
+                let node = if refs.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(t).find(&refs) };
+                if let Some(nd) = node {
+                    if let Ok(v) = self.session.population_values(t, nd, &ch) {
+                        if !v.is_empty() {
+                            pooled.extend(v);
+                            used += 1;
+                        }
+                    }
+                }
+            }
+            if pooled.len() < 100 {
+                out.push_str(&format!("  {name}: not set: {} event(s) from {used} of {} control tube(s), fewer than 100\n", pooled.len(), tubes.len()));
+                continue;
+            }
+            let level = sf_core::stats::percentile(&pooled, pct);
+            out.push_str(&format!("  {name}: {} (from {} events of {used} tube(s))\n", fmt_val(level), fmt_count(pooled.len())));
+            if place {
+                for &s in members {
+                    let node = if refs.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(s).find(&refs) };
+                    let Some(nd) = node else { continue };
+                    if !self.session.sample(s).channels.contains(&ch) {
+                        continue;
+                    }
+                    let sc = self.scale_of(s, &ch);
+                    let at = sc.build()?.forward(level);
+                    // each sample gets its own stratum's cut: not copied to the draw target's group, which would put
+                    // the first sample's cut in every sample
+                    let target = std::mem::replace(&mut self.session.draw_target, crate::session::DrawTarget::ThisSample);
+                    let r = self.session.add_bisector(s, nd, &ch, &sc, at);
+                    self.session.draw_target = target;
+                    match r {
+                        Ok(_) => placed += 1,
+                        Err(e) => problems.push(format!("{s} {}: {e}", self.session.sample(s).name)),
+                    }
+                }
+            }
+        }
+        if place {
+            let outside: Vec<usize> = all.iter().copied().filter(|s| !strata.iter().any(|(_, m)| m.contains(s))).collect();
+            out.push_str(&format!("Bisectors placed under \"{}\" in {placed} sample(s), each at its own stratum's threshold.", path_text(&path)));
+            if !problems.is_empty() {
+                out.push_str(&format!(" Not placed: {}.", problems.join("; ")));
+            }
+            if !outside.is_empty() && strata.len() > 1 {
+                out.push_str(&format!(" Not in any stratum, so not gated: sample(s) {}.", outside.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")));
+            }
+            self.status = format!("AI agent placed {label} bisectors from the '{group}' tubes in {placed} sample(s).");
+        } else {
+            out.push_str("Nothing was changed; place_bisectors true puts a bisector at each stratum's threshold in its samples.");
+        }
+        Ok(out.trim_end().to_string())
+    }
+
     fn t_set_fmo(&mut self, input: &Json) -> R<String> {
         let si = self.sample_arg(input)?;
         let path = path_arg(input, "population")?;
@@ -1090,22 +1700,55 @@ impl App {
         let ch = self.channel_arg(si, text(input, "channel").ok_or("'channel' is required")?)?;
         let pct = input.get("percentile").and_then(Json::as_f64).unwrap_or(99.5);
         let name = self.session.sample(si).name.clone();
-        let fmo_like = name.to_ascii_lowercase().contains("fmo") || crate::positivity::looks_like_control_tube(&name);
+        let fmo_like = crate::positivity::is_fmo_name(&name) || crate::positivity::looks_like_control_tube(&name);
         let level = self.session.set_fmo_from_population(si, node, &ch, pct)?;
         let mut out = format!("FMO threshold for {} = {} (the {pct}th percentile of {} events of \"{}\" in sample {si} {name}).", self.session.channel_label(&ch), fmt_val(level), fmt_count(self.session.count(si, node)), path_text(&path));
         if !fmo_like {
             out.push_str(" Caution: this sample is not named as an FMO or control tube; a threshold from a stained sample is not an FMO threshold.");
         }
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-        let mut rows = Vec::new();
+        // each gate's share of its parent along the path, in percent
+        let shares = |session: &mut crate::session::Session, s: usize| -> Option<Vec<(f64, usize)>> {
+            let nodes: Vec<_> = (0..=refs.len()).map(|k| session.tree(s).find(&refs[..k])).collect::<Option<_>>()?;
+            let counts: Vec<usize> = nodes.iter().map(|&n| session.count(s, n)).collect();
+            Some(counts.windows(2).map(|w| (if w[0] > 0 { 100.0 * w[1] as f64 / w[0] as f64 } else { 0.0 }, w[0])).collect())
+        };
+        let mine = shares(&mut self.session, si);
+        let (mut rows, mut settings, mut misfit) = (Vec::new(), Vec::new(), Vec::new());
         for s in 0..self.session.samples().len() {
             if s == si || crate::positivity::is_control_sample(self.session.sample(s)) || !self.session.sample(s).channels.contains(&ch) {
                 continue;
             }
             let Some(n) = self.session.tree(s).find(&refs) else { continue };
+            let sname = self.session.sample(s).name.trim_end_matches(".fcs").to_string();
             if let Some(f) = self.session.fraction_above_fmo(s, n, &ch) {
-                rows.push(format!("  {s} {}: {:.2} %", self.session.sample(s).name.trim_end_matches(".fcs"), 100.0 * f));
+                rows.push(format!("  {s} {sname}: {:.2} %", 100.0 * f));
             }
+            // validation M-3: a control recorded at other detector settings does not describe this sample
+            if let Some(d) = crate::fcs_diag::settings_differ(self.session.sample(si), self.session.sample(s)).filter(|d| !d.is_empty()) {
+                let more = if d.len() > 4 { format!(", and {} more", d.len() - 4) } else { String::new() };
+                settings.push(format!("{s} {sname} ({}{more})", d[..d.len().min(4)].join(", ")));
+            }
+            // ... and gates that hold a very different share of their parent in the control do not fit it
+            if let (Some(a), Some(b)) = (&mine, shares(&mut self.session, s)) {
+                for (k, ((pa, na), (pb, nb))) in a.iter().zip(&b).enumerate() {
+                    let (hi, lo) = (pa.max(*pb), pa.min(*pb));
+                    if *na >= 50 && *nb >= 50 && hi >= 5.0 && hi >= 2.0 * lo {
+                        misfit.push(format!("\"{}\" holds {pa:.1} % of its parent here, {pb:.1} % in {s} {sname}", refs[k]));
+                        break;
+                    }
+                }
+            }
+        }
+        if !settings.is_empty() {
+            out.push_str(&format!(
+                "\nCAUTION: this control was recorded at different detector settings from {} stained sample(s): {}. A threshold from it does not carry over to them; use a control recorded with the samples (fcs_diagnostics lists the settings).",
+                settings.len(),
+                settings.join("; ")
+            ));
+        }
+        if !misfit.is_empty() {
+            out.push_str(&format!("\nCAUTION: the gates may not fit this control tube: {}. View the gates on this tube before trusting the threshold.", misfit.join("; ")));
         }
         if !rows.is_empty() {
             out.push_str(&format!("\nAbove it, in \"{}\" of each stained sample:\n{}", path_text(&path), rows.join("\n")));
@@ -1163,23 +1806,118 @@ impl App {
         let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required")?);
         let table = self.stats_rows(input)?;
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        let bytes = if ext == "xlsx" { crate::office::xlsx("Statistics", &table.to_cells())? } else { table.to_csv().into_bytes() };
+        let bytes = if ext == "xlsx" { crate::office::xlsx_sheets(&self.stats_workbook(input, &table)?)? } else { table.to_csv().into_bytes() };
         std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-        Ok(format!("Wrote {} row(s) to {}.", table.rows.len(), path.display()))
+        Ok(format!(
+            "Wrote {} row(s) to {}{}.",
+            table.rows.len(),
+            path.display(),
+            if ext == "xlsx" { " (sheets: Statistics, Definitions, Samples with each file's SHA-256, Hierarchy, About with the methods)" } else { "" }
+        ))
+    }
+
+    /// The sheets of an exported statistics workbook (plan A9): the numbers, what each statistic is, the files they
+    /// came from (with SHA-256, so a reader can check they have the same data), every population's gate, and the
+    /// methods.
+    fn stats_workbook(&mut self, input: &Json, table: &StatRows) -> R<Vec<(String, Vec<Vec<crate::office::Cell>>)>> {
+        use crate::office::Cell;
+        let t = |s: &str| Cell::Text(s.to_string());
+        let n = self.session.samples().len();
+        let samples: Vec<usize> = match input.get("samples").and_then(Json::as_arr) {
+            Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_f64()).filter(|&x| x >= 0.0 && (x as usize) < n).map(|x| x as usize).collect(),
+            _ => (0..n).collect(),
+        };
+        let mut defs = vec![vec![t("statistic"), t("code"), t("definition")]];
+        for m in input.get("metrics").and_then(Json::as_arr).unwrap_or(&[]) {
+            if let Ok(metric) = parse_metric(m.as_str().unwrap_or("")) {
+                defs.push(vec![Cell::Text(metric.label()), Cell::Text(metric.code().unwrap_or_default()), Cell::Text(metric.definition())]);
+            }
+        }
+        let mut files = vec![vec![t("sample"), t("name"), t("file"), t("events"), t("SHA-256")]];
+        for &si in &samples {
+            let s = self.session.sample(si);
+            let (file, hash) = match &s.path {
+                Some(p) => (p.display().to_string(), crate::methods_refs::file_sha256(p).unwrap_or_else(|| "could not read the file".into())),
+                None => ("(not from a file)".to_string(), String::new()),
+            };
+            files.push(vec![Cell::Num(si as f64), Cell::Text(s.name.clone()), Cell::Text(file), Cell::Num(s.n_events as f64), Cell::Text(hash)]);
+        }
+        let mut hier = vec![vec![t("sample"), t("population"), t("gate"), t("x channel"), t("y channel"), t("count"), t("% of parent")]];
+        for &si in &samples {
+            let name = self.session.sample(si).name.clone();
+            let nodes = self.session.tree(si).self_and_descendants(sf_gating::GateTree::ROOT).map_err(|e| e.to_string())?;
+            for node in nodes.into_iter().skip(1) {
+                let tree = self.session.tree(si);
+                let path = tree.path(node).unwrap_or_default().join(" > ");
+                let (kind, x, y) = match tree.kind(node) {
+                    Ok(sf_gating::NodeKind::Gate(g)) => (
+                        match &g.kind {
+                            sf_gating::GateKind::Rectangle => "rectangle".to_string(),
+                            sf_gating::GateKind::Interval => "interval".to_string(),
+                            sf_gating::GateKind::Ellipse => "ellipse".to_string(),
+                            sf_gating::GateKind::Polygon => "polygon".to_string(),
+                            sf_gating::GateKind::Quadrant(_) => "quadrant".to_string(),
+                            sf_gating::GateKind::CurlyQuad(_) => "curly quadrant".to_string(),
+                            sf_gating::GateKind::Percentile { lo, hi } => format!("percentile range {lo}-{hi}"),
+                            sf_gating::GateKind::Tethered { pct, factor } => format!("tethered range {factor} x P{pct}"),
+                            sf_gating::GateKind::Indexed(_) => "event list (clusters, rules)".to_string(),
+                        },
+                        g.x_chan.clone(),
+                        g.y_chan.clone().unwrap_or_default(),
+                    ),
+                    Ok(sf_gating::NodeKind::Boolean(_)) => ("boolean".to_string(), String::new(), String::new()),
+                    _ => (String::new(), String::new(), String::new()),
+                };
+                let (c, pct) = self.pct_of_parent(si, node);
+                hier.push(vec![Cell::Text(name.clone()), Cell::Text(path), Cell::Text(kind), Cell::Text(x), Cell::Text(y), Cell::Num(c as f64), Cell::Num(pct)]);
+            }
+        }
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut about = vec![vec![t("item"), t("value")]];
+        about.push(vec![t("program"), Cell::Text(format!("StreamFLOW {}", env!("CARGO_PKG_VERSION")))]);
+        about.push(vec![t("written (seconds since 1970, UTC)"), Cell::Num(secs as f64)]);
+        if let Some(w) = &self.file.path {
+            about.push(vec![t("workspace"), Cell::Text(w.display().to_string())]);
+        }
+        for line in self.methods_text().lines().filter(|l| !l.trim().is_empty()) {
+            about.push(vec![t("methods"), Cell::Text(line.to_string())]);
+        }
+        Ok(vec![("Statistics".into(), table.to_cells()), ("Definitions".into(), defs), ("Samples".into(), files), ("Hierarchy".into(), hier), ("About".into(), about)])
     }
 
     /// The whole Analysis Log as a file: the methods paragraph (files, compensation, markers, gating hierarchy, every
     /// step with its time, the agent's calls included) and the app's warnings.
+    /// Check a certificate in a fresh session of its own (the open analysis is not touched); the FCS files it reads
+    /// must be in the folders agents may read.
+    fn t_verify_certificate(&mut self, input: &Json) -> R<String> {
+        let path = text_path(input).ok_or("'path' is required (the certificate, .json)")?;
+        let data = text(input, "data_folder").map(std::path::PathBuf::from);
+        let mut fresh = super::App::new();
+        fresh.set_headless();
+        if !self.ai.script {
+            let folders = self.ai.folders.clone().unwrap_or_else(crate::assist::agent_folders);
+            fresh.session.load_guard = Some(Box::new(move |p: &std::path::Path| folders.check(p, false)));
+        }
+        let v = fresh.verify_certificate(&path, data.as_deref())?;
+        Ok(v.report)
+    }
+
     fn t_save_log(&mut self, input: &Json) -> R<String> {
         let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.md or .txt)")?);
         let mut doc = String::from("StreamFLOW analysis log\n=======================\n\n");
-        doc.push_str(&self.methods_text());
+        if !self.ai.clients.is_empty() {
+            doc.push_str(&format!("AI agents in this session (as their MCP clients named themselves): {}\n\n", self.ai.clients.join(", ")));
+        }
+        let methods = self.methods_text();
+        doc.push_str(&methods);
+        doc.push_str(&crate::methods_refs::miflowcyt_checklist(&self.session, &methods));
         if !self.session.log.is_empty() {
             doc.push_str("\nWarnings and notes from the app:\n");
             for l in &self.session.log {
                 doc.push_str(&format!("  {l}\n"));
             }
         }
+        doc.push_str(&self.steps_log_block());
         std::fs::write(&path, &doc).map_err(|e| format!("could not write {}: {e}", path.display()))?;
         Ok(format!("Saved the analysis log ({} steps) to {}.", self.journal.len(), path.display()))
     }
@@ -1253,11 +1991,18 @@ impl App {
         if let Some(p) = text_path(input) {
             text.push_str(&self.save_strategy_for_agent(si, &p)?);
         }
-        Ok(ToolOutput { text: text.trim_end().to_string(), png: Some(png), is_error: false })
+        Ok(ToolOutput { text: text.trim_end().to_string(), png: Some(png), is_error: false, data: None })
     }
 
     fn t_undo(&mut self, input: &Json) -> R<String> {
-        let si = self.sample_arg(input)?;
+        // without a sample: the newest change of the session, wherever it was made (the sample shown in the app's
+        // tree is often not the one the agent just changed)
+        let si = if input.get("sample").is_none() {
+            self.need_samples()?;
+            self.session.last_changed_sample().ok_or("nothing to undo: no sample has a change to take back")?
+        } else {
+            self.sample_arg(input)?
+        };
         if !self.session.can_undo(si) {
             return Err(format!("nothing to undo on sample {si}"));
         }
@@ -1308,4 +2053,39 @@ mod export_statistics_tests {
         assert!(sheet.contains("<v>3000</v>") && sheet.contains("=evil.fcs</t>"), "{sheet}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// One line on a distribution's shape: its peaks with their share of events, the valleys between neighbouring
+/// peaks (where to cut, how deep the dip is, the share below) and the bimodality coefficient. `at` turns a
+/// position on the plot's scale into data values.
+pub(crate) fn shape_text(sh: &sf_core::shape::Shape, at: &dyn Fn(f64) -> String) -> String {
+    let peaks: Vec<String> = sh.peaks.iter().map(|p| format!("{} ({:.1}%)", at(p.at), 100.0 * p.share)).collect();
+    let mut t = format!("shape: {} peak{} at {}", sh.peaks.len(), if sh.peaks.len() == 1 { "" } else { "s" }, peaks.join(", "));
+    for v in &sh.valleys {
+        t.push_str(&format!("; valley at {} ({} dip, depth {:.2}; {:.1}% below)", at(v.at), sf_core::shape::depth_word(v.depth), v.depth, 100.0 * v.below));
+    }
+    t.push_str(&format!("; skewness {:.2}; bimodality coefficient {:.2} ({})", sh.skewness, sh.bimodality, if sh.bimodality > 5.0 / 9.0 { "above 0.555: two modes or a heavy tail" } else { "below 0.555: one mode" }));
+    t
+}
+
+/// `review_gate`'s numbers for one gate in one sample.
+#[derive(Clone, Debug)]
+pub(crate) struct GateReview {
+    pub n_in: usize,
+    pub n_parent: usize,
+    /// % of parent, and its exact 95% interval (Clopper-Pearson), in %.
+    pub pct: f64,
+    pub ci: (f64, f64),
+    pub verdict: String,
+    /// (edge move as a share of the axis span, + = outward; % of parent with the edge there).
+    pub moved: Vec<(f64, f64)>,
+    /// % of the parent events looked at lying within 1% of the edge, inside and outside.
+    pub edge_inside: f64,
+    pub edge_outside: f64,
+    pub looked_at: usize,
+    pub parent_events: usize,
+    /// Every sample with this population: (sample, % of parent, robust z; 0 when fewer than 3 samples).
+    pub freqs: Vec<(usize, f64, f64)>,
+    /// (median % of parent, robust SD) across samples, when 3 or more have the population.
+    pub spread: Option<(f64, f64)>,
 }

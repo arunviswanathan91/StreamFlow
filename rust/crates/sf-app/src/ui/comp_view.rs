@@ -12,7 +12,7 @@ pub struct State {
     pub(super) wiz: super::comp_wizard_view::WizState,
     pub(super) sample: usize,
     /// Per sample: the detector it is a single-stain control for.
-    controls: Vec<Option<String>>,
+    pub(super) controls: Vec<Option<String>>,
     slope: bool,
     /// Quick compute on this population of each control (empty = all events).
     pub(super) quick_pop: Vec<String>,
@@ -27,6 +27,10 @@ pub struct State {
     pub prev_x: String,
     pub prev_y: String,
     prev_tex: Option<(u64, egui::TextureHandle, egui::TextureHandle)>,
+    /// What the last compute_compensation measured (the panels under the editor read it).
+    pub(crate) report: Option<super::assistant_comp::CompReport>,
+    /// The method the "Compute from the controls" button passes (index into comp_panels::METHODS).
+    pub(super) method: usize,
 }
 
 /// Fluorescence detectors of a sample: area channels that are not scatter, time or already compensated.
@@ -39,7 +43,8 @@ fn detectors_of(channels: &[String]) -> Vec<String> {
         .iter()
         .filter(|c| {
             let u = c.to_ascii_uppercase();
-            u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
+            // already compensated / unmixed channels are not detectors to compensate (ALTRA-2)
+            u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME") && !crate::sample::is_precompensated_name(c)
         })
         .cloned()
         .collect()
@@ -198,7 +203,8 @@ impl App {
                                 if ui.selectable_label(app.comp.controls[i].is_none(), "—").clicked() {
                                     app.comp.controls[i] = None;
                                 }
-                                for d in &dets {
+                                let q = super::theme::param_search(ui, ("ctrl", i), dets.len(), true);
+                                for d in dets.iter().filter(|d| super::theme::param_matches(&q, &[d.as_str()])) {
                                     if ui.selectable_label(app.comp.controls[i].as_deref() == Some(d.as_str()), d).clicked() {
                                         app.comp.controls[i] = Some(d.clone());
                                     }
@@ -272,20 +278,32 @@ impl App {
             });
         });
         });
+        self.dock(ui, super::docks::Side::Right, 300.0, |app, ui| app.comp_applied_dock(ui, si));
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(16.0))).show_inside(ui, |ui| {
             self.comp_check_panel(ui, si);
+            // the editor takes the height it needs (up to about half the screen, then it scrolls); the panels below
+            // fill the rest
+            let editor_h = (ui.available_height() * 0.5).max(160.0);
+            self.comp_matrix_editor(ui, editor_h);
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical().id_salt("comp_panels").auto_shrink([false, false]).show(ui, |ui| self.comp_panels(ui));
+        });
+    }
+
+    fn comp_matrix_editor(&mut self, ui: &mut egui::Ui, max_h: f32) {
+        {
             let Some(m) = self.comp.matrix.as_mut() else { return };
             let k = m.detectors.len();
             if k == 0 {
                 ui.label(RichText::new("This sample has no fluorescence detectors to compensate.").color(theme::muted()));
                 return;
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Spillover matrix  ({k} × {k})")).strong());
                 theme::caption(ui, "values in percent · diagonal fixed at 100%");
             });
             ui.add_space(6.0);
-            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::both().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new("comp_grid").spacing([4.0, 4.0]).min_col_width(64.0).show(ui, |ui| {
                     ui.label("");
                     for d in &m.detectors {
@@ -314,7 +332,7 @@ impl App {
                     }
                 });
             });
-        });
+        }
     }
 }
 
@@ -354,8 +372,9 @@ impl App {
         }
         let sname = self.session.samples()[si].name.clone();
         self.dock(ui, super::docks::Side::Bottom, 290.0, |app, ui| {
-            egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // scrolls when the panel is shorter than the pictures and their caption
+            egui::ScrollArea::vertical().id_salt("comp_check").auto_shrink([false, false]).show(ui, |ui| egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Check this matrix").strong());
                 theme::caption(ui, format!("as it is in the editor (applied or not), on {sname}"));
             });
@@ -388,11 +407,16 @@ impl App {
                 }
                 // ---- before / after
                 let ui = &mut cols[1];
-                ui.horizontal(|ui| {
+                // pictures and pickers share the column's width (two side by side, at most 180 px each)
+                let px = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).clamp(60.0, 180.0);
+                // the two pickers side by side ("X vs Y"), or one above the other in a narrow column
+                let side = ui.available_width() >= 180.0;
+                let pick_w = if side { ((ui.available_width() - 60.0) / 2.0).clamp(36.0, 110.0) } else { (ui.available_width() - 24.0).clamp(36.0, 110.0) };
+                let mut pickers = |ui: &mut egui::Ui| {
                     for (id, which) in [("prev_x", true), ("prev_y", false)] {
                         let cur = if which { app.comp.prev_x.clone() } else { app.comp.prev_y.clone() };
                         let mut pick = cur.clone();
-                        super::theme::combo(id).width(110.0).selected_text(&pick).show_ui(ui, |ui| {
+                        super::theme::combo(id).width(pick_w).selected_text(&pick).show_ui(ui, |ui| {
                             for d in &m.detectors {
                                 ui.selectable_value(&mut pick, d.clone(), d);
                             }
@@ -404,7 +428,12 @@ impl App {
                             ui.label("vs");
                         }
                     }
-                });
+                };
+                if side {
+                    ui.horizontal(|ui| pickers(ui));
+                } else {
+                    ui.vertical(|ui| pickers(ui));
+                }
                 let pkey = {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -430,8 +459,9 @@ impl App {
                     ui.horizontal(|ui| {
                         for (t, title) in [(ta, "before"), (tb, "after (this matrix)")] {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(title).size(11.0).color(theme::muted()));
-                                let (rect, _) = ui.allocate_exact_size(egui::vec2(180.0, 180.0), egui::Sense::hover());
+                                ui.set_max_width(px);
+                                ui.add(egui::Label::new(RichText::new(title).size(11.0).color(theme::muted())).truncate());
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(px, px), egui::Sense::hover());
                                 ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
                                 ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
                                 ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, Color32::from_gray(150)));
@@ -441,7 +471,7 @@ impl App {
                     theme::caption(ui, format!("{} → , {} ↑, logicle scale, same axes in both", app.comp.prev_x, app.comp.prev_y));
                 }
             });
-        });
+        }));
         });
     }
 }

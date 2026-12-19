@@ -15,6 +15,7 @@ use sf_gating::GateTree;
 pub enum LayTab {
     Grid,
     Editor,
+    Plate,
 }
 
 /// What the single-plot export shows.
@@ -31,6 +32,8 @@ pub struct FigOpts {
 pub struct State {
     pub tab: LayTab,
     pub ed: super::layout_editor::State,
+    /// The Plate tab (`plate_view`).
+    pub plate: super::plate_view::State,
     pub population: Vec<String>,
     pub x_chan: String,
     pub y_chan: String,
@@ -53,7 +56,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { tab: LayTab::Grid, ed: Default::default(), population: vec![], x_chan: String::new(), y_chan: String::new(), kind: PlotKind::Pseudocolor, style: PlotStyle::default(), sel: vec![], spec: LayoutSpec::default(), a4: false, landscape: true, show_gates: true, show_fmo: true, pages: vec![], page: 0, built_for: None, notes: vec![], textures: vec![] }
+        State { tab: LayTab::Grid, ed: Default::default(), plate: Default::default(), population: vec![], x_chan: String::new(), y_chan: String::new(), kind: PlotKind::Pseudocolor, style: PlotStyle::default(), sel: vec![], spec: LayoutSpec::default(), a4: false, landscape: true, show_gates: true, show_fmo: true, pages: vec![], page: 0, built_for: None, notes: vec![], textures: vec![] }
     }
 }
 
@@ -317,15 +320,23 @@ impl App {
         self.lay_sync();
         egui::TopBottomPanel::top("lay_tabs").frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(12.0, 6.0))).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
-                for (t, l) in [(LayTab::Grid, "Grid of plots"), (LayTab::Editor, "Layout editor")] {
+                for (t, l) in [(LayTab::Grid, "Grid of plots"), (LayTab::Editor, "Layout editor"), (LayTab::Plate, "Plate")] {
                     if theme::toggle(ui, self.lay.tab == t, l).clicked() {
                         self.lay.tab = t;
                     }
+                }
+
+                if self.lay.tab == LayTab::Editor {
+                    self.editor_bar(ui);
                 }
             });
         });
         if self.lay.tab == LayTab::Editor {
             self.editor_screen(ui, ctx);
+            return;
+        }
+        if self.lay.tab == LayTab::Plate {
+            self.plate_screen(ui);
             return;
         }
         self.dock(ui, super::docks::Side::Left, 330.0, |app, ui| {
@@ -419,7 +430,8 @@ impl App {
                 ui.label(label);
                 let cur = if which == 0 { self.lay.x_chan.clone() } else { self.lay.y_chan.clone() };
                 super::theme::combo(id).width(130.0).selected_text(cur.clone()).show_ui(ui, |ui| {
-                    for c in &chans {
+                    let q = super::theme::param_search(ui, id, chans.len(), true);
+                    for c in chans.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
                         if ui.selectable_label(*c == cur, c.as_str()).clicked() {
                             if which == 0 {
                                 self.lay.x_chan = c.clone();

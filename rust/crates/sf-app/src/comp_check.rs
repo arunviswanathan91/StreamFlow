@@ -11,6 +11,7 @@
 
 use crate::sample::{CompInfo, LoadedSample};
 use sf_core::compensation::{Compensation, Mode};
+use sf_core::stats;
 
 /// |r| above this is flagged (the old engine's default).
 pub const RESIDUAL_THRESHOLD: f64 = 0.2;
@@ -110,8 +111,11 @@ pub fn residual(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, threshold:
 /// as the stain goes from dim-positive to bright. That is what the eye judges on the picture (flat, tilted up or
 /// down), and it is not the medians method's own measure, so a medians matrix cannot pass it by construction. A
 /// correlation over all events misses it when the stained population is small. `(detector, residual slope, drift
-/// across the population's 5th to 95th percentile, noise)`; noise is the robust SD of y in the positives.
-pub fn bright_residuals(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, stained: &str, unstained_cut: Option<f64>) -> Result<(usize, Vec<(String, f64, f64, f64)>), String> {
+/// across the population's 5th to 95th percentile, noise, offset)`; noise is the robust SD of y in the positives;
+/// offset is how far the positives' median sits above the negatives' in y, as a fraction of the stain's own rise
+/// (positives' minus negatives' median in the stained detector): a flat but raised population is the stained cells'
+/// own autofluorescence, which no spillover value can remove.
+pub fn bright_residuals(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, stained: &str, unstained_cut: Option<f64>) -> Result<(usize, Vec<(String, f64, f64, f64, f64)>), String> {
     let k = matrix.detectors.len();
     let xi = matrix.detectors.iter().position(|d| d == stained).ok_or_else(|| format!("{stained} is not in the matrix"))?;
     let (raw, comp) = raw_and_compensated(sample, matrix, mode, MAX_EVENTS)?;
@@ -152,7 +156,8 @@ pub fn bright_residuals(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, st
         let dy: Vec<f64> = dim.iter().map(|&r| y[r]).collect();
         let m = sf_core::stats::median(&dy);
         let mad = sf_core::stats::median(&dy.iter().map(|v| (v - m).abs()).collect::<Vec<_>>()) * 1.4826;
-        out.push((matrix.detectors[j].clone(), drift / dx, drift, mad));
+        let offset = (med(&split.pos, &y) - med(&split.neg, &y)) / rise;
+        out.push((matrix.detectors[j].clone(), drift / dx, drift, mad, offset));
     }
     Ok((split.pos.len(), out))
 }
@@ -166,6 +171,101 @@ pub fn preview(sample: &LoadedSample, matrix: &CompInfo, mode: Mode, x: &str, y:
     let n = raw.len() / k;
     let pts = |v: &[f32]| (0..n).map(|i| (v[i * k + xi] as f64, v[i * k + yi] as f64)).collect();
     Ok((pts(&raw), pts(&comp)))
+}
+
+/// One channel of already compensated or unmixed data: where its negative population sits (ALTRA-14).
+#[derive(Debug, Clone)]
+pub struct NegativeLevel {
+    pub channel: String,
+    /// Median and robust SD of the events below the channel's negative / positive cut.
+    pub centre: f64,
+    pub spread: f64,
+    pub n_negative: usize,
+    /// The negatives sit well away from 0: more than twice their own spread and more than 500.
+    pub offset: bool,
+}
+
+/// One pair: B's NEGATIVE events, low in A against bright in A. On correctly unmixed data B's negatives stay where
+/// they are as A rises; a drift up means A's signal is left in B (under-compensated / under-unmixed), down means too
+/// much is taken out. Conditioning on B's negatives is what separates this from co-expression (a B+ subset among
+/// A-bright cells changes how many are positive, not where the negatives sit).
+#[derive(Debug, Clone)]
+pub struct NegativeDrift {
+    pub a: String,
+    pub b: String,
+    /// Median of B's negatives among A-bright events minus among A-negative events.
+    pub drift: f64,
+    pub spread: f64,
+    pub n_bright: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnmixedCheck {
+    pub levels: Vec<NegativeLevel>,
+    /// Pairs whose drift exceeds half the negatives' spread (and 50), largest first.
+    pub drifts: Vec<NegativeDrift>,
+    pub n: usize,
+}
+
+/// The residual check for data that are already compensated or unmixed and come with no matrix (ALTRA-5): it judges
+/// the data as they are. Cuts between negative and positive are Otsu on asinh(x / cofactor): 150 for conventional
+/// data, the spectral cofactor (thousands) for spectral data, whose negatives spread far wider. With `only_a`, only
+/// pairs with that channel as A are measured: in a single-stain control the other channels carry no stain to judge.
+pub fn unmixed_check(sample: &LoadedSample, channels: &[String], cofactor: f64, only_a: Option<&str>) -> Result<UnmixedCheck, String> {
+    let cof = if cofactor > 0.0 { cofactor } else { 150.0 };
+    let cols: Vec<usize> = channels.iter().map(|c| sample.channel_index(c).ok_or_else(|| format!("{}: no channel {c}", sample.name))).collect::<Result<_, _>>()?;
+    if cols.len() < 2 {
+        return Err("the check needs at least two channels".into());
+    }
+    let d = sample.channels.len();
+    let step = (sample.n_events / MAX_EVENTS).max(1);
+    let rows: Vec<usize> = (0..sample.n_events).step_by(step).filter(|&r| cols.iter().all(|&c| sample.events[r * d + c].is_finite())).collect();
+    if rows.len() < 200 {
+        return Err(format!("{} has too few events", sample.name));
+    }
+    let k = cols.len();
+    let val = |r: usize, j: usize| sample.events[r * d + cols[j]] as f64;
+    let asinh = |x: f64| (x / cof).asinh();
+    let cuts: Vec<f64> = (0..k).map(|j| stats::otsu(&rows.iter().map(|&r| asinh(val(r, j))).collect::<Vec<_>>()).sinh() * cof).collect();
+    let mut levels = Vec::with_capacity(k);
+    for j in 0..k {
+        let neg: Vec<f64> = rows.iter().map(|&r| val(r, j)).filter(|&v| v <= cuts[j]).collect();
+        let (centre, spread) = (stats::median(&neg), stats::rsd(&neg));
+        levels.push(NegativeLevel { channel: channels[j].clone(), centre, spread, n_negative: neg.len(), offset: neg.len() >= 100 && centre.abs() > 2.0 * spread && centre.abs() > 500.0 });
+    }
+    let mut drifts = Vec::new();
+    for a in (0..k).filter(|&a| only_a.map_or(true, |o| channels[a] == o)) {
+        // A-negative and A-bright (the top quarter of A's positives)
+        let pos: Vec<f64> = rows.iter().map(|&r| val(r, a)).filter(|&v| v > cuts[a]).collect();
+        if pos.len() < 200 {
+            continue;
+        }
+        let bright_cut = stats::percentile(&pos, 75.0);
+        for b in (0..k).filter(|&b| b != a) {
+            // B's negative / positive cut from the A-negative events (no A signal there): halfway between B's
+            // negative and positive peaks when they are well apart, else B's own cut. A cut from all events moved with
+            // the very drift being measured and lost the shifted negatives.
+            let reference: Vec<f64> = rows.iter().filter(|&&r| val(r, a) <= cuts[a]).map(|&r| val(r, b)).collect();
+            let c_ref = stats::otsu(&reference.iter().map(|&v| asinh(v)).collect::<Vec<_>>()).sinh() * cof;
+            let (neg_ref, pos_ref): (Vec<f64>, Vec<f64>) = reference.iter().partition(|&&v| v <= c_ref);
+            let cut_b = match (stats::median(&neg_ref), stats::median(&pos_ref)) {
+                (n, p) if pos_ref.len() * 100 >= reference.len() && p > n + 6.0 * stats::rsd(&neg_ref).max(1.0) => (n + p) / 2.0,
+                _ => cuts[b],
+            };
+            let lo: Vec<f64> = rows.iter().filter(|&&r| val(r, a) <= cuts[a] && val(r, b) <= cut_b).map(|&r| val(r, b)).collect();
+            let hi: Vec<f64> = rows.iter().filter(|&&r| val(r, a) >= bright_cut && val(r, b) <= cut_b).map(|&r| val(r, b)).collect();
+            if lo.len() < 50 || hi.len() < 50 {
+                continue;
+            }
+            let drift = stats::median(&hi) - stats::median(&lo);
+            let spread = stats::rsd(&lo);
+            if drift.abs() > (0.5 * spread).max(50.0) {
+                drifts.push(NegativeDrift { a: channels[a].clone(), b: channels[b].clone(), drift, spread, n_bright: hi.len() });
+            }
+        }
+    }
+    drifts.sort_by(|x, y| (y.drift.abs() / y.spread.max(1.0)).total_cmp(&(x.drift.abs() / x.spread.max(1.0))));
+    Ok(UnmixedCheck { levels, drifts, n: rows.len() })
 }
 
 #[cfg(test)]
@@ -244,5 +344,30 @@ mod tests {
             assert!((cy - (ry - 0.15 * rx)).abs() < 1e-2, "{cy} vs {}", ry - 0.15 * rx);
         }
         assert!(preview(&s, &matrix(0.15), Mode::Standard, "FITC-A", "APC-A", 10).is_err());
+    }
+
+    #[test]
+    fn unmixed_data_are_judged_by_where_the_negatives_sit() {
+        // A and B independent, 30 % positive each; C's negatives rise with A (A left in C: 8 %); D's negatives sit at 3,000
+        let mut rng = sf_core::rng::Rng::new(9);
+        let mut gauss = move |m: f64, sd: f64| {
+            let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+            m + sd * (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        let mut ev = Vec::new();
+        for i in 0..20_000 {
+            let a = if i % 10 < 3 { gauss(20_000.0, 4_000.0) } else { gauss(0.0, 150.0) };
+            let b = if i % 7 < 2 { gauss(15_000.0, 3_000.0) } else { gauss(0.0, 150.0) };
+            let c = if i % 11 < 2 { gauss(25_000.0, 4_000.0) } else { gauss(0.0, 150.0) } + 0.08 * a;
+            let d = if i % 13 < 2 { gauss(30_000.0, 4_000.0) } else { gauss(3_000.0, 200.0) };
+            ev.extend([a as f32, b as f32, c as f32, d as f32]);
+        }
+        let s = LoadedSample::synthetic("u.fcs", &["FJComp-A", "FJComp-B", "FJComp-C", "FJComp-D"], vec![262_144.0; 4], ev);
+        let names: Vec<String> = ["FJComp-A", "FJComp-B", "FJComp-C", "FJComp-D"].iter().map(|x| x.to_string()).collect();
+        let r = unmixed_check(&s, &names, 150.0, None).unwrap();
+        let off: Vec<&str> = r.levels.iter().filter(|l| l.offset).map(|l| l.channel.as_str()).collect();
+        assert_eq!(off, ["FJComp-D"], "{:?}", r.levels);
+        assert!(r.drifts.first().is_some_and(|x| x.a == "FJComp-A" && x.b == "FJComp-C" && x.drift > 1000.0), "{:?}", r.drifts);
+        assert!(!r.drifts.iter().any(|x| (x.a == "FJComp-A" && x.b == "FJComp-B") || (x.a == "FJComp-B" && x.b == "FJComp-A")), "independent markers do not drift: {:?}", r.drifts);
     }
 }

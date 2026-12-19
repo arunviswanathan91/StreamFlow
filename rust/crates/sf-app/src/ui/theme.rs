@@ -65,7 +65,8 @@ pub const LIGHT: Palette = Palette {
     line: Color32::from_rgb(0xD2, 0xD6, 0xDB),
     text: Color32::from_rgb(0x1C, 0x1F, 0x23),
     muted: Color32::from_rgb(0x54, 0x5C, 0x66),
-    faint: Color32::from_rgb(0x6B, 0x73, 0x7D),
+    // 4.6:1 or more on every light surface (canvas, chrome, panel, hover), still lighter than muted
+    faint: Color32::from_rgb(0x5C, 0x64, 0x6E),
     accent: Color32::from_rgb(0x00, 0x79, 0x9A),
     accent_dim: Color32::from_rgb(0xBF, 0xE3, 0xEE),
     good: Color32::from_rgb(0x17, 0x80, 0x3D),
@@ -347,6 +348,37 @@ pub fn combo(id_salt: impl std::hash::Hash) -> egui::ComboBox {
     egui::ComboBox::from_id_salt(id_salt).truncate()
 }
 
+/// Lists of parameters longer than this get a search box (plan I4).
+pub const SEARCH_FROM: usize = 9;
+
+/// The search box at the top of a list of parameters (channels, markers, detectors): with 78 detectors and dozens of
+/// image features a picker is unusable without one. Shown once the list has [`SEARCH_FROM`] entries or more; returns
+/// the query, trimmed and lower-cased (empty = show everything). `focus` (for a drop-down that just opened) puts the
+/// cursor in it when nothing else has the keyboard, so typing filters at once. The query is kept per list (`salt`).
+pub fn param_search(ui: &mut Ui, salt: impl std::hash::Hash, n_items: usize, focus: bool) -> String {
+    if n_items < SEARCH_FROM {
+        return String::new();
+    }
+    let id = ui.id().with(("param_search", salt));
+    let mut q: String = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
+    let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Search parameters").desired_width(ui.available_width().clamp(120.0, 260.0)));
+    if focus && ui.memory(|m| m.focused().is_none()) {
+        r.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(id, q.clone()));
+    q.trim().to_lowercase()
+}
+
+/// Does a parameter (its channel name, marker label, ...) match a [`param_search`] query? Every word of the query
+/// must appear in one of the texts (any case).
+pub fn param_matches(query: &str, texts: &[&str]) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let hay: Vec<String> = texts.iter().map(|t| t.to_lowercase()).collect();
+    query.split_whitespace().all(|w| hay.iter().any(|h| h.contains(w)))
+}
+
 /// `text` shortened in the MIDDLE to fit `max_w` points ("batch1_PBMC…live_bcells"): sample names differ at their
 /// ends, so both are kept. Unchanged when it fits.
 pub fn elide_middle(ui: &Ui, text: &str, font: &egui::FontId, max_w: f32) -> String {
@@ -408,7 +440,7 @@ pub fn caption(ui: &mut Ui, text: impl Into<String>) {
 /// Section title inside a panel.
 pub fn section(ui: &mut Ui, text: &str) {
     ui.add_space(4.0);
-    ui.label(RichText::new(text.to_uppercase()).size(10.5).strong().color(muted()));
+    ui.label(RichText::new(text.to_uppercase()).size(11.0).strong().color(muted()));
     ui.add_space(2.0);
 }
 

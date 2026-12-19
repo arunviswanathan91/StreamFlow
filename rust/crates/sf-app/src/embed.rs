@@ -6,6 +6,7 @@
 //! are computed on the MARKER values, never on the 2-D coordinates (their distances are not metric).
 //! Everything here is plain data in / plain data out so it can run on a worker thread.
 
+use crate::sample::LoadedSample;
 use crate::session::Session;
 use sf_core::cluster::{flowsom, FlowSom, Scale, Scaler};
 use sf_core::discovery::{self, Rule};
@@ -20,7 +21,20 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Method {
     Umap { n_neighbors: usize, min_dist: f64 },
-    Tsne { perplexity: f64 },
+    /// `opt_sne`: Belkina et al. (2019) stopping, the run ends both phases itself instead of 250 + 500 iterations.
+    Tsne { perplexity: f64, opt_sne: bool },
+    /// UMAP with the densMAP density term (Narayan, Berger & Cho 2021): a population's spread on the map follows
+    /// its spread in the data, so a tight population stays small and a diffuse one large.
+    Densmap { n_neighbors: usize, min_dist: f64 },
+    /// PaCMAP (Wang et al. 2021, JMLR): near, mid-near and far pairs keep both the local and the global layout;
+    /// `local` = LocalMAP (Wang et al. 2024), which sharpens the boundaries between neighbouring clusters.
+    Pacmap { local: bool },
+    /// TriMap (Amid & Warmuth 2019, `sf_core::trimap`): triplets "i is nearer j than k", weighted by how clearly they
+    /// hold; keeps the global layout between populations.
+    Trimap,
+    /// EmbedSOM (Kratochvíl et al. 2019, `sf_core::embedsom`): a 10 x 10 self-organizing map, every event placed
+    /// between the map positions of its nearest nodes; fast on many events.
+    EmbedSom,
 }
 
 impl Method {
@@ -28,6 +42,11 @@ impl Method {
         match self {
             Method::Umap { .. } => "UMAP",
             Method::Tsne { .. } => "t-SNE",
+            Method::Densmap { .. } => "densMAP",
+            Method::Pacmap { local: false } => "PaCMAP",
+            Method::Pacmap { local: true } => "LocalMAP",
+            Method::Trimap => "TriMap",
+            Method::EmbedSom => "EmbedSOM",
         }
     }
 }
@@ -105,6 +124,47 @@ impl FeatureTransform {
     }
 }
 
+/// An arcsinh cofactor for spectral (unmixed) data, from the data, with how it was chosen; None for conventional data
+/// (where the usual 150 stays). Spectral: a channel already unmixed or compensated in the file, a spectral cytometer in
+/// $CYT, or fluorescence channels with a range of millions. The cofactor is three times the spread of the negative
+/// values (1.4826 x their median distance below 0, a half-normal's SD), the median over the markers, to two
+/// significant digits, 150..20000; 6000 when too few negative values are there to measure.
+pub fn suggest_cofactor(samples: &[&LoadedSample], features: &[String]) -> Option<(f64, String)> {
+    let fluor = |c: &str| {
+        let u = c.to_ascii_uppercase();
+        !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
+    };
+    let spectral = samples.iter().any(|s| {
+        let cyt = s.keywords.iter().find(|(k, _)| k.trim_start_matches('$').eq_ignore_ascii_case("CYT")).map(|(_, v)| v.to_ascii_lowercase()).unwrap_or_default();
+        !s.precompensated().is_empty()
+            || ["aurora", "northern lights", "id7000", "sp6800", "cytek", "symphony a5 se", "discover s8"].iter().any(|k| cyt.contains(k))
+            || s.channels.iter().zip(&s.ranges).any(|(c, &r)| fluor(c) && r >= 1_000_000.0)
+    });
+    if !spectral {
+        return None;
+    }
+    let mut spreads = Vec::new();
+    for f in features.iter().filter(|f| fluor(f)) {
+        let mut neg: Vec<f64> = Vec::new();
+        for s in samples {
+            let Some(c) = s.channels.iter().position(|x| x == f) else { continue };
+            let d = s.channels.len();
+            let step = (s.n_events / 20_000).max(1);
+            neg.extend((0..s.n_events).step_by(step).map(|r| s.events[r * d + c] as f64).filter(|v| *v < 0.0 && v.is_finite()).map(f64::abs));
+        }
+        if neg.len() >= 200 {
+            spreads.push(1.4826 * sf_core::stats::median(&neg));
+        }
+    }
+    if spreads.is_empty() {
+        return Some((6000.0, "the usual value for spectral data: too few negative values to measure their spread".to_string()));
+    }
+    let raw = (3.0 * sf_core::stats::median(&spreads)).clamp(150.0, 20_000.0);
+    let mag = 10f64.powf(raw.log10().floor() - 1.0);
+    let c = (raw / mag).round() * mag;
+    Some((c, format!("chosen for spectral data: 3 x the spread of the negative values ({:.0}, median over {} marker(s))", sf_core::stats::median(&spreads), spreads.len())))
+}
+
 #[derive(Debug, Clone)]
 pub struct EmbedRequest {
     pub samples: Vec<usize>,
@@ -148,9 +208,43 @@ pub struct Embedding {
     pub input: EmbedInput,
     /// `n x 2`.
     pub xy: Vec<f64>,
+    /// How faithfully the map keeps each event's neighbours ([`assess`]); `None` until assessed or when too few events.
+    pub quality: Option<sf_core::embedmetrics::MapQuality>,
 }
 
-fn restrict_node(session: &Session, sample: usize, path: &[String]) -> Option<NodeId> {
+impl Embedding {
+    /// A map with its quality assessed (CPU-heavy; call from a worker thread).
+    pub fn assessed(input: EmbedInput, xy: Vec<f64>) -> Embedding {
+        let quality = assess(&input, &xy);
+        Embedding { input, xy, quality }
+    }
+}
+
+/// Judge the map against the marker data: neighbourhood trustworthiness and continuity, kNN preservation against
+/// chance, per-event reliability and (with 2+ samples) how well the samples mix on the map versus in the data.
+pub fn assess(input: &EmbedInput, xy: &[f64]) -> Option<sf_core::embedmetrics::MapQuality> {
+    let labels: Vec<usize> = input.rows.iter().map(|r| r.0).collect();
+    let several = labels.iter().any(|&l| l != labels[0]);
+    sf_core::embedmetrics::map_quality(&input.feats, input.d(), xy, input.n(), several.then_some(&labels[..]), input.request.seed).ok()
+}
+
+/// One paragraph on the map's quality, for the status line and agents.
+pub fn quality_text(q: &sf_core::embedmetrics::MapQuality) -> String {
+    let mut t = format!(
+        "Map quality (k = {}, {} events checked): trustworthiness {:.3}, continuity {:.3}, {:.0}% of each event's {} nearest neighbours kept (chance {:.1}%); {:.0}% of events have unreliable neighbourhoods.",
+        q.k, q.queries, q.trustworthiness, q.continuity, 100.0 * q.preservation, q.k, 100.0 * q.chance, 100.0 * q.unreliable_share
+    );
+    if let Some((map, data)) = q.mixing {
+        t.push_str(&format!(" Sample mixing (LISI, 0 = apart, 1 = fully mixed): {map:.2} on the map, {data:.2} in the data."));
+    }
+    for n in &q.notes {
+        t.push(' ');
+        t.push_str(n);
+    }
+    t
+}
+
+pub(crate) fn restrict_node(session: &Session, sample: usize, path: &[String]) -> Option<NodeId> {
     if path.is_empty() {
         return Some(GateTree::ROOT);
     }
@@ -226,6 +320,9 @@ pub fn build_input(session: &mut Session, req: &EmbedRequest) -> Result<EmbedInp
     if rows.len() < 50 {
         return Err(format!("only {} usable events: too few to embed", rows.len()));
     }
+    if matches!(req.method, Method::Umap { .. } | Method::Densmap { .. } | Method::Trimap) && rows.len() > sf_core::nndescent::EXACT_UP_TO {
+        notes.push(format!("the map's neighbour graph uses {} ({} events)", sf_core::nndescent::knn_method(rows.len()), rows.len()));
+    }
     Ok(EmbedInput { rows, feats, request: req.clone(), notes })
 }
 
@@ -234,7 +331,22 @@ pub fn run_embedding(input: &EmbedInput) -> Result<Vec<f64>, String> {
     let (n, d) = (input.n(), input.d());
     match &input.request.method {
         Method::Umap { n_neighbors, min_dist } => umap(&input.feats, n, d, &UmapParams { n_neighbors: *n_neighbors, min_dist: *min_dist, seed: input.request.seed, ..Default::default() }),
-        Method::Tsne { perplexity } => tsne(&input.feats, n, d, &TsneParams { perplexity: *perplexity, seed: input.request.seed, ..Default::default() }).map(|r| r.y),
+        Method::Tsne { perplexity, opt_sne } => {
+            // opt-SNE may run longer than the fixed schedule when it is still improving, up to 3000 iterations
+            let params = if *opt_sne { TsneParams { perplexity: *perplexity, seed: input.request.seed, opt_sne: true, n_iter: 3000, ..Default::default() } } else { TsneParams { perplexity: *perplexity, seed: input.request.seed, ..Default::default() } };
+            tsne(&input.feats, n, d, &params).map(|r| r.y)
+        }
+        Method::Densmap { n_neighbors, min_dist } => umap(&input.feats, n, d, &UmapParams { n_neighbors: *n_neighbors, min_dist: *min_dist, seed: input.request.seed, ..UmapParams::densmap() }),
+        Method::Pacmap { local } => {
+            let base = if *local { sf_core::pacmap::PacmapParams::localmap() } else { sf_core::pacmap::PacmapParams::default() };
+            sf_core::pacmap::pacmap(&input.feats, n, d, &sf_core::pacmap::PacmapParams { seed: input.request.seed, ..base })
+        }
+        Method::Trimap => sf_core::trimap::trimap(&input.feats, n, d, &sf_core::trimap::TrimapParams { seed: input.request.seed, ..Default::default() }).map(|r| r.embedding),
+        Method::EmbedSom => {
+            // the SOM grid FlowSOM uses (10 x 10 from 2000 events); positions are in grid units
+            let grid = if n >= 2000 { 10 } else { 6 };
+            sf_core::embedsom::embedsom(&input.feats, n, d, grid, grid, 10, input.request.seed, &Default::default()).map(|e| e.embedding)
+        }
     }
 }
 
@@ -344,10 +456,41 @@ pub enum ClusterMethod {
     Bayesian,
     /// Density on a grid over the first 5 principal components (`sf_core::flowgrid`, the original FlowGrid's partition).
     FlowGrid,
+    /// PhenoGraph's Jaccard kNN graph optimised by Leiden (Traag et al. 2019, `sf_core::leiden`): communities are
+    /// guaranteed connected, which Louvain does not promise.
+    Leiden,
+    /// HDBSCAN* (Campello et al. 2013, `sf_core::hdbscan`): clusters of any shape and density, with the events in
+    /// no dense region left unclustered; each event gets a membership strength.
+    Hdbscan,
+    /// X-Shift (Samusik et al. 2016, `sf_core::xshift`): k-nearest-neighbour density, events joined uphill to density
+    /// maxima, neighbours without a density valley merged; K chosen at the switch point of the cluster-count curve.
+    XShift,
+    /// flowPeaks (Ge and Sealfon 2012, `sf_core::flowpeaks`): k-means with a large K (Freedman-Diaconis), a smoothed
+    /// Gaussian mixture density from those clusters, and clusters merged along the density's peaks.
+    FlowPeaks,
+    /// immunoClust's cell-event stage (after Sörensen et al. 2015, `sf_core::immunoclust`): a t-mixture on a fitted
+    /// asinh scale, clusters split while the ICL improves.
+    ImmunoClust,
 }
 
+/// flowPeaks' k-means with hundreds of centres and its density climb: above this many pooled events it is refused.
+pub const FLOWPEAKS_MAX_EVENTS: usize = 50_000;
+
+/// immunoClust refits a full t-mixture after every split: above this many pooled events it is refused.
+pub const IMMUNOCLUST_MAX_EVENTS: usize = 20_000;
+
+/// HDBSCAN's exact minimum spanning tree costs O(n^2): above this many pooled events it is refused, not approximated.
+pub const HDBSCAN_MAX_EVENTS: usize = 20_000;
+
+/// X-Shift runs once per K tried and checks density valleys over every event: above this many pooled events it is
+/// refused, not approximated.
+pub const XSHIFT_MAX_EVENTS: usize = 20_000;
+
+/// The K values X-Shift tries (descending), the switch point of the cluster counts picks one (Samusik et al. 2016).
+pub const XSHIFT_KS: [usize; 7] = [80, 60, 45, 35, 25, 18, 12];
+
 impl ClusterMethod {
-    pub const ALL: [ClusterMethod; 5] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::KMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid];
+    pub const ALL: [ClusterMethod; 8] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::Leiden, ClusterMethod::KMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid, ClusterMethod::Hdbscan, ClusterMethod::XShift];
     pub fn label(self) -> &'static str {
         match self {
             ClusterMethod::FlowSom => "FlowSOM",
@@ -355,12 +498,20 @@ impl ClusterMethod {
             ClusterMethod::KMeans => "k-means",
             ClusterMethod::Bayesian => "Bayesian (DP-GMM)",
             ClusterMethod::FlowGrid => "FlowGrid",
+            ClusterMethod::Leiden => "PhenoGraph (Leiden)",
+            ClusterMethod::Hdbscan => "HDBSCAN",
+            ClusterMethod::XShift => "X-Shift",
+            ClusterMethod::FlowPeaks => "flowPeaks",
+            ClusterMethod::ImmunoClust => "immunoClust",
         }
     }
     /// PhenoGraph and FlowGrid choose their own number of clusters (Bayesian uses k as a guide: up to 2k).
     pub fn uses_k(self) -> bool {
-        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid)
+        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid | ClusterMethod::Leiden | ClusterMethod::Hdbscan | ClusterMethod::XShift | ClusterMethod::FlowPeaks | ClusterMethod::ImmunoClust)
     }
+    /// Methods agents can run (`run_clustering`) that the Dim. Reduction screen's list does not offer yet: their
+    /// screen controls wait for an approved demo.
+    pub const AGENT_ONLY: [ClusterMethod; 2] = [ClusterMethod::FlowPeaks, ClusterMethod::ImmunoClust];
 }
 
 #[derive(Debug, Clone)]
@@ -371,11 +522,100 @@ pub struct ClusterRequest {
     pub seed: u64,
 }
 
-/// What is needed to assign NEW events (the whole file) to the clusters. Only FlowSOM has one.
+/// How new events (the whole file) are placed in the clusters found on the pooled events.
+#[derive(Debug, Clone)]
+pub enum Placer {
+    /// The trained SOM and its metaclusters (FlowSOM).
+    FlowSom(FlowSom),
+    /// The nearest cluster centre, `k x d` in the scaled space (k-means; the Bayesian mixture's component means).
+    Centroids { centres: Vec<f64>, k: usize },
+    /// A vote of the `k` nearest pooled events (graph and density methods, whose clusters need not be round):
+    /// `points` is a thinned, evenly spread set of pooled events in the scaled space with their labels (`None` =
+    /// noise / unclustered, which can win the vote).
+    Knn { points: Vec<f64>, labels: Vec<Option<usize>>, k: usize },
+    /// The nearest of many k-means centres (`m x d`, scaled space), then that centre's merged cluster (flowPeaks).
+    Grouped { centres: Vec<f64>, group: Vec<usize> },
+}
+
+/// What is needed to assign NEW events (the whole file) to the clusters.
 #[derive(Debug, Clone)]
 pub struct ClusterModel {
     pub scaler: Scaler,
-    pub flowsom: FlowSom,
+    pub placer: Placer,
+}
+
+/// Pooled events kept as the reference of a k-nearest-neighbour vote (evenly thinned beyond this).
+pub const KNN_REFERENCE_MAX: usize = 4000;
+
+impl ClusterModel {
+    /// In words, for the approval message and the button's tooltip.
+    pub fn how(&self) -> String {
+        match &self.placer {
+            Placer::FlowSom(_) => "each event goes to the metacluster of its nearest SOM node (the trained FlowSOM map)".into(),
+            Placer::Centroids { .. } => "each event goes to the nearest cluster centre".into(),
+            Placer::Knn { k, labels, .. } => format!("each event takes the majority cluster of its {k} nearest pooled events (of {} kept as reference; ties to the nearest)", labels.len()),
+            Placer::Grouped { group, .. } => format!("each event goes to its nearest of the {} k-means centres and takes that centre's merged cluster (flowPeaks)", group.len()),
+        }
+    }
+
+    /// Clusters of new events given in the TRANSFORMED (unscaled) space, `n x d`; `None` for an event with a
+    /// non-finite value or one the vote puts in noise.
+    pub fn predict(&self, x: &[f64], n: usize) -> Result<Vec<Option<usize>>, String> {
+        let z = self.scaler.transform(x, n);
+        let d = if n == 0 { 0 } else { z.len() / n };
+        match &self.placer {
+            Placer::FlowSom(fs) => fs.predict(&z, n),
+            Placer::Centroids { centres, k } => Ok((0..n)
+                .map(|i| {
+                    let row = &z[i * d..(i + 1) * d];
+                    if !row.iter().all(|v| v.is_finite()) {
+                        return None;
+                    }
+                    (0..*k).map(|c| (c, row.iter().zip(&centres[c * d..(c + 1) * d]).map(|(a, b)| (a - b) * (a - b)).sum::<f64>())).min_by(|a, b| a.1.total_cmp(&b.1)).map(|t| t.0)
+                })
+                .collect()),
+            Placer::Grouped { centres, group } => Ok((0..n)
+                .map(|i| {
+                    let row = &z[i * d..(i + 1) * d];
+                    if !row.iter().all(|v| v.is_finite()) {
+                        return None;
+                    }
+                    (0..group.len()).map(|c| (c, row.iter().zip(&centres[c * d..(c + 1) * d]).map(|(a, b)| (a - b) * (a - b)).sum::<f64>())).min_by(|a, b| a.1.total_cmp(&b.1)).map(|t| group[t.0])
+                })
+                .collect()),
+            Placer::Knn { points, labels, k } => {
+                let m = labels.len();
+                let kk = (*k).min(m).max(1);
+                Ok((0..n)
+                    .map(|i| {
+                        let row = &z[i * d..(i + 1) * d];
+                        if !row.iter().all(|v| v.is_finite()) {
+                            return None;
+                        }
+                        let mut best: Vec<(f64, usize)> = Vec::with_capacity(kk + 1);
+                        for j in 0..m {
+                            let dist: f64 = row.iter().zip(&points[j * d..(j + 1) * d]).map(|(a, b)| (a - b) * (a - b)).sum();
+                            if best.len() < kk || dist < best[best.len() - 1].0 {
+                                let at = best.partition_point(|b| b.0 <= dist);
+                                best.insert(at, (dist, j));
+                                best.truncate(kk);
+                            }
+                        }
+                        // majority; a tie goes to the label of the nearest among the tied
+                        let mut votes: Vec<(Option<usize>, usize, usize)> = Vec::new(); // (label, count, rank of first)
+                        for (rank, &(_, j)) in best.iter().enumerate() {
+                            match votes.iter_mut().find(|v| v.0 == labels[j]) {
+                                Some(v) => v.1 += 1,
+                                None => votes.push((labels[j], 1, rank)),
+                            }
+                        }
+                        votes.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+                        votes.first().and_then(|v| v.0)
+                    })
+                    .collect())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +637,108 @@ pub struct ClusterResult {
     pub confidence: Option<Vec<f64>>,
     /// What the method decided or left out, in words (FlowGrid's noise, the Bayesian mixture's empty components).
     pub notes: Vec<String>,
+    /// The request that made these clusters (for re-running them, e.g. to judge their stability).
+    pub request: ClusterRequest,
+    /// FlowSOM with k chosen by consensus: the PAC of every k tried (lower = fewer ambiguous pairs); empty otherwise.
+    pub pac: Vec<(usize, f64)>,
+}
+
+/// Each cluster's MEM label (Diggins et al. 2017: each cluster against all other events, on the clustering scale;
+/// markers at |MEM| >= 2), the text describe_clusters prints. `None` when the labels do not cover the pooled events.
+pub fn mem_labels(input: &EmbedInput, c: &ClusterResult, feats: &[String]) -> Option<Vec<String>> {
+    let d = input.d();
+    if c.labels.len() != input.n() {
+        return None;
+    }
+    let m = sf_core::mem::mem_scores(&input.feats, input.n(), d, &c.labels, c.n_clusters).ok()?;
+    Some((0..c.n_clusters).map(|k| sf_core::mem::mem_label(&m.scores[k * d..(k + 1) * d], feats, 2.0)).collect())
+}
+
+/// How reproducible each cluster is (Hennig, "Cluster-wise assessment of cluster stability", Computational
+/// Statistics & Data Analysis 52:258-271, 2007; the subsetting scheme): the clustering is re-run on `runs` seeded
+/// subsets of `fraction` of the events, each with a new seed, and every original cluster is matched to the most
+/// similar new cluster by Jaccard similarity on the events both runs saw. Mean Jaccard >= 0.75 = stable,
+/// <= 0.5 = dissolved (Hennig's reading).
+#[derive(Debug, Clone)]
+pub struct Stability {
+    /// Mean best-match Jaccard of each original cluster over the runs (NaN if it never had events in a subset).
+    pub jaccard: Vec<f64>,
+    /// How many runs dissolved each cluster (best Jaccard <= 0.5).
+    pub dissolved: Vec<usize>,
+    /// Mean adjusted Rand index between the original and each re-run, on the shared events.
+    pub ari: f64,
+    pub runs: usize,
+    /// Events the stability was judged on (a seeded subset of at most `max_events`).
+    pub n: usize,
+}
+
+pub fn cluster_stability(input: &EmbedInput, res: &ClusterResult, runs: usize, fraction: f64, max_events: usize) -> Result<Stability, String> {
+    let (n_all, d) = (input.n(), input.d());
+    if res.labels.len() != n_all {
+        return Err("the clusters were made on other pooled events".into());
+    }
+    if !(0.1..1.0).contains(&fraction) || runs == 0 {
+        return Err("fraction must be between 0.1 and 1 and runs at least 1".into());
+    }
+    let seed = res.request.seed;
+    // a fixed seeded base set of at most max_events
+    let mut rng = sf_core::rng::Rng::new(seed ^ 0x5157_4b11);
+    let mut base: Vec<usize> = (0..n_all).collect();
+    if n_all > max_events {
+        for i in 0..max_events {
+            let j = i + (rng.next_f64() * (n_all - i) as f64) as usize % (n_all - i);
+            base.swap(i, j);
+        }
+        base.truncate(max_events);
+        base.sort_unstable();
+    }
+    let k = res.n_clusters;
+    let (mut jac_sum, mut jac_n, mut dissolved) = (vec![0.0; k], vec![0usize; k], vec![0usize; k]);
+    let mut ari_sum = 0.0;
+    for r in 0..runs {
+        let mut pick = base.clone();
+        let m = ((pick.len() as f64) * fraction).round() as usize;
+        for i in 0..m {
+            let j = i + (rng.next_f64() * (pick.len() - i) as f64) as usize % (pick.len() - i);
+            pick.swap(i, j);
+        }
+        pick.truncate(m);
+        pick.sort_unstable();
+        let sub = EmbedInput { rows: pick.iter().map(|&i| input.rows[i]).collect(), feats: pick.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].iter().copied()).collect(), request: input.request.clone(), notes: vec![] };
+        let mut req = res.request.clone();
+        req.seed = seed.wrapping_add(1 + r as u64);
+        let again = cluster(&sub, &req)?;
+        let k2 = again.n_clusters;
+        // contingency on events clustered in both runs
+        let mut table = vec![0usize; k * k2.max(1)];
+        let (mut size_a, mut size_b) = (vec![0usize; k], vec![0usize; k2]);
+        for (t, &i) in pick.iter().enumerate() {
+            if let Some(a) = res.labels[i] {
+                size_a[a] += 1;
+            }
+            if let Some(b) = again.labels[t] {
+                size_b[b] += 1;
+                if let Some(a) = res.labels[i] {
+                    table[a * k2 + b] += 1;
+                }
+            }
+        }
+        for a in 0..k {
+            if size_a[a] == 0 {
+                continue;
+            }
+            let best = (0..k2).map(|b| table[a * k2 + b] as f64 / (size_a[a] + size_b[b] - table[a * k2 + b]) as f64).fold(0.0, f64::max);
+            jac_sum[a] += best;
+            jac_n[a] += 1;
+            if best <= 0.5 {
+                dissolved[a] += 1;
+            }
+        }
+        let both: Vec<(usize, usize)> = pick.iter().enumerate().filter_map(|(t, &i)| Some((res.labels[i]?, again.labels[t]?))).collect();
+        let (la, lb): (Vec<usize>, Vec<usize>) = both.into_iter().unzip();
+        ari_sum += if la.len() >= 2 { sf_core::cluster::adjusted_rand_index(&la, &lb) } else { f64::NAN };
+    }
+    Ok(Stability { jaccard: (0..k).map(|a| if jac_n[a] > 0 { jac_sum[a] / jac_n[a] as f64 } else { f64::NAN }).collect(), dissolved, ari: ari_sum / runs as f64, runs, n: base.len() })
 }
 
 /// Mean silhouette of an even subsample of at most `max` clustered events (`x` is `n x d`).
@@ -443,26 +785,170 @@ pub fn separation_verdict(s: f64) -> &'static str {
     }
 }
 
+/// Mean of each cluster's events, `k x d` (a cluster without events keeps an infinite centre and is never nearest).
+fn scaled_means(x: &[f64], d: usize, labels: &[Option<usize>], k: usize) -> Vec<f64> {
+    let mut sum = vec![0.0; k * d];
+    let mut cnt = vec![0usize; k];
+    for (i, l) in labels.iter().enumerate() {
+        if let Some(c) = *l {
+            cnt[c] += 1;
+            for j in 0..d {
+                sum[c * d + j] += x[i * d + j];
+            }
+        }
+    }
+    (0..k * d).map(|t| if cnt[t / d] > 0 { sum[t] / cnt[t / d] as f64 } else { f64::INFINITY }).collect()
+}
+
 pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult, String> {
     let (n, d) = (input.n(), input.d());
     let scaler = Scaler::fit(&input.feats, n, d, req.scale);
     let x = scaler.transform(&input.feats, n);
     let (mut confidence, mut notes) = (None, Vec::new());
+    let mut pac: Vec<(usize, f64)> = Vec::new();
     let (labels, k, model): (Vec<Option<usize>>, usize, Option<ClusterModel>) = match req.method {
+        ClusterMethod::FlowSom if req.k == 0 => {
+            // the number of metaclusters chosen by consensus clustering of the SOM nodes (lowest PAC)
+            let grid = if n >= 2000 { 10 } else { 6 };
+            let (fs, ck) = sf_core::cluster::flowsom_auto(&x, n, d, grid, grid, 20, 10, req.seed)?;
+            let k = fs.n_clusters;
+            let pacs: Vec<String> = ck.ks.iter().zip(&ck.pac).map(|(k, p)| format!("{k}: {p:.3}")).collect();
+            pac = ck.ks.iter().copied().zip(ck.pac.iter().copied()).collect();
+            notes.push(format!(
+                "{k} metaclusters chosen by consensus clustering of the {} SOM nodes (Monti 2003; 100 resamplings of 90% of the nodes, pairs weighted by their events): the lowest proportion of ambiguous pairs, PAC (Şenbabaoğlu 2014); among tied k, more clusters only while each one separates at least 1% more of the pairs. PAC by k: {}. Monti's area rule would stop at {}.",
+                grid * grid,
+                pacs.join(", "),
+                ck.delta_k
+            ));
+            let low = ck.pac.iter().cloned().fold(f64::INFINITY, f64::min);
+            if k == *ck.ks.last().unwrap() {
+                notes.push(format!("the lowest PAC is at the top of the range ({k}): no number of clusters stands out, PAC keeps falling as the cloud is cut finer. Treat {k} as a choice, not a finding (a fixed k, or phenograph / leiden, is as defensible)"));
+            } else if low > 0.1 {
+                notes.push(format!("even the best k leaves {:.0}% of the node pairs ambiguous (PAC above 0.1): the clusters overlap", 100.0 * low));
+            }
+            (fs.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::FlowSom(fs) }))
+        }
         ClusterMethod::FlowSom => {
             let grid = if n >= 2000 { 10 } else { 6 };
             let k = req.k.clamp(2, grid * grid);
             let fs = flowsom(&x, n, d, grid, grid, k, 10, req.seed)?;
-            (fs.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler, flowsom: fs }))
+            (fs.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::FlowSom(fs) }))
         }
         ClusterMethod::KMeans => {
             let k = req.k.clamp(2, n.max(2));
             let r = kmeans(&x, n, d, k, 5, 100, req.seed)?;
-            (r.labels.iter().map(|&l| Some(l)).collect(), k, None)
+            (r.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::Centroids { centres: r.centers.clone(), k } }))
         }
         ClusterMethod::PhenoGraph => {
+            if n > sf_core::nndescent::EXACT_UP_TO {
+                notes.push(format!("the 30-nearest-neighbour graph uses {} ({n} events)", sf_core::nndescent::knn_method(n)));
+            }
             let r = phenograph(&x, n, d, 30.min(n - 1), 10, 5, req.seed)?;
             (r.labels, r.n_clusters, None)
+        }
+        ClusterMethod::Leiden => {
+            let r = sf_core::leiden::phenograph_leiden(&x, n, d, 30.min(n - 1), 10, sf_core::leiden::Quality::Modularity { resolution: 1.0 }, 5, req.seed)?;
+            let small = r.labels.iter().filter(|l| l.is_none()).count();
+            notes.push(format!("Leiden on the 30-nearest-neighbour Jaccard graph ({}), modularity {:.3} (best of 5 seeded runs); every community is connected", sf_core::nndescent::knn_method(n), r.quality));
+            if small > 0 {
+                notes.push(format!("{small} events in communities under 10 events are unclustered"));
+            }
+            (r.labels, r.n_clusters, None)
+        }
+        ClusterMethod::Hdbscan => {
+            if n > HDBSCAN_MAX_EVENTS {
+                return Err(format!("HDBSCAN is exact and slow beyond {HDBSCAN_MAX_EVENTS} events ({n} pooled): pool fewer events per sample, or use flowsom, leiden or flowgrid"));
+            }
+            let min_size = (n / 200).max(15);
+            let p = sf_core::hdbscan::HdbscanParams { min_cluster_size: min_size, ..Default::default() };
+            let r = sf_core::hdbscan::hdbscan(&x, n, d, &p)?;
+            if r.n_clusters == 0 {
+                return Err("HDBSCAN found no cluster: every event is noise at this density".into());
+            }
+            // number clusters by size, largest = 0, like the other methods
+            let mut size = vec![0usize; r.n_clusters];
+            for l in r.labels.iter().flatten() {
+                size[*l as usize] += 1;
+            }
+            let mut order: Vec<usize> = (0..r.n_clusters).collect();
+            order.sort_by(|a, b| size[*b].cmp(&size[*a]).then(a.cmp(b)));
+            let mut rank = vec![0usize; r.n_clusters];
+            for (new, &old) in order.iter().enumerate() {
+                rank[old] = new;
+            }
+            let noise = r.labels.iter().filter(|l| l.is_none()).count();
+            notes.push(format!("minimum cluster size {min_size} events (0.5% of the pooled events, at least 15), excess-of-mass selection"));
+            notes.push(format!("{noise} of {n} events ({:.1} %) are in no dense region (noise) and are unclustered", 100.0 * noise as f64 / n.max(1) as f64));
+            // membership strength is not an assignment probability (border events of a sound cluster score low), so it
+            // is summarised here rather than shown as the Bayesian mixture's confidence
+            let inside: Vec<f64> = r.labels.iter().zip(&r.probabilities).filter(|(l, _)| l.is_some()).map(|(_, p)| *p).collect();
+            notes.push(format!("median membership strength of clustered events {:.2} (1 = in the cluster's densest part)", sf_core::stats::median(&inside)));
+            (r.labels.iter().map(|l| l.map(|l| rank[l as usize])).collect(), r.n_clusters, None)
+        }
+        ClusterMethod::XShift => {
+            if n > XSHIFT_MAX_EVENTS {
+                return Err(format!("X-Shift runs once per K and checks density valleys over every event: beyond {XSHIFT_MAX_EVENTS} events ({n} pooled) pool fewer events per sample, or use flowsom, leiden or flowgrid"));
+            }
+            // Euclidean on the clustering values (the paper used angular distance on mass cytometry)
+            let p = sf_core::xshift::Params { metric: sf_core::xshift::Metric::Euclidean, ..Default::default() };
+            let (r, curve) = sf_core::xshift::auto_k(&x, n, d, &XSHIFT_KS, &p)?;
+            notes.push(format!(
+                "K = {} chosen at the switch point of the cluster counts (K: clusters {}); Euclidean distance on the clustering values (the paper used angular distance on mass cytometry); Z = {} neighbours for a density maximum; {} candidate maxima, {} merged for want of a density valley and {} closer than Mahalanobis 2.0",
+                r.k,
+                curve.iter().map(|(k, c)| format!("{k}: {c}")).collect::<Vec<_>>().join(", "),
+                r.z,
+                r.candidates,
+                r.merged_valley,
+                r.merged_mahalanobis
+            ));
+            (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, None)
+        }
+        ClusterMethod::FlowPeaks => {
+            if n > FLOWPEAKS_MAX_EVENTS {
+                return Err(format!("flowPeaks runs k-means with hundreds of centres and climbs its density from each: beyond {FLOWPEAKS_MAX_EVENTS} events ({n} pooled) pool fewer events per sample, or use flowsom"));
+            }
+            let p = sf_core::flowpeaks::Params { seed: req.seed, ..Default::default() };
+            let r = sf_core::flowpeaks::flowpeaks(&x, n, d, &p)?;
+            notes.push(format!(
+                "flowPeaks (Ge and Sealfon 2012): k-means with K = {} ({}), a Gaussian mixture density from those clusters (covariances smoothed, h {}, h0 {}), {} density peaks reached from the centres, merged to {} clusters where the density between two peaks is nearly flat (tolerance {})",
+                r.k_used,
+                if r.k_used == r.k_rule { "the Freedman-Diaconis rule".to_string() } else { format!("the Freedman-Diaconis rule asked for {}, capped", r.k_rule) },
+                p.h,
+                p.h0,
+                r.peaks,
+                r.n_clusters,
+                p.tol
+            ));
+            let placer = Placer::Grouped { centres: r.centres.clone(), group: r.group.clone() };
+            (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, Some(ClusterModel { scaler: scaler.clone(), placer }))
+        }
+        ClusterMethod::ImmunoClust => {
+            if n > IMMUNOCLUST_MAX_EVENTS {
+                return Err(format!("immunoClust refits a t-mixture after every split: beyond {IMMUNOCLUST_MAX_EVENTS} events ({n} pooled) pool fewer events per sample, or use flowsom"));
+            }
+            // immunoClust fits its own asinh scale on the data values: undo the pooled transform; scatter stays linear
+            let tf = input.request.transform;
+            let raw: Vec<f64> = input.feats.iter().map(|&v| tf.invert(v)).collect();
+            let fluor: Vec<bool> = input.request.features.iter().map(|c| immunoclust_transformable(c)).collect();
+            let a0 = match tf {
+                FeatureTransform::Arcsinh(c) => 1.0 / c,
+                _ => 0.01,
+            };
+            let p = sf_core::immunoclust::CellParams { a0, seed: req.seed, ..Default::default() };
+            let r = sf_core::immunoclust::cell_cluster(&raw, n, d, &fluor, &p)?;
+            let scales: Vec<String> = input.request.features.iter().zip(&r.a).map(|(c, a)| if *a > 0.0 { format!("{c} cofactor {:.0}", 1.0 / a) } else { format!("{c} linear") }).collect();
+            notes.push(format!(
+                "immunoClust's cell-event stage (after Sörensen et al. 2015): a mixture of t distributions (nu {}) grown from one cluster by splitting while the ICL (bias {}) improved: {} clusters; asinh fitted per channel, as a cofactor 1/a ({}){}",
+                p.nu,
+                p.bias,
+                r.history.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>().join(" -> "),
+                scales.join(", "),
+                if r.removed_small > 0 { format!("; {} cluster(s) under {} events removed", r.removed_small, p.min_events) } else { String::new() }
+            ));
+            if req.scale != Scale::None {
+                notes.push("the scale setting does not apply: immunoClust clusters on its own fitted asinh scale".into());
+            }
+            (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, None)
         }
         ClusterMethod::Bayesian => {
             // the old engine's model (2k components, reg_covar 1e-4); five k-means starts, the best lower bound kept
@@ -473,7 +959,9 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
                 notes.push(format!("the fit did not converge in {} iterations", p.max_iter));
             }
             confidence = Some(r.confidence);
-            (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, None)
+            let labels: Vec<Option<usize>> = r.labels.iter().map(|&l| Some(l)).collect();
+            let centres = scaled_means(&x, d, &labels, r.n_clusters);
+            (labels, r.n_clusters, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::Centroids { centres, k: r.n_clusters } }))
         }
         ClusterMethod::FlowGrid => {
             // on the first 5 principal components, as the old engine and the FlowGrid authors do
@@ -488,6 +976,12 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             (r.labels, r.n_clusters, None)
         }
     };
+    // graph and density methods place new events by a vote of their nearest pooled events
+    let model = model.or_else(|| {
+        let m = n.min(KNN_REFERENCE_MAX);
+        let keep: Vec<usize> = (0..m).map(|t| t * n / m).collect();
+        Some(ClusterModel { scaler: scaler.clone(), placer: Placer::Knn { points: keep.iter().flat_map(|&i| x[i * d..(i + 1) * d].iter().copied()).collect(), labels: keep.iter().map(|&i| labels[i]).collect(), k: 15 } })
+    });
     let mut counts = vec![0usize; k];
     for l in labels.iter().flatten() {
         counts[*l] += 1;
@@ -496,7 +990,13 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
     let flat: Vec<f64> = okf.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].to_vec()).collect();
     let medians = discovery::cluster_medians(&flat, okf.len(), d, &okl, k);
     let separation = separation(&x, d, &labels, k, 1500);
-    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation, confidence, notes })
+    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation, confidence, notes, request: req.clone(), pac })
+}
+
+/// Whether immunoClust fits an asinh scale for a channel (fluorescence) or leaves it linear (scatter, time).
+pub fn immunoclust_transformable(channel: &str) -> bool {
+    let u = channel.to_ascii_uppercase();
+    !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
 }
 
 // ---- clusters between groups ------------------------------------------------------------------------
@@ -517,6 +1017,54 @@ pub struct GroupRow {
 /// events that fell in the cluster, so every sample counts once whatever its size. Groups without a pooled sample
 /// are left out. Returns the group names and one row per cluster.
 pub fn clusters_by_group(session: &Session, input: &EmbedInput, res: &ClusterResult) -> (Vec<String>, Vec<GroupRow>) {
+    clusters_by_group_in(session, input, res, None)
+}
+
+/// The sample groups a by-group test compares, each with its pooled members, and the groups left out with why
+/// (ALTRA-26: tests across overlapping groups counted samples twice and their p values were not valid).
+/// `chosen`: the groups the user or agent named (checked with [`check_test_groups`]); otherwise every group with a
+/// pooled sample that shares none with a group before it.
+pub fn tested_groups(session: &Session, pooled: &dyn Fn(usize) -> bool, chosen: Option<&[String]>) -> (Vec<(String, Vec<usize>)>, Vec<String>) {
+    let all: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name).into_iter().filter(|&s| pooled(s)).collect::<Vec<_>>())).filter(|(_, m)| !m.is_empty()).collect();
+    let mut keep: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut left = Vec::new();
+    for g in all {
+        if let Some(c) = chosen {
+            if !c.contains(&g.0) {
+                continue;
+            }
+        }
+        match keep.iter().find(|k| k.1.iter().any(|s| g.1.contains(s))) {
+            Some(k) => left.push(format!("{} (shares samples with {})", g.0, k.0)),
+            None => keep.push(g),
+        }
+    }
+    (keep, left)
+}
+
+/// The named groups exist and share no pooled sample.
+pub fn check_test_groups(session: &Session, pooled: &dyn Fn(usize) -> bool, names: &[String]) -> Result<(), String> {
+    if names.len() < 2 {
+        return Err("name two or more sample groups to compare".into());
+    }
+    for n in names {
+        if session.group(n).is_none() {
+            return Err(format!("no sample group '{n}'; groups: {}", session.groups.iter().map(|g| g.name.clone()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    for (i, a) in names.iter().enumerate() {
+        for b in &names[i + 1..] {
+            let mb = session.member_indices(b);
+            if let Some(s) = session.member_indices(a).into_iter().find(|s| pooled(*s) && mb.contains(s)) {
+                return Err(format!("sample {} is in both '{a}' and '{b}': a sample counted in two groups makes the test invalid; name groups that share no pooled sample", session.sample(s).name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`clusters_by_group`] on the groups [`tested_groups`] picks.
+pub fn clusters_by_group_in(session: &Session, input: &EmbedInput, res: &ClusterResult, chosen: Option<&[String]>) -> (Vec<String>, Vec<GroupRow>) {
     let k = res.n_clusters;
     // per sample: pooled events, and how many in each cluster
     let mut total: BTreeMap<usize, f64> = BTreeMap::new();
@@ -527,7 +1075,7 @@ pub fn clusters_by_group(session: &Session, input: &EmbedInput, res: &ClusterRes
             inside.entry(s).or_insert_with(|| vec![0.0; k])[c] += 1.0;
         }
     }
-    let groups: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name).into_iter().filter(|s| total.contains_key(s)).collect::<Vec<_>>())).filter(|(_, m)| !m.is_empty()).collect();
+    let (groups, _) = tested_groups(session, &|s| total.contains_key(&s), chosen);
     let names: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
     let testable = groups.len() >= 2 && groups.iter().all(|g| g.1.len() >= 2);
     let rows = (0..k)
@@ -613,6 +1161,11 @@ pub struct MarkerRow {
 /// in the cluster, in raw channel units, so every sample counts once. Returns the group names and one row per
 /// cluster x marker, clusters in order.
 pub fn markers_by_group(session: &Session, input: &EmbedInput, res: &ClusterResult) -> (Vec<String>, Vec<MarkerRow>) {
+    markers_by_group_in(session, input, res, None)
+}
+
+/// [`markers_by_group`] on the groups [`tested_groups`] picks.
+pub fn markers_by_group_in(session: &Session, input: &EmbedInput, res: &ClusterResult, chosen: Option<&[String]>) -> (Vec<String>, Vec<MarkerRow>) {
     let (k, d) = (res.n_clusters, input.d());
     // raw values per (sample, cluster), one vector per marker
     let mut vals: BTreeMap<(usize, usize), Vec<Vec<f64>>> = BTreeMap::new();
@@ -638,7 +1191,7 @@ pub fn markers_by_group(session: &Session, input: &EmbedInput, res: &ClusterResu
             }
         }
     }
-    let groups: Vec<(String, Vec<usize>)> = session.groups.iter().map(|g| (g.name.clone(), session.member_indices(&g.name).into_iter().filter(|s| samples.contains(s)).collect::<Vec<_>>())).filter(|(_, m)| !m.is_empty()).collect();
+    let (groups, _) = tested_groups(session, &|s| samples.contains(&s), chosen);
     let names: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
     let mut rows: Vec<MarkerRow> = Vec::with_capacity(k * d);
     for c in 0..k {
@@ -716,13 +1269,82 @@ pub fn name_clusters(input: &EmbedInput, res: &ClusterResult, how: NameMethod, t
         // a marker with no threshold set can never be called positive
         NameMethod::Threshold => (discovery::CallMethod::Threshold, Some(feats.iter().map(|f| thresholds.get(f).copied().unwrap_or(f64::INFINITY)).collect())),
     };
-    let names: Vec<String> = (0..k)
+    // with "My marker thresholds" a clause on a marker that has no threshold is never met, whatever its sign: an
+    // unset threshold read as "everything is negative" and named every cluster "IgD- CD27-" (ALTRA-35)
+    let rules: Vec<Rule> = match how {
+        NameMethod::Threshold => rules.iter().filter(|r| rule_has_thresholds(r, thresholds)).cloned().collect(),
+        _ => rules.to_vec(),
+    };
+    let calls: Vec<Vec<(String, bool)>> = (0..k).map(|c| discovery::relative_calls(feats, &all_med[c], &all_med, cuts.as_deref(), method)).collect();
+    // how far each cluster's median sits from the other clusters', per marker (SDs between clusters)
+    let z: Vec<Vec<f64>> = {
+        let (mean, sd): (Vec<f64>, Vec<f64>) = (0..d)
+            .map(|j| {
+                let m = all_med.iter().map(|r| r[j]).sum::<f64>() / k.max(1) as f64;
+                let v = all_med.iter().map(|r| (r[j] - m) * (r[j] - m)).sum::<f64>() / k.max(1) as f64;
+                (m, v.sqrt())
+            })
+            .unzip();
+        (0..k).map(|c| (0..d).map(|j| if sd[j] > 0.0 { (all_med[c][j] - mean[j]) / sd[j] } else { 0.0 }).collect()).collect()
+    };
+    // a marker can be named only where the method can call it: with "My marker thresholds", only markers with one
+    let nameable: Vec<bool> = (0..d).map(|j| cuts.as_ref().map_or(true, |c| c[j].is_finite())).collect();
+    // "CD21lo" for a marker called positive but far below the other clusters, else + or - as called
+    let tag = |c: usize, j: usize| -> String {
+        let t = tag_of(&feats[j]).unwrap_or_else(|| feats[j].clone());
+        let pos = calls[c][j].1;
+        if pos && z[c][j] <= -1.0 { format!("{t}lo") } else if pos { format!("{t}+") } else { format!("{t}-") }
+    };
+    // the few markers that most set a cluster apart, positive and negative (ALTRA-27: "Ambiguous (5)", and a
+    // cluster defined by CD21 far below the rest went unnamed)
+    let describe = |c: usize| -> Option<String> {
+        let mut js: Vec<usize> = (0..d).filter(|&j| nameable[j] && z[c][j].abs() >= 1.0).collect();
+        js.sort_by(|&a, &b| z[c][b].abs().total_cmp(&z[c][a].abs()));
+        js.truncate(3);
+        (!js.is_empty()).then(|| js.iter().map(|&j| tag(c, j)).collect::<Vec<_>>().join(" "))
+    };
+    let mut names: Vec<String> = (0..k)
         .map(|c| {
-            let calls = discovery::relative_calls(feats, &all_med[c], &all_med, cuts.as_deref(), method);
-            discovery::name_cluster(&calls, rules, tag_of, &format!("Cluster {}", c + 1))
+            let n = discovery::name_cluster(&calls[c], &rules, tag_of, "");
+            if n.is_empty() || n.starts_with("Ambiguous (") {
+                describe(c).unwrap_or_else(|| if n.is_empty() { format!("Cluster {}", c + 1) } else { n })
+            } else {
+                n
+            }
         })
         .collect();
+    // clusters sharing a name are told apart by the marker that differs most between them ("IgG memory CD73+",
+    // "IgG memory CD45RB-"), not by "(2)" (FR-11, ALTRA-33); a number only when no marker tells them apart
+    for _round in 0..2 {
+        let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (c, n) in names.iter().enumerate() {
+            by_name.entry(n.clone()).or_default().push(c);
+        }
+        for (_, set) in by_name.into_iter().filter(|(_, v)| v.len() > 1) {
+            for &c in &set {
+                let others: Vec<usize> = set.iter().copied().filter(|&o| o != c).collect();
+                // the marker on which this cluster stands furthest from the others of its name, not already in the name
+                let best = (0..d)
+                    .filter(|&j| nameable[j] && !names[c].split(' ').any(|w| w.starts_with(&tag_of(&feats[j]).unwrap_or_else(|| feats[j].clone()))))
+                    .map(|j| (j, others.iter().map(|&o| (z[c][j] - z[o][j]).abs()).fold(f64::INFINITY, f64::min)))
+                    .filter(|(_, gap)| *gap >= 0.5)
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((j, _)) = best {
+                    let others_mean = others.iter().map(|&o| z[o][j]).sum::<f64>() / others.len() as f64;
+                    let t = tag_of(&feats[j]).unwrap_or_else(|| feats[j].clone());
+                    // + / - as called when the call differs within the set, else hi / lo against the others
+                    let word = if others.iter().any(|&o| calls[o][j].1 != calls[c][j].1) { tag(c, j) } else if z[c][j] > others_mean { format!("{t}hi") } else { format!("{t}lo") };
+                    names[c] = format!("{} {word}", names[c]);
+                }
+            }
+        }
+    }
     unique_names(names)
+}
+
+/// Every marker a rule's clauses name has a finite threshold.
+pub fn rule_has_thresholds(r: &Rule, thresholds: &BTreeMap<String, f64>) -> bool {
+    r.clauses.iter().all(|c| thresholds.get(&c.channel).map_or(false, |t| t.is_finite()))
 }
 
 /// Make repeated names distinct ("Eosinophils", "Eosinophils (2)"): two clusters of one name become two populations
@@ -806,7 +1428,7 @@ pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &Cluster
                 let model = res.model.as_ref().unwrap();
                 let x = feature_matrix(session, si, &input.request.features, input.request.transform)?;
                 let n = x.len() / d;
-                let labels = model.flowsom.predict(&model.scaler.transform(&x, n), n)?;
+                let labels = model.predict(&x, n)?;
                 let mut per: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
                 for (r, l) in labels.into_iter().enumerate() {
                     if member.as_ref().is_some_and(|m| !m.get(r).copied().unwrap_or(false)) {
@@ -914,6 +1536,75 @@ pub fn approve_rules(session: &mut Session, input: &EmbedInput, rules: &[Rule], 
         return Err("no events satisfy the selected rules (are the thresholds set?)".into());
     }
     place_all(session, plan)
+}
+
+// ---- adding samples to a finished map (plan B7) ----------------------------------------------------------------
+
+/// What [`extend_map`] added.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapExtension {
+    pub samples: Vec<usize>,
+    pub events: usize,
+    /// New events farther from every map event than 99% of map events are from their nearest neighbour: unlike
+    /// anything in the map, placed beside their nearest map events all the same.
+    pub novel: usize,
+    /// New events given a cluster by the clustering's model (`None` = no clustering yet).
+    pub clustered: Option<usize>,
+}
+
+/// Put more samples on a finished UMAP or densMAP map without moving it: their events are pooled the same way (same
+/// population, markers, transform, events per sample unless given) and placed by umap-learn's transform; with
+/// clusters, each new event gets its cluster from the clustering's model. Returns the extended map and clusters.
+pub fn extend_map(session: &mut Session, emb: &Embedding, clus: Option<&ClusterResult>, samples: &[usize], per_sample: Option<usize>) -> Result<(Embedding, Option<ClusterResult>, MapExtension), String> {
+    let req0 = &emb.input.request;
+    let params = match req0.method {
+        Method::Umap { n_neighbors, min_dist } => UmapParams { n_neighbors, min_dist, seed: req0.seed, ..Default::default() },
+        Method::Densmap { n_neighbors, min_dist } => UmapParams { n_neighbors, min_dist, seed: req0.seed, ..UmapParams::densmap() },
+        _ => return Err(format!("only a UMAP or densMAP map can take new samples without being redrawn ({} has no transform for new events); run the map again with every sample", req0.method.label())),
+    };
+    let new: Vec<usize> = samples.iter().copied().filter(|s| !req0.samples.contains(s)).collect();
+    if new.is_empty() {
+        return Err("those samples are already on the map".into());
+    }
+    let req = EmbedRequest { samples: new.clone(), per_sample: per_sample.unwrap_or(req0.per_sample), ..req0.clone() };
+    let add = build_input(session, &req)?;
+    let (n_ref, d) = (emb.input.n(), emb.input.d());
+    if add.d() != d {
+        return Err("the new samples do not have the map's markers".into());
+    }
+    let placed = sf_core::umap::umap_transform(&emb.input.feats, n_ref, d, &emb.xy, &add.feats, add.n(), &params)?;
+    let novel = placed.novelty.iter().filter(|&&v| v > 1.0).count();
+    let mut input = emb.input.clone();
+    input.rows.extend_from_slice(&add.rows);
+    input.feats.extend_from_slice(&add.feats);
+    input.request.samples.extend_from_slice(&new);
+    input.notes.extend(add.notes.iter().map(|n| format!("added later: {n}")));
+    let mut xy = emb.xy.clone();
+    xy.extend_from_slice(&placed.embedding);
+    let out = Embedding { input, xy, quality: emb.quality.clone() };
+    let mut clustered = None;
+    let clus = match clus {
+        Some(c) => {
+            let mut c = c.clone();
+            let labels = match &c.model {
+                Some(m) => m.predict(&add.feats, add.n())?,
+                None => vec![None; add.n()],
+            };
+            clustered = Some(labels.iter().filter(|l| l.is_some()).count());
+            for &l in labels.iter().flatten() {
+                if let Some(n) = c.counts.get_mut(l) {
+                    *n += 1;
+                }
+            }
+            c.labels.extend(labels);
+            if let Some(conf) = c.confidence.as_mut() {
+                conf.extend(std::iter::repeat_n(f64::NAN, add.n()));
+            }
+            Some(c)
+        }
+        None => None,
+    };
+    Ok((out, clus, MapExtension { samples: new, events: add.n(), novel, clustered }))
 }
 
 #[cfg(test)]
@@ -1041,11 +1732,11 @@ mod tests {
         let t: Vec<usize> = input.rows.iter().map(|&(si, r)| truth[si * 1500 + r as usize]).collect();
         let ari_map = adjusted_rand_index(&km.labels, &t);
         assert!(ari_map > 0.95, "the four phenotypes form four islands (ARI {ari_map})");
-        for method in ClusterMethod::ALL {
+        for method in ClusterMethod::ALL.into_iter().chain(ClusterMethod::AGENT_ONLY) {
             let res = cluster(&input, &ClusterRequest { method, k: 4, scale: Scale::ZScore, seed: 3 }).unwrap();
             assert_eq!((res.requested, res.actual), (method, method), "no silent substitution");
             let (l, tr): (Vec<usize>, Vec<usize>) = res.labels.iter().zip(&t).filter_map(|(l, t)| l.map(|l| (l, *t))).unzip();
-            if method == ClusterMethod::PhenoGraph {
+            if matches!(method, ClusterMethod::PhenoGraph | ClusterMethod::Leiden | ClusterMethod::XShift | ClusterMethod::FlowPeaks | ClusterMethod::ImmunoClust) {
                 // it picks its own cluster count and may split a phenotype into sub-clusters, so ARI against 4 classes is
                 // the wrong yardstick: what matters is that no cluster mixes phenotypes (purity)
                 let mut best = std::collections::HashMap::<(usize, usize), usize>::new();
@@ -1058,16 +1749,16 @@ mod tests {
                     *e = (*e).max(*n);
                 }
                 let purity = per_cluster_max.values().sum::<usize>() as f64 / l.len() as f64;
-                assert!(purity > 0.97, "PhenoGraph purity {purity}");
+                assert!(purity > 0.97, "{method:?} purity {purity}");
             } else {
                 let ari = adjusted_rand_index(&l, &tr);
                 assert!(ari > 0.9, "{method:?}: ARI {ari}");
             }
             assert_eq!(res.counts.iter().sum::<usize>(), l.len());
-            assert_eq!(res.model.is_some(), method == ClusterMethod::FlowSom);
+            assert!(res.model.is_some(), "{method:?} can place the whole file");
             // only the Bayesian mixture gives each event a confidence; FlowGrid says how much it left as noise
             assert_eq!(res.confidence.as_ref().map(|c| c.len()), (method == ClusterMethod::Bayesian).then_some(input.n()));
-            assert_eq!(res.notes.iter().any(|n| n.contains("noise")), method == ClusterMethod::FlowGrid, "{:?}", res.notes);
+            assert_eq!(res.notes.iter().any(|n| n.contains("noise")), matches!(method, ClusterMethod::FlowGrid | ClusterMethod::Hdbscan), "{:?}", res.notes);
         }
     }
 
@@ -1083,11 +1774,41 @@ mod tests {
             let mut sorted = names.clone();
             sorted.sort();
             assert!(names.contains(&"Treg".to_string()) && names.contains(&"CD8 T".to_string()) && names.contains(&"CD4 T".to_string()), "{how:?}: {names:?}");
-            assert_eq!(sorted.iter().filter(|n| n.starts_with("Cluster ")).count(), 1, "{how:?}: only the non-T cluster has no rule: {names:?}");
+            // the non-T cluster matches no rule: it is named by what sets it apart, its negatives (ALTRA-27)
+            let rest: Vec<&String> = sorted.iter().filter(|n| !["Treg", "CD8 T", "CD4 T"].contains(&n.as_str())).collect();
+            assert!(rest.len() == 1 && rest[0].contains("CD3-") && !rest[0].contains('('), "{how:?}: {names:?}");
         }
         // unset thresholds: nothing can be positive, so everything falls back to plain names
         let none = name_clusters(&input, &res, NameMethod::Threshold, &BTreeMap::new(), &rules, &|c| Some(c.to_string()));
         assert!(none.iter().all(|n| n.starts_with("Cluster ")), "{none:?}");
+        // ALTRA-35: a NEGATIVE clause on a marker with no threshold is not met either (it named every cluster)
+        let neg = vec![Rule::new("Double negative", &[("CD4", false), ("CD8", false)])];
+        let none = name_clusters(&input, &res, NameMethod::Threshold, &BTreeMap::new(), &neg, &|c| Some(c.to_string()));
+        assert!(!none.iter().any(|n| n.starts_with("Double negative")), "{none:?}");
+        let mut only_cd4 = BTreeMap::new();
+        only_cd4.insert("CD4".to_string(), thr["CD4"]);
+        let half = name_clusters(&input, &res, NameMethod::Threshold, &only_cd4, &neg, &|c| Some(c.to_string()));
+        assert!(!half.iter().any(|n| n.starts_with("Double negative")), "CD8 has no threshold: {half:?}");
+        let all = name_clusters(&input, &res, NameMethod::Threshold, &thr, &neg, &|c| Some(c.to_string()));
+        assert!(all.iter().any(|n| n.starts_with("Double negative")) && !all.iter().all(|n| n.starts_with("Double negative")), "{all:?}");
+    }
+
+    #[test]
+    fn clusters_of_one_name_are_told_apart_by_a_marker_not_a_number() {
+        // medians k x d over CD3 CD4 CD8 FoxP3: two CD4 T clusters that differ in FoxP3, one CD8 T, one negative
+        let medians = vec![
+            5.0, 5.0, 0.0, 0.2, // CD4 T, FoxP3 low
+            5.0, 5.0, 0.0, 4.0, // CD4 T, FoxP3 high
+            5.0, 0.0, 5.0, 0.2, // CD8 T
+            0.0, 0.0, 0.0, 0.2, // nothing
+        ];
+        let input = EmbedInput { rows: vec![], feats: vec![], request: req(vec![0], 10), notes: vec![] };
+        let res = ClusterResult { labels: vec![], n_clusters: 4, counts: vec![10; 4], medians, requested: ClusterMethod::KMeans, actual: ClusterMethod::KMeans, model: None, separation: 0.5, confidence: None, notes: vec![], request: ClusterRequest { method: ClusterMethod::KMeans, k: 4, scale: Scale::ZScore, seed: 1 }, pac: vec![] };
+        let rules = vec![Rule::new("CD4 T", &[("CD3", true), ("CD4", true)])];
+        let names = name_clusters(&input, &res, NameMethod::ZScore, &BTreeMap::new(), &rules, &|c| Some(c.to_string()));
+        assert!(names[0].starts_with("CD4 T ") && names[1].starts_with("CD4 T ") && names[0] != names[1], "{names:?}");
+        assert!(names[1].contains("FoxP3") && !names.iter().any(|n| n.contains('(')), "{names:?}");
+        assert!(names[3].contains('-') && !names[3].starts_with("Cluster"), "the negative cluster is named by its negatives: {names:?}");
     }
 
     #[test]
@@ -1120,9 +1841,29 @@ mod tests {
         // re-approving replaces, never stacks
         approve_clusters(&mut s, &input, &res, &names, &all, Scope::FullFile).unwrap();
         assert_eq!(s.tree(0).children(GateTree::ROOT).unwrap().len(), 4);
-        // methods that cannot place new events say so
-        let km = cluster(&input, &ClusterRequest { method: ClusterMethod::KMeans, k: 4, scale: Scale::ZScore, seed: 5 }).unwrap();
-        assert!(approve_clusters(&mut s, &input, &km, &names, &all, Scope::FullFile).unwrap_err().contains("FlowSOM"));
+        // every method places the whole file: k-means by the nearest centre, the graph methods by a neighbour vote
+        for method in [ClusterMethod::KMeans, ClusterMethod::Leiden] {
+            let other = cluster(&input, &ClusterRequest { method, k: 4, scale: Scale::ZScore, seed: 5 }).unwrap();
+            let kk = other.n_clusters;
+            let nm: Vec<String> = (0..kk).map(|c| format!("C{c}")).collect();
+            approve_clusters(&mut s, &input, &other, &nm, &vec![true; kk], Scope::FullFile).unwrap();
+            let mut labels = vec![usize::MAX; 2000];
+            for c in 0..kk {
+                if let Some(node) = s.tree(0).find(&[&format!("C{c}")]) {
+                    for r in s.evaluation(0).unwrap().masks[node].as_ref().unwrap().indices() {
+                        labels[r] = c;
+                    }
+                }
+            }
+            let placed = labels.iter().filter(|&&l| l != usize::MAX).count();
+            // purity: each placed cluster is one true population (Leiden may split a population, never mix two)
+            let mut best: BTreeMap<usize, BTreeMap<usize, usize>> = BTreeMap::new();
+            for r in (0..2000).filter(|&r| labels[r] != usize::MAX) {
+                *best.entry(labels[r]).or_default().entry(truth[r]).or_default() += 1;
+            }
+            let purity = best.values().map(|m| m.values().max().copied().unwrap_or(0)).sum::<usize>() as f64 / placed.max(1) as f64;
+            assert!(placed >= 1980 && purity > 0.97, "{method:?}: {placed} placed, purity {purity}");
+        }
         // same names for two clusters get a suffix
         let dup = vec!["X".to_string(); 4];
         let (mut s2, _) = session(800);
@@ -1158,10 +1899,53 @@ mod tests {
     fn tsne_also_runs_on_the_pool() {
         let (mut s, _) = session(600);
         let mut r = req(vec![0, 1], 300);
-        r.method = Method::Tsne { perplexity: 20.0 };
+        r.method = Method::Tsne { perplexity: 20.0, opt_sne: false };
         let input = build_input(&mut s, &r).unwrap();
         let xy = run_embedding(&input).unwrap();
         assert!(xy.iter().all(|v| v.is_finite()) && xy.len() == 1200);
         assert_eq!(input.request.method.label(), "t-SNE");
+        // opt-SNE stopping: same pool, its own schedule, still a finite seeded map
+        r.method = Method::Tsne { perplexity: 20.0, opt_sne: true };
+        let input = build_input(&mut s, &r).unwrap();
+        let opt = run_embedding(&input).unwrap();
+        assert!(opt.iter().all(|v| v.is_finite()) && opt.len() == 1200 && opt != xy);
+        assert_eq!(run_embedding(&input).unwrap(), opt);
+    }
+
+    #[test]
+    fn stability_keeps_separated_clusters_and_dissolves_cuts_of_a_continuous_cloud() {
+        let mut rng = sf_core::rng::Rng::new(11);
+        let mk = |pts: Vec<f64>| EmbedInput { rows: (0..pts.len() / 2).map(|i| (0usize, i as u32)).collect(), feats: pts, request: EmbedRequest { features: vec!["a".into(), "b".into()], ..req(vec![0], 3000) }, notes: vec![] };
+        let gauss = |r: &mut sf_core::rng::Rng| { let (u, v) = (r.next_f64().max(1e-12), r.next_f64()); (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos() };
+        let two: Vec<f64> = (0..3000).flat_map(|i| { let c = if i % 3 == 0 { 8.0 } else { 0.0 }; [c + gauss(&mut rng), c + gauss(&mut rng)] }).collect();
+        let req = ClusterRequest { method: ClusterMethod::KMeans, k: 2, scale: Scale::None, seed: 1 };
+        let inp = mk(two);
+        let r = cluster(&inp, &req).unwrap();
+        let s = cluster_stability(&inp, &r, 5, 0.9, 20_000).unwrap();
+        assert!(s.jaccard.iter().all(|&j| j > 0.95) && s.ari > 0.95, "{s:?}");
+        // one round cloud cut into 9: the cuts move with the seed
+        let one: Vec<f64> = (0..3000).flat_map(|_| [gauss(&mut rng), gauss(&mut rng)]).collect();
+        let inp = mk(one);
+        let r = cluster(&inp, &ClusterRequest { k: 9, ..req.clone() }).unwrap();
+        let s = cluster_stability(&inp, &r, 5, 0.9, 20_000).unwrap();
+        let worst = s.jaccard.iter().copied().fold(1.0, f64::min);
+        assert!(worst < 0.75 && s.ari < 0.8, "{s:?}");
+    }
+
+
+    #[test]
+    fn spectral_data_get_a_cofactor_from_their_negatives() {
+        let mut rng = sf_core::rng::Rng::new(3);
+        let mut gauss = |sd: f64| {
+            let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
+            sd * (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        };
+        let ev: Vec<f32> = (0..20_000).flat_map(|i| [50_000.0, if i % 3 == 0 { 40_000.0 } else { gauss(1000.0) as f32 }]).collect();
+        let s = LoadedSample::synthetic("x.fcs", &["FSC-A", "BV421-A"], vec![4_194_304.0; 2], ev);
+        let (c, why) = suggest_cofactor(&[&s], &["BV421-A".to_string()]).unwrap();
+        assert!((2500.0..=3500.0).contains(&c), "{c} {why}");
+        assert!(why.contains("spectral"), "{why}");
+        let conv = LoadedSample::synthetic("y.fcs", &["FSC-A", "FITC-A"], vec![262_144.0; 2], vec![1.0; 4]);
+        assert!(suggest_cofactor(&[&conv], &["FITC-A".to_string()]).is_none());
     }
 }

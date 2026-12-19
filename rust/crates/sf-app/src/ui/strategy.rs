@@ -39,19 +39,42 @@ impl App {
     /// Apply a template file to samples: first the compensation it was gated on (when it carries one and
     /// `with_comp`), then the populations each sample does not have yet (one undo step per sample).
     pub fn apply_gating_template(&mut self, path: &std::path::Path, samples: &[usize], with_comp: bool) -> Result<String, String> {
+        self.apply_gating_template_mapped(path, samples, with_comp, &std::collections::HashMap::new())
+    }
+
+    /// [`App::apply_gating_template`] with `channel_map` (template channel to sample channel) for channels that cannot
+    /// be matched by their marker.
+    pub fn apply_gating_template_mapped(&mut self, path: &std::path::Path, samples: &[usize], with_comp: bool, channel_map: &std::collections::HashMap<String, String>) -> Result<String, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        // a GatingML 2.0 strategy (FlowKit, Cytobank, FCS Express): its gates and transformations, matched by channel
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) {
+            let imp = sf_gating::gatingml_import::from_gatingml(&text, crate::sample::COMP_PREFIX)?;
+            let o = self.session.apply_template_matched(&imp.tree, samples, None, &std::collections::HashMap::new(), channel_map);
+            let mut out = format!("GatingML strategy applied to {} sample(s): {} population(s) added", samples.len(), o.added);
+            if !o.notes.is_empty() {
+                out.push_str(&format!("; {} skipped: {}", o.notes.len(), o.notes.join("; ")));
+            }
+            if !imp.notes.is_empty() {
+                out.push_str(&format!(". Not read from the file: {}", imp.notes.join("; ")));
+            }
+            return Ok(out);
+        }
         let doc = sf_core::json::Json::parse(&text).map_err(|e| e.to_string())?;
         let tpl = crate::session::template::template_tree(&doc)?;
         let mut out = String::new();
         let comp = if with_comp { crate::session::template::template_comp(&doc) } else { None };
         // the compensation goes on in the same step as the gates (one undo step per sample); where it cannot, the
         // template's Comp- gates are skipped rather than counted under another matrix
-        let o = self.session.apply_template(&tpl, samples, comp.as_ref());
+        let markers = crate::session::template::template_markers(&doc);
+        let o = self.session.apply_template_matched(&tpl, samples, comp.as_ref(), &markers, channel_map);
         if let Some(m) = &comp {
             out.push_str(&format!("The template's {0}×{0} compensation was applied to {1} sample(s){2}. ", m.detectors.len(), o.comp_applied, if o.comp_failed.is_empty() { String::new() } else { format!(" (not to {}: their gates on Comp- channels were skipped)", o.comp_failed.join("; ")) }));
         }
         let (n, notes) = (o.added, o.notes);
         out.push_str(&format!("Template applied to {} sample(s): {n} population(s) added{}{}", samples.len(), if notes.is_empty() { String::new() } else { format!("; {} skipped: ", notes.len()) }, notes.join("; ")));
+        if !o.remapped.is_empty() {
+            out.push_str(&format!(". Matched by marker onto other detectors: {}", o.remapped.join("; ")));
+        }
         Ok(out)
     }
 

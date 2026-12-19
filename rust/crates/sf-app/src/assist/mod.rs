@@ -16,6 +16,8 @@ pub mod clients;
 pub mod crypto;
 pub mod folders;
 pub mod mcp;
+pub mod modes;
+pub mod replay;
 pub mod tools;
 
 use sf_core::json::Json;
@@ -27,22 +29,38 @@ pub struct ToolOutput {
     pub text: String,
     pub png: Option<Vec<u8>>,
     pub is_error: bool,
+    /// The same answer as numbers a program can read (a JSON object): MCP's `structuredContent` (protocol
+    /// 2025-06-18). Only commands whose answer is a table or a list fill it; the text stays the full answer.
+    pub data: Option<Json>,
 }
 
 impl ToolOutput {
     pub fn ok(text: impl Into<String>) -> ToolOutput {
-        ToolOutput { text: text.into(), png: None, is_error: false }
+        ToolOutput { text: text.into(), png: None, is_error: false, data: None }
     }
     pub fn err(text: impl Into<String>) -> ToolOutput {
-        ToolOutput { text: text.into(), png: None, is_error: true }
+        ToolOutput { text: text.into(), png: None, is_error: true, data: None }
+    }
+    pub fn with_data(mut self, data: Json) -> ToolOutput {
+        self.data = Some(data);
+        self
     }
 }
+
+/// The internal request an agent's MCP server sends to learn what became of a proposal (or to withdraw it). Not a
+/// command: agents cannot call it (the MCP server refuses names that are not commands), and it cannot accept anything.
+pub const PROPOSAL_REQUEST: &str = "__proposal";
 
 /// One command waiting for the UI thread.
 pub struct Request {
     pub tool: String,
     pub input: Json,
     pub reply: mpsc::Sender<ToolOutput>,
+    /// The session mode the agent's MCP server enforces, when it said. The window shows it, and holds the changes of
+    /// a [`modes::Mode::Propose`] session for the user to accept or reject.
+    pub mode: Option<modes::Mode>,
+    /// The agent's MCP client as it named itself (`clientInfo`, e.g. "claude-code 2.1.3"), when it said.
+    pub client: Option<String>,
 }
 
 /// The sending side, held by the bridge's connection threads. A call blocks its thread until the UI thread has run
@@ -55,8 +73,18 @@ pub struct Hub {
 
 impl Hub {
     pub fn call(&self, tool: &str, input: Json) -> ToolOutput {
+        self.call_in(tool, input, None)
+    }
+
+    /// [`Hub::call`] from an agent whose MCP server runs in session mode `mode`.
+    pub fn call_in(&self, tool: &str, input: Json, mode: Option<modes::Mode>) -> ToolOutput {
+        self.call_from(tool, input, mode, None)
+    }
+
+    /// [`Hub::call_in`] naming the agent's MCP client.
+    pub fn call_from(&self, tool: &str, input: Json, mode: Option<modes::Mode>, client: Option<String>) -> ToolOutput {
         let (tx, rx) = mpsc::channel();
-        if self.tx.send(Request { tool: tool.to_string(), input, reply: tx }).is_err() {
+        if self.tx.send(Request { tool: tool.to_string(), input, reply: tx, mode, client }).is_err() {
             return ToolOutput::err("StreamFLOW is closing");
         }
         if let Some(ctx) = self.wake.lock().ok().and_then(|g| g.clone()) {
@@ -174,6 +202,11 @@ pub fn when_closed() -> WhenClosed {
 
 pub fn set_when_closed(w: WhenClosed) -> Result<(), String> {
     set_setting("when_closed", Json::Str(w.key().into()))
+}
+
+/// The user's "Agent changes: Ask me first" switch (held as proposals in the window). Only the window sets it.
+pub fn set_ask_first(on: bool) -> Result<(), String> {
+    set_setting("ask_first", Json::Bool(on))
 }
 
 #[cfg(test)]

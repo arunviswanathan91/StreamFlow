@@ -47,16 +47,55 @@ pub fn guess_role(sample_name: &str) -> Role {
     Role::Other
 }
 
-/// Detectors to unmix over: fluorescence area channels (no scatter, time, or derived channels).
+/// Detectors to unmix over: fluorescence area channels (no scatter, time, or derived channels), and never an imaging
+/// parameter (`ImgB*`, `-T`) or a parameter the instrument already unmixed (BD FACSDiscover S8 `Fluor-A :: Antigen-A`,
+/// plan I5).
 pub fn spectral_detectors(s: &LoadedSample) -> Vec<String> {
+    use sf_core::paramclass::{classify, ParamClass};
+    let cyt = s.cytometer();
     s.base_channels()
         .iter()
         .filter(|c| {
             let u = c.to_ascii_uppercase();
-            u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
+            u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME") && !matches!(classify(c, &cyt, false), ParamClass::Imaging | ParamClass::HwUnmixed)
         })
         .cloned()
         .collect()
+}
+
+/// A model from the unmixing matrix the file carries (`LoadedSample::acquisition_matrix`): the instrument's own dye
+/// signatures over its raw detectors, each row scaled to peak 1, ready for OLS. Refuses a matrix whose detectors the
+/// file does not have, or with more dyes than detectors.
+pub fn model_from_file_matrix(s: &LoadedSample) -> Result<SpectralModel, String> {
+    let acq = s.acquisition_matrix().ok_or_else(|| format!("{} carries no unmixing matrix (no keyword with UNMIX or SPECTRAL ... MATRIX)", s.name))??;
+    let (f, d) = (acq.fluors.len(), acq.detectors.len());
+    if let Some(miss) = acq.detectors.iter().find(|x| s.channel_index(x).is_none()) {
+        return Err(format!("the matrix in {} names detector '{miss}', which is not a parameter of the file", acq.keyword));
+    }
+    if f > d {
+        return Err(format!("the matrix has {f} dyes over {d} detectors: it cannot be solved"));
+    }
+    let mut m = acq.m.clone();
+    for k in 0..f {
+        let peak = m[k * d..(k + 1) * d].iter().fold(0.0f64, |a, &v| a.max(v.abs()));
+        if peak <= 0.0 {
+            return Err(format!("dye {} has an all-zero signature in the file's matrix", acq.fluors[k]));
+        }
+        for v in &mut m[k * d..(k + 1) * d] {
+            *v /= peak;
+        }
+    }
+    let qc = spectral::signature_qc(&m, f, d);
+    Ok(SpectralModel { detectors: acq.detectors, fluors: acq.fluors, m, qc, infos: vec![], rejected: vec![], af_library: None })
+}
+
+/// Unmix a sample again by OLS from the matrix its file carries (plan I5): the raw detectors are solved for the
+/// instrument's dye signatures and the result is added as `Unmix-` channels beside the instrument's own unmixed
+/// parameters, which stay as BD wrote them (BD's SpectralFX is proprietary and is not reproduced).
+pub fn unmix_from_file_matrix(session: &mut Session, sample: usize) -> Result<(UnmixReport, SpectralModel), String> {
+    let model = model_from_file_matrix(session.sample(sample))?;
+    let rep = unmix_sample(session, sample, &model, Method::Ols, false)?;
+    Ok((rep, model))
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +110,9 @@ pub struct SigInfo {
     pub method: &'static str,
     /// See [`control_crosstalk`]: percent of the control's own signal that unmixing puts on another dye.
     pub crosstalk: Option<f64>,
+    /// Cosine between the signatures of the control's dimmest and brightest third of positives
+    /// (`sf_core::spectral::brightness_consistency`); below about 0.98 the control is not one spectrum.
+    pub brightness_cosine: Option<f64>,
 }
 
 /// With an unstained tube: the control's brightest, least autofluorescence-like events, each minus the
@@ -83,6 +125,9 @@ pub const SIG_MEDIANS: &str = "median positive − median negative";
 /// Slope of every detector against the peak detector across the positive events
 /// (`sf_core::spectral_cell::build_signature_slope`).
 pub const SIG_SLOPE: &str = "slope across the positive events";
+/// Median of (each positive minus the unstained events most like it in the detectors the dye leaves dark)
+/// (`sf_core::spectral::build_signature_af_matched`).
+pub const SIG_AF_MATCHED: &str = "median positive − autofluorescence-matched unstained";
 
 /// The area scatter channels two samples share (FSC-A, SSC-A, ...), used to match cells of the same size and
 /// granularity. Empty when either lacks them.
@@ -127,7 +172,7 @@ impl SpectralModel {
     }
 }
 
-fn detector_matrix(s: &LoadedSample, detectors: &[String]) -> Result<Vec<f64>, String> {
+pub fn detector_matrix(s: &LoadedSample, detectors: &[String]) -> Result<Vec<f64>, String> {
     let cols: Vec<usize> = detectors.iter().map(|d| s.channel_index(d).ok_or_else(|| format!("{}: has no detector '{d}'", s.name))).collect::<Result<_, _>>()?;
     let d = s.channels.len();
     Ok((0..s.n_events).flat_map(|r| cols.iter().map(move |&c| (r, c))).map(|(r, c)| s.events[r * d + c] as f64).collect())
@@ -137,6 +182,84 @@ fn detector_matrix(s: &LoadedSample, detectors: &[String]) -> Result<Vec<f64>, S
 /// the model needs at least two good signatures.
 pub fn build_model(session: &Session, refs: &[Reference], unstained: Option<usize>, detectors: &[String], af_clusters: usize, seed: u64) -> Result<SpectralModel, String> {
     build_model_with(session, refs, unstained, detectors, af_clusters, seed, SigMethod::default())
+}
+
+/// The dye spectra of a model as a library file (`.sfl`, JSON): the instrument they were measured on, the detectors,
+/// and per dye its peak-scaled signature, the control it came from and how it was extracted.
+pub fn library_json(model: &SpectralModel, instrument: &str) -> sf_core::json::Json {
+    use sf_core::json::Json;
+    let d = model.d();
+    let mut dyes = Json::obj();
+    for (f, name) in model.fluors.iter().enumerate() {
+        let info = &model.infos[f];
+        dyes = dyes.with(
+            name,
+            Json::obj()
+                .with("signature", Json::Arr((0..d).map(|j| Json::num(model.m[f * d + j])).collect()))
+                .with("control", Json::Str(info.sample.clone()))
+                .with("method", Json::Str(info.method.to_string()))
+                .with("peak_detector", Json::Str(info.peak_detector.clone())),
+        );
+    }
+    Json::obj()
+        .with("format", Json::Str("streamflow-spectral-library".into()))
+        .with("version", Json::num(1.0))
+        .with("instrument", Json::Str(instrument.to_string()))
+        .with("detectors", Json::Arr(model.detectors.iter().map(|x| Json::Str(x.clone())).collect()))
+        .with("dyes", dyes)
+}
+
+/// One dye of a library compared with the same dye now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibraryDiff {
+    pub dye: String,
+    /// Largest absolute difference of the peak-scaled spectra over the detectors both have, and where.
+    pub max_diff: f64,
+    pub at: String,
+    pub changed: bool,
+}
+
+/// Compare a model's spectra with a library (detectors matched by name; both spectra re-scaled to peak 1 over the
+/// detectors they share). A dye whose spectra differ by more than `tol` (peak-scaled; 0.03 is the usual line) in any
+/// detector has changed: a tandem lot, a laser or a filter. Returns the per-dye differences, the library's dyes this
+/// model has no control for, and the library's instrument.
+pub fn compare_library(model: &SpectralModel, lib: &sf_core::json::Json, tol: f64) -> Result<(Vec<LibraryDiff>, Vec<String>, String), String> {
+    use sf_core::json::Json;
+    if lib.get("format").and_then(Json::as_str) != Some("streamflow-spectral-library") {
+        return Err("not a StreamFLOW spectral library (.sfl from save_spectral_library)".into());
+    }
+    let ldet: Vec<String> = lib.get("detectors").and_then(Json::as_arr).ok_or("the library has no detectors")?.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    let dyes = lib.get("dyes").and_then(Json::as_obj).ok_or("the library has no dyes")?;
+    let shared: Vec<(usize, usize)> = model.detectors.iter().enumerate().filter_map(|(j, det)| ldet.iter().position(|l| l == det).map(|lj| (j, lj))).collect();
+    if shared.len() < 2 {
+        return Err(format!("the library and this model share {} detector(s); the library was made on other detectors ({})", shared.len(), ldet.join(", ")));
+    }
+    let d = model.d();
+    let mut out = Vec::new();
+    for (f, name) in model.fluors.iter().enumerate() {
+        let Some(entry) = dyes.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|e| e.1) else { continue };
+        let lsig: Vec<f64> = entry.get("signature").and_then(Json::as_arr).ok_or(format!("library dye {name} has no signature"))?.iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect();
+        if lsig.len() != ldet.len() {
+            return Err(format!("library dye {name} has {} values for {} detectors", lsig.len(), ldet.len()));
+        }
+        let now: Vec<f64> = shared.iter().map(|&(j, _)| model.m[f * d + j]).collect();
+        let then: Vec<f64> = shared.iter().map(|&(_, lj)| lsig[lj]).collect();
+        let (pn, pt) = (now.iter().cloned().fold(0.0, f64::max), then.iter().cloned().fold(0.0, f64::max));
+        if !(pn > 0.0) || !(pt > 0.0) {
+            continue;
+        }
+        let (mut worst, mut at) = (0.0f64, 0usize);
+        for k in 0..shared.len() {
+            let diff = (now[k] / pn - then[k] / pt).abs();
+            if diff > worst {
+                worst = diff;
+                at = k;
+            }
+        }
+        out.push(LibraryDiff { dye: name.clone(), max_diff: worst, at: model.detectors[shared[at].0].clone(), changed: worst > tol });
+    }
+    let only_lib: Vec<String> = dyes.keys().filter(|k| !model.fluors.iter().any(|f| f.eq_ignore_ascii_case(k))).cloned().collect();
+    Ok((out, only_lib, lib.get("instrument").and_then(Json::as_str).unwrap_or("").to_string()))
 }
 
 /// How a control's signature is extracted.
@@ -153,15 +276,20 @@ pub enum SigMethod {
     /// Brightest events minus scatter-matched unstained cells (needs an unstained tube). Best in a clean
     /// simulation, worst on real tubes: debris, dead cells and aggregates are exactly what it selects.
     Brightest,
+    /// Each positive minus the 5 unstained events nearest to it in the detectors the dye leaves dark (below 10% of
+    /// its peak), so a dye on a cell type brighter or dimmer in autofluorescence than the tube's average is not
+    /// charged with the difference. Needs an unstained tube.
+    AfMatched,
 }
 
 impl SigMethod {
-    pub const ALL: [SigMethod; 3] = [SigMethod::Medians, SigMethod::Slope, SigMethod::Brightest];
+    pub const ALL: [SigMethod; 4] = [SigMethod::Medians, SigMethod::Slope, SigMethod::Brightest, SigMethod::AfMatched];
     pub fn label(self) -> &'static str {
         match self {
             SigMethod::Medians => "Median of positives − negative (default)",
             SigMethod::Slope => "Slope across the positive events",
             SigMethod::Brightest => "Brightest events − matched unstained",
+            SigMethod::AfMatched => "Positives − autofluorescence-matched unstained",
         }
     }
 }
@@ -217,6 +345,12 @@ pub fn build_model_with(session: &Session, refs: &[Reference], unstained: Option
                 (sig, if scatter.is_empty() { SIG_BRIGHTEST_NO_SCATTER } else { SIG_BRIGHTEST })
             }
             (SigMethod::Brightest, None) => return Err("the brightest-events method needs an unstained tube".into()),
+            (SigMethod::AfMatched, Some(u)) => {
+                let us = session.sample(u);
+                let um = detector_matrix(us, detectors)?;
+                (spectral::build_signature_af_matched(&ev, s.n_events, d, &um, us.n_events, 50, Some(&ceiling), 0.1, 5).0, SIG_AF_MATCHED)
+            }
+            (SigMethod::AfMatched, None) => return Err("autofluorescence-matched negatives need an unstained tube".into()),
             (SigMethod::Medians, _) => (spectral::build_signature(&ev, s.n_events, d, baseline.as_deref(), 50, Some(&ceiling)), SIG_MEDIANS),
         };
         if !sig.ok {
@@ -224,7 +358,8 @@ pub fn build_model_with(session: &Session, refs: &[Reference], unstained: Option
             continue;
         }
         let v = sig.signature.clone().unwrap();
-        infos.push(SigInfo { fluor: r.label.clone(), sample: s.name.clone(), peak_detector: detectors[sig.peak.unwrap_or(0)].clone(), n_pos: sig.n_pos, n_neg: sig.n_neg, n_saturated: sig.n_saturated, method, crosstalk: None });
+        let brightness_cosine = spectral::brightness_consistency(&ev, s.n_events, d, baseline.as_deref(), 50, Some(&ceiling)).map(|c| c.0);
+        infos.push(SigInfo { fluor: r.label.clone(), sample: s.name.clone(), peak_detector: detectors[sig.peak.unwrap_or(0)].clone(), n_pos: sig.n_pos, n_neg: sig.n_neg, n_saturated: sig.n_saturated, method, crosstalk: None, brightness_cosine });
         kept.push(ev);
         rows.extend(v);
         fluors.push(r.label.clone());
@@ -255,12 +390,29 @@ pub fn build_model_with(session: &Session, refs: &[Reference], unstained: Option
     Ok(SpectralModel { detectors: detectors.to_vec(), fluors, m: rows, qc, infos, rejected, af_library })
 }
 
+/// How many autofluorescence signatures the unstained tube needs (`sf_core::spectral::choose_af_count`, at most
+/// six, on up to 20000 evenly spaced events).
+pub fn auto_af_count(session: &Session, unstained: usize, detectors: &[String], seed: u64) -> Result<spectral::AfCount, String> {
+    let us = session.sample(unstained);
+    let m = detector_matrix(us, detectors)?;
+    let d = detectors.len();
+    let (ev, n) = sf_core::spectral_compare::thin(&m, us.n_events, d, 20_000);
+    spectral::choose_af_count(&ev, n, d, 6, seed, 200).map_err(|e| e.to_string())
+}
+
+/// "1: 12.3%, 2: 4.1%, ..." for a report.
+pub fn misfit_text(c: &spectral::AfCount) -> String {
+    c.misfit.iter().enumerate().map(|(i, m)| format!("{}: {:.1}%", i + 1, 100.0 * m)).collect::<Vec<_>>().join(", ")
+}
+
 #[derive(Debug, Clone)]
 pub struct UnmixReport {
     pub sample: String,
     pub n_events: usize,
     pub median_residual: f64,
     pub used_af: bool,
+    /// Where the model leaves light (`sf_core::spectral::residual_summary`); None for TRU-OLS.
+    pub residuals: Option<spectral::ResidualSummary>,
 }
 
 /// Unmix one sample and attach the results as `Unmix-` channels (replacing earlier ones).
@@ -279,17 +431,31 @@ pub fn unmix_sample(session: &mut Session, sample: usize, model: &SpectralModel,
         return Err(format!("per-cell autofluorescence is one more unknown per event, and {f} fluorochromes already use all {d} detectors; turn it off (the unstained tube is still subtracted from every signature)"));
     }
     let af = if use_af { model.af_library.as_ref() } else { None };
-    let (ab, width, resid): (Vec<f64>, usize, Vec<f64>) = match af {
+    let (ab, width, resid, af_index): (Vec<f64>, usize, Vec<f64>, Option<Vec<usize>>) = match af {
         Some((lib, counts)) => {
             let r = spectral::unmix_with_af(&ev, n, d, &model.m, f, lib, counts.len(), method, None).map_err(|e| e.to_string())?;
-            (r.abundances, f + 1, r.residual2.iter().map(|x| x.sqrt()).collect())
+            (r.abundances, f + 1, r.residual2.iter().map(|x| x.sqrt()).collect(), Some(r.af_index))
         }
         None => {
             let (ab, _) = spectral::unmix(&ev, n, d, &model.m, f, method, None).map_err(|e| e.to_string())?;
             let res = spectral::residuals(&ev, n, d, &model.m, f, &ab);
-            (ab, f, res)
+            (ab, f, res, None)
         }
     };
+    let fitted: Vec<f64> = (0..n)
+        .flat_map(|i| {
+            let row = &ab[i * width..(i + 1) * width];
+            let afi = af_index.as_ref().map(|x| x[i]);
+            (0..d).map(move |j| {
+                let mut v: f64 = (0..f).map(|k| row[k] * model.m[k * d + j]).sum();
+                if let (Some(c), Some((lib, _))) = (afi, af) {
+                    v += row[f] * lib[c * d + j];
+                }
+                v
+            })
+        })
+        .collect();
+    let residuals = Some(spectral::residual_summary(&ev, &fitted, n, d));
     let mut names: Vec<String> = model.fluors.clone();
     if width > f {
         names.push("AF".into());
@@ -299,7 +465,40 @@ pub fn unmix_sample(session: &mut Session, sample: usize, model: &SpectralModel,
     cols.push(resid.iter().map(|&v| v as f32).collect());
     let median_residual = stats::median(&resid);
     session.set_unmixed(sample, names, cols, range)?;
-    Ok(UnmixReport { sample: name, n_events: n, median_residual, used_af: width > f })
+    Ok(UnmixReport { sample: name, n_events: n, median_residual, used_af: width > f, residuals })
+}
+
+/// TRU-OLS cutoffs (Kmet & Novo 2025): each dye's 99.5th-percentile amount when the negative reference (the
+/// unstained tube) is unmixed with the full matrix by ordinary least squares.
+pub fn truols_cutoffs(session: &Session, reference: usize, model: &SpectralModel, percentile: f64) -> Result<sf_core::truols::Cutoffs, String> {
+    let s = session.sample(reference);
+    let ev = detector_matrix(s, &model.detectors)?;
+    sf_core::truols::cutoffs_from_reference(&ev, s.n_events, model.d(), &model.m, model.f(), None, percentile).map_err(|e| e.to_string())
+}
+
+/// Unmix one sample by TRU-OLS: each event with only the dyes whose full-model amount exceeds the cutoff (the
+/// others are reported as 0), and attach the result as `Unmix-` channels. Returns the report and the summary
+/// (how often each dye was dropped).
+pub fn unmix_sample_truols(session: &mut Session, sample: usize, model: &SpectralModel, cutoffs: &sf_core::truols::Cutoffs) -> Result<(UnmixReport, sf_core::truols::TruOlsSummary), String> {
+    let (d, f) = (model.d(), model.f());
+    if f > d {
+        return Err(format!("{f} fluorochromes cannot be separated with {d} detectors: remove {} control(s) or add detectors", f - d));
+    }
+    let (ev, n, name, range) = {
+        let s = session.sample(sample);
+        let ev = detector_matrix(s, &model.detectors)?;
+        let range = model.detectors.iter().map(|x| s.range_of(x)).fold(0.0, f64::max);
+        (ev, s.n_events, s.name.clone(), range)
+    };
+    let r = sf_core::truols::unmix_truols(&ev, n, d, &model.m, f, None, cutoffs, &sf_core::truols::TruOlsConfig::default()).map_err(|e| e.to_string())?;
+    let resid = spectral::residuals(&ev, n, d, &model.m, f, &r.abundances);
+    let mut names: Vec<String> = model.fluors.clone();
+    let mut cols: Vec<Vec<f32>> = (0..f).map(|a| (0..n).map(|i| r.abundances[i * f + a] as f32).collect()).collect();
+    names.push("Residual".into());
+    cols.push(resid.iter().map(|&v| v as f32).collect());
+    let median_residual = stats::median(&resid);
+    session.set_unmixed(sample, names, cols, range)?;
+    Ok((UnmixReport { sample: name, n_events: n, median_residual, used_af: false, residuals: None }, r.summary))
 }
 
 #[cfg(test)]
@@ -308,6 +507,43 @@ mod tests {
     use sf_core::rng::Rng;
 
     const D: usize = 12;
+
+    /// A synthetic S8 file (plan I5): parameters classed, the raw detectors hidden by default, imaging and
+    /// instrument-unmixed parameters never offered as detectors, and the file's matrix unmixes the raw detectors
+    /// again by OLS back to the amounts put in.
+    #[test]
+    fn an_s8_files_matrix_unmixes_its_raw_detectors_again_and_its_classes_are_right() {
+        use crate::s8_fixture as fx;
+        use sf_core::paramclass::ParamClass as P;
+        let (path, truth) = fx::write("spectral", 3000, 4);
+        let smp = LoadedSample::from_fcs(&path).unwrap();
+        fx::remove(&path);
+        let classes = smp.param_classes();
+        let of = |n: &str| classes[smp.channel_index(n).unwrap()];
+        assert_eq!((of("FSC-A"), of("Time"), of("UV1-A"), of("BV421-A :: CD4-A"), of("ImgBArea-FSC"), of("Eccentricity-T")), (P::Scatter, P::Time, P::RawDetector, P::HwUnmixed, P::Imaging, P::Imaging));
+        assert!(smp.hides_raw_detectors());
+        assert_eq!(spectral_detectors(&smp), fx::DETECTORS.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let acq = smp.acquisition_matrix().unwrap().unwrap();
+        assert_eq!((acq.fluors.len(), acq.detectors.len(), acq.keyword.as_str()), (3, 6, "UNMIXING_MATRIX"));
+        let mut s = Session::new();
+        let i = s.add_sample(smp);
+        let (rep, model) = unmix_from_file_matrix(&mut s, i).unwrap();
+        assert_eq!(model.fluors, fx::DYES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(rep.median_residual < 1000.0, "{}", rep.median_residual);
+        let smp = s.sample(i);
+        let d = smp.channels.len();
+        for (k, dye) in fx::DYES.iter().enumerate() {
+            let c = smp.channel_index(&format!("Unmix-{dye}")).unwrap();
+            let err: Vec<f64> = (0..smp.n_events).map(|e| (smp.events[e * d + c] as f64 - truth[e][k]).abs()).collect();
+            let med = stats::median(&err);
+            assert!(med < 400.0, "{dye}: median error {med}");
+        }
+        // the instrument's own unmixed parameters are untouched
+        assert!(smp.channel_index("BV421-A :: CD4-A").is_some());
+        // a file without a matrix says so
+        let plain = LoadedSample::synthetic("x.fcs", &["UV1-A", "UV2-A"], vec![1.0, 1.0], vec![0.0; 4]);
+        assert!(model_from_file_matrix(&plain).unwrap_err().contains("no unmixing matrix"));
+    }
 
     fn spectra() -> Vec<Vec<f64>> {
         [1.0, 4.0, 7.0, 10.0].iter().map(|&pk| (0..D).map(|j| (-0.5 * ((j as f64 - pk) / 1.4).powi(2)).exp()).collect()).collect()
@@ -528,7 +764,7 @@ mod tests {
         let det = spectral_detectors(s.sample(0));
         assert_eq!(det.len(), 6, "{det:?}");
         // every method on the same real controls, for the record (run with --nocapture)
-        for how in [SigMethod::Medians, SigMethod::Brightest, SigMethod::Slope] {
+        for how in [SigMethod::Medians, SigMethod::Brightest, SigMethod::Slope, SigMethod::AfMatched] {
             let Ok(m) = build_model_with(&s, &refs, Some(un), &det, 0, 1, how) else {
                 eprintln!("{how:?}: could not build a model");
                 continue;

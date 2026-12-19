@@ -4,11 +4,12 @@
 //! * A tile with [`ViewMode::Lock`] gets ONE view for the whole batch (the union of everything it will ever show), so
 //!   page 1 and page 50 can be compared. [`ViewMode::Fixed`] uses the numbers given.
 //! * Text and titles may hold tokens: `[File_Name]` (the page's first sample), `[Keyword]` (the group's value),
-//!   `[Group_Size]`, `[Population]`, `[Events]`, `[Percent_Parent]`, `[Page]`, `[Pages]`.
+//!   `[Group_Size]`, `[Population]`, `[Events]`, `[Percent_Parent]`, `[Page]`, `[Pages]`, and `[KEYWORD:name]` (that FCS
+//!   keyword of the tile's first sample, or of the page's first sample in a text box).
 
 use crate::density::{PlotKind, Range};
 use crate::figure::{Align, Figure, Item, Text, VAlign};
-use crate::layout::expand_tokens;
+use crate::layout::{expand_tokens, keyword_tokens};
 use crate::layout_doc::{Iterate, LayerRole, LayoutDoc, Tile, ViewMode, PALETTE};
 use crate::plot_figure::{plot_figure, FmoLine, PlotGate, PlotLayer, PlotSpec};
 use crate::session::{default_scale, Session};
@@ -187,7 +188,7 @@ pub fn render_page(session: &mut Session, doc: &LayoutDoc, unit: Option<&Unit>, 
         let ax = axes(session, tile, layers.first().map(|r| r.sample).or(first_sample));
         let mut plot_layers: Vec<PlotLayer> = Vec::new();
         let mut gates: Vec<PlotGate> = Vec::new();
-        let (mut events, mut parent_pct, mut first_name) = (0usize, 0.0f64, String::new());
+        let (mut events, mut parent_pct, mut first_name, mut first_idx) = (0usize, 0.0f64, String::new(), None::<usize>);
         let mut used: Vec<usize> = Vec::new();
         for r in &layers {
             let name = session.sample(r.sample).name.clone();
@@ -204,17 +205,18 @@ pub fn render_page(session: &mut Session, doc: &LayoutDoc, unit: Option<&Unit>, 
             };
             if plot_layers.is_empty() {
                 first_name = name.clone();
+                first_idx = Some(r.sample);
                 events = session.count(r.sample, node);
                 let parent = session.tree(r.sample).parent(node).ok().flatten().map(|q| session.count(r.sample, q)).unwrap_or(session.sample(r.sample).n_events).max(1);
                 parent_pct = 100.0 * events as f64 / parent as f64;
                 if tile.show_gates {
                     for k in session.tree(r.sample).children(node).map(|c| c.to_vec()).unwrap_or_default() {
                         let (Ok(gname), Ok(NodeKind::Gate(g))) = (session.tree(r.sample).name(k).map(str::to_string), session.tree(r.sample).kind(k).cloned()) else { continue };
-                        if on_axes(&g, &ax, tile.kind) {
-                            let pct = 100.0 * session.count(r.sample, k) as f64 / events.max(1) as f64;
-                            let label_offset = session.tree(r.sample).path(k).ok().and_then(|p| session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
-                            gates.push(PlotGate { gate: g, label: Some(format!("{gname}\n{pct:.1}%")), label_offset });
-                        }
+                        // a one-channel gate on the y channel is drawn as horizontal lines (ALTRA-17)
+                        let g = if on_axes(&g, &ax, tile.kind) { g } else if tile.kind != PlotKind::Histogram && crate::plot_figure::on_y_only(&g, &ax.y_chan, &ax.y_scale) { crate::plot_figure::y_interval(&g) } else { continue };
+                        let pct = 100.0 * session.count(r.sample, k) as f64 / events.max(1) as f64;
+                        let label_offset = session.tree(r.sample).path(k).ok().and_then(|p| session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
+                        gates.push(PlotGate { gate: g, label: Some(format!("{gname}\n{pct:.1}%")), label_offset });
                     }
                 }
             }
@@ -235,7 +237,12 @@ pub fn render_page(session: &mut Session, doc: &LayoutDoc, unit: Option<&Unit>, 
             ("Page", page.to_string()),
             ("Pages", pages.to_string()),
         ];
-        let captions: Vec<String> = expand_tokens(&tile.title, &vars).lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
+        let title = expand_tokens(&tile.title, &vars);
+        let title = match first_idx.or(first_sample) {
+            Some(s) => keyword_tokens(&title, &session.sample(s).keywords),
+            None => title,
+        };
+        let captions: Vec<String> = title.lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
         let mut fmo = Vec::new();
         if tile.show_fmo {
             if let (Some(f), Ok(t)) = (session.fmo(&ax.x_chan), ax.x_scale.build()) {
@@ -282,7 +289,12 @@ pub fn render_page(session: &mut Session, doc: &LayoutDoc, unit: Option<&Unit>, 
         ("Pages", pages.to_string()),
     ];
     for t in &doc.texts {
-        let mut text = Text::new(t.x, t.y, expand_tokens(&t.text, &page_vars), t.size).align(Align::Left, VAlign::Top);
+        let body = expand_tokens(&t.text, &page_vars);
+        let body = match first_sample {
+            Some(s) => keyword_tokens(&body, &session.sample(s).keywords),
+            None => body,
+        };
+        let mut text = Text::new(t.x, t.y, body, t.size).align(Align::Left, VAlign::Top);
         if t.bold {
             text = text.bold();
         }

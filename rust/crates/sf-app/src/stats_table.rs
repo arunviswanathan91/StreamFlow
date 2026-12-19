@@ -138,6 +138,30 @@ impl Metric {
         }
     }
 
+    /// What the statistic is, exactly as computed (for the Definitions sheet of an exported workbook).
+    pub fn definition(self) -> String {
+        match self {
+            Metric::Count => "Number of events in the population.".into(),
+            Metric::PctParent => "Count as a percentage of the parent population's count.".into(),
+            Metric::PctTotal => "Count as a percentage of all events in the file (All Events).".into(),
+            Metric::Median => "50th percentile of the channel's values in the population (type-7 interpolation).".into(),
+            Metric::Mean => "Arithmetic mean of the channel's values.".into(),
+            Metric::GeoMean => "Geometric mean, exp(mean(ln x)), over the values x > 0; values <= 0 are left out and their number is reported with the table.".into(),
+            Metric::Mode => "Peak of the smoothed distribution (256 bins over the values' range, three box-blur passes of width 5).".into(),
+            Metric::Sd => "Population standard deviation, sqrt(mean((x - mean)^2)) (divides by n).".into(),
+            Metric::Cv => "100 x SD / mean (0 when the mean is 0).".into(),
+            Metric::RobustCv => "100 x rSD / median, rSD = (P84.13 - P15.87) / 2.".into(),
+            Metric::Mad => "Median absolute deviation from the median, unscaled.".into(),
+            Metric::Min => "Smallest value.".into(),
+            Metric::Max => "Largest value.".into(),
+            Metric::Percentile(p) => format!("{p}th percentile (type-7: linear interpolation between order statistics, as R's default and numpy's)."),
+            Metric::RobustSd => "rSD = (P84.13 - P15.87) / 2, the SD a normal distribution with the same central 68% would have.".into(),
+            Metric::PctGrandparent => "Count as a percentage of the parent's parent population.".into(),
+            Metric::PctOf => "Count as a percentage of the named population's count in the same sample.".into(),
+            Metric::Correlation => "Pearson correlation between the channel and the second channel over the population's events (0 when either is constant).".into(),
+        }
+    }
+
     /// The column header, with what the statistic refers to (`% of Lymphocytes`, `Correlation vs PE-A`).
     pub fn header(self, extras: &Extras) -> String {
         match self {

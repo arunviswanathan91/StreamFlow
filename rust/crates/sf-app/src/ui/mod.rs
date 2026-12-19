@@ -1,33 +1,84 @@
 //! The egui front end: a left navigation rail (collapsible, like the original app's sidebar), a module
 //! host, and a status strip. All state lives in [`Session`]; each module draws it and forwards input.
 
+mod comp_panels;
 mod comp_view;
 mod analysis_view;
+mod assistant_adapt;
 mod assistant_analysis;
+mod assistant_panel;
+mod assistant_positivity;
+mod assistant_qc;
+mod assistant_pseudotime;
+mod assistant_ds;
+mod assistant_speclib;
+mod assistant_dose;
+mod assistant_hyper;
+mod assistant_masc;
+mod assistant_counts;
+mod assistant_input;
+mod assistant_formula;
+mod assistant_multiverse;
+mod assistant_wand;
+mod assistant_transform;
+mod assistant_plate;
+mod assistant_gatepath;
+mod assistant_ep17;
+mod assistant_vfmo;
+mod assistant_investigate;
+mod assistant_autogate;
+mod assistant_beadqc;
+mod assistant_cytoglm;
+mod assistant_gatingtree;
+mod assistant_batch;
+mod assistant_composition;
+mod assistant_ot;
 mod assistant_comp;
+mod assistant_refcheck;
+mod assistant_edges;
+mod assistant_indexsort;
 mod assistant_discover;
 mod assistant_export;
 mod assistant_modules;
+mod assistant_scaling;
+mod assistant_hyperfinder;
+mod assistant_annotate;
 pub use assistant_discover::MAX_WAIT_S;
 mod boolean_view;
+mod range_gate;
+mod agent_dock;
+mod proposals;
+mod assistant_replay;
 mod assistant_tools;
 mod assistant_view;
 mod activity;
 mod comp_wizard_view;
 mod compare_view;
+mod diff_view;
 mod cross_view;
+mod assays_view;
+mod panel_builder;
+mod panel_result;
+mod panel_view;
+mod batches_view;
 mod discover_view;
+mod discover_panels;
 mod map_compare_view;
 mod positivity_view;
+mod qc_view;
 mod layout_editor;
 mod gate_menu;
+mod gate_tools_menu;
+mod banner;
 mod group_export;
 mod plot_export;
 mod plot_style_ui;
 mod layout_view;
+mod plate_view;
 mod longitudinal_view;
 mod scatter3d_view;
 mod export_view;
+mod gate_review;
 mod graph;
 mod modules;
 mod spectral_view;
@@ -38,8 +89,12 @@ pub mod icons;
 mod shell;
 pub(crate) mod docks;
 mod graph_area;
+pub mod image_wall;
+mod assistant_imaging;
+mod assistant_deep;
 mod workspace_file;
 mod workstation;
+mod certificate;
 
 #[cfg(test)]
 mod tests;
@@ -65,14 +120,17 @@ pub enum Module {
     Workstation,
     Compensation,
     Statistics,
+    Qc,
     DimReduction,
     Clustering,
     Spectral,
+    PanelDesigner,
     CellCycle,
     Proliferation,
     Apoptosis,
     StatsComparison,
     Kinetic,
+    Assays,
     Classifier,
     CrossSample,
     Longitudinal,
@@ -85,11 +143,11 @@ pub enum Module {
 
 impl Module {
     pub const GROUPS: [(&'static str, &'static [Module]); 4] = [
-        ("Workspace", &[Module::Workstation, Module::Compensation, Module::Statistics]),
-        ("Discovery", &[Module::DimReduction, Module::Clustering, Module::Spectral]),
+        ("Workspace", &[Module::Workstation, Module::Compensation, Module::Statistics, Module::Qc]),
+        ("Discovery", &[Module::DimReduction, Module::Clustering, Module::Spectral, Module::PanelDesigner]),
         (
             "Analyses",
-            &[Module::CellCycle, Module::Proliferation, Module::Apoptosis, Module::StatsComparison, Module::Kinetic, Module::Classifier, Module::CrossSample, Module::Longitudinal, Module::Scatter3d],
+            &[Module::CellCycle, Module::Proliferation, Module::Apoptosis, Module::StatsComparison, Module::Kinetic, Module::Assays, Module::Classifier, Module::CrossSample, Module::Longitudinal, Module::Scatter3d],
         ),
         ("Output", &[Module::Export, Module::Layout, Module::Plugins, Module::AnalysisLog]),
     ];
@@ -99,14 +157,17 @@ impl Module {
             Module::Workstation => "Workstation",
             Module::Compensation => "Compensation",
             Module::Statistics => "Statistics",
+            Module::Qc => "QC",
             Module::DimReduction => "Dim. Reduction",
             Module::Clustering => "Clustering",
             Module::Spectral => "Spectral Unmixing",
+            Module::PanelDesigner => "Panel Builder",
             Module::CellCycle => "Cell Cycle",
             Module::Proliferation => "Proliferation",
             Module::Apoptosis => "Apoptosis",
             Module::StatsComparison => "Stats Comparison",
             Module::Kinetic => "Kinetic",
+            Module::Assays => "Assays",
             Module::Classifier => "Classifier",
             Module::CrossSample => "Cross-Sample",
             Module::Longitudinal => "Longitudinal",
@@ -123,14 +184,17 @@ impl Module {
             Module::Workstation => "▦",
             Module::Compensation => "⇄",
             Module::Statistics => "∑",
+            Module::Qc => "✓",
             Module::DimReduction => "✺",
             Module::Clustering => "◍",
             Module::Spectral => "≋",
+            Module::PanelDesigner => "⊞",
             Module::CellCycle => "◔",
             Module::Proliferation => "⤴",
             Module::Apoptosis => "✕",
             Module::StatsComparison => "≠",
             Module::Kinetic => "∿",
+            Module::Assays => "⌒",
             Module::Classifier => "◈",
             Module::CrossSample => "⊞",
             Module::Longitudinal => "⌇",
@@ -164,6 +228,10 @@ pub struct App {
     pub(crate) disc_last_click: Option<(f64, eframe::egui::Pos2)>,
     pub spec: spectral_view::State,
     pub(crate) act: activity::State,
+    pub qc: qc_view::State,
+    pub assays: assays_view::State,
+    pub pd: panel_view::State,
+    pub pb: panel_builder::State,
     pub(crate) status: String,
     /// Everything the app reported doing, in order: `(UTC time, message)`. Fed from the status line, so no action
     /// can forget to log itself.
@@ -183,14 +251,24 @@ pub struct App {
     pub docks: std::collections::HashMap<Module, docks::DockState>,
     /// Focus mode: every dock and the module bar folded (F11).
     pub focus: bool,
+    /// Pixels the toolbar's module tools ran past their room last frame (0 when everything fits).
+    pub(crate) toolbar_overflow: f32,
     /// The workspace file, unsaved changes and recovery copies.
     pub file: workspace_file::FileState,
     shot: Option<Shot>,
     capture: Option<Capture>,
     /// The AI assistant: its panel, chat, settings and the Claude Desktop link.
     pub ai: assistant_view::State,
+    /// The agent's Activity and Jobs tabs.
+    pub agent: agent_dock::State,
+    /// Agent changes waiting for the user to accept or reject (plan E9).
+    pub proposals: proposals::State,
     /// Gate > Boolean population dialog.
     pub(crate) bool_dlg: boolean_view::State,
+    /// Gate ▸ Range gate from percentiles… while it is open.
+    pub(crate) range_dlg: Option<range_gate::Dlg>,
+    /// Image Walls, the seeker and the picked event (plan I2).
+    pub img: image_wall::State,
 }
 
 /// A request to save this app's own rendering as a PNG and quit (for documentation and checks); it only ever
@@ -234,6 +312,10 @@ impl App {
             disc_last_click: None,
             spec: spectral_view::State::default(),
             act: activity::State::default(),
+            qc: qc_view::State::default(),
+            assays: assays_view::State::default(),
+            pd: panel_view::State::default(),
+            pb: panel_builder::State::default(),
             status: "Open FCS files from the File menu (Ctrl+O).".into(),
             journal: Vec::new(),
             journal_last: "Open FCS files from the File menu (Ctrl+O).".into(),
@@ -244,11 +326,16 @@ impl App {
             shortcuts_open: false,
             docks: Default::default(),
             focus: false,
+            toolbar_overflow: 0.0,
             file: Default::default(),
             shot: None,
             capture: None,
             ai: assistant_view::State::default(),
+            agent: agent_dock::State::default(),
+            proposals: proposals::State::default(),
             bool_dlg: boolean_view::State::default(),
+            range_dlg: None,
+            img: image_wall::State::default(),
         }
     }
 
@@ -330,20 +417,38 @@ impl App {
     }
 
     pub fn load_files(&mut self, files: &[std::path::PathBuf]) {
-        let (mut ok, mut failed) = (0, Vec::new());
+        let (mut ok, mut failed, mut repaired) = (0, Vec::new(), Vec::new());
         for f in files {
+            // a folder of images or an Amnis file: opened as open_images does, with a population per class folder
+            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if f.is_dir() || ext == "cif" || ext == "rif" {
+                match self.im_open_images(&sf_core::json::Json::obj().with("path", sf_core::json::Json::Str(f.display().to_string()))) {
+                    Ok(_) => ok += 1,
+                    Err(e) => failed.push(e),
+                }
+                continue;
+            }
             match self.session.load_fcs(f) {
-                Ok(_) => ok += 1,
+                Ok(i) => {
+                    ok += 1;
+                    let s = self.session.sample(i);
+                    if !s.repairs.is_empty() {
+                        repaired.push(format!("{} ({})", s.name, s.repairs.iter().map(|r| r.split(':').next().unwrap_or("")).collect::<Vec<_>>().join(", ")));
+                    }
+                }
                 Err(e) => failed.push(e),
             }
         }
         self.status = if failed.is_empty() { format!("Loaded {ok} file(s).") } else { format!("Loaded {ok}; {} failed: {}", failed.len(), failed.join(" | ")) };
+        if !repaired.is_empty() {
+            self.status.push_str(&format!(" Repaired on reading: {}; fcs_diagnostics says what.", repaired.join("; ")));
+        }
     }
 
     /// Everything a workspace file holds: samples, gates, compensation, FMO levels and the layout.
     pub fn workspace_document(&mut self) -> Json {
         let journal = Json::Arr(self.journal.iter().map(|(t, m)| Json::Arr(vec![Json::Str(t.clone()), Json::Str(m.clone())])).collect());
-        self.workspace_content().with("journal", journal)
+        self.workspace_content().with("journal", journal).with("agent_steps", self.steps_json())
     }
 
     /// The workspace without its analysis log: what "unsaved changes" compares (saving is itself logged, so the log
@@ -355,6 +460,10 @@ impl App {
         let mut doc = self.session.to_workspace_json();
         if !self.lay.ed.doc.tiles.is_empty() || !self.lay.ed.doc.texts.is_empty() {
             doc = doc.with("layout", self.lay.ed.doc.to_json());
+        }
+        let named = self.named_layouts_for_save();
+        if !named.is_empty() {
+            doc = doc.with("layouts", crate::layout_doc::layouts_to_json(&named));
         }
         doc
     }
@@ -389,14 +498,14 @@ impl App {
                     refused.push(e);
                     continue;
                 }
-                if p.is_file() {
+                if p.is_file() || p.is_dir() {
                     found = Some(p.clone());
                     break;
                 }
             }
             match found {
                 Some(p) => {
-                    if let Err(e) = self.session.load_fcs(&p) {
+                    if let Err(e) = self.session.load_any(&p) {
                         notes.push(format!("{name}: could not be read ({e})"));
                     }
                 }
@@ -417,6 +526,9 @@ impl App {
                 Err(e) => notes.push(format!("the saved layout could not be read and was ignored: {e}")),
             }
         }
+        let (named, bad) = crate::layout_doc::layouts_from_json(j.get("layouts"));
+        self.lay.ed.named = named;
+        notes.extend(bad);
         // the analysis log of the saved workspace (the methods text is built from it)
         if let Some(entries) = j.get("journal").and_then(Json::as_arr) {
             self.journal = entries
@@ -427,6 +539,8 @@ impl App {
                 })
                 .collect();
         }
+        // the agent steps (replay_analysis)
+        self.restore_steps(&j);
         Ok(notes)
     }
 
@@ -481,27 +595,38 @@ impl App {
         }
         self.shortcuts_window(ctx);
         self.assistant_panel(ctx);
+        self.proposals_window(ctx);
         self.boolean_window(ctx);
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| match self.module {
-            Module::Workstation => self.workstation(ui, ctx),
-            Module::Compensation => self.compensation(ui),
-            Module::Statistics => self.statistics(ui),
-            Module::DimReduction => self.dimred(ui, ctx),
-            Module::Clustering => self.clustering(ui, ctx),
-            Module::Spectral => self.spectral(ui),
-            Module::CellCycle => self.cell_cycle_screen(ui),
-            Module::Proliferation => self.proliferation_screen(ui),
-            Module::Apoptosis => self.apoptosis_screen(ui),
-            Module::StatsComparison => self.comparison_screen(ui),
-            Module::Kinetic => self.kinetic_screen(ui),
-            Module::CrossSample => self.cross_sample_screen(ui),
-            Module::Classifier => self.classifier_screen(ui),
-            Module::Export => self.export_module(ui),
-            Module::Layout => self.layout_screen(ui, ctx),
-            Module::AnalysisLog => self.analysis_log(ui),
-            Module::Longitudinal => self.longitudinal_screen(ui),
-            Module::Scatter3d => self.scatter3d_screen(ui),
-            other => modules::placeholder(ui, other),
+        self.range_gate_window(ctx);
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| {
+            // screens with no side dock draw no dock at all: their Activity dock comes first
+            if docks::sides(self.module).iter().all(|(_, t)| t.is_none()) {
+                self.agent_bottom_dock(ui);
+            }
+            match self.module {
+                Module::Workstation => self.workstation(ui, ctx),
+                Module::Compensation => self.compensation(ui),
+                Module::Statistics => self.statistics(ui),
+                Module::Qc => self.qc_screen(ui),
+                Module::DimReduction => self.dimred(ui, ctx),
+                Module::Clustering => self.clustering(ui, ctx),
+                Module::Spectral => self.spectral(ui),
+                Module::PanelDesigner => self.pb_screen(ui),
+                Module::CellCycle => self.cell_cycle_screen(ui),
+                Module::Proliferation => self.proliferation_screen(ui),
+                Module::Apoptosis => self.apoptosis_screen(ui),
+                Module::StatsComparison => self.comparison_screen(ui),
+                Module::Kinetic => self.kinetic_screen(ui),
+                Module::Assays => self.assays_screen(ui),
+                Module::CrossSample => self.cross_sample_screen(ui),
+                Module::Classifier => self.classifier_screen(ui),
+                Module::Export => self.export_module(ui),
+                Module::Layout => self.layout_screen(ui, ctx),
+                Module::AnalysisLog => self.analysis_log(ui),
+                Module::Longitudinal => self.longitudinal_screen(ui),
+                Module::Scatter3d => self.scatter3d_screen(ui),
+                other => modules::placeholder(ui, other),
+            }
         });
         self.plot_export_window(ctx);
         self.context_dialogs(ctx);
@@ -543,6 +668,13 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(&self.status).size(12.0)).truncate()).on_hover_text(&self.status);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(a) = self.agent_line() {
+                        if ui.add(egui::Label::new(RichText::new(&a).size(11.0).color(theme::muted())).sense(egui::Sense::click())).on_hover_text("Show it in Activity").clicked() {
+                            let n = self.ai.activity.last().map(|a| a.n);
+                            self.open_activity(n);
+                        }
+                        ui.add_space(10.0);
+                    }
                     if let Some(l) = self.session.log.last().filter(|_| self.session.log.len() > self.log_seen) {
                         ui.add(egui::Label::new(RichText::new(l).size(11.0).color(theme::warn())).truncate()).on_hover_text(l);
                     }
@@ -599,6 +731,24 @@ impl App {
     /// A methods paragraph written from what is actually in the session: files, compensation, markers, the gating
     /// hierarchy with its axes and scales, and the analysis steps in the order they were run.
     pub fn methods_text(&mut self) -> String {
+        /// A Boolean population as words: "CD4+ AND NOT CD8+", with each population by its path.
+        fn bool_text(t: &GateTree, e: &sf_gating::BoolExpr) -> String {
+            use sf_gating::BoolExpr;
+            let name = |r: NodeId| t.path(r).map(|p| p.join("/")).unwrap_or_else(|_| "?".into());
+            let part = |x: &BoolExpr| match x {
+                BoolExpr::Ref(r) => name(*r),
+                BoolExpr::Not(inner) => match &**inner {
+                    BoolExpr::Ref(r) => format!("NOT {}", name(*r)),
+                    _ => "NOT (...)".into(),
+                },
+                _ => "(...)".into(),
+            };
+            match e {
+                BoolExpr::And(v) => v.iter().map(part).collect::<Vec<_>>().join(" AND "),
+                BoolExpr::Or(v) => v.iter().map(part).collect::<Vec<_>>().join(" OR "),
+                other => part(other),
+            }
+        }
         let s = &self.session;
         let n = s.samples().len();
         let mut out = format!("Flow cytometry data were analysed with StreamFLOW {}.\n\n", env!("CARGO_PKG_VERSION"));
@@ -608,21 +758,43 @@ impl App {
         }
         let events: usize = s.samples().iter().map(|x| x.n_events).sum();
         out += &format!("Data: {n} FCS file(s), {events} events in total.\n");
+        // the exact inputs (plan E4): a reader can check they hold the same files
+        out += "Input files (SHA-256):\n";
+        for x in s.samples() {
+            let h = x.path.as_deref().map(|p| crate::methods_refs::file_sha256(p).unwrap_or_else(|| format!("not readable now ({})", p.display())));
+            out += &format!("  {}  {}\n", h.unwrap_or_else(|| "not from a file".into()), x.name);
+        }
         let mut comp: std::collections::BTreeMap<String, usize> = Default::default();
         for x in s.samples() {
             *comp.entry(x.comp.as_ref().map_or("none".to_string(), |c| c.source.clone())).or_default() += 1;
         }
         out += &format!("Compensation: {}.\n", comp.iter().map(|(k, v)| format!("{k} ({v} file(s))")).collect::<Vec<_>>().join("; "));
-        let marked: Vec<String> = s.sample(0).channels.iter().filter(|c| s.marker(c).is_some() && !c.starts_with(crate::sample::COMP_PREFIX)).map(|c| s.channel_label(c)).collect();
-        if !marked.is_empty() {
-            out += &format!("Markers: {}.\n", marked.join(", "));
+        // the markers of every panel (FR-21: only sample 0's panel was described)
+        let mut panels: Vec<(Vec<String>, Vec<String>)> = Vec::new(); // markers, sample names
+        for x in s.samples() {
+            let marked: Vec<String> = x.base_channels().iter().filter(|c| s.marker(c).is_some() && !c.starts_with(crate::sample::COMP_PREFIX)).map(|c| s.channel_label(c)).collect();
+            match panels.iter_mut().find(|p| p.0 == marked) {
+                Some(p) => p.1.push(x.name.clone()),
+                None => panels.push((marked, vec![x.name.clone()])),
+            }
+        }
+        panels.retain(|p| !p.0.is_empty());
+        match panels.as_slice() {
+            [] => {}
+            [one] => out += &format!("Markers: {}.\n", one.0.join(", ")),
+            many => {
+                out += &format!("Markers, {} panels:\n", many.len());
+                for (k, (m, names)) in many.iter().enumerate() {
+                    out += &format!("  Panel {} ({} file(s): {}{}): {}.\n", k + 1, names.len(), names.iter().take(3).cloned().collect::<Vec<_>>().join(", "), if names.len() > 3 { ", ..." } else { "" }, m.join(", "));
+                }
+            }
         }
         if let Some(m) = &s.map_info {
             out += &format!("Map (channels Map-1 / Map-2, population '{}'): {m}.\n", crate::embed::MAP_POPULATION);
         }
-        // the gating hierarchy: every distinct population path, with the gate that defines it (first sample that has it)
-        let mut seen: Vec<Vec<String>> = Vec::new();
-        let mut lines: Vec<String> = Vec::new();
+        // the gating hierarchy: every distinct population path, with the gate that defines it (first sample that has
+        // it); a path first met in a later sample goes under its parent, not at the end (FR-23)
+        let mut entries: Vec<(Vec<String>, String)> = Vec::new();
         for si in 0..n {
             let t = s.tree(si);
             let mut stack: Vec<NodeId> = t.children(GateTree::ROOT).map(|c| c.iter().rev().copied().collect()).unwrap_or_default();
@@ -631,10 +803,9 @@ impl App {
                     stack.extend(kids.iter().rev().copied());
                 }
                 let Ok(path) = t.path(node) else { continue };
-                if seen.contains(&path) {
+                if entries.iter().any(|e| e.0 == path) {
                     continue;
                 }
-                seen.push(path.clone());
                 let what = match t.kind(node) {
                     Ok(sf_gating::NodeKind::Gate(g)) => {
                         let kind = match &g.kind {
@@ -643,6 +814,9 @@ impl App {
                             sf_gating::GateKind::Ellipse => "ellipse",
                             sf_gating::GateKind::Interval => "interval",
                             sf_gating::GateKind::Quadrant(_) => "quadrant",
+                            sf_gating::GateKind::CurlyQuad(_) => "curly quadrant",
+                            sf_gating::GateKind::Percentile { .. } => "percentile range",
+                            sf_gating::GateKind::Tethered { .. } => "tethered range",
                             sf_gating::GateKind::Indexed(_) => "event set (cluster, subsample or import)",
                         };
                         match &g.y_chan {
@@ -650,11 +824,19 @@ impl App {
                             None => format!("{kind} gate on {} ({})", s.channel_label(&g.x_chan), g.x_scale.to_text()),
                         }
                     }
-                    _ => "Boolean combination of populations".to_string(),
+                    Ok(sf_gating::NodeKind::Boolean(e)) => format!("Boolean: {}", bool_text(t, e)),
+                    _ => "population".to_string(),
                 };
-                lines.push(format!("  {}{}: {what}", "  ".repeat(path.len().saturating_sub(1)), path.last().cloned().unwrap_or_default()));
+                // after the last entry below its parent; a top-level population at the end
+                let parent = &path[..path.len() - 1];
+                let at = match entries.iter().position(|e| e.0 == parent) {
+                    Some(p) => p + 1 + entries[p + 1..].iter().take_while(|e| e.0.starts_with(parent) && e.0.len() > parent.len()).count(),
+                    None => entries.len(),
+                };
+                entries.insert(at, (path, what));
             }
         }
+        let lines: Vec<String> = entries.iter().map(|(path, what)| format!("  {}{}: {what}", "  ".repeat(path.len().saturating_sub(1)), path.last().cloned().unwrap_or_default())).collect();
         if lines.is_empty() {
             out += "Gating: no gates were drawn.\n";
         } else {
@@ -666,6 +848,8 @@ impl App {
                 out += &format!("  {t}  {m}\n");
             }
         }
+        // the papers behind the methods that were used (only those)
+        out += &crate::methods_refs::reference_list(&crate::methods_refs::used(&out));
         out
     }
 

@@ -21,9 +21,18 @@ const USAGE: &str = "StreamFLOW command line
   streamflow mcp                       MCP server for an AI app, driving the open StreamFLOW window
   streamflow mcp --headless [inputs]   MCP server with no window, on its own copy of the data
   streamflow mcp --when-closed=launch|headless|refuse   what to do when no window is open (default: the F2 setting)
+  streamflow mcp --mode=exploratory|targeted|reproducible|audit|propose
+                                       what the agent may do: everything (default); no removing work; only apply a
+                                       saved template and export; look, recompute and report without changing;
+                                       or (propose) hold each change for the user to accept in the window
   streamflow run [inputs] --cmd NAME [--params JSON] ... [--out result.sfw] [--plots DIR]
                                        run commands in order and print what each returns
+  streamflow run [inputs] --steps LOG.md [--params JSON] [--out result.sfw]
+                                       replay the agent steps of a saved Analysis Log (or .sfw) on these inputs
   streamflow commands [--json]         list every command and its parameters
+  streamflow verify CERT.json [--data DIR]
+                                       check a certificate (save_certificate): file hashes, then every count
+                                       recomputed from the files and the recorded gates; exit 0 only if all match
 
 inputs: .fcs files, FlowJo .wsp or StreamFLOW .sfw workspaces
 example:
@@ -83,7 +92,7 @@ pub fn load_inputs(app: &mut App, inputs: &[PathBuf]) -> Result<(), String> {
 }
 
 fn reply_of(out: crate::assist::ToolOutput) -> Reply {
-    Reply { text: out.text, png_b64: out.png.as_deref().map(base64), is_error: out.is_error }
+    Reply { text: out.text, png_b64: out.png.as_deref().map(base64), is_error: out.is_error, data: out.data }
 }
 
 /// `streamflow commands`: the registry as text or JSON.
@@ -142,17 +151,32 @@ pub fn run_commands(app: &mut App, cmds: &[(String, Json)], out: Option<&PathBuf
     (text, 0)
 }
 
-/// Parse `run`'s arguments: inputs, then `--cmd NAME [--params JSON]` pairs, `--out`, `--plots`.
+/// Parse `run`'s arguments: inputs, then `--cmd NAME [--params JSON]` pairs, `--steps LOG [--params JSON]` (replay an
+/// earlier analysis's agent steps: `replay_analysis` with that log), `--out`, `--plots`.
 pub fn parse_run(args: &[String]) -> Result<(Vec<PathBuf>, Vec<(String, Json)>, Option<PathBuf>, Option<PathBuf>), String> {
     let (mut inputs, mut cmds, mut out, mut plots) = (Vec::new(), Vec::<(String, Json)>::new(), None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--cmd" => cmds.push((it.next().ok_or("--cmd needs a command name")?.clone(), Json::obj())),
+            "--steps" => {
+                let log = it.next().ok_or("--steps needs a saved Analysis Log (.md/.txt) or workspace (.sfw)")?;
+                cmds.push(("replay_analysis".to_string(), Json::obj().with("path", Json::Str(log.clone()))));
+            }
             "--params" => {
                 let p = it.next().ok_or("--params needs JSON")?;
-                let last = cmds.last_mut().ok_or("--params must follow a --cmd")?;
-                last.1 = Json::parse(p).map_err(|e| format!("--params for {}: {e}", last.0))?;
+                let last = cmds.last_mut().ok_or("--params must follow a --cmd or --steps")?;
+                let given = Json::parse(p).map_err(|e| format!("--params for {}: {e}", last.0))?;
+                // added to what is already there (--steps' log path stays)
+                last.1 = match (std::mem::replace(&mut last.1, Json::Null), given) {
+                    (Json::Obj(mut have), Json::Obj(g)) => {
+                        for (k, v) in g {
+                            have.insert(k, v);
+                        }
+                        Json::Obj(have)
+                    }
+                    (_, g) => g,
+                };
             }
             "--out" => out = Some(PathBuf::from(it.next().ok_or("--out needs a path")?)),
             "--plots" => plots = Some(PathBuf::from(it.next().ok_or("--plots needs a folder")?)),
@@ -177,7 +201,26 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     match sub {
         // `--mcp` is the older spelling
         "mcp" | "--mcp" => {
+            // --mode=exploratory|targeted|reproducible|audit (or "--mode audit"): what the session may do
+            let mode_arg = rest.iter().enumerate().find_map(|(i, a)| a.strip_prefix("--mode=").map(str::to_string).or_else(|| (a == "--mode").then(|| rest.get(i + 1).cloned().unwrap_or_default())));
+            let mode = match mode_arg.as_deref().map(mcp::Mode::parse) {
+                None => mcp::Mode::default(),
+                Some(Some(m)) => m,
+                Some(None) => {
+                    attach_console();
+                    eprintln!("--mode must be exploratory, targeted, reproducible, audit or propose\n\n{USAGE}");
+                    return Some(2);
+                }
+            };
+            // the mode's own words are not input files
+            let rest: Vec<String> = rest.iter().enumerate().filter(|&(i, a)| a != "--mode" && !a.starts_with("--mode=") && (i == 0 || rest[i - 1] != "--mode")).map(|(_, a)| a.clone()).collect();
+            let rest = &rest[..];
             if rest.iter().any(|a| a == "--headless") {
+                if mode == mcp::Mode::Propose {
+                    attach_console();
+                    eprintln!("--mode=propose holds each change for the user to accept in the StreamFLOW window; a headless session has no window. Use it without --headless.");
+                    return Some(2);
+                }
                 let inputs: Vec<PathBuf> = rest.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect();
                 let mut app = App::new();
                 app.set_headless();
@@ -185,17 +228,21 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                     eprintln!("{e}");
                     return Some(2);
                 }
-                mcp::serve(true, &mut |name, input| Ok(reply_of(app.run_tool(name, input))));
+                mcp::serve(true, mode, &mut |name, input, ctx| {
+                    app.ai.client = ctx.client.clone();
+                    Ok(reply_of(app.run_tool(name, input)))
+                });
             } else {
                 // --when-closed=launch|headless|refuse overrides the setting in the F2 panel
                 let when = rest.iter().find_map(|a| a.strip_prefix("--when-closed=")).and_then(crate::assist::WhenClosed::parse).unwrap_or_else(crate::assist::when_closed);
                 let mut app: Option<App> = None;
-                mcp::run_bridged(when, &mut |name, input| {
+                mcp::run_bridged(when, mode, &mut |name, input, client| {
                     let a = app.get_or_insert_with(|| {
                         let mut a = App::new();
                         a.set_headless();
                         a
                     });
+                    a.ai.client = client.map(str::to_string);
                     reply_of(a.run_tool(name, input))
                 });
             }
@@ -220,6 +267,31 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                     let (text, code) = run_commands(&mut app, &cmds, out.as_ref(), plots.as_ref());
                     print!("{text}");
                     Some(code)
+                }
+            }
+        }
+        "verify" => {
+            attach_console();
+            let data = rest.iter().position(|a| a == "--data").and_then(|i| rest.get(i + 1)).map(PathBuf::from).or_else(|| rest.iter().find_map(|a| a.strip_prefix("--data=")).map(PathBuf::from));
+            let cert = rest.iter().enumerate().find(|&(i, a)| !a.starts_with("--") && (i == 0 || rest[i - 1] != "--data")).map(|(_, a)| PathBuf::from(a));
+            let Some(cert) = cert else {
+                eprintln!("verify needs the certificate file
+
+{USAGE}");
+                return Some(2);
+            };
+            let mut app = App::new();
+            app.set_headless();
+            // typed in the user's own terminal: the agent folder limits do not apply
+            app.ai.script = true;
+            match app.verify_certificate(&cert, data.as_deref()) {
+                Ok(v) => {
+                    print!("{}", v.report);
+                    Some(if v.ok { 0 } else { 1 })
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    Some(2)
                 }
             }
         }
@@ -255,6 +327,10 @@ mod tests {
         assert!(parse_run(&s(&["--params", "{}"])).is_err(), "params before a command");
         assert!(parse_run(&s(&["--cmd", "make_coffee"])).unwrap_err().contains("unknown command"));
         assert!(parse_run(&s(&["--cmd", "undo", "--params", "{bad"])).is_err());
+        // --steps replays a saved log; its --params add to the log path
+        let (_, cmds, _, _) = parse_run(&s(&["a.fcs", "--steps", "run1.md", "--params", "{\"keep_going\":true}"])).unwrap();
+        assert_eq!(cmds[0].0, "replay_analysis");
+        assert_eq!(cmds[0].1.write(), r#"{"keep_going":true,"path":"run1.md"}"#);
         assert!(dispatch(&s(&["streamflow", "data.fcs"])).is_none(), "a file argument still opens the window");
     }
 

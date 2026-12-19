@@ -95,6 +95,30 @@ pub fn expand_tokens(template: &str, vars: &[(&str, String)]) -> String {
     out
 }
 
+/// Replace `[KEYWORD:name]` tokens with the value of FCS keyword `name` of the sample (FlowJo's layout keyword
+/// token): the name is matched without case and with or without the `$` of standard keywords, so `[KEYWORD:CYT]`,
+/// `[keyword:$CYT]` and `[KEYWORD:$DATE]` all work. A keyword the file does not have stays visible as typed, as an
+/// unknown token does, so a typo shows on the page instead of vanishing.
+pub fn keyword_tokens(template: &str, keywords: &std::collections::HashMap<String, String>) -> String {
+    const OPEN: &str = "[keyword:";
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.to_ascii_lowercase().find(OPEN) {
+        let Some(end) = rest[at..].find(']') else { break };
+        let name = rest[at + OPEN.len()..at + end].trim();
+        let bare = name.trim_start_matches('$');
+        let value = keywords.iter().find(|(k, _)| k.trim_start_matches('$').eq_ignore_ascii_case(bare)).map(|(_, v)| v.trim());
+        out.push_str(&rest[..at]);
+        match value {
+            Some(v) if !name.is_empty() => out.push_str(v),
+            _ => out.push_str(&rest[at..=at + end]),
+        }
+        rest = &rest[at + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn cell_vars(c: &CellData, count: usize) -> Vec<(&'static str, String)> {
     vec![("File_Name", file_name(&c.sample)), ("Population", c.population.clone()), ("Events", c.events.to_string()), ("Percent_Parent", format!("{:.1}", c.parent_pct)), ("Count", count.to_string())]
 }
@@ -220,11 +244,11 @@ pub fn collect(session: &mut Session, req: &BatchRequest) -> Result<(PlotCommon,
                     let kids = session.tree(si).children(node).map(|c| c.to_vec()).unwrap_or_default();
                     for k in kids {
                         let (Ok(name), Ok(NodeKind::Gate(g))) = (session.tree(si).name(k).map(str::to_string), session.tree(si).kind(k).cloned()) else { continue };
-                        if on_axes(&g, req) {
-                            let pct = 100.0 * session.count(si, k) as f64 / cell.events.max(1) as f64;
-                            let label_offset = session.tree(si).path(k).ok().and_then(|p| session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
-                            cell.gates.push(PlotGate { gate: g, label: Some(format!("{name}\n{pct:.1}%")), label_offset });
-                        }
+                        // a one-channel gate on the y channel is drawn as horizontal lines (ALTRA-17)
+                        let g = if on_axes(&g, req) { g } else if req.kind != PlotKind::Histogram && crate::plot_figure::on_y_only(&g, &req.y_chan, &req.y_scale) { crate::plot_figure::y_interval(&g) } else { continue };
+                        let pct = 100.0 * session.count(si, k) as f64 / cell.events.max(1) as f64;
+                        let label_offset = session.tree(si).path(k).ok().and_then(|p| session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
+                        cell.gates.push(PlotGate { gate: g, label: Some(format!("{name}\n{pct:.1}%")), label_offset });
                     }
                 }
                 cell.points = Some(pts);
@@ -277,6 +301,14 @@ mod tests {
         let c = cell(7);
         let t = expand_tokens("[File_Name] has [Events] events, [Percent_Parent]% of [Population] (of [Count]) [Typo]", &cell_vars(&c, 40));
         assert_eq!(t, "sample7 has 1007 events, 12.3% of Pop (of 40) [Typo]");
+    }
+
+    #[test]
+    fn keyword_tokens_take_the_files_keywords_without_case_or_dollar_and_missing_ones_stay() {
+        let kw: std::collections::HashMap<String, String> = [("$CYT", "FACSymphony A5 "), ("$DATE", "08-DEC-2026"), ("TUBE NAME", "CD4 FMO")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(keyword_tokens("[KEYWORD:CYT] on [keyword:$DATE], [Keyword:tube name]", &kw), "FACSymphony A5 on 08-DEC-2026, CD4 FMO");
+        assert_eq!(keyword_tokens("[KEYWORD:$VOL] and [KEYWORD:] [Page] [KEYWORD:CYT", &kw), "[KEYWORD:$VOL] and [KEYWORD:] [Page] [KEYWORD:CYT");
+        assert_eq!(keyword_tokens("no tokens", &kw), "no tokens");
     }
 
     #[test]

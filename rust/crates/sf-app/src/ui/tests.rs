@@ -102,7 +102,103 @@ fn every_module_renders_with_and_without_data() {
     // each module has a unique label and icon-bearing nav entry
     let all: Vec<Module> = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied()).collect();
     let labels: std::collections::HashSet<&str> = all.iter().map(|m| m.label()).collect();
-    assert_eq!((all.len(), labels.len()), (19, 19));
+    assert_eq!((all.len(), labels.len()), (22, 22));
+}
+
+#[test]
+fn no_toolbar_tool_hides_under_the_panel_buttons_at_any_window_width() {
+    // the module's tools sit left of the panel / focus / theme buttons; whatever does not fit folds into More
+    // instead of running under them. Every screen, with and without data, from the smallest window up.
+    let ctx = egui::Context::default();
+    let mut empty = App::new();
+    let mut loaded = app_with_sample();
+    loaded.open_tab(0, GateTree::ROOT).unwrap();
+    let mut folded = 0;
+    for wpx in [960.0, 1100.0, 1280.0, 1440.0, 1920.0] {
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() };
+        for (_, items) in Module::GROUPS {
+            for &m in items.iter() {
+                for app in [&mut empty, &mut loaded] {
+                    app.set_module(m);
+                    let mut out = None;
+                    for _ in 0..3 {
+                        out = Some(ctx.run(input(), |c| app.show(c)));
+                    }
+                    assert!(app.toolbar_overflow < 0.5, "{m:?} at {wpx} px: the toolbar runs {:.0} px under the panel buttons", app.toolbar_overflow);
+                    if m == Module::Workstation && !app.session.samples().is_empty() {
+                        let text = drawn_text(out.as_ref().unwrap());
+                        if text.iter().any(|t| t == "More") {
+                            folded += 1;
+                        } else {
+                            assert!(text.iter().any(|t| t == "Export"), "at {wpx} px Export is neither in the row nor under More");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(folded >= 1, "a narrow window folds the Workstation's tail into More");
+}
+
+#[test]
+fn nothing_on_any_screen_runs_under_a_panel_edge() {
+    // every screen with all its panels open, from the smallest window up: no text cut by the edge of the area it
+    // sits in, and no widget wider than the part of it that can be seen (horizontally; vertical scrolling is fine)
+    fn cut_text(s: &egui::Shape, clip: Rect, acc: &mut Vec<String>) {
+        match s {
+            egui::Shape::Text(t) if t.angle == 0.0 => {
+                let r = t.visual_bounding_rect();
+                if r.right() > clip.right() + 2.0 && r.left() < clip.right() - 2.0 || r.left() < clip.left() - 2.0 && r.right() > clip.left() + 2.0 {
+                    acc.push(format!("text {:?} at x {:.0}..{:.0}, its area ends at {:.0}", t.galley.text().chars().take(50).collect::<String>(), r.left(), r.right(), clip.right()));
+                }
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| cut_text(s, clip, acc)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.open_tab(0, GateTree::ROOT).unwrap();
+    let mut found = Vec::new();
+    for wpx in [960.0, 1280.0, 1490.0] {
+        for (_, items) in Module::GROUPS {
+            for &m in items.iter() {
+                app.set_module(m);
+                for side in [docks::Side::Left, docks::Side::Right, docks::Side::Bottom] {
+                    if app.has_dock(side).is_some() {
+                        app.set_dock(side, true);
+                    }
+                }
+                let mut out = None;
+                for _ in 0..3 {
+                    out = Some(ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() }, |c| app.show(c)));
+                }
+                let mut acc = Vec::new();
+                let out = out.unwrap();
+                for c in &out.shapes {
+                    cut_text(&c.shape, c.clip_rect, &mut acc);
+                }
+                // the failure names the text inside an overrunning widget, so the culprit can be found without a debugger
+                let texts_in = |r: Rect| -> String { out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { r.expand(2.0).contains(t.visual_bounding_rect().center()).then(|| t.galley.text().chars().take(40).collect::<String>()) } else { None }).collect::<Vec<_>>().join(" | ") };
+                ctx.viewport(|v| {
+                    for (_, ws) in v.this_pass.widgets.layers() {
+                        for w in ws {
+                            let (r, seen) = (w.rect, w.interact_rect);
+                            // (the window-wide panel senses reach a few points past the window: not content)
+                            if r.width() > 4.0 && r.width() < wpx && seen.height() > 0.0 && (seen.right() < r.right() - 2.0 || seen.left() > r.left() + 2.0) {
+                                acc.push(format!("widget at x {:.0}..{:.0}, y {:.0}: only {:.0}..{:.0} visible [{}]", r.left(), r.right(), r.top(), seen.left(), seen.right(), texts_in(r)));
+                            }
+                        }
+                    }
+                });
+                found.extend(acc.into_iter().map(|a| format!("{m:?} at {wpx} px: {a}")));
+            }
+        }
+    }
+    found.dedup();
+    assert!(found.is_empty(), "cut off:
+{}", found.join("
+"));
 }
 
 #[test]
@@ -811,7 +907,7 @@ fn bayesian_and_flowgrid_clustering_run_from_the_screen_and_say_what_they_decide
     app.set_module(Module::Clustering);
     settle(&mut app, &ctx);
     app.disc.per_sample = 1000;
-    for (method, word) in [(embed::ClusterMethod::Bayesian, "offered components"), (embed::ClusterMethod::FlowGrid, "noise")] {
+    for (method, word) in [(embed::ClusterMethod::Bayesian, "offered components"), (embed::ClusterMethod::FlowGrid, "noise"), (embed::ClusterMethod::Leiden, "every community is connected"), (embed::ClusterMethod::Hdbscan, "membership strength")] {
         app.disc.cluster_method = method;
         app.disc.k = 4;
         app.disc.clus = None;
@@ -823,6 +919,10 @@ fn bayesian_and_flowgrid_clustering_run_from_the_screen_and_say_what_they_decide
         assert!(c.n_clusters >= 3, "{method:?}: {} clusters", c.n_clusters);
         assert!(app.status.contains(word), "{method:?}: {}", app.status);
         assert_eq!(c.confidence.is_some(), method == embed::ClusterMethod::Bayesian);
+        // the Jobs tab keeps the run with the backend asked for and the one that ran, the same as run_clustering says
+        let row = app.agent.jobs.last().unwrap();
+        assert_eq!((row.requested.as_deref(), row.actual.as_deref(), row.by), (Some(c.requested.label()), Some(c.actual.label()), None));
+        assert!(!row.fell_back());
     }
 }
 
@@ -841,10 +941,11 @@ fn clustering_screen_shows_the_heat_map_and_pools_on_its_own() {
     let res = app.disc.clus.as_ref().unwrap();
     assert_eq!((res.requested, res.actual), (embed::ClusterMethod::PhenoGraph, embed::ClusterMethod::PhenoGraph));
     assert!(res.n_clusters >= 4);
-    // PhenoGraph cannot place new events, and the screen says why instead of approving something wrong
+    // PhenoGraph places the events that were not pooled by a vote of their nearest pooled events
+    assert!(res.model.as_ref().unwrap().how().contains("nearest pooled events"));
     app.disc.picked = vec![true; res.n_clusters];
     app.disc_approve_clusters(embed::Scope::FullFile);
-    assert!(app.status.contains("FlowSOM"), "{}", app.status);
+    assert!(app.status.contains("whole files"), "{}", app.status);
 }
 
 /// `marker_app` plus three control tubes for FoxP3: unstained (every marker negative), an FMO (FoxP3 negative,
@@ -1158,11 +1259,16 @@ fn stats_comparison_screen_matches_the_tests_run_directly_and_reports_what_it_dr
     app.cmp.restrict = vec!["Nope".into()];
     app.run_comparison();
     assert!(app.cmp.result.is_none() && app.status.contains("at least 2 groups"), "{}", app.status);
-    // pairing needs equal sizes and exactly two groups
+    // pairing needs equal group sizes (three or more paired groups are a subjects x conditions table: Friedman)
     app.cmp.restrict.clear();
     app.cmp.paired = true;
     app.run_comparison();
-    assert!(app.status.contains("exactly two groups"), "{}", app.status);
+    assert!(app.status.contains("equal group sizes"), "{}", app.status);
+    for i in 0..8 {
+        app.cmp.groups[i] = ["A", "B"][i % 2].into();
+    }
+    app.run_comparison();
+    assert_eq!(app.cmp.result.as_ref().expect(&app.status).1.test, "Wilcoxon signed-rank (paired)", "two paired groups of four");
 }
 
 #[test]
@@ -1219,6 +1325,37 @@ fn drag(app: &mut App, ctx: &egui::Context, a: Pos2, b: Pos2) {
     }
     pointer(app, ctx, vec![button(b, false)]);
     frame(app, ctx);
+}
+
+#[test]
+fn ctrl_arrows_nudge_the_selected_gate_by_a_fraction_of_the_axis_and_each_nudge_undoes() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, plot) = ready_tab(&mut app, &ctx);
+    let at = |fx: f32, fy: f32| Pos2::new(plot.left() + fx * plot.width(), plot.top() + fy * plot.height());
+    app.session.window_mut(w).unwrap().tool = Tool::Rectangle;
+    settle(&mut app, &ctx);
+    drag(&mut app, &ctx, at(0.25, 0.75), at(0.60, 0.30));
+    let g = *app.session.tree(0).children(GateTree::ROOT).unwrap().last().unwrap();
+    let before = gate_of(&app, g);
+    // nothing selected: says so and changes nothing
+    app.session.selected = None;
+    app.nudge_gate(w, 0.02, 0.0);
+    assert!(app.status.contains("Select a gate"), "{}", app.status);
+    assert_eq!(gate_of(&app, g), before);
+    app.session.selected = Some((0, g));
+    let r = app.ws.graphs[&w].range.unwrap();
+    app.nudge_gate(w, 0.02, -0.004);
+    let after = gate_of(&app, g);
+    for (a, b) in after.xs.iter().zip(&before.xs) {
+        assert!((a - b - 0.02 * (r.x1 - r.x0)).abs() < 1e-9);
+    }
+    for (a, b) in after.ys.iter().zip(&before.ys) {
+        assert!((a - b + 0.004 * (r.y1 - r.y0)).abs() < 1e-9);
+    }
+    assert!(app.status.contains("Moved"), "{}", app.status);
+    assert!(app.session.undo(0));
+    assert_eq!(gate_of(&app, g), before);
 }
 
 #[test]
@@ -1875,6 +2012,238 @@ fn the_editor_runs_a_batch_with_controls_and_tokens_and_the_layout_survives_a_sa
     let (mut empty, _) = editor_app();
     assert!(empty.editor_run_batch(None).unwrap_err().contains("empty"));
     assert!(empty.write_batch_pdf(&scratch("never.pdf")).unwrap_err().contains("run the batch first"));
+}
+
+// ---- the layout editor's bar: undo / redo, named layouts; snapping with guides -----------------------------------
+
+/// Where the editor's bar drew a control, and whether it was enabled.
+fn bar_item(app: &App, name: &str) -> (Pos2, bool) {
+    let (_, r, on) = app.lay.ed.bar.iter().find(|(n, _, _)| *n == name).unwrap_or_else(|| panic!("no '{name}' in the bar: {:?}", app.lay.ed.bar.iter().map(|b| b.0).collect::<Vec<_>>()));
+    (r.center(), *on)
+}
+
+/// Click a control of the editor's bar with the pointer.
+fn press_bar(app: &mut App, ctx: &egui::Context, name: &str) {
+    let at = bar_item(app, name).0;
+    pointer(app, ctx, vec![egui::Event::PointerMoved(at)]);
+    pointer(app, ctx, vec![button(at, true)]);
+    pointer(app, ctx, vec![button(at, false)]);
+    settle(app, ctx);
+}
+
+#[test]
+fn the_layout_undo_and_redo_buttons_follow_the_history_and_take_back_a_whole_drag() {
+    let (mut app, ctx) = editor_app();
+    assert_eq!((bar_item(&app, "undo").1, bar_item(&app, "redo").1), (false, false), "nothing to undo or redo yet");
+    { let to = page_pt(&app, 0.3, 0.4); drag_sample(&mut app, &ctx, "t.fcs", to); }
+    settle(&mut app, &ctx);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1);
+    assert_eq!((bar_item(&app, "undo").1, bar_item(&app, "redo").1), (true, false));
+    // move the tile: the whole drag is one step
+    let (page_w, page_h) = (app.lay.ed.doc.page().width, app.lay.ed.doc.page().height);
+    let t0 = app.lay.ed.doc.tiles[0].clone();
+    let body = page_pt(&app, (t0.x + 50.0) / page_w, (t0.y + 50.0) / page_h);
+    drag(&mut app, &ctx, body, Pos2::new(body.x + 61.0, body.y + 37.0));
+    settle(&mut app, &ctx);
+    assert_ne!(app.lay.ed.doc.tiles[0].x, t0.x);
+    press_bar(&mut app, &ctx, "undo");
+    assert_eq!((app.lay.ed.doc.tiles[0].x, app.lay.ed.doc.tiles[0].y), (t0.x, t0.y), "Undo put the tile back where the drag began: {}", app.status);
+    assert_eq!((bar_item(&app, "undo").1, bar_item(&app, "redo").1), (true, true));
+    press_bar(&mut app, &ctx, "undo");
+    assert!(app.lay.ed.doc.tiles.is_empty(), "the dropped tile is undone too");
+    assert_eq!(app.lay.ed.selected, None, "the selection of an undone tile is dropped");
+    assert_eq!((bar_item(&app, "undo").1, bar_item(&app, "redo").1), (false, true));
+    press_bar(&mut app, &ctx, "redo");
+    press_bar(&mut app, &ctx, "redo");
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1);
+    assert_ne!(app.lay.ed.doc.tiles[0].x, t0.x, "both steps redone");
+    assert_eq!((bar_item(&app, "undo").1, bar_item(&app, "redo").1), (true, false));
+    // a click on a disabled button does nothing
+    press_bar(&mut app, &ctx, "redo");
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1);
+}
+
+#[test]
+fn named_layouts_are_saved_switched_renamed_deleted_and_kept_with_the_workspace() {
+    let (mut app, ctx) = editor_app();
+    { let to = page_pt(&app, 0.3, 0.4); drag_sample(&mut app, &ctx, "t.fcs", to); }
+    settle(&mut app, &ctx);
+    assert!(!bar_item(&app, "delete").1, "a layout never saved cannot be deleted");
+    // Save as… through the bar: the name field takes the typed name and Enter saves
+    press_bar(&mut app, &ctx, "save_as");
+    assert!(app.lay.ed.naming.is_some());
+    pointer(&mut app, &ctx, vec![egui::Event::Text("Treg figure 1".into())]);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Enter, false, false)]);
+    settle(&mut app, &ctx);
+    assert_eq!(app.lay.ed.naming, None, "{}", app.status);
+    assert_eq!(app.lay.ed.doc.name, "Treg figure 1");
+    assert_eq!(app.lay.ed.named.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["Treg figure 1"]);
+    assert!(bar_item(&app, "delete").1);
+    // a second named layout from this one, then changed: switching keeps each one's own state
+    app.layout_save_as("QC overview").unwrap();
+    { let to = page_pt(&app, 0.8, 0.7); drag_sample(&mut app, &ctx, "u.fcs", to); }
+    settle(&mut app, &ctx);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 2);
+    assert!(app.layout_switch("Treg figure 1"));
+    settle(&mut app, &ctx);
+    assert_eq!((app.lay.ed.doc.name.as_str(), app.lay.ed.doc.tiles.len()), ("Treg figure 1", 1));
+    assert!(app.layout_switch("qc overview"), "names match without case");
+    assert_eq!(app.lay.ed.doc.tiles.len(), 2, "the second tile was kept with QC overview when the page switched away");
+    // rename: the named copy follows; a name in use is refused
+    app.layout_rename("QC").unwrap();
+    assert_eq!(app.lay.ed.named.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["Treg figure 1", "QC"]);
+    assert!(app.layout_rename("treg FIGURE 1").unwrap_err().contains("already"));
+    assert!(app.layout_save_as("  ").is_err());
+    assert!(app.layout_save_as("TREG figure 1").unwrap_err().contains("already"), "another named layout is never overwritten");
+    app.layout_save_as("QC").unwrap();
+    assert!(app.status.contains("replacing"), "the shown one is updated under its own name: {}", app.status);
+    // both survive a saved workspace, and the page reopens on the layout it showed
+    let doc_json = app.workspace_document().write();
+    let mut other = two_sample_app();
+    let notes = other.apply_workspace_document(&sf_core::json::Json::parse(&doc_json).unwrap()).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(other.lay.ed.named, app.lay.ed.named);
+    assert_eq!(other.lay.ed.doc, app.lay.ed.doc);
+    // delete takes it out of the list; the page keeps showing it, and the button turns off
+    settle(&mut app, &ctx);
+    press_bar(&mut app, &ctx, "delete");
+    assert_eq!(app.lay.ed.named.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["Treg figure 1"]);
+    assert_eq!((app.lay.ed.doc.name.as_str(), app.lay.ed.doc.tiles.len()), ("QC", 2));
+    assert!(!bar_item(&app, "delete").1);
+    assert!(app.status.contains("still shows it"), "{}", app.status);
+    // switching away from a layout that is not named leaves it, and Ctrl+Z brings it back
+    assert!(app.layout_switch("Treg figure 1"));
+    settle(&mut app, &ctx);
+    assert!(app.status.contains("Ctrl+Z brings it back"), "{}", app.status);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert_eq!((app.lay.ed.doc.name.as_str(), app.lay.ed.doc.tiles.len()), ("QC", 2), "{}", app.status);
+    // Escape closes the name field without saving
+    press_bar(&mut app, &ctx, "save_as");
+    pointer(&mut app, &ctx, vec![egui::Event::Text("Never".into())]);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Escape, false, false)]);
+    settle(&mut app, &ctx);
+    assert_eq!(app.lay.ed.naming, None);
+    assert!(!app.lay.ed.named.iter().any(|l| l.name == "Never"));
+}
+
+#[test]
+fn a_dragged_tile_snaps_to_the_tile_beside_it_shows_dashed_guides_and_the_selection_says_so() {
+    let (mut app, ctx) = editor_app();
+    let (a, b) = {
+        let doc = &mut app.lay.ed.doc;
+        let a = doc.add_tile((180.0, 180.0), 200.0, 180.0); // x 80..280, y 90..270
+        let b = doc.add_tile((560.0, 420.0), 200.0, 160.0); // x 460..660, y 340..500: only its top can meet a line of a
+        for id in [a, b] {
+            doc.tile_mut(id).unwrap().add_layer("t.fcs", LayerRole::Iterator);
+        }
+        (a, b)
+    };
+    settle(&mut app, &ctx);
+    let (_, scale) = app.lay.ed.canvas.unwrap();
+    let (page_w, page_h) = (app.lay.ed.doc.page().width, app.lay.ed.doc.page().height);
+    let tb = app.lay.ed.doc.tile(b).unwrap().clone();
+    // drag b up so its top comes 2.5 pt below a's top (90): it snaps flush, and is held there mid-drag
+    let from = page_pt(&app, (tb.x + 60.0) / page_w, (tb.y + 60.0) / page_h);
+    let to = Pos2::new(from.x + 7.0 * scale, from.y - (tb.y - 92.5) * scale);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+    pointer(&mut app, &ctx, vec![button(from, true)]);
+    for k in 1..=4 {
+        let t = k as f32 / 4.0;
+        pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t))]);
+    }
+    let out = frame(&mut app, &ctx);
+    let t = app.lay.ed.doc.tile(b).unwrap().clone();
+    assert!((t.y - 90.0).abs() < 1e-3, "snapped flush with the top of the tile beside it: {}", t.y);
+    assert!((t.x - (tb.x + 7.0)).abs() < 0.6, "x follows the pointer (nothing to snap to there): {}", t.x);
+    assert_eq!(app.lay.ed.guides, vec![crate::layout_doc::Guide { vertical: false, at: 90.0 }]);
+    let text = drawn_text(&out);
+    assert!(text.iter().any(|s| s == "Snapped: top edge to a plot's top edge"), "{text:?}");
+    // the guide is drawn as a dashed line: many short accent segments on one row across the page
+    fn segments(s: &egui::Shape, acc: &mut Vec<[Pos2; 2]>) {
+        match s {
+            egui::Shape::LineSegment { points, stroke } if stroke.color == egui::epaint::ColorMode::Solid(theme::accent()) => acc.push(*points),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| segments(s, acc)),
+            _ => {}
+        }
+    }
+    let mut segs = Vec::new();
+    for c in &out.shapes {
+        segments(&c.shape, &mut segs);
+    }
+    let (rect, _) = app.lay.ed.canvas.unwrap();
+    let y = rect.top() + 90.0 * scale;
+    let on_row: Vec<&[Pos2; 2]> = segs.iter().filter(|p| p[0].y == p[1].y && (p[0].y - y).abs() < 1.0).collect();
+    assert!(on_row.len() > 20, "a dashed guide across the page at y = {y}: {} segments", on_row.len());
+    let ppp = ctx.pixels_per_point();
+    assert!(on_row.iter().all(|p| ((p[0].y * ppp - 0.5).fract()).abs() < 1e-3), "the guide sits on a pixel centre (sharp)");
+    // the Selection panel shows the plot, its place "(snapped)" and its size, and no "Select a plot" hint
+    assert!(text.iter().any(|s| s.starts_with("x ") && s.ends_with("(snapped)")), "{text:?}");
+    assert!(text.iter().any(|s| s == &format!("{:.0} % × {:.0} %", 100.0 * t.w / page_w, 100.0 * t.h / page_h)), "{text:?}");
+    assert!(text.iter().any(|s| s.starts_with("t") && s.contains("All Events")), "{text:?}");
+    assert!(!text.iter().any(|s| s.contains("Select a plot")), "{text:?}");
+    // released: the guides go, the tile stays snapped, and the whole drag is one undo step
+    pointer(&mut app, &ctx, vec![button(to, false)]);
+    settle(&mut app, &ctx);
+    assert!(app.lay.ed.guides.is_empty());
+    assert!((app.lay.ed.doc.tile(b).unwrap().y - 90.0).abs() < 1e-3);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert_eq!((app.lay.ed.doc.tile(b).unwrap().x, app.lay.ed.doc.tile(b).unwrap().y), (tb.x, tb.y));
+    // with Alt held the same drag places the tile freely: no snap, no guide
+    let alt = egui::Modifiers { alt: true, ..Default::default() };
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: alt }]);
+    for k in 1..=4 {
+        let t = k as f32 / 4.0;
+        let now = ctx.input(|i| i.time) + 0.04;
+        let raw = egui::RawInput { screen_rect: Some(screen()), time: Some(now), modifiers: alt, events: vec![egui::Event::PointerMoved(Pos2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t))], ..Default::default() };
+        let _ = ctx.run(raw, |c| app.show(c));
+    }
+    assert!(app.lay.ed.guides.is_empty());
+    assert!((app.lay.ed.doc.tile(b).unwrap().y - 92.5).abs() < 0.6, "{}", app.lay.ed.doc.tile(b).unwrap().y);
+    pointer(&mut app, &ctx, vec![button(to, false)]);
+    let _ = a;
+}
+
+#[test]
+fn ctrl_z_undoes_the_layout_in_the_editor_and_the_gating_on_the_workstation_never_the_other() {
+    let ctx = egui::Context::default();
+    let mut app = two_sample_app();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 1e5, y0: 0.0, y1: 1e5 }, "A").unwrap();
+    settle(&mut app, &ctx);
+    assert_eq!(children(&app).len(), 1);
+    // the Layout editor: Ctrl+Z / Ctrl+Y and Edit ▸ Undo belong to the layout
+    app.set_module(Module::Layout);
+    app.lay.tab = super::layout_view::LayTab::Editor;
+    settle(&mut app, &ctx);
+    assert!(app.layout_editor_active());
+    { let to = page_pt(&app, 0.3, 0.4); drag_sample(&mut app, &ctx, "t.fcs", to); }
+    settle(&mut app, &ctx);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert!(app.lay.ed.doc.tiles.is_empty(), "Ctrl+Z undid the layout: {}", app.status);
+    assert_eq!(children(&app).len(), 1, "and left the gate alone");
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert_eq!(children(&app).len(), 1, "with nothing left to undo in the layout, Ctrl+Z still never reaches the gating");
+    assert!(app.status.contains("nothing to undo"), "{}", app.status);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Y, true, false)]);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1, "Ctrl+Y redid the layout");
+    // typing in a text field: Ctrl+Z is the field's own, the layout is not undone
+    press_bar(&mut app, &ctx, "save_as");
+    assert_eq!(app.lay.ed.naming.as_ref().map(|n| n.0), Some(super::layout_editor::Naming::SaveAs));
+    pointer(&mut app, &ctx, vec![egui::Event::Text("ab".into())]);
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1, "the layout was not undone while typing");
+    pointer(&mut app, &ctx, vec![key(egui::Key::Escape, false, false)]);
+    settle(&mut app, &ctx);
+    // back on the Workstation, Ctrl+Z is the gating's again and the layout stays as it is
+    app.set_module(Module::Workstation);
+    settle(&mut app, &ctx);
+    assert!(!app.layout_editor_active());
+    pointer(&mut app, &ctx, vec![key(egui::Key::Z, true, false)]);
+    assert!(children(&app).is_empty(), "Ctrl+Z on the Workstation undid the gate: {}", app.status);
+    assert_eq!(app.lay.ed.doc.tiles.len(), 1, "and not the layout");
+    assert!(app.lay.ed.history.can_undo(), "the layout's history is untouched");
 }
 
 
@@ -3535,7 +3904,7 @@ fn measure_what_the_cross_entropy_test_detects() {
             }
             let emb = app.disc.emb.clone().unwrap();
             let v = crate::map_compare::point_cross_entropy(&emb).unwrap();
-            let labels = crate::map_compare::labels(&mut app.session, &emb.input, crate::map_compare::Partition::Group, None).unwrap();
+            let labels = crate::map_compare::labels(&mut app.session, &emb.input, crate::map_compare::Partition::Group, None, None).unwrap();
             let c = crate::map_compare::compare(&emb.input, &v, &labels, crate::map_compare::Partition::Group).unwrap();
             eprintln!("kind {kind} {}: D {:.3} p {:.2e} samples p {:?}", if umap { "UMAP" } else { "t-SNE" }, c.cells.pairs[0].d, c.cells.pairs[0].p, c.samples.as_ref().map(|s| s.test.p));
             // the paper's text: a SEPARATE map per data set (here per group), cross entropies taken on each
@@ -3545,7 +3914,7 @@ fn measure_what_the_cross_entropy_test_detects() {
                 let d = emb.input.d();
                 let sub = embed::EmbedInput { rows: idx.iter().map(|&i| emb.input.rows[i]).collect(), feats: idx.iter().flat_map(|&i| emb.input.feats[i * d..(i + 1) * d].iter().copied()).collect(), request: emb.input.request.clone(), notes: vec![] };
                 let xy = embed::run_embedding(&sub).unwrap();
-                per_group.push(crate::map_compare::point_cross_entropy(&embed::Embedding { input: sub, xy }).unwrap().ce);
+                per_group.push(crate::map_compare::point_cross_entropy(&embed::Embedding { input: sub, xy, quality: None }).unwrap().ce);
             }
             let ks = sf_core::crossentropy::ks_two_sample(&per_group[0], &per_group[1]).unwrap();
             eprintln!("        separate maps per group: D {:.3} p {:.2e}", ks.d, ks.p);
@@ -3674,6 +4043,11 @@ fn marker_levels_inside_a_cluster_are_compared_between_groups_when_cluster_sizes
     let text = app.markers_by_group_text().unwrap();
     assert_eq!(text.lines().count(), 1 + 8, "{text}");
     assert!(text.contains("Control left out") && text.contains("0.10000"), "{text}");
+    // ALTRA-29: the agent's text keeps only the rows that pass, or the smallest p, and says how many it left out
+    let short = app.markers_by_group_text_for(false).unwrap();
+    // here none passes and there are only 8: the 10 smallest p are all of them, so nothing is left out
+    assert_eq!(short.lines().count(), text.lines().count(), "{short}");
+    assert!(!short.contains("rows shown"), "{short}");
 }
 
 #[test]
@@ -3731,10 +4105,19 @@ fn cluster_frequencies_are_compared_between_groups_per_sample_and_the_map_differ
     let text = app.clusters_by_group_text().unwrap();
     assert!(text.lines().count() == 3 && text.contains("Control mean %") && text.contains("0.33333"), "{text}");
     settle(&mut app, &ctx);
-    // a group with a single sample cannot be tested, and no p is invented
+    // ALTRA-26: a group sharing samples with one before it is left out (its samples would count twice)
     app.session.create_group("Solo", &[0]).unwrap();
     let (g3, r3) = embed::clusters_by_group(&app.session, &input, &res);
-    assert_eq!(g3.len(), 3);
+    assert_eq!(g3, vec!["Control", "Treated"]);
+    assert!(r3.iter().all(|r| r.p.is_some()));
+    let pooled = |s: usize| s < 4;
+    assert_eq!(embed::tested_groups(&app.session, &pooled, None).1, vec!["Solo (shares samples with Control)".to_string()]);
+    assert!(embed::check_test_groups(&app.session, &pooled, &["Control".into(), "Solo".into()]).unwrap_err().contains("is in both"));
+    // a group with a single sample cannot be tested, and no p is invented
+    let named = ["Solo".to_string(), "Treated".to_string()];
+    assert!(embed::check_test_groups(&app.session, &pooled, &named).is_ok());
+    let (g3, r3) = embed::clusters_by_group_in(&app.session, &input, &res, Some(&named));
+    assert_eq!(g3, vec!["Treated", "Solo"], "the named groups, in the workspace's order");
     assert!(r3.iter().all(|r| r.p.is_none() && r.p_adjusted.is_none()));
 
     // the difference of two panels: blue where the first has fewer events, red where it has more, white where alike
@@ -3847,7 +4230,7 @@ fn snapshots() {
     let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
     std::fs::create_dir_all(&out).unwrap();
     let want: Vec<String> = std::env::var("SF_SNAPSHOT").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(|s| s.to_lowercase()).collect();
-    let (w, h) = (1440usize, 900usize);
+    let (w, h) = (std::env::var("SF_SNAPSHOT_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1440usize), 900usize);
     let ctx = egui::Context::default();
     let mut snap = super::snapshot::Snapshotter::default();
     let mut app = App::new();
@@ -3869,6 +4252,106 @@ fn snapshots() {
         }
         last.unwrap()
     };
+    if want.iter().any(|w| w == "imaging") {
+        // The Image Wall beside a plot of two image features, on the synthetic S8-like run (SF_IMAGING_DEMO = the
+        // folder holding s8_demo.fcs, images\ and truth.json), event 2 picked: imaging-light.png / imaging-dark.png
+        // at 1600 x 1000 points, at 1x and at 2x (imaging-light-2x.png, ...)
+        use sf_core::json::Json;
+        let Some(demo) = std::env::var_os("SF_IMAGING_DEMO").map(std::path::PathBuf::from) else {
+            eprintln!("SKIPPED: SF_IMAGING_DEMO is not set");
+            return;
+        };
+        let truth = Json::parse(&std::fs::read_to_string(demo.join("truth.json")).unwrap()).unwrap();
+        let evs = truth.get("events").and_then(Json::as_arr).unwrap().to_vec();
+        let of_kind = |kind: &str| -> Json { Json::Arr(evs.iter().filter(|e| e.get("kind").and_then(Json::as_str) == Some(kind) && e.get("has_image").and_then(Json::as_bool) == Some(true)).filter_map(|e| e.get("event").cloned()).collect()) };
+        for (scale, dark) in [(1.0f32, false), (1.0, true), (2.0, false), (2.0, true)] {
+            let mut app = App::new();
+            app.theme_choice = if dark { theme::Choice::Dark } else { theme::Choice::Light };
+            app.load_files(&[demo.join("s8_demo.fcs")]);
+            app.set_headless();
+            let steps = [
+                ("link_images", Json::obj().with("path", Json::Str(demo.join("images").display().to_string())).with("has_image_gate", Json::Bool(true))),
+                ("compute_image_features", j(r#"{"texture":true}"#)),
+                ("image_set", Json::obj().with("name", Json::Str("round singles".into())).with("add", of_kind("round")).with("make_population", Json::Bool(true))),
+                ("image_set", Json::obj().with("name", Json::Str("elongated singles".into())).with("add", of_kind("elongated")).with("make_population", Json::Bool(true))),
+                ("train_image_classifier", j(r#"{"name":"shape","classes":[{"label":"round","population":["Set: round singles"]},{"label":"elongated","population":["Set: elongated singles"]}],"trees":200,"seed":7}"#)),
+                ("classify_images", j(r#"{"model":"shape"}"#)),
+            ];
+            for (tool, input) in steps {
+                let r = app.run_tool(tool, &input);
+                assert!(!r.is_error, "{tool}: {}", r.text);
+            }
+            let plot = app.open_tab(0, GateTree::ROOT).unwrap();
+            let (xs, ys) = (app.session.default_scale_of(0, "Img-Ch1-Eccentricity"), app.session.default_scale_of(0, "Img-Ch1-Area"));
+            if let Some(w) = app.session.window_mut(plot) {
+                w.x_chan = "Img-Ch1-Eccentricity".into();
+                w.y_chan = "Img-Ch1-Area".into();
+                w.x_scale = xs;
+                w.y_scale = ys;
+            }
+            app.open_image_wall(0, GateTree::ROOT).unwrap();
+            app.pick_event(0, 2);
+            app.img.set_name = "Doublets".into();
+            app.set_module(Module::Workstation);
+            app.set_dock(super::docks::Side::Left, true);
+            app.set_dock(super::docks::Side::Right, true);
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let mut snap = super::snapshot::Snapshotter::default();
+            let (pw, ph) = (1600.0f32, 1000.0f32);
+            let mut last = None;
+            for k in 0..10 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(pw, ph))), time: Some(1.0 + k as f64 * 0.05), ..Default::default() };
+                let o = ctx.run(input, |c| app.show(c));
+                snap.update(&o.textures_delta);
+                last = Some(o);
+            }
+            let o = last.unwrap();
+            let (wpx, hpx) = ((pw * scale) as usize, (ph * scale) as usize);
+            let rgba = snap.render(&ctx, &o, wpx, hpx);
+            let name = format!("imaging-{}{}.png", if dark { "dark" } else { "light" }, if scale > 1.0 { "-2x" } else { "" });
+            super::snapshot::write_png(&out.join(name), wpx, hpx, &rgba).unwrap();
+        }
+        return;
+    }
+    if want.iter().any(|w| w == "qcclean") {
+        // the QC screen's Cleaning view on one Treg-exp01 tube (SF_QC_FILE, default the Zombie AF700 tube) with one method
+        // (SF_QC_METHOD, default StreamFLOW QC), for the design demo
+        let choice = app.theme_choice;
+        let mut app = App::new();
+        app.theme_choice = choice;
+        app.load_files(&[dir.join(std::env::var("SF_QC_FILE").unwrap_or_else(|_| "TREG_ZOMBIE AL700_003.fcs".into()))]);
+        app.show_qc_cleaning(&std::env::var("SF_QC_METHOD").unwrap_or_else(|_| "streamflow".into()));
+        let _ = run(&mut app, &mut snap, &mut t, 4);
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("qcclean-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "plate") {
+        // Layout ▸ Plate on the FCS files of SF_PLATE_DIR (files named with their wells, e.g. ..._A01.fcs; default the
+        // Treg-exp01 tubes, which have no wells and so show the placement list), coloured by event count, the sample
+        // of well C02 selected; SF_PLATE_VALUES=1 prints the values in the wells
+        let pdir = std::env::var_os("SF_PLATE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| dir.clone());
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&pdir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "fcs")).collect();
+        files.sort();
+        let choice = app.theme_choice;
+        let mut app = App::new();
+        app.theme_choice = choice;
+        app.load_files(&files);
+        app.set_module(Module::Layout);
+        app.lay.tab = super::layout_view::LayTab::Plate;
+        app.lay.plate.values = std::env::var("SF_PLATE_VALUES").as_deref() == Ok("1");
+        let _ = run(&mut app, &mut snap, &mut t, 3);
+        app.plate_select_well(2 * 12 + 1);
+        let o = run(&mut app, &mut snap, &mut t, 6);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        let tag = if app.lay.plate.values { "-values" } else { "" };
+        super::snapshot::write_png(&out.join(format!("plate{tag}-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
     if want.iter().any(|w| w == "wizard") {
         let mut all: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "fcs")).collect();
         all.sort();
@@ -3882,6 +4365,198 @@ fn snapshots() {
         let rgba = snap.render(&ctx, &o, w, h);
         let suffix = if theme::is_dark() { "dark" } else { "light" };
         super::snapshot::write_png(&out.join(format!("wizard-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "layout-editor") {
+        // the Layout editor as in the approved demo: one plot per Treg tube in a row, the third held mid-drag and
+        // snapped to the top edge of the two beside it (dashed guide and its note), the named-layout picker
+        app.set_module(Module::Layout);
+        app.lay.tab = super::layout_view::LayTab::Editor;
+        let names: Vec<String> = app.session.samples().iter().map(|s| s.name.clone()).collect();
+        let chans = app.session.sample(0).channels.clone();
+        let y_chan = if chans.iter().any(|c| c == "FSC-W") { "FSC-W" } else { "SSC-A" };
+        let plot = |doc: &mut crate::layout_doc::LayoutDoc, at: (f32, f32), sample: &str| {
+            let id = doc.add_tile(at, 206.0, 232.0);
+            let t = doc.tile_mut(id).unwrap();
+            (t.x_chan, t.y_chan) = ("FSC-A".into(), y_chan.into());
+            t.add_layer(sample, LayerRole::Iterator);
+            id
+        };
+        app.lay.ed.doc = crate::layout_doc::LayoutDoc::new("Treg figure 1");
+        plot(&mut app.lay.ed.doc, (150.0, 178.0), &names[0]);
+        plot(&mut app.lay.ed.doc, (396.0, 178.0), &names[1]);
+        for n in ["FMO panel", "QC overview"] {
+            let mut other = app.lay.ed.doc.clone();
+            other.name = n.into();
+            app.lay.ed.named.push(other);
+        }
+        app.layout_save_as("Treg figure 1").unwrap();
+        let _ = run(&mut app, &mut snap, &mut t, 4);
+        // the third plot is added (one undo step), then dragged up until its top meets the others'
+        let third = plot(&mut app.lay.ed.doc, (642.0, 330.0), &names[2]);
+        let _ = run(&mut app, &mut snap, &mut t, 4);
+        let (rect, scale) = app.lay.ed.canvas.unwrap();
+        let tile = app.lay.ed.doc.tile(third).unwrap().clone();
+        let top = app.lay.ed.doc.tiles[0].y;
+        let from = Pos2::new(rect.left() + (tile.x + 100.0) * scale, rect.top() + (tile.y + 120.0) * scale);
+        let to = Pos2::new(from.x, from.y - (tile.y - top - 2.5) * scale);
+        let held = |app: &mut App, snap: &mut super::snapshot::Snapshotter, t: &mut f64, events: Vec<egui::Event>| {
+            *t += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32))), time: Some(*t), events, ..Default::default() };
+            let o = ctx.run(input, |c| app.show(c));
+            snap.update(&o.textures_delta);
+            o
+        };
+        held(&mut app, &mut snap, &mut t, vec![egui::Event::PointerMoved(from)]);
+        held(&mut app, &mut snap, &mut t, vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        let mut o = None;
+        for k in 1..=8 {
+            let f = k as f32 / 8.0;
+            o = Some(held(&mut app, &mut snap, &mut t, vec![egui::Event::PointerMoved(Pos2::new(from.x, from.y + (to.y - from.y) * f))]));
+        }
+        for _ in 0..3 {
+            o = Some(held(&mut app, &mut snap, &mut t, vec![]));
+        }
+        assert!(!app.lay.ed.guides.is_empty(), "the third plot snapped: {:?}", app.lay.ed.doc.tile(third));
+        let rgba = snap.render(&ctx, o.as_ref().unwrap(), w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("layout-editor-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "review") {
+        // the Inspector's Gate review tab on a scatter gate drawn on the first sample
+        let g = app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":40000,"x_max":230000,"y_min":10000,"y_max":200000}"#));
+        assert!(!g.is_error, "{}", g.text);
+        app.set_module(Module::Workstation);
+        app.set_dock(super::docks::Side::Right, true);
+        app.ws.review_tab = true;
+        app.run_gate_review(0, vec!["Cells".into()]);
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("review-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "differential") {
+        // Stats Comparison asking which clusters change in abundance (MASC), after clustering the three samples
+        app.set_headless();
+        let c = app.run_tool("run_clustering", &j(r#"{"method":"kmeans","k":6,"seed":3,"events_per_sample":3000}"#));
+        assert!(!c.is_error, "{}", c.text);
+        app.run_tool("wait_for_job", &j("{}"));
+        app.set_module(Module::StatsComparison);
+        let _ = run(&mut app, &mut snap, &mut t, 2);
+        app.cmp.groups = vec!["G1".into(), "G1".into(), "G2".into()];
+        app.cmp.question = 1;
+        app.run_comparison();
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("differential-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "panel") {
+        // Panel Designer on the multi-stain single-stain controls: six named markers, dye brightness = each control's
+        // stain index from compute_compensation
+        let ms = sf_fcs::test_assets().join("fcs/multi stain");
+        let choice = app.theme_choice;
+        let mut app = App::new();
+        app.theme_choice = choice;
+        let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "bv711 alone", "unstained"].iter().map(|n| ms.join(format!("{n}.fcs"))).collect();
+        app.load_files(&files);
+        app.set_headless();
+        let p = app.run_tool("set_panel", &j(r#"{"markers":{"FITC-A":"CD3","PE-A":"CD25","APC-A":"CD4","Alexa Fluor 700-A":"CD8","BV421-A":"FoxP3","BV711-A":"CD127"}}"#));
+        assert!(!p.is_error, "{}", p.text);
+        let c = app.run_tool("compute_compensation", &j(r#"{"method":"refined"}"#));
+        assert!(!c.is_error, "{}", c.text);
+        for (m, l) in [("CD25", super::panel_view::Level::Dim), ("FoxP3", super::panel_view::Level::Dim), ("CD3", super::panel_view::Level::Bright), ("CD4", super::panel_view::Level::Bright)] {
+            app.pd.expr.insert(m.into(), l);
+        }
+        app.pd.measured = true;
+        app.set_module(Module::PanelDesigner);
+        app.pb.tab = super::panel_builder::Tab::Controls;
+        app.pd_assign();
+        let _ = run(&mut app, &mut snap, &mut t, 6);
+        assert!(app.pd.report.is_some(), "{:?}", app.pd.note);
+        let o = run(&mut app, &mut snap, &mut t, 4);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("panel-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if let Some(tab) = want.iter().find_map(|w| w.strip_prefix("panelbuilder")) {
+        // the Panel Builder on the dye database and product list named by STREAMFLOW_DYE_LIBRARY and
+        // STREAMFLOW_ANTIBODY_PRODUCTS, the example panel suggested: panelbuilder (Panel), panelbuilder-viewer,
+        // panelbuilder-order, panelbuilder-alts (the alternatives of CD25 open)
+        app.set_module(Module::PanelDesigner);
+        app.pb_suggest();
+        let _ = run(&mut app, &mut snap, &mut t, 4);
+        match tab {
+            "-viewer" => app.pb.tab = super::panel_builder::Tab::Viewer,
+            "-order" => app.pb.tab = super::panel_builder::Tab::Order,
+            "-selected" => app.pb.sel = app.pb.markers.iter().position(|m| m.name == "CD25"),
+            "-spread" => app.pb.show_spread = true,
+            "-edit" => app.pb.edit_cyt = true,
+            "-alts" => {
+                let i = app.pb.markers.iter().position(|m| m.name == "CD25").unwrap_or(0);
+                ctx.memory_mut(|m| m.open_popup(egui::Id::new(("pb_alts", i))));
+            }
+            _ => {}
+        }
+        let o = run(&mut app, &mut snap, &mut t, 4);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("panelbuilder{tab}-{suffix}.png")), w, h, &rgba).unwrap();
+        eprintln!("{}", app.status);
+        return;
+    }
+    if want.iter().any(|w| w == "assays") {
+        // Assays opened on the three Treg tubes: Dose-response with its inputs, before any dose is given
+        app.set_module(Module::Assays);
+        let o = run(&mut app, &mut snap, &mut t, 4);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("assays-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "batches") {
+        // Cross-Sample's Batches tab: the three Treg tubes (one run batch) and compare_samples with the groups G1, G1, G2
+        app.set_headless();
+        app.cmp.groups = vec!["G1".into(), "G1".into(), "G2".into()];
+        let d = app.run_tool("compare_samples", &j(r#"{"samples":[0,1,2],"groups":{"G1":[0,1],"G2":[2]}}"#));
+        assert!(!d.is_error, "{}", d.text);
+        app.set_module(Module::CrossSample);
+        app.xs.tab = super::cross_view::Tab::Batches;
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        super::snapshot::write_png(&out.join(format!("batches-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "mapquality" || w == "clusterstab") {
+        // Dim. Reduction's Quality tab on a UMAP of the three samples; Clustering's Stability tab and Cluster table after FlowSOM with k auto
+        app.set_headless();
+        let d = app.run_tool("run_dim_reduction", &j(r#"{"samples":[0,1],"events_per_sample":1500,"method":"umap","seed":1}"#));
+        assert!(!d.is_error, "{}", d.text);
+        app.run_tool("wait_for_job", &j("{}"));
+        let stab = want.iter().any(|w| w == "clusterstab");
+        if stab {
+            let c = app.run_tool("run_clustering", &j(r#"{"method":"flowsom","k":"auto","seed":3}"#));
+            assert!(!c.is_error, "{}", c.text);
+            app.run_tool("wait_for_job", &j("{}"));
+            let s = app.run_tool("check_cluster_stability", &j("{}"));
+            assert!(!s.is_error, "{}", s.text);
+            app.set_module(Module::Clustering);
+            app.disc.stability_tab = true;
+        } else {
+            app.set_module(Module::DimReduction);
+            app.disc.quality_tab = true;
+        }
+        app.set_dock(super::docks::Side::Right, true);
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        let rgba = snap.render(&ctx, &o, w, h);
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        let name = if stab { "clusterstab" } else { "mapquality" };
+        super::snapshot::write_png(&out.join(format!("{name}-{suffix}.png")), w, h, &rgba).unwrap();
         return;
     }
     if want.iter().any(|w| w == "grid") {
@@ -3920,6 +4595,7 @@ fn snapshots() {
                 app.compute_statistics();
             }
             Module::CrossSample => app.run_cross_sample(),
+            Module::Qc => app.run_qc_screen(),
             _ => {}
         }
         let o = run(&mut app, &mut snap, &mut t, 5);
@@ -4063,6 +4739,10 @@ fn the_assistant_gates_reads_back_and_undoes_through_the_same_session_calls_as_a
     assert!(summary.is_error, "CD4 has no marker name here and is not a channel name: the error lists the channels");
     let summary = app.run_tool("channel_summary", &j(r#"{"population":["Big"],"channels":["CD3-A","CD4-A"]}"#));
     assert!(!summary.is_error && summary.text.contains("Otsu valley") && summary.text.contains("median"), "{}", summary.text);
+    assert!(summary.text.contains("shape: ") && summary.text.contains("bimodality coefficient"), "{}", summary.text);
+    let review = app.run_tool("review_gate", &j(r#"{"population":["Big","CD3+"]}"#));
+    assert!(!review.is_error && review.text.contains("95% CI") && review.text.contains("Edge: moving the edge by 1%") && review.text.contains("out 4%"), "{}", review.text);
+    assert!(app.run_tool("review_gate", &j(r#"{"population":[]}"#)).is_error, "All Events has no gate");
 
     let v = app.run_tool("view_plot", &j(r#"{"population":["Big"],"x_channel":"CD3-A","y_channel":"CD4-A"}"#));
     assert!(!v.is_error, "{}", v.text);
@@ -4210,6 +4890,25 @@ fn comp_app() -> App {
 }
 
 #[test]
+fn an_agent_computes_compensation_with_the_wizards_regression_methods_and_sees_their_quality() {
+    let mut app = comp_app();
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":40000,"x_max":60000,"apply_to":"all_samples"}"#));
+    for method in ["refined", "huber", "ols"] {
+        let r = app.run_tool("compute_compensation", &j(&format!(r#"{{"method":"{method}","population":["Cells"],"unstained":-1}}"#)));
+        assert!(!r.is_error, "{method}: {}", r.text);
+        assert!(r.text.contains("Controls:") && r.text.contains("stain index") && r.text.contains("Condition number") && r.text.contains("Spillover spreading"), "{method}: {}", r.text);
+        assert!(!r.text.contains("No scatter clean-up"), "a gated population is already clean: {}", r.text);
+        let m = app.comp.matrix.clone().unwrap();
+        let (fi, pi) = (m.detectors.iter().position(|d| d == "FITC-A").unwrap(), m.detectors.iter().position(|d| d == "PE-A").unwrap());
+        let n = m.detectors.len();
+        assert!((m.spill[fi * n + pi] - 0.15).abs() < 0.01 && (m.spill[pi * n + fi] - 0.04).abs() < 0.01, "{method}: {:?}", m.spill);
+    }
+    let r = app.run_tool("compute_compensation", &j(r#"{"method":"medians","population":["Cells"]}"#));
+    assert!(r.text.contains("Condition number") && r.text.contains("measured by methods refined"), "{}", r.text);
+    assert!(app.run_tool("compute_compensation", &j(r#"{"method":"magic"}"#)).text.contains("refined, huber or ols"));
+}
+
+#[test]
 fn an_agent_computes_applies_checks_and_tunes_compensation_and_sees_it() {
     let mut app = comp_app();
     let found = app.run_tool("find_single_stain_controls", &j("{}")).text;
@@ -4243,8 +4942,18 @@ fn an_agent_computes_applies_checks_and_tunes_compensation_and_sees_it() {
     // a deliberately wrong value shows up as under-compensation, and the agent can put it right
     let t = app.run_tool("set_spillover", &j(r#"{"from":"FITC-A","into":"PE-A","percent":5}"#));
     assert!(t.text.contains("15.") && t.text.contains("→ 5.00 %") && t.text.contains("Applied to 3 sample(s)"), "{}", t.text);
+    // FR-4: the editor held the same matrix, so it follows the edit
+    assert!(t.text.contains("editor's matrix was changed"), "{}", t.text);
+    let em = app.comp.matrix.clone().unwrap();
+    let (fi, pi) = (em.detectors.iter().position(|d| d == "FITC-A").unwrap(), em.detectors.iter().position(|d| d == "PE-A").unwrap());
+    assert!((em.spill[fi * em.detectors.len() + pi] - 0.05).abs() < 1e-9);
     let bad = app.run_tool("check_compensation", &j(r#"{"sample":0}"#)).text;
     assert!(bad.contains("FITC-A vs PE-A: r = +") && bad.contains("under-compensated"), "{bad}");
+    // the value to try is worked back through the matrix (ALTRA-7): about the true 15 %, not 5 % plus a residual
+    if let Some(k) = bad.find("try about ") {
+        let v: f64 = bad[k + 10..].split(' ').next().unwrap().parse().unwrap();
+        assert!((v - 15.0).abs() < 3.0, "suggested {v} %, true 15 %: {bad}");
+    }
     app.run_tool("set_spillover", &j(r#"{"from":"FITC-A","into":"PE-A","percent":15}"#));
     assert!(app.run_tool("check_compensation", &j(r#"{"sample":0}"#)).text.contains("No pair with FITC-A correlates"));
 
@@ -4776,6 +5485,22 @@ fn an_agent_maps_clusters_names_and_approves_populations_without_a_window() {
     let pct: Vec<f64> = desc.text.lines().filter(|l| l.starts_with("Cluster ")).filter_map(|l| l.split('(').nth(1)?.split('%').next()?.parse().ok()).collect();
     assert_eq!(pct.len(), 2, "{}", desc.text);
     assert!(pct.iter().any(|&p| (p - 33.3).abs() < 3.0), "{pct:?}");
+    // MEM labels: the CD3+ CD4+ cluster is enriched (the strongest score is +10 or -10, one per cluster)
+    let mems: Vec<&str> = desc.text.lines().map(str::trim_start).filter(|l| l.starts_with("MEM:")).collect();
+    assert_eq!(mems.len(), 2, "{}", desc.text);
+    assert!(mems.iter().any(|l| l.contains("+10")) || mems.iter().any(|l| l.contains("-10")), "{mems:?}");
+    let st = run(&mut app, "check_cluster_stability", r#"{"runs":4}"#);
+    assert!(st.text.contains("re-run 4 times") && st.text.matches(": stable").count() == 2 && st.text.contains("No cluster dissolves"), "two well-separated clusters come back every time: {}", st.text);
+    // FlowSOM choosing its own number of metaclusters: the two populations
+    let started = run(&mut app, "run_clustering", r#"{"method":"flowsom","k":"auto","seed":3}"#);
+    assert!(started.text.contains("k chosen by consensus"), "{}", started.text);
+    let done = run(&mut app, "wait_for_job", "{}");
+    let desc = run(&mut app, "describe_clusters", "{}");
+    assert!(done.text.contains("FlowSOM made 2 clusters"), "two populations, two metaclusters: {}", done.text);
+    assert!(desc.text.contains("metaclusters chosen by consensus clustering") && desc.text.contains("PAC by k: 2:"), "{}", desc.text);
+    assert!(app.run_tool("run_clustering", &j(r#"{"method":"kmeans","k":"auto"}"#)).is_error);
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":3}"#);
+    run(&mut app, "wait_for_job", "{}");
     let map = run(&mut app, "view_map", r#"{"color_by":"cluster"}"#);
     assert!(map.png.as_ref().is_some_and(|p| p.starts_with(&[0x89, b'P', b'N', b'G'])) && map.text.contains("Legend"), "{}", map.text);
     assert!(run(&mut app, "view_map", r#"{"color_by":"marker","marker":"CD4-A"}"#).png.is_some());
@@ -4794,6 +5519,12 @@ fn an_agent_maps_clusters_names_and_approves_populations_without_a_window() {
     assert!(dir.join("map.png").is_file());
     assert!(app.run_tool("approve_clusters", &j(r#"{"clusters":[9]}"#)).is_error);
     let _ = std::fs::remove_dir_all(&dir);
+    // ALTRA-35: a new map on the same transform keeps the thresholds the rules rest on
+    run(&mut app, "run_dim_reduction", r#"{"markers":["CD3-A","CD4-A"],"events_per_sample":300,"method":"umap","n_neighbors":10,"seed":4}"#);
+    run(&mut app, "wait_for_job", "{}");
+    assert_eq!(app.disc.thresholds.len(), 2, "{:?}", app.disc.thresholds);
+    let again = run(&mut app, "set_cluster_naming", "{}");
+    assert!(again.text.contains("kept from the previous map") && !again.text.contains("Warning: no threshold"), "{}", again.text);
 }
 
 #[test]
@@ -4856,12 +5587,35 @@ fn an_agent_compares_groups_on_the_map_gates_on_it_and_approves_under_the_pooled
     // another partition reuses the computed values at once
     let by_sample = run(&mut app, "compare_on_map", r#"{"test":"cross_entropy","by":"sample"}"#);
     assert!(by_sample.text.contains("c1") && by_sample.text.contains("t2"), "{}", by_sample.text);
+    // ALTRA-30: groups that overlap earlier ones are left out (and named); the agent can name the groups to compare
+    run(&mut app, "create_sample_group", r#"{"name":"Early","samples":[0,2]}"#);
+    run(&mut app, "create_sample_group", r#"{"name":"Late","samples":[1,3]}"#);
+    let dflt = run(&mut app, "compare_on_map", r#"{"test":"cross_entropy","by":"group"}"#);
+    assert!(dflt.text.contains("Early (shares samples with Control)") && dflt.text.contains("Treated"), "{}", dflt.text);
+    let named = run(&mut app, "compare_on_map", r#"{"test":"cross_entropy","by":"group","groups":["Early","Late"]}"#);
+    assert!(named.text.contains("Early") && named.text.contains("Late") && !named.text.contains("Left out") && !named.text.contains("Treated"), "{}", named.text);
+    let both = app.run_tool("compare_on_map", &j(r#"{"test":"cross_entropy","by":"group","groups":["Control","Early"]}"#));
+    assert!(both.is_error && both.text.contains("is in both 'Control' and 'Early'"), "{}", both.text);
+    assert!(app.run_tool("compare_on_map", &j(r#"{"test":"cross_entropy","by":"group","groups":["Early"]}"#)).is_error);
+    for g in ["Early", "Late"] {
+        app.session.delete_group(g, crate::session::GroupDelete::ToSamples).unwrap();
+    }
 
     // changed regions: the CD3+ CD4+ cluster is dominated by Treated, the other by Control
     let ch = run(&mut app, "compare_on_map", r#"{"test":"changed_regions","group_a":"Control","group_b":"Treated"}"#);
     assert!(ch.png.is_some() && ch.text.contains("dominated by Treated") && ch.text.contains("% B-dominated"), "{}", ch.text);
     assert!(run(&mut app, "view_map", r#"{"color_by":"changed"}"#).text.contains("mostly Treated"), "the legend names the bands");
     assert!(app.run_tool("compare_on_map", &j(r#"{"test":"changed_regions","group_a":"Control","group_b":"Nobody"}"#)).is_error);
+    // T-REX: equal seeded subsamples, the bins, degree and direction, and the same answer from the same seed
+    let tx = run(&mut app, "compare_on_map", r#"{"test":"trex","group_a":"Control","group_b":"Treated","k":30,"seed":3}"#);
+    let d = tx.data.as_ref().expect("trex data");
+    let per = d.get("events_per_group").and_then(|v| v.as_f64()).unwrap();
+    assert!(per >= 30.0 && tx.text.contains("T-REX") && tx.text.contains("Degree of change") && tx.text.contains("[0,5]"), "{}", tx.text);
+    let bins: f64 = d.get("bins").and_then(Json::as_arr).unwrap().iter().map(|b| b.get("events").and_then(|v| v.as_f64()).unwrap()).sum();
+    assert_eq!(bins, 2.0 * per, "every subsampled event is in one bin");
+    let again = run(&mut app, "compare_on_map", r#"{"test":"trex","group_a":"Control","group_b":"Treated","k":30,"seed":3}"#);
+    assert_eq!(again.text, tx.text, "seeded");
+    assert!(app.run_tool("compare_on_map", &j(r#"{"test":"trex","group_a":"Control","group_b":"Control"}"#)).is_error);
 
     // groups tested inside each cluster
     run(&mut app, "compare_on_map", r#"{"test":"inside_clusters"}"#);
@@ -4880,6 +5634,15 @@ fn an_agent_compares_groups_on_the_map_gates_on_it_and_approves_under_the_pooled
     for s in 0..4 {
         let n = app.session.count(s, app.session.tree(s).find(&["Cells", "Map events", "Everywhere"]).unwrap());
         assert_eq!(n, 300, "sample {s}: every pooled event of the sample is on the map");
+    }
+    // TriMap and EmbedSOM maps on the same pooled events
+    for m in ["trimap", "embedsom"] {
+        let started = run(&mut app, "run_dim_reduction", &format!(r#"{{"population":["Cells"],"markers":["CD3","CD4"],"events_per_sample":300,"method":"{m}","seed":2}}"#));
+        assert!(started.text.contains(if m == "trimap" { "TriMap" } else { "EmbedSOM" }), "{}", started.text);
+        let w = run(&mut app, "wait_for_job", "{}");
+        assert!(w.text.starts_with("done"), "{m}: {}", w.text);
+        let e = app.disc.emb.as_ref().unwrap();
+        assert!(e.xy.iter().all(|v| v.is_finite()) && e.xy.len() == 2 * e.input.rows.len() && e.input.rows.len() == 1200, "{m}");
     }
 }
 
@@ -4973,10 +5736,11 @@ fn fresh_run_fixes_gate_copies_panels_stacked_n_spillover_signs_and_control_tube
     };
     run(&mut app, "create_gate", r#"{"sample":0,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000}"#);
     run(&mut app, "apply_to_samples", r#"{"sample":0,"population":["Big"],"target":"all_samples"}"#);
-    let one = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":120000,"x_max":200000}"#);
-    assert!(one.text.contains("Only sample 0 changed") && one.text.contains("1, 2"), "{}", one.text);
-    let all = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":130000,"x_max":200000,"all_samples":true}"#);
-    assert!(all.text.contains("on 2 other sample(s)"), "{}", all.text);
+    // applied to all samples, the gate belongs to them: an edit reaches every copy unless asked otherwise (ALTRA-22)
+    let one = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":120000,"x_max":200000,"only_this_sample":true}"#);
+    assert!(one.text.contains("Only sample 0 changed"), "{}", one.text);
+    let all = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":130000,"x_max":200000}"#);
+    assert!(all.text.contains("on its 2 other member(s)"), "{}", all.text);
     let g0 = app.session.gate_of(0, app.session.tree(0).find(&["Big"]).unwrap()).unwrap();
     assert!((1..3).all(|s| app.session.gate_of(s, app.session.tree(s).find(&["Big"]).unwrap()).as_ref() == Some(&g0)), "the copies moved with it");
 
@@ -5035,6 +5799,52 @@ fn fresh_run_fixes_gate_copies_panels_stacked_n_spillover_signs_and_control_tube
     assert!(ft.session.fmo("PE-A").is_some(), "recorded for the app");
     let warn = ft.run_tool("set_fmo_threshold", &j(r#"{"sample":1,"population":[],"channel":"PE-A"}"#));
     assert!(warn.text.contains("not named as an FMO"), "{}", warn.text);
+    // validation C-1: a plot with the FMO line on it (dashed) aborted the whole process at view_plot's 130 dpi
+    let mut fv = App::new();
+    let spread = |n: &str, pe: f32| LoadedSample::synthetic(n, &["FSC-A", "PE-A"], vec![262_144.0; 2], (0..400).flat_map(|i| [20_000.0 + 400.0 * i as f32, pe * (1.0 + (i % 50) as f32)]).collect());
+    fv.session.add_sample(spread("PE FMO.fcs", 3.0));
+    fv.session.add_sample(spread("sample 1.fcs", 60.0));
+    fv.set_headless();
+    assert!(!fv.run_tool("set_fmo_threshold", &j(r#"{"sample":0,"population":[],"channel":"PE-A"}"#)).is_error);
+    for args in [r#"{"sample":1,"population":[],"x_channel":"PE-A","y_channel":"FSC-A"}"#, r#"{"sample":1,"population":[],"x_channel":"FSC-A","y_channel":"PE-A"}"#, r#"{"sample":1,"population":[],"x_channel":"PE-A"}"#] {
+        let v = fv.run_tool("view_plot", &j(args));
+        assert!(!v.is_error && v.png.as_ref().is_some_and(|p| p.len() > 1000), "{args}: {}", v.text);
+    }
+}
+
+#[test]
+fn an_fmo_series_is_read_right_and_a_control_from_other_settings_or_with_misfit_gates_is_flagged() {
+    // the shape of the 17-colour PBMC FMO set of the validation: a full stain "for FMOs" and FMO tubes named
+    // "FMO <marker>_Unmixed", one of them recorded at another FSC voltage with its cells elsewhere on FSC
+    let tube = |n: &str, fsc_v: &str, pe: f32, fsc_lo: f32| {
+        let ev: Vec<f32> = (0..400).flat_map(|i| [fsc_lo + 400.0 * (i % 200) as f32, pe * (1.0 + (i % 50) as f32)]).collect();
+        let mut s = LoadedSample::synthetic(n, &["FSC-A", "PE-A"], vec![262_144.0; 2], ev);
+        for (k, v) in [("$PAR", "2"), ("$P1N", "FSC-A"), ("$P2N", "PE-A"), ("$P1V", fsc_v), ("$P2V", "450")] {
+            s.keywords.insert(k.into(), v.into());
+        }
+        s
+    };
+    let mut app = App::new();
+    app.session.add_sample(tube("PBMC multicolor for FMOs_Unmixed.fcs", "150", 60.0, 20_000.0));
+    app.session.add_sample(tube("FMO CD25_Unmixed.fcs", "150", 3.0, 20_000.0));
+    app.session.add_sample(tube("FMO CD69_Unmixed.fcs", "120", 3.0, 45_000.0));
+    app.set_headless();
+    // validation B-1 and B-2
+    let f = app.run_tool("find_single_stain_controls", &j("{}"));
+    assert!(f.text.contains("0: PBMC multicolor for FMOs_Unmixed.fcs - fully stained sample"), "{}", f.text);
+    assert!(f.text.contains("1: FMO CD25_Unmixed.fcs - FMO control, by its name for CD25 "), "{}", f.text);
+    assert!(!f.text.contains("for Unmixed"), "{}", f.text);
+    assert!(!crate::positivity::is_control_sample(app.session.sample(0)), "the full stain stays in maps and comparisons");
+    let g = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"G","type":"rectangle","x_channel":"FSC-A","y_channel":"PE-A","x_min":20000,"x_max":60000,"y_min":-1000,"y_max":1000000,"apply_to":"all_samples"}"#));
+    assert!(!g.is_error, "{}", g.text);
+    // a control recorded with the sample, whose gates fit: no caution, and the full stain is the stained sample
+    let ok = app.run_tool("set_fmo_threshold", &j(r#"{"sample":1,"population":["G"],"channel":"PE-A"}"#));
+    assert!(!ok.is_error && !ok.text.contains("CAUTION") && ok.text.contains("0 PBMC multicolor for FMOs_Unmixed: "), "{}", ok.text);
+    // validation M-3: another FSC voltage, and the copied gate holds a far smaller share of its parent
+    let bad = app.run_tool("set_fmo_threshold", &j(r#"{"sample":2,"population":["G"],"channel":"PE-A"}"#));
+    assert!(!bad.is_error, "{}", bad.text);
+    assert!(bad.text.contains("CAUTION: this control was recorded at different detector settings from 1 stained sample(s): 0 PBMC multicolor for FMOs_Unmixed (FSC 150 V (here 120))"), "{}", bad.text);
+    assert!(bad.text.contains("CAUTION: the gates may not fit this control tube: \"G\" holds 19."), "{}", bad.text);
 }
 
 #[test]
@@ -5052,6 +5862,15 @@ fn every_agent_call_is_logged_and_the_log_is_saved_and_old_messages_do_not_linge
     assert!(!r.is_error, "{}", r.text);
     let doc = std::fs::read_to_string(&path).unwrap();
     assert!(doc.contains("StreamFLOW analysis log") && doc.contains("Agent · view_plot") && doc.contains("Data: 1 FCS file(s)"), "{doc}");
+    // the MIFlowCyt checklist: what the session records is ticked, what the author must add is not
+    assert!(doc.contains("MIFlowCyt checklist") && doc.contains("[x] 2. Samples: 1 FCS file(s)") && doc.contains("[ ] 1. Experiment overview"), "{doc}");
+    assert!(!doc.contains("References:"), "no method with a paper was used: {doc}");
+    // a logicle gate brings its paper into the methods text
+    app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Bright","type":"interval","x_channel":"CD3-A","x_min":1000,"x_max":100000}"#));
+    let m = app.methods_text();
+    assert!(m.to_lowercase().contains("logicle") && m.contains("[1] Parks DR") && m.contains("doi:10.1002/cyto.a.20258"), "{m}");
+    assert!(m.contains("Input files (SHA-256):
+  not from a file  t.fcs"), "a synthetic sample has no file to fingerprint: {m}");
     let _ = std::fs::remove_dir_all(&dir);
 
     // a message from one screen is not left standing on the next
@@ -5267,7 +6086,7 @@ fn an_agent_works_on_a_workspace_holding_two_panels() {
     assert!(!r.is_error, "{}", r.text);
     let q = ["Cells", "FITC+ PerCP+"];
     let before = app.session.count(1, app.session.tree(1).find(&q).unwrap());
-    let r = app.run_tool("edit_gate", &j(r#"{"sample":1,"population":["Cells","FITC+ PerCP+"],"x":10000,"y":10000}"#));
+    let r = app.run_tool("edit_gate", &j(r#"{"sample":1,"population":["Cells","FITC+ PerCP+"],"x":10000,"y":10000,"only_this_sample":true}"#));
     assert!(!r.is_error && r.text.contains("Moved the quadrant"), "{}", r.text);
     let after = app.session.count(1, app.session.tree(1).find(&q).unwrap());
     assert!(after < before, "{before} -> {after}");
@@ -5308,4 +6127,4160 @@ fn an_agent_works_on_a_workspace_holding_two_panels() {
     // diagnostics show the voltages and name the same-panel sample recorded at others
     let r = app.run_tool("fcs_diagnostics", &j(r#"{"sample":1}"#));
     assert!(r.text.contains("different detector voltages") && r.text.contains("p2_120min.fcs (FSC 330 V (here 450)") && !r.text.contains("p2_FITC_control"), "{}", r.text);
+}
+
+#[test]
+fn an_agent_finds_a_shifted_batch_normalises_it_and_the_normalisation_survives_a_saved_workspace() {
+    // four run days, two samples each; on day D3 the CD3 signal reads twice as bright
+    let mut app = App::new();
+    let mut rng = Rng::new(11);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    for day in 0..4 {
+        for k in 0..2 {
+            let gain = if day == 2 { 2.0 } else { 1.0 };
+            let events: Vec<f32> = (0..4000).flat_map(|_| [(50_000.0 + 10_000.0 * normal()) as f32, (gain * (8.0 + 0.5 * normal()).exp()) as f32]).collect();
+            app.session.add_sample(LoadedSample::synthetic(&format!("d{}_{k}.fcs", day + 1), &["FSC-A", "CD3-A"], vec![262_144.0; 2], events));
+        }
+    }
+    let batches = r#""batches":{"D1":[0,1],"D2":[2,3],"D3":[4,5],"D4":[6,7]}"#;
+    let c = app.run_tool("check_batches", &j(&format!(r#"{{{batches},"channels":["CD3-A"]}}"#)));
+    assert!(!c.is_error, "{}", c.text);
+    assert!(c.text.contains("batch D3 on CD3-A: median"), "the shifted day is flagged on its median: {}", c.text);
+    assert!(!c.text.contains("batch D1 on") && !c.text.contains("batch D2 on") && !c.text.contains("batch D4 on"), "only D3 stands out: {}", c.text);
+    assert!(c.text.contains("batch D3 on CD3-A: EMD"), "and on its distribution: {}", c.text);
+    assert!(app.run_tool("check_batches", &j(r#"{"batches":{"D1":[0,1]},"channels":["CD3-A"]}"#)).is_error, "one batch cannot be compared");
+    assert!(app.run_tool("check_batches", &j(r#"{"batches":{"D1":[0,1],"D2":[1,2]}}"#)).text.contains("in two batches"));
+
+    let n = app.run_tool("normalize_batches", &j(&format!(r#"{{{batches},"channels":["CD3-A"]}}"#)));
+    assert!(!n.is_error, "{}", n.text);
+    assert!(n.text.contains("8 sample(s) now carry Norm- channels") && n.text.contains("% less") && n.text.contains("CytoNorm"), "{}", n.text);
+    assert!(n.text.contains("Caution: learned from all files"), "the all-files design states its assumption: {}", n.text);
+    let median_of = |app: &App, si: usize, ch: &str| {
+        let s = app.session.sample(si);
+        let c = s.channel_index(ch).unwrap();
+        let d = s.channels.len();
+        sf_core::stats::median(&(0..s.n_events).map(|r| s.events[r * d + c] as f64).collect::<Vec<_>>())
+    };
+    let (d1, d3) = (median_of(&app, 0, "Norm-CD3-A"), median_of(&app, 4, "Norm-CD3-A"));
+    assert!((d3 / d1 - 1.0).abs() < 0.06, "after normalisation the days agree: {d1} vs {d3}");
+    assert!((median_of(&app, 4, "CD3-A") / median_of(&app, 0, "CD3-A") - 2.0).abs() < 0.2, "the file's own values are untouched");
+
+    // saved and reopened: the Norm- channels come back, so gates on them still work
+    let doc = app.session.to_workspace_json();
+    app.run_tool("normalize_batches", &j(r#"{"clear":true}"#));
+    assert!(app.session.sample(4).channel_index("Norm-CD3-A").is_none());
+    app.session.apply_workspace_json(&doc).unwrap();
+    assert!((median_of(&app, 4, "Norm-CD3-A") - d3).abs() < 1e-3 * d3, "restored exactly");
+
+    let t = app.run_tool("normalize_batches", &j(&format!(r#"{{{batches},"channels":["CD3-A"],"train_on":{{"D1":[0],"D2":[2],"D3":[4],"D4":[6]}},"goal":"D1"}}"#)));
+    assert!(!t.is_error && t.text.contains("reference controls") && !t.text.contains("Caution"), "{}", t.text);
+    assert!(app.run_tool("normalize_batches", &j(&format!(r#"{{{batches},"train_on":{{"D1":[0]}}}}"#))).text.contains("no control for batch"));
+}
+
+#[test]
+fn an_agent_compares_a_composition_with_covariates_and_whole_composition_tests() {
+    // three populations under All Events; in group B the first doubles at the others' expense
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    let shares = [[0.20, 0.30, 0.50], [0.40, 0.25, 0.35]];
+    for s in 0..8 {
+        let g = s / 4;
+        let n = 10_000usize;
+        let events: Vec<f32> = (0..n).map(|_| rng.next_f64() as f32).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{s}.fcs"), &["FSC-A"], vec![1.0], events));
+        let jitter = 0.02 * (rng.next_f64() - 0.5);
+        let a = ((shares[g][0] + jitter) * n as f64) as u32;
+        let b = a + (shares[g][1] * n as f64) as u32;
+        let parts = vec![("P1".to_string(), (0..a).collect()), ("P2".to_string(), (a..b).collect()), ("P3".to_string(), (b..n as u32).collect())];
+        app.session.add_index_populations(s, GateTree::ROOT, parts).unwrap();
+    }
+    let groups = r#""groups":{"A":[0,1,2,3],"B":[4,5,6,7]}"#;
+    let r = app.run_tool("compare_composition", &j(&format!(r#"{{{groups},"covariates":{{"age":{{"0":30,"1":41,"2":52,"3":38,"4":33,"5":47,"6":55,"7":40}}}}}}"#)));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("3 parts, 8 samples") && !r.text.contains("rest of parent"), "{}", r.text);
+    let p1 = r.text.lines().find(|l| l.trim_start().starts_with("P1")).unwrap();
+    let cols: Vec<&str> = p1.split_whitespace().collect();
+    assert!((cols[1].parse::<f64>().unwrap() - 20.0).abs() < 1.5 && (cols[2].parse::<f64>().unwrap() - 40.0).abs() < 1.5, "{p1}");
+    let q = |s: &str| s.parse::<f64>().unwrap_or(0.0);
+    assert!(q(cols[4]) < 0.01 && q(cols[7]) < 0.01, "P1 changed, by CLR and by the model: {p1}");
+    assert!(q(cols[5]) > 0.0 && cols[5].parse::<f64>().unwrap() > 0.0, "{p1}");
+    assert!(r.text.contains("adjusted for age") && r.text.contains("PERMANOVA (Aitchison distance)") && r.text.contains("Dirichlet-multinomial") && r.text.contains("CODAK"), "{}", r.text);
+    // only some of the parts: the rest of the parent becomes a part; and the errors say what is wrong
+    let s = app.run_tool("compare_composition", &j(&format!(r#"{{{groups},"populations":[["P1"],["P2"]]}}"#)));
+    assert!(s.text.contains("(rest of parent)"), "{}", s.text);
+    assert!(app.run_tool("compare_composition", &j(&format!(r#"{{{groups},"covariates":{{"age":{{"0":30}}}}}}"#))).text.contains("no value for sample 1"));
+    assert!(app.run_tool("compare_composition", &j(&format!(r#"{{{groups},"populations":[["P1"]]}}"#))).is_error);
+    assert!(app.run_tool("compare_composition", &j(&format!(r#"{{{groups},"model":"magic"}}"#))).is_error);
+}
+
+#[test]
+fn an_agent_finds_the_sample_that_stands_apart_by_optimal_transport() {
+    // six samples alike on CD3 / CD4; sample 4 has a CD4 population shifted up
+    let mut app = App::new();
+    let mut rng = Rng::new(21);
+    for s in 0..6 {
+        let shift = if s == 4 { 8.0 } else { 1.0 };
+        let events: Vec<f32> = (0..3000).flat_map(|_| {
+            let (a, b) = (rng.next_f64(), rng.next_f64());
+            [(500.0 + 3000.0 * a) as f32, (shift * (300.0 + 2000.0 * b)) as f32]
+        }).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("p{s}.fcs"), &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    let r = app.run_tool("compare_samples", &j(r#"{"markers":["CD3-A","CD4-A"],"groups":{"A":[0,1,2],"B":[3,4,5]}}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let first = r.text.lines().skip_while(|l| !l.starts_with("Median distance")).nth(1).unwrap();
+    assert!(first.contains("sample 4") && first.contains("stands apart"), "{}", r.text);
+    assert!(r.text.contains("Sample 4 differs from the others most on: CD4-A"), "{}", r.text);
+    assert!(r.text.contains("PERMANOVA on these distances") && r.text.contains("sliced Wasserstein-2"), "{}", r.text);
+    let again = app.run_tool("compare_samples", &j(r#"{"markers":["CD3-A","CD4-A"],"groups":{"A":[0,1,2],"B":[3,4,5]}}"#));
+    assert_eq!(r.text, again.text, "seeded: the same call gives the same answer");
+    let s = app.run_tool("compare_samples", &j(r#"{"markers":["CD3-A","CD4-A"],"method":"sinkhorn","events_per_sample":200}"#));
+    assert!(!s.is_error && s.text.contains("Sinkhorn divergence") && s.text.lines().skip_while(|l| !l.starts_with("Median distance")).nth(1).unwrap().contains("sample 4"), "{}", s.text);
+    assert!(app.run_tool("compare_samples", &j(r#"{"samples":[0]}"#)).is_error);
+    assert!(app.run_tool("compare_samples", &j(r#"{"method":"magic"}"#)).is_error);
+    // linear optimal transport: one map per sample from a shared reference finds the same outlier
+    let l = app.run_tool("compare_samples", &j(r#"{"markers":["CD3-A","CD4-A"],"method":"lot","events_per_sample":400}"#));
+    assert!(!l.is_error && l.text.contains("linear optimal transport (LOT") && l.text.lines().skip_while(|l| !l.starts_with("Median distance")).nth(1).unwrap().contains("sample 4"), "{}", l.text);
+    // and with groups it says where they differ: group B reads brighter on CD4 only
+    let mut app = App::new();
+    let mut rng = Rng::new(22);
+    for s in 0..6 {
+        let gain = if s >= 3 { 3.0 } else { 1.0 };
+        let events: Vec<f32> = (0..2000).flat_map(|_| {
+            let (a, b) = (rng.next_f64(), rng.next_f64());
+            [(500.0 + 3000.0 * a) as f32, (gain * (300.0 + 2000.0 * b)) as f32]
+        }).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("g{s}.fcs"), &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    let g = app.run_tool("compare_samples", &j(r#"{"markers":["CD3-A","CD4-A"],"method":"lot","events_per_sample":400,"groups":{"A":[0,1,2],"B":[3,4,5]}}"#));
+    let line = g.text.lines().find(|l| l.starts_with("Where B differs from A")).unwrap_or_else(|| panic!("{}", g.text));
+    let share: f64 = line.split("carried by CD4-A ").nth(1).unwrap().split('%').next().unwrap().parse().unwrap();
+    assert!(share > 90.0 && line.contains("moves by +"), "{line}");
+}
+
+#[test]
+fn densmap_pacmap_and_localmap_maps_run_report_their_quality_and_say_what_they_cannot_do() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    for (method, label) in [("densmap", "densMAP"), ("pacmap", "PaCMAP"), ("localmap", "LocalMAP")] {
+        let r = app.run_tool("run_dim_reduction", &j(&format!(r#"{{"method":"{method}","events_per_sample":300}}"#)));
+        assert!(!r.is_error && r.text.contains(label), "{}", r.text);
+        wait_for(&mut app, &ctx, "the map", |a| a.disc.emb.is_some() && !a.disc.is_busy());
+        let e = app.disc.emb.as_ref().unwrap();
+        assert_eq!(e.input.request.method.label(), label, "the map is what was asked for");
+        let q = e.quality.as_ref().expect("every map is assessed");
+        assert!(q.trustworthiness > 0.85, "{label}: trustworthiness {}", q.trustworthiness);
+        let status = app.run_tool("job_status", &j("{}"));
+        assert!(status.text.contains(label), "{}", status.text);
+    }
+    // PaCMAP has no affinities: a cross-entropy comparison says so instead of computing something else
+    let e = app.disc.emb.clone().unwrap();
+    let err = crate::map_compare::point_cross_entropy(&e).unwrap_err();
+    assert!(err.contains("LocalMAP") && err.contains("UMAP or t-SNE"), "{err}");
+    assert!(app.run_tool("run_dim_reduction", &j(r#"{"method":"phate"}"#)).text.contains("densmap, pacmap"));
+}
+
+#[test]
+fn an_agent_finds_a_marker_that_shifts_inside_one_cluster_between_groups() {
+    // six samples, two clusters on CD3/CD4; pSTAT5 (not clustered on) is higher in the treated group, in the CD3+
+    // cluster only; CD4 does not differ
+    let mut app = App::new();
+    let age = [30.0, 44.0, 52.0, 35.0, 47.0, 58.0];
+    for s in 0..6 {
+        let treated = s >= 3;
+        let mut rng = Rng::new(70 + s as u64);
+        // sample-to-sample biological variation of pSTAT5, per cluster (+-10%)
+        let bio = [0.9 + 0.2 * rng.next_f64(), 0.9 + 0.2 * rng.next_f64()];
+        let events: Vec<f32> = (0..1500)
+            .flat_map(|i| {
+                let hi = i % 3 == 0;
+                let (cd3, cd4) = if hi { (8000.0, 6000.0) } else { (300.0, 200.0) };
+                // every channel of a sample a little brighter with age (the covariate explains it)
+                let base = (if hi && treated { 3000.0 } else { 800.0 }) * (1.0 + 0.01 * (age[s] - 45.0)) * bio[hi as usize];
+                let j = |r: &mut Rng| 0.8 + 0.4 * r.next_f64();
+                [(cd3 * j(&mut rng)) as f32, (cd4 * j(&mut rng)) as f32, (base * j(&mut rng)) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{s}.fcs"), &["CD3-A", "CD4-A", "pSTAT5-A"], vec![262_144.0; 3], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    let no = app.run_tool("differential_state", &j(r#"{"groups":{"C":[0,1,2],"T":[3,4,5]}}"#));
+    assert!(no.is_error && no.text.contains("no clusters yet"), "{}", no.text);
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":1,"markers":["CD3-A","CD4-A"],"events_per_sample":1500}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let r = run(&mut app, "differential_state", r#"{"groups":{"C":[0,1,2],"T":[3,4,5]},"markers":["pSTAT5-A","CD4-A"],"covariates":{"age":{"0":30,"1":44,"2":52,"3":35,"4":47,"5":58}}}"#);
+    let rows: Vec<&str> = r.text.lines().filter(|l| l.starts_with("  ") && (l.contains(" pSTAT5-A ") || l.contains(" CD4-A "))).collect();
+    assert_eq!(rows.len(), 4, "{}", r.text);
+    // the one hit: pSTAT5 in one cluster, up in T, listed first
+    assert!(r.text.contains("1 row(s) with q < 0.05") && rows[0].contains("pSTAT5-A") && rows[0].trim_end().ends_with('*') && rows[0].contains(" +"), "{}", r.text);
+    assert!(r.text.contains("adjusted for age") && r.text.contains("moderated t"), "{}", r.text);
+    // CD4 was clustered on: the caveat is there
+    assert!(r.text.contains("partly defines them"), "{}", r.text);
+    let bad = app.run_tool("differential_state", &j(r#"{"groups":{"C":[0,1],"T":[2,3],"U":[4,5]}}"#));
+    assert!(bad.is_error && bad.text.contains("exactly two"), "{}", bad.text);
+}
+
+#[test]
+fn an_agent_fits_a_dose_response_from_the_wells_and_reads_the_ec50() {
+    // a plate: 10 doses x 2 rows (wells A1-A10, B1-B10) whose CD69 median follows a 4PL with EC50 1 and slope 1.2,
+    // plus two stimulated (C1, C2) and two unstimulated (C3, C4) control wells
+    let curve = |x: f64| 100.0 + 900.0 / (1.0 + (x / 1.0).powf(-1.2));
+    let doses = [0.0, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0];
+    let mut app = App::new();
+    let add = |app: &mut App, well: &str, level: f64, seed: u64| {
+        let mut rng = Rng::new(seed);
+        let ev: Vec<f32> = (0..2000).flat_map(|_| [50_000.0f32, (level * (0.9 + 0.2 * rng.next_f64()) * (1.0 + 0.02 * (rng.next_f64() - 0.5))) as f32]).collect();
+        let mut smp = LoadedSample::synthetic(&format!("{well}.fcs"), &["FSC-A", "CD69-A"], vec![262_144.0; 2], ev);
+        smp.keywords.insert("$WELLID".into(), well.into());
+        app.session.add_sample(smp);
+    };
+    let mut seed = 400;
+    for row in ["A", "B"] {
+        for (k, &x) in doses.iter().enumerate() {
+            seed += 1;
+            add(&mut app, &format!("{row}{}", k + 1), curve(x), seed);
+        }
+    }
+    for (k, level) in [1000.0, 1000.0, 100.0, 100.0].iter().enumerate() {
+        add(&mut app, &format!("C{}", k + 1), *level, 900 + k as u64);
+    }
+    let wells: Vec<String> = ["A", "B"].iter().flat_map(|r| doses.iter().enumerate().map(move |(k, x)| format!(r#""{r}{}":{x}"#, k + 1))).collect();
+    let q = format!(r#"{{"metric":"median","channel":"CD69-A","doses_by_well":{{{}}},"positive_controls":[20,21],"negative_controls":[22,23]}}"#, wells.join(","));
+    let r = app.run_tool("fit_dose_response", &j(&q));
+    assert!(!r.is_error, "{}", r.text);
+    let ec50: f64 = r.text.split("EC50 (dose giving the response half-way between the plateaus) ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!((ec50 - 1.0).abs() < 0.08, "{}", r.text);
+    assert!(r.text.contains("20 sample(s)") && r.text.contains("Z' factor") && r.text.contains("excellent"), "{}", r.text);
+    assert!(!r.text.contains("Left out"), "{}", r.text);
+    // no dose source is an error that names the three ways
+    let e = app.run_tool("fit_dose_response", &j(r#"{"metric":"median","channel":"CD69-A"}"#));
+    assert!(e.is_error && e.text.contains("doses_by_well"), "{}", e.text);
+}
+
+#[test]
+fn an_agent_finds_where_cells_became_more_or_less_abundant_without_clusters() {
+    // three populations; in the treated samples CD3+ CD4+ grows (30% -> 50%) at the cost of CD3+ CD4- (30% -> 10%);
+    // CD3- stays at 40%
+    let mut app = App::new();
+    for s in 0..6 {
+        let treated = s >= 3;
+        let mut rng = Rng::new(500 + s as u64);
+        let wobble = 0.03 * (rng.next_f64() - 0.5);
+        let (a, b) = if treated { (0.5 + wobble, 0.1 - wobble) } else { (0.3 + wobble, 0.3 - wobble) };
+        let events: Vec<f32> = (0..1500)
+            .flat_map(|_| {
+                let u = rng.next_f64();
+                let (cd3, cd4) = if u < a { (6000.0, 5000.0) } else if u < a + b { (6000.0, 150.0) } else { (150.0, 150.0) };
+                let j = |r: &mut Rng| 0.75 + 0.5 * r.next_f64();
+                [(cd3 * j(&mut rng)) as f32, (cd4 * j(&mut rng)) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("h{s}.fcs"), &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":3,"seed":2,"markers":["CD3-A","CD4-A"],"events_per_sample":1500}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let r = run(&mut app, "compare_hyperspheres", r#"{"groups":{"C":[0,1,2],"T":[3,4,5]},"hyperspheres":300}"#);
+    let head = r.text.lines().find(|l| l.contains("with spatial FDR < 0.1")).unwrap();
+    let up: usize = head.split(": ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    let down: usize = head.split(", ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(up > 10 && down > 10, "{head}");
+    // the CD3- cluster did not change: none (or almost none) of its hyperspheres
+    let by: Vec<&str> = r.text.lines().filter(|l| l.starts_with("  ") && l.contains(" / ")).collect();
+    assert_eq!(by.len(), 3, "{}", r.text);
+    assert!(by.iter().any(|l| { let v: Vec<usize> = l.split(": ").nth(1).unwrap().split(" / ").map(|t| t.trim().split(' ').next().unwrap().parse().unwrap()).collect(); v[1] + v[2] <= v[0] / 10 }), "{by:?}");
+    let e = app.run_tool("compare_hyperspheres", &j(r#"{"groups":{"C":[0,1,2],"T":[3,4,5]},"model":"magic"}"#));
+    assert!(e.is_error, "{}", e.text);
+}
+
+#[test]
+fn an_agent_tests_clusters_with_a_random_effect_per_donor() {
+    // four donors, each with a control and a treated sample; donors differ a lot in their CD3+ share (20-40%), and
+    // treatment raises it by about a quarter within every donor: only the paired (subject) model sees that clearly
+    let base = [0.20, 0.35, 0.25, 0.40];
+    let mut app = App::new();
+    for s in 0..8 {
+        let (donor, treated) = (s / 2, s % 2 == 1);
+        let share = base[donor] * if treated { 1.25 } else { 1.0 };
+        let mut rng = Rng::new(800 + s as u64);
+        let events: Vec<f32> = (0..2000)
+            .flat_map(|i| {
+                let hi = (i as f64 + 0.5) / 2000.0 < share;
+                let j = 0.8 + 0.4 * rng.next_f64();
+                [(if hi { 6000.0 } else { 150.0 } * j) as f32, (300.0 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("d{donor}{}.fcs", if treated { "t" } else { "c" }), &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    app.set_headless();
+    let r = app.run_tool("run_clustering", &j(r#"{"method":"kmeans","k":2,"seed":4,"markers":["CD3-A","CD4-A"],"events_per_sample":2000}"#));
+    assert!(!r.is_error, "{}", r.text);
+    app.run_tool("wait_for_job", &j("{}"));
+    let groups = r#""groups":{"C":[0,2,4,6],"T":[1,3,5,7]}"#;
+    let paired = app.run_tool("compare_clusters_mixed", &j(&format!(r#"{{{groups},"subjects":{{"0":"a","1":"a","2":"b","3":"b","4":"c","5":"c","6":"d","7":"d"}}}}"#)));
+    let unpaired = app.run_tool("compare_clusters_mixed", &j(&format!("{{{groups}}}")));
+    assert!(!paired.is_error && !unpaired.is_error, "{}
+{}", paired.text, unpaired.text);
+    let p_of = |t: &str| -> f64 { t.lines().filter(|l| l.starts_with("  ") && !l.contains("95% CI")).map(|l| l.split_whitespace().rev().nth(if l.trim_end().ends_with('*') { 2 } else { 1 }).unwrap().parse::<f64>().unwrap()).fold(1.0, f64::min) };
+    let (pp, pu) = (p_of(&paired.text), p_of(&unpaired.text));
+    assert!(pp < 1e-3 && pp < pu / 10.0, "paired {pp} vs unpaired {pu}
+{}
+{}", paired.text, unpaired.text);
+    assert!(paired.text.contains("(1 | subject)") && paired.text.contains("4 random-effect unit(s)") && paired.text.contains("q < 0.05"), "{}", paired.text);
+    // the odds ratio of the CD3+ cluster is about 1.3 (a share 1.25x higher)
+    assert!(paired.text.lines().any(|l| l.starts_with("  ") && l.split_whitespace().nth(4).and_then(|v| v.parse::<f64>().ok()).is_some_and(|or| (or - 1.32).abs() < 0.12 || (1.0 / or - 1.32).abs() < 0.12)), "{}", paired.text);
+}
+
+#[test]
+fn an_agent_reads_a_titration_and_picks_the_saturating_concentration() {
+    // 7 concentrations; positives (30%) brighten as 4000 c / (0.1 + c) above a negative body at 200; at the top
+    // concentration the negatives brighten too (non-specific binding)
+    let conc = [0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0];
+    let mut app = App::new();
+    for (s, &c) in conc.iter().enumerate() {
+        let mut rng = Rng::new(60 + s as u64);
+        let neg_level = if s == 6 { 500.0 } else { 200.0 };
+        let pos_level = neg_level + 4000.0 * c / (0.1 + c);
+        let ev: Vec<f32> = (0..3000)
+            .flat_map(|i| {
+                let z = sf_core::distrib::norm_ppf((rng.next_f64() * 0.998) + 0.001);
+                let v = if i % 10 < 3 { pos_level * (1.0 + 0.15 * z) } else { neg_level + 40.0 * z };
+                [50_000.0f32, v as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("t{s}.fcs"), &["FSC-A", "CD4-A"], vec![262_144.0; 2], ev));
+    }
+    let cs: Vec<String> = conc.iter().enumerate().map(|(i, c)| format!(r#""{i}":{c}"#)).collect();
+    let r = app.run_tool("analyze_titration", &j(&format!(r#"{{"channel":"CD4-A","concentrations":{{{}}}}}"#, cs.join(","))));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Saturation fit") && r.text.contains("Recommendation:"), "{}", r.text);
+    assert_eq!(r.text.matches("negatives brighter").count(), 1, "{}", r.text);
+    // SI rises then saturates: the recommendation is one of the upper middle concentrations, not the top one
+    let rec: f64 = r.text.split("Recommendation: ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!((0.5..=2.0).contains(&rec), "{}", r.text);
+    assert!(app.run_tool("analyze_titration", &j(r#"{"channel":"CD4-A"}"#)).is_error);
+}
+
+#[test]
+fn an_agent_counts_cells_per_microlitre_from_beads_or_the_acquired_volume() {
+    // 3000 cells and 1000 beads; 50000 beads per tube in 50 uL of blood: 2% of the tube acquired = 1 uL -> 3000 cells/uL
+    let mut app = App::new();
+    let ev = |cells: usize, beads: usize| -> Vec<f32> { (0..cells).flat_map(|i| [50_000.0f32 + (i % 7) as f32, 300.0]).chain((0..beads).flat_map(|i| [5_000.0f32 + (i % 5) as f32, 200_000.0])).collect() };
+    app.session.add_sample(LoadedSample::synthetic("bead.fcs", &["FSC-A", "Bead-A"], vec![262_144.0; 2], ev(3000, 1000)));
+    let mut vol = LoadedSample::synthetic("vol.fcs", &["FSC-A", "Bead-A"], vec![262_144.0; 2], ev(3000, 0));
+    vol.keywords.insert("$VOL".into(), "2000".into()); // nL
+    app.session.add_sample(vol);
+    for si in 0..2 {
+        let gate = |name: &str, lo: f64, hi: f64| format!(r#"{{"sample":{si},"parent":[],"name":"{name}","type":"interval","x_channel":"FSC-A","x_min":{lo},"x_max":{hi}}}"#);
+        assert!(!app.run_tool("create_gate", &j(&gate("Cells", 30_000.0, 80_000.0))).is_error);
+        assert!(!app.run_tool("create_gate", &j(&gate("Beads", 1_000.0, 10_000.0))).is_error);
+    }
+    let r = app.run_tool("absolute_counts", &j(r#"{"samples":[0],"populations":[["Cells"]],"beads":["Beads"],"beads_per_test":50000,"sample_volume_ul":50}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("3000.0 cells/uL") && r.text.contains("1000 bead events"), "{}", r.text);
+    // CV = sqrt(1/3000 + 1/1000) = 3.7%
+    assert!(r.text.contains("CV 3.7%"), "{}", r.text);
+    // 2000 nL acquired: 1500 cells/uL; a dilution of 2 doubles it
+    let v = app.run_tool("absolute_counts", &j(r#"{"samples":[1],"populations":[["Cells"]],"dilution":2}"#));
+    assert!(!v.is_error && v.text.contains("2.00 uL acquired") && v.text.contains("3000.0 cells/uL"), "{}", v.text);
+    // a bead gate with no events gives no count, and beads without their number are refused
+    let none = app.run_tool("absolute_counts", &j(r#"{"samples":[1],"populations":[["Cells"]],"beads":["Beads"],"beads_per_test":50000,"sample_volume_ul":50}"#));
+    assert!(none.is_error && none.text.contains("no events in the bead gate"), "{}", none.text);
+    assert!(app.run_tool("absolute_counts", &j(r#"{"populations":[["Cells"]],"beads":["Beads"]}"#)).is_error);
+}
+
+#[test]
+fn an_agent_names_samples_and_writes_population_paths_as_text() {
+    let mut app = App::new();
+    let ev = |n: usize| -> Vec<f32> { (0..n).flat_map(|i| [if i % 2 == 0 { 50_000.0f32 } else { 5_000.0 }, if i % 4 < 2 { 9_000.0 } else { 100.0 }]).collect() };
+    for name in ["donor1_ctrl.fcs", "donor1_stim.fcs", "donor2_stim.fcs"] {
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "CD3-A"], vec![262_144.0; 2], ev(400)));
+    }
+    // a sample by name, a parent path as text, a population name containing '/'
+    let g = app.run_tool("create_gate", &j(r#"{"sample":"donor1_stim","parent":"All Events","name":"Cells","type":"interval","x_channel":"FSC-A","x_min":30000,"x_max":80000}"#));
+    assert!(!g.is_error, "{}", g.text);
+    assert!(app.session.tree(1).find(&["Cells"]).is_some() && app.session.tree(0).find(&["Cells"]).is_none());
+    let g = app.run_tool("create_gate", &j(r#"{"sample":1,"parent":"Cells","name":"CD3+/hi","type":"interval","x_channel":"CD3-A","x_min":1000,"x_max":200000}"#));
+    assert!(!g.is_error, "{}", g.text);
+    let r = app.run_tool("population_stats", &j(r#"{"samples":["donor1_stim.fcs"],"populations":["All Events > Cells > CD3+/hi", "Cells/CD3+/hi"],"metrics":["count"]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert_eq!(r.text.matches("CD3+/hi").count() >= 2, true, "{}", r.text);
+    assert!(r.text.contains("100"), "{}", r.text);
+    // an ambiguous name says which samples it could be; an unknown one lists them
+    let amb = app.run_tool("population_stats", &j(r#"{"samples":["stim"],"populations":[["Cells"]],"metrics":["count"]}"#));
+    assert!(amb.is_error && amb.text.contains("matches 2 samples") && amb.text.contains("2 donor2_stim.fcs"), "{}", amb.text);
+    let unk = app.run_tool("population_stats", &j(r#"{"samples":["donor9"],"populations":[["Cells"]],"metrics":["count"]}"#));
+    assert!(unk.is_error && unk.text.contains("no sample named"), "{}", unk.text);
+}
+
+#[test]
+fn an_agent_makes_a_ratio_channel_that_follows_compensation_and_the_workspace() {
+    // true CD4 (PE) and CD8 (FITC); PE spills 20% into FITC
+    let truth = [(1000.0, 100.0), (1000.0, 500.0), (100.0, 100.0), (200.0, 1000.0)];
+    let ev: Vec<f32> = truth.iter().flat_map(|&(a, b)| [50_000.0f32, a as f32, (b + 0.2 * a) as f32]).collect();
+    let mut s = LoadedSample::synthetic("t.fcs", &["FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 3], ev);
+    s.labels = vec![String::new(), "CD4".into(), "CD8".into()];
+    let mut app = App::new();
+    app.session.add_sample(s);
+    let r = app.run_tool("create_formula_channel", &j(r#"{"name":"CD4/CD8","expression":"[CD4] / [CD8]"}"#));
+    assert!(!r.is_error && r.text.contains("Made Fx-CD4/CD8"), "{}", r.text);
+    let col = |app: &App| -> Vec<f32> { let s = app.session.sample(0); let c = s.channel_index("Fx-CD4/CD8").unwrap(); s.events.chunks_exact(s.channels.len()).map(|r| r[c]).collect() };
+    assert!((col(&app)[0] - 1000.0 / 300.0).abs() < 1e-3, "uncompensated: PE-A / FITC-A");
+    // compensation: the marker now means the Comp- channel, and the ratio is the true one
+    let info = crate::sample::CompInfo { detectors: vec!["PE-A".into(), "FITC-A".into()], spill: vec![1.0, 0.2, 0.0, 1.0], source: "test".into() };
+    app.session.set_compensation(0, &info, sf_core::compensation::Mode::Standard).unwrap();
+    let v = col(&app);
+    for (k, &(a, b)) in truth.iter().enumerate() {
+        assert!((v[k] as f64 - a / b).abs() < 1e-3, "event {k}: {} vs {}", v[k], a / b);
+    }
+    // a gate on it, by marker-free channel name
+    let g = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"CD4 high","type":"interval","x_channel":"Fx-CD4/CD8","x_min":1.5,"x_max":100}"#));
+    assert!(!g.is_error, "{}", g.text);
+    assert_eq!(app.session.count(0, app.session.tree(0).find(&["CD4 high"]).unwrap()), 2);
+    // saved and restored with the workspace
+    let doc = app.session.to_workspace_json();
+    app.session.set_formulas(vec![]);
+    assert!(app.session.sample(0).channel_index("Fx-CD4/CD8").is_none());
+    app.session.apply_workspace_json(&doc).unwrap();
+    assert_eq!(app.session.formulas.len(), 1);
+    assert_eq!(app.session.count(0, app.session.tree(0).find(&["CD4 high"]).unwrap()), 2);
+    // a formula reading a channel no sample has is refused and nothing is kept; remove takes it away
+    let bad = app.run_tool("create_formula_channel", &j(r#"{"name":"x","expression":"[CD99] * 2"}"#));
+    assert!(bad.is_error && bad.text.contains("CD99") && app.session.formulas.len() == 1, "{}", bad.text);
+    assert!(app.run_tool("create_formula_channel", &j(r#"{"name":"y","expression":"log([CD4])"}"#)).text.contains("log10 or ln"));
+    let rm = app.run_tool("create_formula_channel", &j(r#"{"name":"Fx-CD4/CD8","remove":true}"#));
+    assert!(!rm.is_error && app.session.formulas.is_empty() && app.session.sample(0).channel_index("Fx-CD4/CD8").is_none(), "{}", rm.text);
+}
+
+#[test]
+fn an_agent_reads_a_calcium_flux_response_per_sample() {
+    // 60 s baseline, a 30 s pause to add the stimulus, then 180 s; the stimulated tube rises 5-fold
+    let mut app = App::new();
+    for (name, amp) in [("stim.fcs", 400.0), ("unstim.fcs", 0.0)] {
+        let mut ev = Vec::new();
+        for i in 0..1000 {
+            ev.extend([i as f32 * 0.06, 100.0 + ((i * 37) % 21) as f32 - 10.0]);
+        }
+        for i in 0..2000 {
+            let t = i as f64 * 0.09;
+            let rise = (1.0 - (-t / 10.0).exp()) * (-t / 200.0).exp();
+            ev.extend([(90.0 + t) as f32, (100.0 + ((i * 37) % 21) as f64 - 10.0 + amp * rise) as f32]);
+        }
+        app.session.add_sample(LoadedSample::synthetic(name, &["Time", "Fluo4-A"], vec![262_144.0; 2], ev));
+    }
+    let r = app.run_tool("run_kinetics", &j(r#"{"channel":"Fluo4-A","bins":60}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let row = |name: &str| r.text.lines().find(|l| l.contains(name) && l.contains("pause")).unwrap_or_else(|| panic!("{}", r.text)).split('\t').map(str::to_string).collect::<Vec<_>>();
+    let (st, un) = (row("stim.fcs"), row("unstim.fcs"));
+    assert!(st[1].starts_with("90.00 (pause 30.1)"), "{st:?}");
+    let fold = |r: &[String]| r[4].parse::<f64>().unwrap();
+    assert!(fold(&st) > 4.0 && fold(&un) < 1.3, "{st:?} {un:?}");
+    assert!(st[8].parse::<f64>().unwrap() > 90.0 && un[8].parse::<f64>().unwrap() < 15.0, "{st:?} {un:?}");
+    // a stimulus time given by hand
+    let g = app.run_tool("run_kinetics", &j(r#"{"channel":"Fluo4-A","stimulus_time":95}"#));
+    assert!(g.text.contains("95.00 (given)"), "{}", g.text);
+}
+
+#[test]
+fn an_exported_workbook_says_what_each_number_is_and_which_file_it_came_from() {
+    let dir = std::env::temp_dir().join(format!("sf-wb-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // the sample's "file": any bytes, so its SHA-256 is known
+    let src = dir.join("data.fcs");
+    std::fs::write(&src, b"not really an FCS file").unwrap();
+    let ev: Vec<f32> = (0..1000).flat_map(|i| [(i % 100) as f32 * 1000.0, (i % 7) as f32]).collect();
+    let mut s = LoadedSample::synthetic("data.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev);
+    s.path = Some(src.clone());
+    let mut app = App::new();
+    app.session.add_sample(s);
+    assert!(!app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":50000,"x_max":1000000}"#)).is_error);
+    let out = dir.join("stats.xlsx");
+    let r = app.run_tool("export_statistics", &j(&format!(r#"{{"path":{},"populations":[["Big"]],"metrics":["count","geomean","p90"],"channels":["FSC-A"]}}"#, Json::Str(out.display().to_string()).write())));
+    assert!(!r.is_error && r.text.contains("Definitions"), "{}", r.text);
+    let bytes = std::fs::read(&out).unwrap();
+    // stored (uncompressed) zip: the parts can be found as text
+    let text = String::from_utf8_lossy(&bytes);
+    for sheet in ["Statistics", "Definitions", "Samples", "Hierarchy", "About"] {
+        assert!(text.contains(&format!("<sheet name=\"{sheet}\"")), "{sheet}");
+    }
+    for i in 1..=5 {
+        assert!(text.contains(&format!("xl/worksheets/sheet{i}.xml")));
+    }
+    let hash = crate::assist::crypto::hex(&crate::assist::crypto::sha256(b"not really an FCS file"));
+    assert!(text.contains(&hash), "the file's SHA-256 is in the Samples sheet");
+    assert!(text.contains("values &lt;= 0 are left out") && text.contains("type-7"), "definitions of geomean and percentiles");
+    assert!(text.contains(">Big<") && text.contains(">interval<") && text.contains("StreamFLOW "), "hierarchy and about");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_checks_whether_a_difference_survives_small_changes_to_the_gates() {
+    // 5 control and 5 treated samples, 2000 events. On A the treated have twice the positives, far from the gate edge:
+    // robust. On B both groups have 30% bright positives; the treated also have 20% sitting just inside the gate's
+    // lower edge (1070) where the controls have them just outside (935): significant as drawn, gone when the gate
+    // moves 2% of the parent's spread on its logicle axis (about 9% in data units) either way, kept at 1% (4.6%).
+    let mut app = App::new();
+    for s in 0..10 {
+        let treated = s >= 5;
+        let mut rng = Rng::new(900 + s as u64);
+        let wobble = 0.02 * (s % 5) as f64 - 0.04;
+        let (pa, pb) = (if treated { 0.40 } else { 0.20 } + wobble, 0.30 + wobble);
+        let ev: Vec<f32> = (0..2000)
+            .flat_map(|i| {
+                let u = (i as f64 + 0.5) / 2000.0;
+                let jit = 1.0 + 0.01 * (rng.next_f64() - 0.5);
+                let a = if u < pa { 10_000.0 } else { 100.0 };
+                let b = if u < pb { 10_000.0 } else if u < pb + 0.20 { if treated { 1070.0 } else { 935.0 } } else { 100.0 };
+                [(a * jit) as f32, (b * jit) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{s}.fcs"), &["A-A", "B-A"], vec![262_144.0; 2], ev));
+        for (name, ch) in [("A+", "A-A"), ("B+", "B-A")] {
+            let g = app.run_tool("create_gate", &j(&format!(r#"{{"sample":{s},"parent":[],"name":"{name}","type":"interval","x_channel":"{ch}","x_min":1000,"x_max":100000}}"#)));
+            assert!(!g.is_error, "{}", g.text);
+        }
+    }
+    let groups = r#""groups":{"Control":[0,1,2,3,4],"Treated":[5,6,7,8,9]}"#;
+    let a = app.run_tool("check_robustness", &j(&format!(r#"{{"population":["A+"],"metric":"pct_parent",{groups}}}"#)));
+    assert!(!a.is_error, "{}", a.text);
+    assert!(a.text.contains("ROBUST: 10 of 10") && a.text.contains("significant at 0.05") && a.text.contains("higher in Treated"), "{}", a.text);
+    let b = app.run_tool("check_robustness", &j(&format!(r#"{{"population":["B+"],"metric":"pct_parent",{groups}}}"#)));
+    assert!(!b.is_error, "{}", b.text);
+    assert!(b.text.contains("FRAGILE: 6 of 10") && b.text.contains("B+ wider 2%") && b.text.contains("B+ narrower 2%"), "{}", b.text);
+    assert!(!b.text.contains("B+ wider 1%;"), "a 1% move keeps the result: {}", b.text);
+    // an intensity adds the median / geometric-mean choice
+    let m = app.run_tool("check_robustness", &j(&format!(r#"{{"population":["A+"],"metric":"median","channel":"A-A",{groups}}}"#)));
+    assert!(!m.is_error && m.text.contains("median and geometric mean"), "{}", m.text);
+    assert!(app.run_tool("check_robustness", &j(r#"{"population":["A+"],"metric":"pct_parent","groups":{"X":[0,1]}}"#)).is_error);
+}
+
+#[test]
+fn an_agent_gates_a_population_from_the_shape_of_the_data() {
+    // scatter: lymphocytes (2/3) and monocytes (1/3) as two clouds; CD3 on a logicle axis: 40% bright, 60% dim
+    let mut app = App::new();
+    let mut rng = Rng::new(31);
+    let mut g = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let mut lymph = vec![];
+    let ev: Vec<f32> = (0..6000)
+        .flat_map(|i| {
+            let l = i % 3 != 0;
+            lymph.push(l);
+            let (fx, sx) = if l { (60_000.0, 30_000.0) } else { (120_000.0, 90_000.0) };
+            let cd3 = if i % 5 < 2 { 5_000.0 * (1.0 + 0.3 * g()) } else { 100.0 + 80.0 * g() };
+            [(fx + 7_000.0 * g()) as f32, (sx + 7_000.0 * g()) as f32, cd3 as f32]
+        })
+        .collect();
+    app.session.add_sample(LoadedSample::synthetic("s.fcs", &["FSC-A", "SSC-A", "CD3-A"], vec![262_144.0; 3], ev));
+    let a = app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"Lymphocytes","x_channel":"FSC-A","y_channel":"SSC-A","at":[55000,28000]}"#));
+    assert!(!a.is_error, "{}", a.text);
+    assert!(a.text.contains("Magic wand") && a.text.contains("polygon"), "{}", a.text);
+    let t = app.session.tree(0);
+    let n = t.find(&["Lymphocytes"]).unwrap();
+    assert!(matches!(t.kind(n), Ok(NodeKind::Gate(g)) if matches!(g.kind, GateKind::Polygon)));
+    let c = app.session.count(0, n) as f64;
+    assert!(c > 0.9 * 4000.0 && c < 4000.0 * 1.03, "{c} of 4000 lymphocytes");
+    // 1-D: the valley between CD3- and CD3+, on the lymphocytes
+    let b = app.run_tool("auto_gate", &j(r#"{"sample":0,"parent":["Lymphocytes"],"name":"CD3+","x_channel":"CD3-A"}"#));
+    assert!(!b.is_error, "{}", b.text);
+    assert!(b.text.contains("lowest point between the two tallest peaks"), "{}", b.text);
+    let pct = app.session.count(0, app.session.tree(0).find(&["Lymphocytes", "CD3+"]).unwrap()) as f64 / c;
+    assert!((pct - 0.40).abs() < 0.03, "{pct}");
+    let neg = app.run_tool("auto_gate", &j(r#"{"sample":0,"parent":["Lymphocytes"],"name":"CD3-","x_channel":"CD3-A","side":"below"}"#));
+    assert!(!neg.is_error, "{}", neg.text);
+    let both = app.session.count(0, app.session.tree(0).find(&["Lymphocytes", "CD3-"]).unwrap()) as f64 / c + pct;
+    assert!((both - 1.0).abs() < 0.002, "above and below cover the population: {both}");
+    // refused: a taken name, a start off the plot
+    assert!(app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"Lymphocytes","x_channel":"FSC-A","y_channel":"SSC-A"}"#)).is_error);
+    assert!(app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"X","x_channel":"FSC-A","y_channel":"SSC-A","at":[9000000,0]}"#)).text.contains("outside the plot"));
+    // one undo takes the last gate back
+    assert!(!app.run_tool("undo", &j(r#"{"sample":0}"#)).is_error);
+    assert!(app.session.tree(0).find(&["Lymphocytes", "CD3-"]).is_none());
+}
+
+#[test]
+fn the_wand_tool_outlines_the_same_population_as_the_agents_auto_gate() {
+    // the data of an_agent_gates_a_population_from_the_shape_of_the_data: a click with W on the graph and auto_gate
+    // with the same point must make the same gate (one function, sf_core::wand, behind both)
+    let mut app = App::new();
+    let mut rng = Rng::new(31);
+    let mut g = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let ev: Vec<f32> = (0..6000)
+        .flat_map(|i| {
+            let (fx, sx) = if i % 3 != 0 { (60_000.0, 30_000.0) } else { (120_000.0, 90_000.0) };
+            let cd3 = if i % 5 < 2 { 5_000.0 * (1.0 + 0.3 * g()) } else { 100.0 + 80.0 * g() };
+            [(fx + 7_000.0 * g()) as f32, (sx + 7_000.0 * g()) as f32, cd3 as f32]
+        })
+        .collect();
+    app.session.add_sample(LoadedSample::synthetic("s.fcs", &["FSC-A", "SSC-A", "CD3-A"], vec![262_144.0; 3], ev));
+    assert!(!app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"Lymphocytes","x_channel":"FSC-A","y_channel":"SSC-A","at":[55000,28000]}"#)).is_error);
+    assert!(!app.run_tool("auto_gate", &j(r#"{"sample":0,"parent":["Lymphocytes"],"name":"CD3+","x_channel":"CD3-A"}"#)).is_error);
+    let lymph = app.session.tree(0).find(&["Lymphocytes"]).unwrap();
+    let (agent_l, agent_cd3) = (app.session.count(0, lymph), app.session.count(0, app.session.tree(0).find(&["Lymphocytes", "CD3+"]).unwrap()));
+    // two channels: W at the same point on the All Events dot plot
+    let (xs, ys) = (app.scale_of(0, "FSC-A"), app.scale_of(0, "SSC-A"));
+    let id = app.session.open_population(0, GateTree::ROOT).unwrap();
+    let w = {
+        let w = app.session.window_mut(id).unwrap();
+        (w.x_chan, w.y_chan, w.x_scale, w.y_scale, w.kind, w.tool) = ("FSC-A".into(), "SSC-A".into(), xs.clone(), ys.clone(), crate::density::PlotKind::Dot, Tool::Wand);
+        w.clone()
+    };
+    let at = (xs.build().unwrap().forward(55_000.0), ys.build().unwrap().forward(28_000.0));
+    let shape = app.wand_shape(&w, at, false).unwrap();
+    assert!(matches!(&shape, Shape::Polygon(v) if v.len() >= 3));
+    let mine = app.session.commit_shape(id, &shape, "Wand").unwrap();
+    assert_eq!(app.session.count(0, mine), agent_l, "the W tool and auto_gate outline the same lymphocytes");
+    // one channel: W on the bright side of the CD3 histogram of the lymphocytes is auto_gate's CD3+
+    let cs = app.scale_of(0, "CD3-A");
+    let id = app.session.open_population(0, lymph).unwrap();
+    let w = {
+        let w = app.session.window_mut(id).unwrap();
+        (w.x_chan, w.x_scale, w.kind) = ("CD3-A".into(), cs.clone(), crate::density::PlotKind::Histogram);
+        w.clone()
+    };
+    let bright = cs.build().unwrap().forward(5_000.0);
+    let shape = app.wand_shape(&w, (bright, 0.0), true).unwrap();
+    let mine = app.session.commit_shape(id, &shape, "Bright").unwrap();
+    assert_eq!(app.session.count(0, mine), agent_cd3, "the W tool on a histogram keeps the clicked side of auto_gate's valley");
+    let dim = app.wand_shape(&w, (cs.build().unwrap().forward(100.0), 0.0), true).unwrap();
+    let mine = app.session.commit_shape(id, &dim, "Dim").unwrap();
+    assert_eq!(app.session.count(0, mine) + agent_cd3, app.session.count(0, lymph), "the two sides cover the population");
+    // the key: W and L choose the tools
+    assert_eq!(Tool::ALL.iter().filter(|t| matches!(t, Tool::Wand | Tool::Lasso)).count(), 2);
+}
+
+/// The data of an_agent_carries_a_gate_to_shifted_samples_and_it_follows_the_population, with CD4+ drawn on sample 0.
+fn shifted_cd4_app() -> App {
+    let mut app = App::new();
+    let mut rng = Rng::new(9);
+    for (s, gain) in [1.0f64, 4.0, 4.0, 4.0].iter().enumerate() {
+        let events: Vec<f32> = (0..8000)
+            .flat_map(|_| {
+                let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
+                let z = (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
+                let r = rng.next_f64();
+                let pos = r < if s == 0 || s == 3 { 0.3 } else { 0.5 };
+                let base: f64 = if pos { 3000.0 } else if s == 3 && r < 0.5 { 800.0 } else { 150.0 };
+                [(50_000.0 + 5000.0 * z) as f32, (gain * base * (0.25 * z).exp()) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("d{s}.fcs"), &["FSC-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    let lg = ScaleSpec::Logicle { t: 262_144.0, w: 0.5, m: 4.5, a: 0.0 };
+    let t = lg.build().unwrap();
+    let gate = Gate::interval("CD4-A", t.forward(700.0), t.forward(200_000.0)).unwrap().with_scales(lg, ScaleSpec::Identity);
+    app.session.paste_gate(0, GateTree::ROOT, gate, "CD4+").unwrap();
+    app
+}
+
+#[test]
+fn the_gate_review_tab_shows_the_numbers_of_review_gate_adapt_gate_and_check_robustness() {
+    let path = vec!["CD4+".to_string()];
+    let mut app = shifted_cd4_app();
+    app.run_gate_review(0, path.clone());
+    assert!(app.ws.review.error.is_none(), "{:?}", app.ws.review.error);
+    // review_gate: the share, its interval and the edge verdict are the tool's
+    let rv = app.ws.review.review.clone().unwrap();
+    let mcp = app.run_tool("review_gate", &j(r#"{"sample":0,"population":["CD4+"]}"#));
+    assert!(!mcp.is_error, "{}", mcp.text);
+    assert!(mcp.text.contains(&format!("= {:.2}% of parent (95% CI {:.2}-{:.2}%", rv.pct, rv.ci.0, rv.ci.1)), "{rv:?}\n{}", mcp.text);
+    assert!(mcp.text.contains(&format!("Edge: {}.", rv.verdict)), "{}", mcp.text);
+    // adapt_gate: every row of the table is the tool's line for that sample
+    let a = app.ws.review.adapt.clone().unwrap();
+    let tool = app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"]}"#));
+    assert_eq!(a.rows.len(), 3);
+    for r in &a.rows {
+        assert!(tool.text.contains(&format!("{}\n", r.line)), "{}\nnot in\n{}", r.line, tool.text);
+        assert!(tool.text.contains(&format!("plain copy {:.2}%, adapted {:.2}%", r.plain, r.adapted)), "{}", tool.text);
+    }
+    // the ticks are what adapt_gate with apply puts in place by default (confidence at least 0.5)
+    let ticked: Vec<usize> = a.rows.iter().zip(&app.ws.review.accept).filter(|(_, &t)| t).map(|(r, _)| r.sample).collect();
+    assert!(ticked.contains(&1) && ticked.contains(&2), "the clean shifts are ticked: {ticked:?}");
+    // Accept N samples = adapt_gate apply on a twin workspace: the same gate in every sample
+    assert_eq!(app.accept_adapted().unwrap(), ticked.len());
+    let mut twin = shifted_cd4_app();
+    let applied = twin.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"],"apply":true}"#));
+    assert!(applied.text.contains(&format!("Applied to {} sample(s)", ticked.len())), "{}", applied.text);
+    for s in 0..4 {
+        let count = |app: &mut App| app.session.tree(s).find(&["CD4+"]).map(|n| app.session.count(s, n));
+        assert_eq!(count(&mut app), count(&mut twin), "sample {s}");
+    }
+    // each accepted sample is one undo step, and the review was run again on the new gates
+    let after = app.ws.review.review.clone().unwrap();
+    assert_eq!(after.freqs.len(), 1 + ticked.len());
+    assert!(app.ws.review.note.as_deref().unwrap_or("").contains(&format!("on {} sample(s), one undo step each", ticked.len())));
+    // robustness between two groups is check_robustness on the population's % of parent
+    for s in 0..4 {
+        if app.session.tree(s).find(&["CD4+"]).is_none() {
+            let g = app.session.gate_of(0, app.session.tree(0).find(&["CD4+"]).unwrap()).unwrap();
+            app.session.paste_gate(s, GateTree::ROOT, g, "CD4+").unwrap();
+        }
+    }
+    for g in [r#"{"name":"Early","samples":[0,1]}"#, r#"{"name":"Late","samples":[2,3]}"#] {
+        let r = app.run_tool("create_sample_group", &j(g));
+        assert!(!r.is_error, "{}", r.text);
+    }
+    let (text, r) = app.review_robustness(&path, "Early", "Late").unwrap();
+    let tool = app.run_tool("check_robustness", &j(r#"{"population":["CD4+"],"metric":"pct_parent","groups":{"Early":[0,1],"Late":[2,3]}}"#));
+    assert_eq!(text, tool.text);
+    assert!(tool.text.contains(&format!("{}: {} of {} specifications", r.verdict, r.agree, r.total)), "{}", tool.text);
+}
+
+#[test]
+fn an_agent_adds_a_sample_to_a_finished_map_and_hears_when_it_holds_new_cells() {
+    // a and b: CD3- CD4- and CD3+ CD4+; c also holds CD3+ CD4- cells (a third of it) that the map never saw
+    let mut app = App::new();
+    for (si, name) in ["a.fcs", "b.fcs", "c.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(40 + si as u64);
+        let events: Vec<f32> = (0..1200)
+            .flat_map(|i| {
+                let (cd3, cd4) = match (si, i % 3) {
+                    (2, 2) => (8000.0, 200.0),
+                    (_, 0) => (8000.0, 6000.0),
+                    _ => (300.0, 200.0),
+                };
+                [(cd3 * (0.8 + 0.4 * rng.next_f64())) as f32, (cd4 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    assert!(app.run_tool("add_to_map", &j(r#"{"samples":[2]}"#)).text.contains("no map yet"));
+    run(&mut app, "run_dim_reduction", r#"{"samples":[0,1],"markers":["CD3-A","CD4-A"],"events_per_sample":300,"method":"umap","n_neighbors":10,"seed":1}"#);
+    run(&mut app, "wait_for_job", "{}");
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":3}"#);
+    run(&mut app, "wait_for_job", "{}");
+    run(&mut app, "map_to_gating", "{}");
+    let before: Vec<f64> = app.disc.emb.as_ref().unwrap().xy.clone();
+    let add = run(&mut app, "add_to_map", r#"{"samples":[2]}"#);
+    assert!(add.text.contains("Placed 300 events of 1 sample(s)") && add.text.contains("now holds 900 events"), "{}", add.text);
+    assert!(add.text.contains("That is a lot"), "a third of c is new: {}", add.text);
+    assert!(add.text.contains("gave 300 of them a cluster"), "{}", add.text);
+    let emb = app.disc.emb.as_ref().unwrap();
+    assert_eq!(&emb.xy[..before.len()], &before[..], "the map itself does not move");
+    assert_eq!(app.disc.clus.as_ref().unwrap().labels.len(), 900);
+    // c is part of the gating map now
+    assert!(app.session.sample(2).has_map());
+    assert_eq!(app.session.count(2, app.session.tree(2).find(&[crate::embed::MAP_POPULATION]).unwrap()), 300);
+    assert!(app.run_tool("add_to_map", &j(r#"{"samples":[2]}"#)).text.contains("already on the map"));
+    // a t-SNE map cannot take new samples
+    run(&mut app, "run_dim_reduction", r#"{"samples":[0],"markers":["CD3-A","CD4-A"],"events_per_sample":200,"method":"tsne","perplexity":10}"#);
+    run(&mut app, "wait_for_job", "{}");
+    assert!(app.run_tool("add_to_map", &j(r#"{"samples":[1]}"#)).text.contains("only a UMAP or densMAP map"));
+}
+
+#[test]
+fn an_agent_turns_a_cluster_into_gates_another_lab_can_draw() {
+    // three populations on A, B, C (D is noise): T = A+ B+ C-, U = A+ B+ C+, V = all negative
+    let mut app = App::new();
+    for (si, name) in ["a.fcs", "b.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(70 + si as u64);
+        let events: Vec<f32> = (0..1500)
+            .flat_map(|i| {
+                let (a, b, c) = match i % 3 {
+                    0 => (6000.0, 5000.0, 150.0),
+                    1 => (6000.0, 5000.0, 7000.0),
+                    _ => (150.0, 120.0, 150.0),
+                };
+                let mut v = |m: f64| (m * (0.75 + 0.5 * rng.next_f64())) as f32;
+                [v(a), v(b), v(c), v(2000.0)]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["A-A", "B-A", "C-A", "D-A"], vec![262_144.0; 4], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    assert!(app.run_tool("gate_from_cluster", &j(r#"{"cluster":1}"#)).text.contains("no clusters yet"));
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":3,"seed":2,"samples":[0,1],"markers":["A-A","B-A","C-A","D-A"],"events_per_sample":600}"#);
+    run(&mut app, "wait_for_job", "{}");
+    // the cluster of T: A and B high, C low
+    let (inp, clus) = (app.disc.input.clone().unwrap(), app.disc.clus.clone().unwrap());
+    let k = (0..3).find(|&k| {
+        let m = &clus.medians[k * 4..k * 4 + 4];
+        m[0] > m[3] && m[2] < m[0] / 2.0
+    }).expect("a cluster for T");
+    let _ = inp;
+    let r = run(&mut app, "gate_from_cluster", &format!(r#"{{"cluster":{},"apply":true,"name":"T cells"}}"#, k + 1));
+    eprintln!("{}", r.text);
+    let f1: f64 = r.text.lines().filter_map(|l| l.split("F1 ").nth(1)).last().unwrap().trim().parse().unwrap();
+    assert!(f1 >= 0.95, "{}", r.text);
+    assert!(r.text.contains("C-A") && !r.text.lines().any(|l| l.contains("D-A vs") || l.contains("vs D-A")), "C separates T from U; D is noise: {}", r.text);
+    assert!(r.text.contains("reproduce the cluster well") && r.text.contains("2 sample(s)"), "{}", r.text);
+    // on the whole files, a third of each sample
+    for si in 0..2 {
+        let t = app.session.tree(si);
+        let node = t.self_and_descendants(GateTree::ROOT).unwrap().into_iter().find(|&n| t.name(n).ok() == Some("T cells")).unwrap();
+        let c = app.session.count(si, node) as f64;
+        // each gate leaves out the cluster's outermost 2%, so recall is about 95%; nearly nothing else gets in
+        assert!(c > 0.9 * 500.0 && c < 1.02 * 500.0, "sample {si}: {c}");
+    }
+    // one undo per sample takes the whole chain back
+    assert!(app.session.undo(0));
+    assert!(app.session.tree(0).children(GateTree::ROOT).unwrap().is_empty());
+    assert!(app.run_tool("gate_from_cluster", &j(r#"{"cluster":9}"#)).is_error);
+}
+
+#[test]
+fn an_agent_sets_detection_limits_for_a_rare_population() {
+    // 20000 events per tube; 'Rare' = CD34 above 5000. Blanks hold 0-4 rare events, the low tubes about 20 and 60.
+    let mut app = App::new();
+    let rare_counts = [0usize, 2, 1, 4, 3, 2, 18, 22, 20, 21, 58, 62, 60, 61];
+    for (s, &k) in rare_counts.iter().enumerate() {
+        let ev: Vec<f32> = (0..20_000).flat_map(|i| [50_000.0f32, if i < k { 20_000.0 } else { 100.0 + (i % 400) as f32 }]).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("t{s}.fcs"), &["FSC-A", "CD34-A"], vec![262_144.0; 2], ev));
+        let g = app.run_tool("create_gate", &j(&format!(r#"{{"sample":{s},"parent":[],"name":"Rare","type":"interval","x_channel":"CD34-A","x_min":5000,"x_max":200000}}"#)));
+        assert!(!g.is_error, "{}", g.text);
+    }
+    let r = app.run_tool("detection_limits", &j(r#"{"population":["Rare"],"blanks":[0,1,2,3,4,5],"low":[[6,7,8,9],["t10","t11","t12","t13"]]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    // blanks 0..4 of 20000: mean 0.01%, SD 0.00707%: LoB 0.01 + 1.645 x 0.00707 = 0.0216% (parametric, 6 blanks)
+    assert!(r.text.contains("LoB 0.0216%") && r.text.contains("parametric"), "{}", r.text);
+    assert!(r.text.contains("LoD ") && r.text.contains("LoQ "), "{}", r.text);
+    // 25 events of 20000 = 0.125% for a 20% CV by counting; the 0.1% group has a CV of 8.9% and meets 20%
+    assert!(r.text.contains("counting alone needs 25 events, 0.125%"), "{}", r.text);
+    assert!(r.text.contains("LoQ 0.125%"), "LoQ is the larger of the replicate and counting limits: {}", r.text);
+    assert!(app.run_tool("detection_limits", &j(r#"{"population":["Rare"],"blanks":[0]}"#)).is_error);
+}
+
+#[test]
+fn an_agent_sets_a_virtual_fmo_from_the_spreading_of_the_other_dyes() {
+    // half the cells are FITC-bright (~40000) and FITC spreads into PE with s = 1.5; 10% are truly PE+ (~3000)
+    let mut rng = Rng::new(5);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let n = 6000;
+    let mut ev = Vec::with_capacity(3 * n);
+    let mut truth = Vec::with_capacity(n);
+    for i in 0..n {
+        let fitc = if i % 2 == 0 { 40_000.0 * (1.0 + 0.2 * normal()) } else { 20.0 * normal() };
+        let pos = i % 10 == 3;
+        let sd = (100.0f64.powi(2) + 1.5f64.powi(2) * f64::max(fitc, 0.0)).sqrt();
+        let pe = if pos { 3000.0 + 300.0 * normal() } else { 50.0 + sd * normal() };
+        ev.extend_from_slice(&[100_000.0f32, fitc as f32, pe as f32]);
+        truth.push(pos);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("stained.fcs", &["FSC-A", "Comp-FITC-A", "Comp-PE-A"], vec![262_144.0; 3], ev.clone()));
+    app.set_headless();
+    // nothing measured yet: the agent is told where the spreading comes from
+    let none = app.run_tool("virtual_fmo", &j(r#"{"population":[],"channel":"Comp-PE-A"}"#));
+    assert!(none.is_error && none.text.contains("compute_compensation"), "{}", none.text);
+    let r = app.run_tool("virtual_fmo", &j(r#"{"population":[],"channel":"Comp-PE-A","spreading":{"FITC-A":{"PE-A":1.5}},"set_threshold":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Spreading comes from: FITC-A 100%"), "{}", r.text);
+    let cut = app.session.fmo("Comp-PE-A").expect("recorded as the FMO level").level;
+    assert!(app.session.fmo("Comp-PE-A").unwrap().source.starts_with("virtual FMO"));
+    // the cut keeps false positives near 0.5% and keeps the true positives
+    let fp = (0..n).filter(|&i| !truth[i] && ev[3 * i + 2] as f64 >= cut).count() as f64 / (0..n).filter(|&i| !truth[i]).count() as f64;
+    let tp = (0..n).filter(|&i| truth[i] && ev[3 * i + 2] as f64 >= cut).count() as f64 / (0..n).filter(|&i| truth[i]).count() as f64;
+    assert!(fp < 0.012 && tp > 0.95, "cut {cut}: false positives {fp:.4}, true positives {tp:.3}\n{}", r.text);
+    // the spreading measured by compute_compensation is used when none is given
+    app.session.spread = Some(crate::session::Spread { detectors: vec!["FITC-A".into(), "PE-A".into()], values: vec![0.0, 1.5, 0.2, 0.0], source: "test".into() });
+    let s = app.run_tool("virtual_fmo", &j(r#"{"population":[],"channel":"Comp-PE-A"}"#));
+    assert!(!s.is_error && s.text.contains("from test") && s.text.contains("FITC-A 100%"), "{}", s.text);
+}
+
+#[test]
+fn an_agent_reads_detector_quality_from_beads_and_follows_a_qc_bead_over_runs() {
+    let mut rng = Rng::new(9);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    // an 8-peak bead on FITC-A: variance 400 + 2 S + (0.02 S)^2, so Q = 0.5 and the CV floor is 2%
+    let means: [f64; 8] = [0.0, 150.0, 600.0, 2_000.0, 7_000.0, 25_000.0, 80_000.0, 200_000.0];
+    let mut ev = Vec::new();
+    for &m in &means {
+        let sd = (400.0 + 2.0 * m + 0.0004 * m * m).sqrt();
+        for _ in 0..2000 {
+            ev.extend_from_slice(&[50_000.0f32, (m + sd * normal()) as f32]);
+        }
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("8peak.fcs", &["FSC-A", "FITC-A"], vec![262_144.0; 2], ev));
+    app.set_headless();
+    let mef: Vec<String> = means.iter().enumerate().map(|(i, m)| if i == 0 { "0".into() } else { format!("{}", 3.0 * m) }).collect();
+    let r = app.run_tool("bead_qc", &j(&format!(r#"{{"population":[],"peaks":8,"mef":{{"FITC-A":[{}]}}}}"#, mef.join(","))));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("FITC-A: 8 peak(s)") && !r.text.contains("FSC-A:"), "scatter is left out: {}", r.text);
+    let q: f64 = r.text.split("  Q ").nth(1).and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).expect("a Q value");
+    assert!((q / 0.5 - 1.0).abs() < 0.25, "Q {q}: {}", r.text);
+    // MEF = 3 x MFI: intercept log10(3) = 0.477, slope 1 (the medians are measured, so not exactly)
+    let after = |key: &str| -> f64 { r.text.split(key).nth(1).and_then(|s| s.split(|c: char| c == ' ' || c == ')').next()).and_then(|s| s.parse().ok()).unwrap_or(f64::NAN) };
+    assert!((after("MEF = 10^") - 3f64.log10()).abs() < 0.02 && (after("x MFI^") - 1.0).abs() < 0.01, "{}", r.text);
+    assert!(r.text.contains("0.134 (SD") || r.text.contains("(SD "), "a blank peak shows its SD, not a CV: {}", r.text);
+    assert!(app.run_tool("bead_qc", &j(r#"{"population":[],"peaks":12}"#)).is_error, "12 peaks are not there");
+
+    // 25 runs of a QC bead, target 10 000 with day-to-day SD 100; run 21 jumps by 4 SD, runs 23 and 24 sit 2.5 SD high
+    let mut lj = App::new();
+    for run in 0..25 {
+        let shift = match run { 21 => 400.0, 23 | 24 => 250.0, _ => 100.0 * normal() };
+        let level = 10_000.0 + shift;
+        let ev: Vec<f32> = (0..400).flat_map(|i| [50_000.0f32, (level + 30.0 * ((i % 21) as f64 - 10.0) / 10.0) as f32]).collect();
+        lj.session.add_sample(LoadedSample::synthetic(&format!("QC day {run:02}.fcs"), &["FSC-A", "PE-A"], vec![262_144.0; 2], ev));
+    }
+    lj.set_headless();
+    let r = lj.run_tool("levey_jennings", &j(r#"{"population":[],"channels":["PE-A"],"baseline":20}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("21 QC day 21.fcs") && r.text.contains("1-3s"), "{}", r.text);
+    assert!(r.text.contains("2-2s"), "two runs in a row beyond 2 SD: {}", r.text);
+    assert!(r.text.contains("Rejected run(s): 21,") && r.text.contains("24"), "{}", r.text);
+    assert!(!r.text.contains("Rejected run(s): 0") , "baseline runs stay in control: {}", r.text);
+    assert!(lj.run_tool("levey_jennings", &j(r#"{"samples":[0,1],"population":[]}"#)).is_error);
+}
+
+#[test]
+fn an_agent_finds_the_marker_that_separates_conditions_given_the_others() {
+    // 8 samples (4 control, 4 treated). On the arcsinh scale pSTAT5 rises by 0.6 in treated cells; CD25 follows
+    // pSTAT5 with no effect of its own; Ki-67 is noise.
+    let mut rng = Rng::new(17);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let mut app = App::new();
+    for s in 0..8 {
+        let treated = if s >= 4 { 1.0 } else { 0.0 };
+        let donor = 0.15 * normal();
+        let ev: Vec<f32> = (0..600)
+            .flat_map(|_| {
+                let p5 = 2.0 + donor + 0.6 * treated + 0.5 * normal();
+                let cd25 = 1.0 + 0.8 * (p5 - 2.0) + 0.3 * normal();
+                let ki67 = 1.5 + 0.5 * normal();
+                [50_000.0f32, (150.0 * f64::sinh(p5)) as f32, (150.0 * f64::sinh(cd25)) as f32, (150.0 * f64::sinh(ki67)) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{s}.fcs"), &["FSC-A", "PE-A", "APC-A", "BV421-A"], vec![262_144.0; 4], ev));
+    }
+    app.set_headless();
+    app.run_tool("set_panel", &j(r#"{"markers":{"PE-A":"pSTAT5","APC-A":"CD25","BV421-A":"Ki-67"}}"#));
+    let r = app.run_tool("conditional_markers", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Treated":[4,5,6,7]},"cells_per_sample":300,"bootstrap":120}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let lines: Vec<&str> = r.text.lines().filter(|l| l.starts_with("  ")).collect();
+    assert!(lines[0].contains("pSTAT5") && lines[0].contains("higher in Treated"), "pSTAT5 first and called: {}", r.text);
+    assert!(!r.text.contains("CD25: +") || !lines.iter().any(|l| l.contains("CD25") && l.contains("higher")), "CD25 only follows pSTAT5: {}", r.text);
+    assert!(!lines.iter().any(|l| l.contains("Ki-67") && (l.contains("higher") || l.contains("lower"))), "{}", r.text);
+    assert!(r.text.contains("of 8 subject(s)") && r.text.contains("Few subjects"), "{}", r.text);
+    assert!(r.text.contains("times narrower"), "the agent hears why subjects matter: {}", r.text);
+    // paired: four donors measured in both conditions
+    let p = app.run_tool("conditional_markers", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Treated":[4,5,6,7]},"subjects":{"0":"d1","4":"d1","1":"d2","5":"d2","2":"d3","6":"d3","3":"d4","7":"d4"},"cells_per_sample":300,"bootstrap":120}"#));
+    assert!(!p.is_error && p.text.contains("of 4 subject(s)") && p.text.contains("t(3)"), "{}", p.text);
+    // the same seed gives the same answer
+    let again = app.run_tool("conditional_markers", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Treated":[4,5,6,7]},"cells_per_sample":300,"bootstrap":120}"#));
+    assert_eq!(again.text, r.text);
+    assert!(app.run_tool("conditional_markers", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3]}}"#)).is_error);
+}
+
+#[test]
+fn an_agent_finds_the_marker_path_that_sets_patients_apart_and_gates_it() {
+    // 8 samples of 3000 events: CD25+ FoxP3+ CD127- is 10% in patients, 2% in controls; the rest random positivity
+    let mut rng = Rng::new(31);
+    let mut app = App::new();
+    for s in 0..8 {
+        let share = if s >= 4 { 0.10 } else { 0.02 };
+        let mut ev = Vec::new();
+        for _ in 0..3000 {
+            let planted = rng.next_f64() < share;
+            let mut state = [rng.next_f64() < 0.5, rng.next_f64() < 0.5, rng.next_f64() < 0.5];
+            if planted {
+                state = [true, true, false];
+            } else if state == [true, true, false] {
+                state[2] = true;
+            }
+            let v = |on: bool, r: f64| if on { 5000.0 + 1000.0 * r } else { 100.0 + 50.0 * r };
+            ev.extend_from_slice(&[50_000.0f32, v(state[0], rng.next_f64()) as f32, v(state[1], rng.next_f64()) as f32, v(state[2], rng.next_f64()) as f32]);
+        }
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{s}.fcs"), &["FSC-A", "PE-A", "APC-A", "BV421-A"], vec![262_144.0; 4], ev));
+    }
+    app.set_headless();
+    app.run_tool("set_panel", &j(r#"{"markers":{"PE-A":"CD25","APC-A":"FoxP3","BV421-A":"CD127"}}"#));
+    let r = app.run_tool("gating_tree", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Patients":[4,5,6,7]},"thresholds":{"CD25":1000,"FoxP3":1000,"CD127":1000}}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let first = r.text.lines().find(|l| l.starts_with("  1. ")).expect("a top path");
+    assert!(first.contains("CD25+") && first.contains("FoxP3+") && first.contains("CD127-") && first.contains("H 0.000"), "{}", r.text);
+    assert!(r.text.contains("CD25 > 1000 (given)"), "{}", r.text);
+    // the valley is used when no threshold is given, and said
+    let v = app.run_tool("gating_tree", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Patients":[4,5,6,7]}}"#));
+    assert!(!v.is_error && v.text.contains("valley of the pooled events"), "{}", v.text);
+    // path 1 as gates in every sample
+    let a = app.run_tool("gating_tree", &j(r#"{"population":[],"groups":{"Control":[0,1,2,3],"Patients":[4,5,6,7]},"thresholds":{"CD25":1000,"FoxP3":1000,"CD127":1000},"apply":1,"name":"Treg-like"}"#));
+    assert!(!a.is_error && a.text.contains("3 nested 1-D gate(s) ending in \"Treg-like\""), "{}", a.text);
+    let tree = app.run_tool("get_gating_tree", &j(r#"{"sample":5}"#));
+    assert!(tree.text.contains("Treg-like"), "{}", tree.text);
+    let stats = app.run_tool("population_stats", &j(r#"{"sample":5,"populations":[["CD25+","CD25+ FoxP3+","Treg-like"]],"metrics":["count"]}"#));
+    let count: f64 = stats.text.split(|c: char| !c.is_ascii_digit() && c != '.').filter_map(|w| w.parse().ok()).filter(|x: &f64| *x > 100.0).next().unwrap_or(0.0);
+    assert!(count > 200.0 && count < 400.0, "about 10% of 3000: {}", stats.text);
+    assert!(app.run_tool("gating_tree", &j(r#"{"population":[],"groups":{"Control":[0],"Patients":[4,5,6,7]}}"#)).is_error, "two or more samples per group");
+}
+
+#[test]
+fn an_agent_scores_acquisitions_and_gates_the_events_that_pass() {
+    // sample 0: clean; sample 1: a partial clog (time 400-450 holds a tenth of the usual events) and 2% saturated
+    let mut app = App::new();
+    let mut rng = Rng::new(31);
+    for s in 0..2 {
+        let mut ev: Vec<f32> = Vec::new();
+        let mut i = 0;
+        while ev.len() / 3 < 20_000 {
+            let t = rng.next_f64() * 1000.0;
+            i += 1;
+            if s == 1 && (400.0..450.0).contains(&t) && i % 10 != 0 {
+                continue;
+            }
+            let fsc = if s == 1 && rng.next_f64() < 0.02 { 262_143.9 } else { 50_000.0 + 5000.0 * rng.next_f64() };
+            ev.extend([fsc as f32, (1000.0 * (0.8 + 0.4 * rng.next_f64())) as f32, t as f32]);
+        }
+        app.session.add_sample(LoadedSample::synthetic(&format!("q{s}.fcs"), &["FSC-A", "CD3-A", "Time"], vec![262_144.0, 262_144.0, 1000.0], ev));
+    }
+    let r = app.run_tool("run_qc", &j("{}"));
+    assert!(!r.is_error, "{}", r.text);
+    let score = |k: usize| -> f64 { r.text.lines().find(|l| l.trim_start().starts_with(&format!("sample {k} "))).unwrap().split("score ").nth(1).unwrap().split(';').next().unwrap().parse().unwrap() };
+    assert!(score(0) >= 99.0 && score(1) < 98.0, "{}", r.text);
+    let bad = r.text.lines().find(|l| l.contains("sample 1 ")).unwrap();
+    assert!(bad.contains("slow") && bad.contains("margin 2."), "{bad}");
+    assert!(r.text.contains("Nothing was changed") && app.session.tree(1).find(&["QC pass"]).is_none());
+    let g = app.run_tool("run_qc", &j(r#"{"samples":[1],"create_gate":true}"#));
+    let node = app.session.tree(1).find(&["QC pass"]).unwrap_or_else(|| panic!("{}", g.text));
+    let kept = app.session.count(1, node);
+    assert!(kept < 20_000 && kept > 18_500, "{kept}: {}", g.text);
+    assert!(app.session.undo(1) && app.session.tree(1).find(&["QC pass"]).is_none(), "one undo step");
+}
+
+#[test]
+fn an_agent_saves_the_before_and_after_picture_of_a_qc_cleaning() {
+    // a run of two populations whose CD3 level drops by half for a tenth of the run: StreamFLOW QC removes it, and
+    // the report shows it and names CD3 as the channel the cleaning moved
+    let mut app = App::new();
+    let mut rng = Rng::new(41);
+    let mut ev: Vec<f32> = Vec::new();
+    let n = 40_000;
+    for i in 0..n {
+        let t = 1000.0 * i as f64 / n as f64;
+        let bright = rng.next_f64() < 0.5;
+        let mut cd3 = if bright { 20_000.0 } else { 300.0 } * (0.85 + 0.3 * rng.next_f64());
+        if (500.0..600.0).contains(&t) && bright {
+            cd3 *= 0.5;
+        }
+        ev.extend([(50_000.0 + 8000.0 * rng.next_f64()) as f32, (20_000.0 + 5000.0 * rng.next_f64()) as f32, cd3 as f32, (1000.0 * (0.8 + 0.4 * rng.next_f64())) as f32, t as f32]);
+    }
+    app.session.add_sample(LoadedSample::synthetic("dip.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A", "Time"], vec![262_144.0, 262_144.0, 262_144.0, 262_144.0, 1000.0], ev));
+    let dir = std::env::temp_dir().join(format!("sf-qcrep-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |f: &str| sf_core::json::Json::Str(dir.join(f).display().to_string()).write();
+    let r = app.run_tool("qc_report", &j(&format!(r#"{{"sample":0,"path":{}}}"#, p("qc.png"))));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.png.is_some() && std::fs::read(dir.join("qc.png")).unwrap().starts_with(&[0x89, b'P', b'N', b'G']), "{}", r.text);
+    assert!(r.text.contains("StreamFLOW QC") && r.text.contains("FSC-A x SSC-A") && r.text.contains("Nothing in the workspace changed"), "{}", r.text);
+    let removed: f64 = r.text.split("StreamFLOW QC: ").nth(1).unwrap().split(" %").next().unwrap().parse().unwrap();
+    assert!(removed > 5.0 && removed < 20.0, "about a tenth of the run: {}", r.text);
+    let first = r.text.lines().skip_while(|l| !l.starts_with("Median of each")).nth(1).unwrap_or("");
+    assert!(first.contains("CD3-A"), "CD3 moved most: {}", r.text);
+    assert!(app.session.tree(0).find(&["QC pass"]).is_none(), "a report changes nothing");
+    let pdf = app.run_tool("qc_report", &j(&format!(r#"{{"sample":0,"method":"peacoqc","path":{},"x_channel":"CD3-A","y_channel":"CD4-A"}}"#, p("qc.pdf"))));
+    assert!(!pdf.is_error && pdf.png.is_none(), "{}", pdf.text);
+    assert!(std::fs::read(dir.join("qc.pdf")).unwrap().starts_with(b"%PDF"));
+    assert!(app.run_tool("qc_report", &j(&format!(r#"{{"sample":0,"path":{}}}"#, p("qc.jpg")))).is_error);
+    assert!(app.run_tool("qc_report", &j(&format!(r#"{{"sample":0,"path":{},"x_channel":"CD3-A"}}"#, p("qc.svg")))).is_error, "both channels or neither");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_reads_percent_positive_against_an_fmo_without_a_gate() {
+    // sample 0: FMO (CD25 negative only); sample 1: 40% CD25+; sample 2: like the FMO
+    let mut app = App::new();
+    let mut rng = Rng::new(21);
+    for share in [0.0, 0.4, 0.0] {
+        let events: Vec<f32> = (0..6000)
+            .flat_map(|_| {
+                let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
+                let z = (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
+                let base: f64 = if rng.next_f64() < share { 4000.0 } else { 150.0 };
+                [50_000.0f32, (base * (0.3 * z).exp()) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic("t.fcs", &["FSC-A", "CD25-A"], vec![262_144.0; 2], events));
+    }
+    let r = app.run_tool("compare_to_control", &j(r#"{"control_sample":0,"samples":[1,2,0],"channel":"CD25-A"}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let line = |k: usize| r.text.lines().find(|l| l.trim_start().starts_with(&format!("sample {k}"))).unwrap().to_string();
+    let num = |l: &str, key: &str| -> f64 { l.split(key).nth(1).unwrap().trim().split(|c: char| c == '%' || c == ' ').next().unwrap().parse().unwrap() };
+    let pos = line(1);
+    assert!((num(&pos, "Overton") - 40.0).abs() < 2.5 && (num(&pos, "binning") - 40.0).abs() < 2.5, "{pos}");
+    assert!(pos.contains("the distributions differ"), "{pos}");
+    let neg = line(2);
+    assert!(num(&neg, "Overton") < 3.0 && neg.contains("not clearly different"), "{neg}");
+    assert!(line(0).contains("the control itself"));
+    assert!(app.run_tool("compare_to_control", &j(r#"{"channel":"CD25-A"}"#)).is_error);
+}
+
+#[test]
+fn an_agent_compares_unmixing_models_on_the_controls_without_changing_a_sample() {
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED: fixtures missing");
+        return;
+    }
+    let mut app = App::new();
+    let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "bv711 alone", "unstained", "multistain-bv421-pe-fitc-apc-bv711-AF700"].iter().map(|n| dir.join(format!("{n}.fcs"))).collect();
+    app.load_files(&files);
+    let r = app.run_tool("compare_unmixing", &j(r#"{"max_events":1500}"#));
+    assert!(r.text.contains("as many dyes as detectors (6)") && r.text.contains("cannot report a value below 0"), "{}", r.text);
+    assert!(r.text.contains("signature(s), chosen from the unstained tube"), "{}", r.text);
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("7 tube(s)") && r.text.contains("OLS: 1.00x the OLS spread"), "{}", r.text);
+    assert!(r.text.contains("Verdict:") && r.text.contains("Nothing was changed"), "{}", r.text);
+    assert!(app.session.samples().iter().all(|s| s.channel_index("Unmix-FITC").is_none()), "no sample was unmixed");
+    let u = app.run_tool("spectral_unmix", &j(r#"{"af_signatures":"auto","samples":[7]}"#));
+    assert!(u.text.contains("Autofluorescence: 3 signature(s), chosen from the unstained tube") && app.spec.af_k == 3, "{}", u.text);
+    assert!(app.run_tool("spectral_unmix", &j(r#"{"af_signatures":0}"#)).is_error);
+    // autofluorescence-matched negatives: every control keeps a signature, named by its method
+    let am = app.run_tool("spectral_unmix", &j(r#"{"signature":"af_matched","samples":[7]}"#));
+    assert!(!am.is_error && am.text.contains("autofluorescence-matched unstained") && !am.text.contains("rejected"), "{}", am.text);
+    let mut one = App::new();
+    one.load_files(&files[..1]);
+    assert!(one.run_tool("compare_unmixing", &j("{}")).is_error);
+}
+
+#[test]
+fn an_agent_unmixes_by_truols_and_the_unstained_tube_comes_out_empty() {
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED: fixtures missing");
+        return;
+    }
+    let mut app = App::new();
+    let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "bv711 alone", "unstained", "multistain-bv421-pe-fitc-apc-bv711-AF700"].iter().map(|n| dir.join(format!("{n}.fcs"))).collect();
+    app.load_files(&files);
+    let r = app.run_tool("spectral_unmix", &j(r#"{"method":"truols","samples":[6,7]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("TRU-OLS (Kmet & Novo 2025)") && r.text.contains("judged absent"), "{}", r.text);
+    // BV421's dimmest third carries 8-23% of its peak in APC, AF700 and BV711, the brightest under 7% (numpy: cosine 0.960)
+    assert!(r.text.contains("dim/bright cosine") && r.text.contains("Spectrum changes with brightness") && r.text.contains("BV421 0.9"), "{}", r.text);
+    assert!(r.text.contains("Panel: effective rank") && r.text.contains("variance inflation") && r.text.contains("Predicted spreading from the signatures"), "{}", r.text);
+    // the reference itself: by construction about 99.5 % of its events are below every cutoff
+    let line = r.text.lines().find(|l| l.trim_start().starts_with("unstained")).expect("the unstained tube's line");
+    let shares: Vec<f64> = line.split("judged absent: ").nth(1).unwrap().split(", ").map(|p| p.rsplit(' ').next().unwrap().trim_end_matches('%').parse().unwrap()).collect();
+    assert_eq!(shares.len(), 6);
+    assert!(shares.iter().all(|&s| s >= 98.0), "{line}");
+    let s = app.session.sample(7);
+    assert!(s.channel_index("Unmix-FITC").is_some() && s.channel_index("Unmix-Residual").is_some());
+    let multi = r.text.lines().find(|l| l.contains("multistain")).unwrap();
+    assert!(multi.contains("dyes kept per event"), "{multi}");
+    assert!(!r.text.contains("Dye 0") && r.text.contains("the reference tube"), "notes name the dyes: {}", r.text);
+    assert!(app.run_tool("spectral_unmix", &j(r#"{"method":"truols","autofluorescence":true,"samples":[7]}"#)).is_error);
+    assert!(app.run_tool("spectral_unmix", &j(r#"{"method":"magic"}"#)).text.contains("truols"));
+}
+
+#[test]
+fn an_agent_carries_a_gate_to_shifted_samples_and_it_follows_the_population() {
+    // CD4: a negative and a positive peak; in samples 1 and 2 the whole channel reads brighter (staining drift)
+    let mut app = App::new();
+    let mut rng = Rng::new(9);
+    // sample 3: brighter too, and a third (intermediate) population has appeared that the source has no peak for
+    for (s, gain) in [1.0f64, 4.0, 4.0, 4.0].iter().enumerate() {
+        let events: Vec<f32> = (0..8000)
+            .flat_map(|_| {
+                let (u, v) = (rng.next_f64().max(1e-12), rng.next_f64());
+                let z = (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
+                let r = rng.next_f64();
+                let pos = r < if s == 0 || s == 3 { 0.3 } else { 0.5 };
+                let base: f64 = if pos { 3000.0 } else if s == 3 && r < 0.5 { 800.0 } else { 150.0 };
+                [(50_000.0 + 5000.0 * z) as f32, (gain * base * (0.25 * z).exp()) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("d{s}.fcs"), &["FSC-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    let lg = ScaleSpec::Logicle { t: 262_144.0, w: 0.5, m: 4.5, a: 0.0 };
+    let t = lg.build().unwrap();
+    let gate = Gate::interval("CD4-A", t.forward(700.0), t.forward(200_000.0)).unwrap().with_scales(lg.clone(), ScaleSpec::Identity);
+    app.session.paste_gate(0, GateTree::ROOT, gate, "CD4+").unwrap();
+    let r = app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let line = r.text.lines().find(|l| l.contains("sample 1 (")).unwrap();
+    let pct = |key: &str| -> f64 { line.split(key).nth(1).unwrap().trim().split('%').next().unwrap().parse().unwrap() };
+    assert!((pct("adapted") - 50.0).abs() < 2.5, "the adapted gate finds the 50% positive: {line}");
+    assert!(pct("plain copy") > 55.0, "the plain copy also takes in brightened negatives: {line}");
+    assert!(line.contains("CD4-A peaks"), "{line}");
+    let conf = |line: &str| -> f64 { line.split("confidence ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+    assert!(conf(line) >= 0.8 && !line.contains("REVIEW"), "a clean two-peak shift is trusted: {line}");
+    let new_pop = r.text.lines().find(|l| l.contains("sample 3 (")).unwrap();
+    assert!(new_pop.contains("have no counterpart") && conf(new_pop) < conf(line), "{new_pop}");
+    assert!(r.text.contains("Nothing was changed") && app.session.tree(1).find(&["CD4+"]).is_none(), "report only by default");
+    let a = app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"],"samples":[1,2],"apply":true}"#));
+    assert!(a.text.contains("Applied to 2 sample(s)"), "{}", a.text);
+    let n1 = app.session.tree(1).find(&["CD4+"]).unwrap();
+    let share = app.session.count(1, n1) as f64 / 8000.0;
+    assert!((share - 0.5).abs() < 0.025, "{share}");
+    assert!(app.session.undo(1) && app.session.tree(1).find(&["CD4+"]).is_none(), "one undo step");
+    let strict = app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":["CD4+"],"samples":[3],"apply":true,"min_confidence":0.99}"#));
+    assert!(strict.text.contains("[not applied: confidence below 0.99]") && app.session.tree(3).find(&["CD4+"]).is_none(), "{}", strict.text);
+    assert!(app.run_tool("adapt_gate", &j(r#"{"sample":0,"population":[]}"#)).is_error);
+}
+
+#[test]
+fn an_agent_assigns_markers_to_dyes_and_keeps_co_expressed_markers_off_similar_dyes() {
+    let mut app = App::new();
+    // four dyes over five detectors: A and B nearly the same, C and D distinct; A is the brightest
+    let sig = r#"[{"dye":"A","signature":[1,0.8,0.1,0,0]},{"dye":"B","signature":[0.9,1,0.15,0,0]},{"dye":"C","signature":[0,0.1,1,0.2,0]},{"dye":"D","signature":[0,0,0.1,0.3,1]}]"#;
+    let q = format!(
+        r#"{{"signatures":{sig},"dye_brightness":{{"A":10,"B":8,"C":3,"D":2}},"markers":[{{"name":"CD25","expression":"dim","importance":2}},{{"name":"CD4","expression":"bright"}},{{"name":"CD8","expression":"medium","dyes":["C","D"]}}],"co_expressed":[["CD4","CD25"]]}}"#
+    );
+    let r = app.run_tool("assign_panel", &j(&q));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("CD25 -> A"), "the brightest dye on the dim, important marker: {}", r.text);
+    assert!(!r.text.contains("CD4 -> B"), "CD4 sits on the same cells as CD25: not on A's near twin: {}", r.text);
+    let cd8 = r.text.lines().find(|l| l.contains("CD8 ->")).unwrap();
+    assert!(cd8.contains("-> C") || cd8.contains("-> D"), "only C or D are available for CD8: {cd8}");
+    assert!(r.text.contains("brightness alone would score") && r.text.contains("Nothing was changed"), "{}", r.text);
+    // nothing given: says what is missing
+    let r = app.run_tool("assign_panel", &j(&format!(r#"{{"signatures":{sig},"markers":[{{"name":"CD3"}}]}}"#)));
+    assert!(r.text.contains("equally bright") && r.text.contains("No co-expressed pairs"), "{}", r.text);
+    assert!(app.run_tool("assign_panel", &j(&format!(r#"{{"signatures":{sig},"markers":[{{"name":"CD3","dyes":["Z"]}}]}}"#))).text.contains("no dye 'Z'"));
+}
+
+#[test]
+fn check_compensation_says_when_flat_positives_sit_raised_by_their_own_autofluorescence() {
+    // a FITC control: the stained cells spill 5 % into PE and carry +400 of their own autofluorescence in PE, APC and
+    // BV421 at every brightness (a level offset, no tilt); the negatives are other, dimmer cells
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    let dets = ["FITC-A", "PE-A", "APC-A", "BV421-A"];
+    let mut ev = Vec::new();
+    for i in 0..6000 {
+        let nz = |r: &mut Rng| (r.next_f64() - 0.5) * 150.0;
+        if i % 3 == 0 {
+            let b = 3000.0 + 30_000.0 * rng.next_f64();
+            ev.extend([b + nz(&mut rng), 300.0 + 400.0 + 0.05 * b + nz(&mut rng), 300.0 + 400.0 + nz(&mut rng), 300.0 + 400.0 + nz(&mut rng)].map(|v| v as f32));
+        } else {
+            ev.extend([300.0 + nz(&mut rng), 300.0 + nz(&mut rng), 300.0 + nz(&mut rng), 300.0 + nz(&mut rng)].map(|v| v as f32));
+        }
+    }
+    app.session.add_sample(LoadedSample::synthetic("FITC alone.fcs", &dets, vec![262_144.0; 4], ev));
+    let mut spill = vec![0.0; 16];
+    (0..4).for_each(|i| spill[i * 4 + i] = 1.0);
+    spill[1] = 0.05;
+    app.comp.matrix = Some(crate::sample::CompInfo { detectors: dets.iter().map(|d| d.to_string()).collect(), spill, source: "test".into() });
+    let t = app.run_tool("check_compensation", &j(r#"{"sample":0,"matrix":"editor"}"#)).text;
+    assert!(t.contains("Autofluorescent positives") && t.contains("in 3 detectors"), "{t}");
+    assert!(t.contains("lie flat in every other detector"), "the right spillover leaves no tilt: {t}");
+    assert!(t.contains("do not change the matrix"), "{t}");
+}
+
+#[test]
+fn a_paired_comparison_pairs_samples_by_subject_not_by_list_order() {
+    let mut app = App::new();
+    // Pre: P1 100, P2 200, P3 300. Post (listed out of order): P3 330, P1 150, P4 50 (no Pre), P2 260 and 240 (averaged)
+    let vals = [("p1 pre", 100.0), ("p2 pre", 200.0), ("p3 pre", 300.0), ("p3 post", 330.0), ("p1 post", 150.0), ("p4 post", 50.0), ("p2 post a", 260.0), ("p2 post b", 240.0)];
+    for (name, v) in vals {
+        app.session.add_sample(LoadedSample::synthetic(&format!("{name}.fcs"), &["FITC-A"], vec![262_144.0], (0..200).map(|i| v as f32 + (i % 3) as f32 - 1.0).collect()));
+    }
+    let q = r#"{"groups":{"Pre":[0,1,2],"Post":[3,4,5,6,7]},"metric":"median","channel":"FITC-A","paired":true,"subjects":{"0":"P1","1":"P2","2":"P3","3":"P3","4":"P1","5":"P4","6":"P2","7":"P2"}}"#;
+    let r = app.run_tool("compare_groups", &j(q));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Paired by subject (3 subjects): P1, P2, P3"), "{}", r.text);
+    assert!(r.text.contains("Left out, not in every group: P4 (Post)") && r.text.contains("Averaged") && r.text.contains("P2 in Post (2 samples)"), "{}", r.text);
+    assert!(!r.text.contains("Paired by order"), "{}", r.text);
+    // every subject rose: the paired differences are 50, 50, 30
+    assert!(r.text.contains("Wilcoxon"), "{}", r.text);
+    let e = app.run_tool("compare_groups", &j(&q.replace(r#""paired":true,"#, "")));
+    assert!(e.is_error && e.text.contains("paired true"), "{}", e.text);
+}
+
+#[test]
+fn the_residuals_point_at_a_dye_without_a_control() {
+    // the multistain tube carries BV711, but no BV711 control is given: its detector keeps light the model lacks
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED: fixtures missing");
+        return;
+    }
+    let mut app = App::new();
+    let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "unstained", "multistain-bv421-pe-fitc-apc-bv711-AF700"].iter().map(|n| dir.join(format!("{n}.fcs"))).collect();
+    app.load_files(&files);
+    let r = app.run_tool("spectral_unmix", &j(r#"{"samples":[6],"method":"ols","autofluorescence":false}"#));
+    let line = r.text.lines().find(|l| l.contains("median residual")).unwrap_or_else(|| panic!("{}", r.text));
+    let bv711: f64 = line.split("BV711-A ").nth(1).unwrap().split('%').next().unwrap().parse().unwrap();
+    assert!(bv711 > 30.0, "{line}");
+    // the spectra as a library, and a later run checked against it
+    let dir = std::env::temp_dir().join(format!("sf-lib-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("multistain.sfl");
+    let p = Json::Str(path.display().to_string()).write();
+    let saved = app.run_tool("save_spectral_library", &j(&format!(r#"{{"path":{p}}}"#)));
+    assert!(!saved.is_error && saved.text.contains("Saved 5 dye spectra"), "{}", saved.text);
+    let same = app.run_tool("check_spectral_library", &j(&format!(r#"{{"path":{p}}}"#)));
+    assert!(same.text.contains("5 dye(s) compared, 0 changed"), "{}", same.text);
+    // a library whose FITC spectrum differs by 0.1 in one detector, and that holds a dye with no control today
+    let mut lib = Json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    if let Json::Obj(top) = &mut lib {
+        if let Some(Json::Obj(dyes)) = top.get_mut("dyes") {
+            let fitc = dyes.get("FITC").cloned().unwrap();
+            let mut sig: Vec<f64> = fitc.get("signature").and_then(Json::as_arr).unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let low = (0..sig.len()).find(|&k| sig[k] < 0.5).unwrap();
+            sig[low] += 0.1;
+            dyes.insert("FITC".into(), fitc.with("signature", Json::Arr(sig.into_iter().map(Json::num).collect())));
+            dyes.insert("BV605".into(), dyes.get("PE").cloned().unwrap());
+        }
+    }
+    std::fs::write(&path, lib.write()).unwrap();
+    let moved = app.run_tool("check_spectral_library", &j(&format!(r#"{{"path":{p}}}"#)));
+    let fitc = moved.text.lines().find(|l| l.trim_start().starts_with("FITC")).unwrap_or_else(|| panic!("{}", moved.text));
+    assert!(fitc.contains("CHANGED") && moved.text.contains("1 changed") && moved.text.contains("without a control this time: BV605"), "{}", moved.text);
+    let none = App::new().run_tool("save_spectral_library", &j(&format!(r#"{{"path":{}}}"#, Json::Str(dir.join("none.sfl").display().to_string()).write())));
+    assert!(none.is_error && none.text.contains("no unmixing model"), "{}", none.text);
+}
+
+#[test]
+fn flowsom_auto_k_says_when_no_number_of_clusters_stands_out() {
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED: fixtures missing");
+        return;
+    }
+    let mut app = App::new();
+    app.load_files(&[dir.join("multistain-bv421-pe-fitc-apc-bv711-AF700.fcs")]);
+    app.set_headless();
+    let r = app.run_tool("run_clustering", &j(r#"{"method":"flowsom","k":"auto","samples":[0],"events_per_sample":5000,"markers":["FITC-A","PE-A","APC-A","Alexa Fluor 700-A","BV421-A","BV711-A"]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let d = app.run_tool("wait_for_job", &j("{}"));
+    // a continuous cloud: PAC falls to the top of the range, and the report says that k is a choice
+    assert!(d.text.contains("FlowSOM made 20 clusters") && d.text.contains("Treat 20 as a choice, not a finding"), "{}", d.text);
+}
+
+/// Night run 2026-12-07: four bugs met while an agent analysed Treg-exp01 for the demo-v2.1 numbers.
+#[test]
+fn agent_session_bugs_from_the_treg_run_stay_fixed() {
+    let mut app = App::new();
+    for (si, name) in ["c1.fcs", "c2.fcs", "t1.fcs", "t2.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(70 + si as u64);
+        let treated = si >= 2;
+        let events: Vec<f32> = (0..900)
+            .flat_map(|i| {
+                let hi = if treated { i % 3 != 0 } else { i % 3 == 0 };
+                let (cd3, cd4) = if hi { (8000.0, 6000.0) } else { (300.0, 200.0) };
+                [(60_000.0 + 100_000.0 * rng.next_f64()) as f32, (rng.next_f64() * 100_000.0) as f32, (cd3 * (0.8 + 0.4 * rng.next_f64())) as f32, (cd4 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    run(&mut app, "apply_compensation", r#"{"matrix":"custom","detectors":["CD3-A","CD4-A"],"spillover":[[1,0.01],[0,1]]}"#);
+    run(&mut app, "set_marker", r#"{"channel":"CD3-A","marker":"CD3"}"#);
+    run(&mut app, "set_marker", r#"{"channel":"CD4-A","marker":"CD4"}"#);
+
+    // 1. a marker name after compensation names the raw and the Comp- detector: every tool takes the Comp- one
+    assert_eq!(app.find_channel(0, "CD4").unwrap(), "Comp-CD4-A");
+    let cm = run(&mut app, "conditional_markers", r#"{"population":[],"markers":["CD3","CD4"],"groups":{"Control":[0,1],"Treated":[2,3]},"cells_per_sample":200,"bootstrap":60}"#);
+    assert!(cm.text.contains("CD4"), "{}", cm.text);
+
+    // 2. one child population: the refusal says what is wrong and where to go instead
+    run(&mut app, "create_gate", r#"{"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":50000,"x_max":200000,"apply_to":"all_samples"}"#);
+    run(&mut app, "create_gate", r#"{"parent":["Cells"],"name":"CD4+","type":"interval","x_channel":"Comp-CD4-A","x_min":2000,"x_max":200000,"apply_to":"all_samples"}"#);
+    let k = app.run_tool("compare_composition", &j(r#"{"parent":["Cells"],"groups":{"Control":[0,1],"Treated":[2,3]}}"#));
+    assert!(k.is_error && k.text.contains("Cells has one child population") && k.text.contains("compare_groups"), "{}", k.text);
+    let k1 = app.run_tool("compare_composition", &j(r#"{"parent":["Cells"],"populations":[["Cells","CD4+"]],"groups":{"Control":[0,1],"Treated":[2,3]}}"#));
+    assert!(k1.is_error && k1.text.contains("only Cells > CD4+ was listed"), "{}", k1.text);
+
+    // 3. undo without a sample takes back the newest change of the session, not one on the sample in the tree
+    run(&mut app, "create_gate", r#"{"sample":2,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000}"#);
+    let u = run(&mut app, "undo", "{}");
+    assert!(u.text.contains("sample 2"), "{}", u.text);
+    assert!(app.session.tree(2).find(&["Big"]).is_none() && app.session.tree(0).find(&["Cells", "CD4+"]).is_some());
+    let u0 = run(&mut app, "undo", r#"{"sample":0}"#);
+    assert!(u0.text.contains("sample 0") && app.session.tree(0).find(&["Cells", "CD4+"]).is_none(), "{}", u0.text);
+}
+
+/// The wand without a start point on FSC × SSC warns when its peak is the debris pile in the low corner.
+#[test]
+fn the_wand_warns_when_the_highest_scatter_peak_is_debris() {
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    let ev: Vec<f32> = (0..8000)
+        .flat_map(|i| {
+            // 60% debris, tight in the low corner; 40% cells spread wider
+            let (fx, sx, sd) = if i % 5 < 3 { (8_000.0, 6_000.0, 2_000.0) } else { (110_000.0, 55_000.0, 15_000.0) };
+            [(fx + sd * (rng.next_f64() - 0.5)) as f32, (sx + sd * (rng.next_f64() - 0.5)) as f32]
+        })
+        .collect();
+    app.session.add_sample(LoadedSample::synthetic("s.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+    app.set_headless();
+    let w = app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"Cells","x_channel":"FSC-A","y_channel":"SSC-A"}"#));
+    assert!(!w.is_error && w.text.contains("Caution: that peak sits in the low corner"), "{}", w.text);
+    app.run_tool("undo", &j("{}"));
+    let c = app.run_tool("auto_gate", &j(r#"{"sample":0,"name":"Cells","x_channel":"FSC-A","y_channel":"SSC-A","at":[110000,55000]}"#));
+    assert!(!c.is_error && !c.text.contains("Caution"), "{}", c.text);
+}
+
+/// Validation 2026-12-06 #7 and #9: a gate copied to other samples names the copies whose share is far from the
+/// source's; the overview says when the data are not compensated.
+#[test]
+fn applied_gates_name_far_copies_and_the_overview_says_uncompensated() {
+    let mut app = App::new();
+    for (si, name) in ["a.fcs", "b.fcs", "ctrl.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(90 + si as u64);
+        // a and b: 60% of events above 50 000 FSC; the control tube: 10%
+        let high = if si == 2 { 10 } else { 60 };
+        let events: Vec<f32> = (0..2000).flat_map(|i| [if i % 100 < high { 80_000.0 + 20_000.0 * rng.next_f64() } else { 20_000.0 * rng.next_f64() } as f32, 500.0]).collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "FITC-A"], vec![262_144.0; 2], events));
+    }
+    app.set_headless();
+    let out = app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":50000,"x_max":200000,"apply_to":"all_samples"}"#));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("Check these copies") && out.text.contains("sample 2 (ctrl.fcs) Big 10.0% against 60.0%") && !out.text.contains("sample 1 (b.fcs)"), "{}", out.text);
+    let ov = app.run_tool("get_overview", &j("{}"));
+    assert!(ov.text.contains("NOT COMPENSATED: 3 of 3 sample(s)"), "{}", ov.text);
+    app.run_tool("apply_compensation", &j(r#"{"matrix":"custom","detectors":["FITC-A"],"spillover":[[1]]}"#));
+    let ov2 = app.run_tool("get_overview", &j("{}"));
+    assert!(!ov2.text.contains("NOT COMPENSATED"), "{}", ov2.text);
+}
+
+/// Validation #8: the FCS files of a FlowJo workspace are found in a folder directly inside the workspace's folder
+/// (FlowKit's `fcs_files/`), and two candidates are refused rather than guessed.
+#[test]
+fn a_workspace_finds_its_files_one_folder_down() {
+    let root = std::env::temp_dir().join(format!("sf-wsp-{}", crate::assist::bridge::new_token()));
+    let sub = root.join("fcs_files");
+    std::fs::create_dir_all(&sub).unwrap();
+    let params: Vec<sf_fcs::Param> = ["FSC-A", "SSC-A"].iter().map(|n| sf_fcs::Param { name: n.to_string(), stain: String::new(), range: 262_144.0, bits: 32, exponent: "0,0".into() }).collect();
+    let ev: Vec<f32> = (0..200).flat_map(|i| [i as f32 * 100.0, 50.0]).collect();
+    std::fs::write(sub.join("x1.fcs"), sf_fcs::write_fcs(&params, &ev, &[]).unwrap()).unwrap();
+    let ws = r#"<Workspace><SampleList><Sample><DataSet uri="file:x1.fcs"/><SampleNode name="x1.fcs" count="200"/></Sample></SampleList></Workspace>"#;
+    let mut s = crate::session::Session::new();
+    let rep = s.import_wsp(ws, &root).unwrap();
+    assert!(rep.opened.len() == 1 && rep.opened[0].starts_with("x1.fcs (in ") && rep.opened[0].ends_with("fcs_files)"), "{:?} {:?}", rep.opened, rep.skipped);
+    // VAL-M1: a file elsewhere is found at the full path FlowJo recorded, and the report says so
+    let elsewhere = std::env::temp_dir().join(format!("sf-wsp-other-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::copy(sub.join("x1.fcs"), elsewhere.join("x2.fcs")).unwrap();
+    let uri = format!("file:/{}", elsewhere.join("x2.fcs").display().to_string().replace('\\', "/").replace(' ', "%20"));
+    let ws2 = format!(r#"<Workspace><SampleList><Sample><DataSet uri="{uri}"/><SampleNode name="x2.fcs" count="200"/></Sample></SampleList></Workspace>"#);
+    let mut s3 = crate::session::Session::new();
+    let rep3 = s3.import_wsp(&ws2, &root).unwrap();
+    assert_eq!(rep3.opened, vec!["x2.fcs (at the path the workspace recorded)".to_string()], "{:?}", rep3.skipped);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    // a second copy in another folder: ambiguous, not guessed
+    std::fs::create_dir_all(root.join("run2")).unwrap();
+    std::fs::copy(sub.join("x1.fcs"), root.join("run2").join("x1.fcs")).unwrap();
+    let mut s2 = crate::session::Session::new();
+    let err = s2.import_wsp(ws, &root).unwrap_err();
+    assert!(err.contains("2 folders inside the workspace's folder hold a file of this name"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Plan E5: a certificate verifies on the same files, and fails on an edited certificate or a changed file.
+#[test]
+fn a_certificate_verifies_on_the_same_files_and_fails_on_any_change() {
+    let dir = std::env::temp_dir().join(format!("sf-cert-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let params: Vec<sf_fcs::Param> = ["FSC-A", "SSC-A"].iter().map(|n| sf_fcs::Param { name: n.to_string(), stain: String::new(), range: 262_144.0, bits: 32, exponent: "0,0".into() }).collect();
+    let mut files = Vec::new();
+    for (k, name) in ["a.fcs", "b.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(300 + k as u64);
+        let ev: Vec<f32> = (0..1500).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32]).collect();
+        let p = dir.join("data").join(name);
+        std::fs::write(&p, sf_fcs::write_fcs(&params, &ev, &[]).unwrap()).unwrap();
+        files.push(p);
+    }
+    let mut app = App::new();
+    app.set_headless();
+    app.load_files(&files);
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":40000,"x_max":160000,"y_min":10000,"y_max":80000,"apply_to":"all_samples"}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":["Cells"],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":160000,"apply_to":"all_samples"}"#));
+    let cert = dir.join("cert.json");
+    let saved = app.run_tool("save_certificate", &j(&format!(r#"{{"path":{}}}"#, Json::Str(cert.display().to_string()).write())));
+    assert!(!saved.is_error && saved.text.contains("2 sample(s) and 4 population count(s)"), "{}", saved.text);
+    // the same files: verified, through the agent's command (in a session of its own) and directly
+    let v = app.run_tool("verify_certificate", &j(&format!(r#"{{"path":{}}}"#, Json::Str(cert.display().to_string()).write())));
+    assert!(v.text.contains("all 4 population counts reproduce exactly") && v.text.trim_end().ends_with("VERIFIED") && !v.text.contains("NOT VERIFIED"), "{}", v.text);
+    assert_eq!(app.session.samples().len(), 2, "the open analysis is untouched");
+    // moved data: found with data_folder
+    let moved = dir.join("moved");
+    std::fs::create_dir_all(&moved).unwrap();
+    for f in &files {
+        std::fs::rename(f, moved.join(f.file_name().unwrap())).unwrap();
+    }
+    let mut fresh = App::new();
+    fresh.set_headless();
+    assert!(!fresh.verify_certificate(&cert, None).unwrap().ok, "the files are gone from where the certificate says");
+    let mut fresh = App::new();
+    fresh.set_headless();
+    let ok = fresh.verify_certificate(&cert, Some(&moved)).unwrap();
+    assert!(ok.ok, "{}", ok.report);
+    // an edited count: the digest catches it
+    let text = std::fs::read_to_string(&cert).unwrap();
+    let edited = dir.join("edited.json");
+    let i = text.find("\"count\":").unwrap() + 8;
+    let end = i + text[i..].find(|c: char| !c.is_ascii_digit() && c != '.').unwrap();
+    std::fs::write(&edited, format!("{}{}{}", &text[..i], text[i..end].parse::<f64>().unwrap() as i64 + 1, &text[end..])).unwrap();
+    let mut fresh = App::new();
+    fresh.set_headless();
+    let bad = fresh.verify_certificate(&edited, Some(&moved)).unwrap();
+    assert!(!bad.ok && bad.report.contains("changed after it was written") && bad.report.contains("1 of 4 population counts differ"), "{}", bad.report);
+    // a changed file: its hash fails and no counts are recomputed
+    let b = moved.join("b.fcs");
+    let mut bytes = std::fs::read(&b).unwrap();
+    let last = bytes.len() - 10;
+    bytes[last] ^= 0x55;
+    std::fs::write(&b, bytes).unwrap();
+    let mut fresh = App::new();
+    fresh.set_headless();
+    let bad = fresh.verify_certificate(&cert, Some(&moved)).unwrap();
+    assert!(!bad.ok && bad.report.contains("FAIL  b.fcs") && bad.report.contains("is a different file") && bad.report.contains("PASS  a.fcs"), "{}", bad.report);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan E3: a file cut short in its DATA segment opens with its complete events, and the repair is said on opening,
+/// in fcs_diagnostics and in the session's notes.
+#[test]
+fn a_cut_short_fcs_file_opens_and_says_what_was_repaired() {
+    let dir = std::env::temp_dir().join(format!("sf-cut-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let params: Vec<sf_fcs::Param> = ["FSC-A", "SSC-A"].iter().map(|n| sf_fcs::Param { name: n.to_string(), stain: String::new(), range: 262_144.0, bits: 32, exponent: "0,0".into() }).collect();
+    let ev: Vec<f32> = (0..2000).map(|i| (i * 37 % 1000) as f32 * 100.0).collect();
+    let mut bytes = sf_fcs::write_fcs(&params, &ev, &[]).unwrap();
+    bytes.truncate(bytes.len() - 8 * 250 - 3); // 250 events and 3 bytes of the next one gone
+    let p = dir.join("cut.fcs");
+    std::fs::write(&p, bytes).unwrap();
+    let mut app = App::new();
+    app.set_headless();
+    let out = app.run_tool("open_files", &j(&format!(r#"{{"paths":[{}]}}"#, Json::Str(p.display().to_string()).write())));
+    assert!(!out.is_error && out.text.contains("Repaired on reading: cut.fcs (FCS-R3)"), "{}", out.text);
+    assert_eq!(app.session.sample(0).n_events, 1000 - 250 - 1);
+    let d = app.run_tool("fcs_diagnostics", &j(r#"{"sample":0}"#));
+    assert!(d.text.contains("File repaired on reading, FCS-R3") && d.text.contains("749 of the 1000 events"), "{}", d.text);
+    assert!(app.session.log.iter().any(|l| l.contains("cut.fcs: FCS-R3")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan E10: a GatingML strategy written by FlowKit, applied through apply_gating_template, gives FlowKit's counts
+/// in the app.
+#[test]
+fn a_gatingml_strategy_from_flowkit_applies_with_flowkits_counts() {
+    let fcs = sf_fcs::test_assets().join("fcs/multi stain/AF700 alone.fcs");
+    if !fcs.is_file() {
+        eprintln!("SKIPPED: fixture missing");
+        return;
+    }
+    let xml = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../sf-gating/tests/data/gatingml_import_flowkit.xml"));
+    let counts = std::fs::read_to_string(xml.with_file_name("gatingml_import_flowkit_counts.txt")).unwrap();
+    let mut app = App::new();
+    app.set_headless();
+    app.load_files(&[fcs]);
+    let out = app.run_tool("apply_gating_template", &j(&format!(r#"{{"path":{}}}"#, Json::Str(xml.display().to_string()).write())));
+    assert!(!out.is_error && out.text.contains("14 population(s) added") && !out.text.contains("skipped"), "{}", out.text);
+    let t = app.session.tree(0).clone();
+    for l in counts.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+        let (name, want) = l.rsplit_once(' ').unwrap();
+        let k = t.self_and_descendants(GateTree::ROOT).unwrap().into_iter().find(|&k| t.name(k).ok() == Some(name)).unwrap();
+        assert_eq!(app.session.count(0, k), want.parse::<usize>().unwrap(), "{name}");
+    }
+    // one undo step takes the whole strategy back
+    app.run_tool("undo", &j(r#"{"sample":0}"#));
+    assert!(app.session.tree(0).children(GateTree::ROOT).unwrap().is_empty());
+}
+
+/// Plan D5: a walk of one detector over six voltages, the same dim bead each time (signal ~ V^7 over fixed noise),
+/// read through the tool from each file's $PnV; one file with no voltage is named, not used.
+#[test]
+fn voltage_walk_reads_pnv_and_finds_the_plateau() {
+    let mut rng = sf_core::rng::Rng::new(9);
+    let mut gauss = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        ((-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()) as f32
+    };
+    let mut app = App::new();
+    for volts in ["400", "450", "500", "550", "600", "650", "700", ""] {
+        let v: f64 = volts.parse().unwrap_or(500.0);
+        let signal = (200.0 * (v / 400.0).powi(7)) as f32;
+        let ev: Vec<f32> = (0..5_000).flat_map(|_| [50_000.0, signal * (1.0 + 0.04 * gauss()) + 40.0 * gauss()]).collect();
+        let mut s = LoadedSample::synthetic(&format!("walk_{}.fcs", if volts.is_empty() { "none" } else { volts }), &["FSC-A", "PE-A"], vec![262_144.0; 2], ev);
+        for (k, val) in [("$PAR", "2"), ("$P1N", "FSC-A"), ("$P2N", "PE-A"), ("$P1V", "300"), ("$P2V", volts)] {
+            if !val.is_empty() {
+                s.keywords.insert(k.into(), val.into());
+            }
+        }
+        app.session.add_sample(s);
+    }
+    app.set_headless();
+    let r = app.run_tool("voltage_walk", &j(r#"{"channel":"PE-A"}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Minimum voltage on the plateau: 600 V."), "{}", r.text);
+    assert!(r.text.contains("Not used: 7 (walk_none.fcs: no $PnV for PE-A)"), "{}", r.text);
+    // a walk over two voltages says why it cannot recommend one
+    let two = app.run_tool("voltage_walk", &j(r#"{"channel":"PE-A","samples":[0,1]}"#));
+    assert!(!two.is_error && two.text.contains("No voltage can be recommended") && two.text.contains("at least 3"), "{}", two.text);
+}
+
+/// Plan D6 through the tool: the options reach the fit and the answer says which model ran and how much was debris.
+#[test]
+fn run_cell_cycle_takes_the_model_options_and_reports_debris() {
+    let mut rng = sf_core::rng::Rng::new(21);
+    let mut ev: Vec<f32> = Vec::new();
+    for _ in 0..40_000 {
+        let u = rng.next_f64();
+        let n = {
+            let (a, b) = (rng.next_f64().max(1e-300), rng.next_f64());
+            (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+        };
+        let dna = if u < 0.1 { -60.0 * (1.0 - rng.next_f64()).ln() } else if u < 0.6 { 200.0 + 9.0 * n } else if u < 0.8 { 400.0 + 16.0 * n } else { 200.0 + 200.0 * rng.next_f64() + 9.0 * n };
+        ev.extend([50_000.0, dna as f32]);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("dna.fcs", &["FSC-A", "DAPI-A"], vec![1024.0, 1024.0], ev));
+    app.set_headless();
+    let r = app.run_tool("run_cell_cycle", &j(r#"{"channel":"DAPI-A","free_ratio":true,"poisson_weights":true,"s_phase":"quadratic","debris":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Dean-Jett-Fox model with free G2/G1 ratio, Poisson weights, quadratic S, debris"), "{}", r.text);
+    assert!(r.text.contains("of the cells; debris "), "{}", r.text);
+    let plain = app.run_tool("run_cell_cycle", &j(r#"{"channel":"DAPI-A"}"#));
+    assert!(!plain.is_error && plain.text.contains("(Dean-Jett-Fox model, ") && !plain.text.contains("debris "), "{}", plain.text);
+}
+
+/// Plan D8 through run_qc: a stretch of the run where one detector's signal moves is removed by method peacoqc,
+/// and the kept events become the QC pass population in one undo step.
+#[test]
+fn run_qc_peacoqc_removes_an_unstable_stretch_and_gates_the_rest() {
+    let mut rng = sf_core::rng::Rng::new(31);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let n = 60_000;
+    let mut ev: Vec<f32> = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let drift = if (20_000..24_000).contains(&i) { 4.0 } else { 1.0 };
+        ev.extend([i as f32 / 100.0, (60_000.0 + 8_000.0 * normal()) as f32, (2_000.0 * drift * (1.0 + 0.15 * normal())) as f32, (500.0 * (1.0 + 0.2 * normal())) as f32]);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("run.fcs", &["Time", "FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 4], ev));
+    app.set_headless();
+    let r = app.run_tool("run_qc", &j(r#"{"method":"peacoqc","create_gate":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    // the isolation tree (enough bins here) or the MAD step takes the moved stretch
+    assert!(r.text.contains("by the isolation tree") || r.text.contains("unstable: PE-A"), "{}", r.text);
+    let pass = app.node_at(0, &["QC pass".to_string()]).unwrap();
+    let kept = app.session.count(0, pass);
+    assert!((55_000..=56_500).contains(&kept), "kept {kept}: {}", r.text);
+    let u = app.run_tool("undo", &j(r#"{"sample":0}"#));
+    assert!(!u.is_error && app.node_at(0, &["QC pass".to_string()]).is_err(), "{}", u.text);
+    let bad = app.run_tool("run_qc", &j(r#"{"method":"cleanall"}"#));
+    assert!(bad.is_error && bad.text.contains("'score' (default), 'streamflow', 'peacoqc', 'flowai', 'flowcut' or 'flowclean'"), "{}", bad.text);
+}
+
+/// run_qc methods flowcut and flowclean: flowCut cleans the sharp burst in one detector and reports its tests;
+/// flowClean says plainly why it cannot run on two fluorescence channels (too few phenotypes).
+#[test]
+fn run_qc_flowcut_and_flowclean_report_what_they_did() {
+    let mut rng = sf_core::rng::Rng::new(33);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let n = 60_000;
+    let mut ev: Vec<f32> = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let burst = if (30_000..31_000).contains(&i) { 6.0 } else { 1.0 };
+        ev.extend([i as f32 / 1000.0, (60_000.0 + 8_000.0 * normal()) as f32, (2_000.0 * burst * (1.0 + 0.15 * normal())) as f32, (500.0 * (1.0 + 0.2 * normal())) as f32]);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("run.fcs", &["Time", "FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 4], ev));
+    app.set_headless();
+    let r = app.run_tool("run_qc", &j(r#"{"method":"flowcut","create_gate":true}"#));
+    assert!(!r.is_error && r.text.contains("failed a test"), "{}", r.text);
+    let pass = app.node_at(0, &["QC pass".to_string()]).unwrap();
+    let kept = app.session.count(0, pass);
+    assert!((58_000..=59_200).contains(&kept), "kept {kept}: {}", r.text);
+    let c = app.run_tool("run_qc", &j(r#"{"method":"flowclean"}"#));
+    assert!(!c.is_error && c.text.contains("not run: only") && c.text.contains("phenotypes"), "{}", c.text);
+}
+
+/// The QC screen's Cleaning view: the same mask as run_qc with the same method, the removed burst shaded in the
+/// trace (events per second once $TIMESTEP says Time is in seconds), and every method draws in both themes.
+#[test]
+fn the_cleaning_view_shows_what_run_qc_removes_over_the_run() {
+    let mut rng = sf_core::rng::Rng::new(33);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let n = 60_000;
+    let mut ev: Vec<f32> = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let burst = if (30_000..31_000).contains(&i) { 6.0 } else { 1.0 };
+        ev.extend([i as f32 / 1000.0, (60_000.0 + 8_000.0 * normal()) as f32, (2_000.0 * burst * (1.0 + 0.15 * normal())) as f32, (500.0 * (1.0 + 0.2 * normal())) as f32]);
+    }
+    let mut s = LoadedSample::synthetic("run.fcs", &["Time", "FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 4], ev);
+    s.keywords.insert("$TIMESTEP".into(), "1".into());
+    let mut app = App::new();
+    app.session.add_sample(s);
+    app.set_headless();
+    let r = app.run_tool("run_qc", &j(r#"{"method":"flowcut","create_gate":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let kept_by_tool = app.session.count(0, app.node_at(0, &["QC pass".to_string()]).unwrap());
+    app.qc.picked = Some(0);
+    app.qc.clean_method = 2;
+    app.qc_clean_picked();
+    let (si, m, res) = app.qc.cleaned.clone().unwrap();
+    let (keep, detail, trace) = res.unwrap();
+    assert_eq!((si, m), (0, 2));
+    assert_eq!(keep.iter().filter(|k| **k).count(), kept_by_tool, "screen and run_qc agree: {detail}");
+    assert!(trace.seconds && trace.x.len() == 300, "Time in seconds, 300 stretches");
+    assert!((trace.rate[150] - 1000.0).abs() < 60.0, "1,000 events per second: {}", trace.rate[150]);
+    // the burst (30-31 s) is the shaded part; stretches far from it keep everything
+    let burst: Vec<usize> = (0..300).filter(|&b| (30.0..31.0).contains(&trace.x[b])).collect();
+    assert!(burst.iter().all(|&b| trace.removed[b] > 0.5), "{:?}", burst.iter().map(|&b| trace.removed[b]).collect::<Vec<_>>());
+    assert!(trace.removed[..120].iter().chain(&trace.removed[180..]).all(|&r| r == 0.0));
+    let pe = &trace.channels.iter().find(|c| c.0 == "PE-A").unwrap().1;
+    assert!(pe[burst[0]] > pe[100] + 1.0, "the burst shows in the PE-A medians");
+    let ctx = egui::Context::default();
+    app.set_module(Module::Qc);
+    app.qc.view = qc_view::QcView::Cleaning;
+    for method in 0..4 {
+        app.qc.clean_method = method;
+        app.qc_clean_picked();
+        for dark in [false, true] {
+            theme::apply(&ctx, dark);
+            assert!(!frame(&mut app, &ctx).shapes.is_empty(), "method {method} drew nothing");
+        }
+    }
+}
+
+/// run_qc method flowai: a shift in one detector for events 20,000-24,000. StreamFLOW rules (default) remove only
+/// that stretch; the paper's rules keep the longest stretch with no changepoint (24,000 onwards) and so also drop the
+/// good events before the shift. Without $TIMESTEP the flow-rate check says why it did not run.
+#[test]
+fn run_qc_flowai_keeps_the_longest_stable_stretch() {
+    let mut rng = sf_core::rng::Rng::new(32);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let n = 60_000;
+    let mut ev: Vec<f32> = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let drift = if (20_000..24_000).contains(&i) { 4.0 } else { 1.0 };
+        ev.extend([i as f32 / 1000.0, (60_000.0 + 8_000.0 * normal()) as f32, (2_000.0 * drift * (1.0 + 0.15 * normal())) as f32, (500.0 * (1.0 + 0.2 * normal())) as f32]);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("run.fcs", &["Time", "FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 4], ev));
+    app.set_headless();
+    let r = app.run_tool("run_qc", &j(r#"{"method":"flowai","create_gate":true}"#));
+    assert!(!r.is_error && r.text.contains("StreamFLOW rules"), "{}", r.text);
+    assert!(r.text.contains("flow rate not checked: no $TIMESTEP") && r.text.contains("changepoints in PE-A"), "{}", r.text);
+    let pass = app.node_at(0, &["QC pass".to_string()]).unwrap();
+    let kept = app.session.count(0, pass);
+    // 4,000 shifted events (to the nearest 500-event bin) and about 1 % by the dynamic-range check
+    assert!((54_500..=56_000).contains(&kept), "kept {kept}: {}", r.text);
+    let r = app.run_tool("run_qc", &j(r#"{"method":"flowai","rules":"paper","create_gate":true}"#));
+    assert!(!r.is_error && r.text.contains("the paper's rules") && r.text.contains("changepoints in PE-A"), "{}", r.text);
+    let kept = app.session.count(0, pass);
+    assert!((35_000..=36_000).contains(&kept), "kept {kept}: {}", r.text);
+    assert!(app.run_tool("run_qc", &j(r#"{"method":"flowai","rules":"best"}"#)).is_error);
+    let only_range = app.run_tool("run_qc", &j(r#"{"method":"flowai","checks":["range"]}"#));
+    assert!(!only_range.is_error && !only_range.text.contains("signal"), "{}", only_range.text);
+    let bad = app.run_tool("run_qc", &j(r#"{"method":"flowai","checks":["speed"]}"#));
+    assert!(bad.is_error, "{}", bad.text);
+}
+
+/// Plan G4: a differentiation path where one marker falls and another rises; pseudotime from the high end of the
+/// first orders them, the stages become populations in one undo step, and a missing root is refused.
+#[test]
+fn run_pseudotime_orders_a_trajectory_and_makes_stage_populations() {
+    let mut rng = sf_core::rng::Rng::new(41);
+    let normal = |r: &mut sf_core::rng::Rng| {
+        let (u, v) = (r.next_f64().max(1e-300), r.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let mut r2 = sf_core::rng::Rng::new(42);
+    let mut ev: Vec<f32> = Vec::new();
+    for _ in 0..6_000 {
+        let t = rng.next_f64();
+        // in arcsinh(x/150) units the path runs 5 -> 1 on PE and 1 -> 5 on APC, with a bend on FITC
+        let pe = 150.0 * (5.0 - 4.0 * t + 0.15 * normal(&mut r2)).sinh();
+        let apc = 150.0 * (1.0 + 4.0 * t + 0.15 * normal(&mut r2)).sinh();
+        let fitc = 150.0 * (1.0 + 3.0 * (std::f64::consts::PI * t).sin() + 0.15 * normal(&mut r2)).sinh();
+        ev.extend([50_000.0, pe as f32, apc as f32, fitc as f32]);
+    }
+    let mut app = App::new();
+    app.session.add_sample(LoadedSample::synthetic("path.fcs", &["FSC-A", "PE-A", "APC-A", "FITC-A"], vec![262_144.0; 4], ev));
+    app.set_headless();
+    let r = app.run_tool("run_pseudotime", &j(r#"{"markers":["PE-A","APC-A","FITC-A"],"root_marker":"PE-A","root_end":"high","create_populations":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let rho = |m: &str| -> f64 { r.text.lines().find(|l| l.trim_start().starts_with(m)).and_then(|l| l.split_whitespace().last()).and_then(|v| v.parse().ok()).unwrap() };
+    assert!(rho("PE-A") < -0.95 && rho("APC-A") > 0.95, "{}", r.text);
+    let pops: Vec<usize> = (1..=5).map(|k| app.session.count(0, app.node_at(0, &[format!("Pseudotime {k}")]).unwrap())).collect();
+    assert_eq!(pops.iter().sum::<usize>(), 6_000, "{pops:?}");
+    assert!(pops.iter().all(|&c| c == 1_200), "{pops:?}");
+    let u = app.run_tool("undo", &j(r#"{"sample":0}"#));
+    assert!(!u.is_error && app.node_at(0, &["Pseudotime 1".to_string()]).is_err(), "{}", u.text);
+    let no_root = app.run_tool("run_pseudotime", &j(r#"{"markers":["PE-A","APC-A"]}"#));
+    assert!(no_root.is_error && no_root.text.contains("give the root"), "{}", no_root.text);
+}
+// ---- Activity and Jobs (the bottom dock's tabs) ----------------------------------------------------
+
+/// One agent call the way the window's inbox runs it: numbered, run under its step, logged with what it changed.
+fn agent_call(app: &mut App, tool: &str, input: &str) -> crate::assist::ToolOutput {
+    let seq = app.session.undo_seq();
+    let step = Some(app.agent.next_step());
+    let out = crate::jobs::with_origin(step, || app.run_tool(tool, &j(input)));
+    app.log_agent(tool, input, &out, seq);
+    out
+}
+
+fn two_samples() -> App {
+    let mut app = app_with_sample();
+    let mut rng = Rng::new(5);
+    let events = (0..1000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, 1.0, 2.0]).collect();
+    app.session.add_sample(LoadedSample::synthetic("u.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    app
+}
+
+/// Every piece of text drawn in a frame.
+fn drawn_text(out: &egui::FullOutput) -> Vec<String> {
+    fn walk(s: &egui::Shape, acc: &mut Vec<String>) {
+        match s {
+            egui::Shape::Text(t) => acc.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, acc)),
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for c in &out.shapes {
+        walk(&c.shape, &mut acc);
+    }
+    acc
+}
+
+const CELLS: &str = r#"{"sample":0,"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":0,"x_max":100000,"y_min":0,"y_max":50000}"#;
+const SMALL: &str = r#"{"sample":0,"parent":["Cells"],"name":"Small","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":30000}"#;
+const OTHER: &str = r#"{"sample":1,"parent":[],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":100000,"x_max":200000}"#;
+
+#[test]
+fn agent_steps_are_numbered_with_their_kind_and_the_samples_they_changed() {
+    let mut app = two_samples();
+    assert!(!agent_call(&mut app, "create_gate", CELLS).is_error);
+    assert!(!agent_call(&mut app, "get_gating_tree", "{}").is_error);
+    assert!(!agent_call(&mut app, "create_gate", OTHER).is_error);
+    let rows: Vec<(usize, &str, crate::assist::modes::Kind, Vec<(usize, usize)>)> = app.ai.activity.iter().map(|a| (a.n, a.command.as_str(), a.kind, a.touched.clone())).collect();
+    use crate::assist::modes::Kind;
+    assert_eq!(rows, vec![(1, "create_gate", Kind::Edit, vec![(0, 1)]), (2, "get_gating_tree", Kind::Read, vec![]), (3, "create_gate", Kind::Edit, vec![(1, 1)])]);
+    assert_eq!(app.agent_line().as_deref(), Some("Agent · step 3 create_gate"));
+    // wait_for_job polls job_status every second: one row, not one per poll
+    agent_call(&mut app, "job_status", r#"{"job":"x"}"#);
+    agent_call(&mut app, "job_status", r#"{"job":"x"}"#);
+    assert_eq!(app.ai.activity.len(), 4);
+    assert_eq!(app.agent.next_step(), 5);
+}
+
+#[test]
+fn undoing_a_step_takes_later_steps_on_the_same_samples_with_it_and_restore_puts_the_tree_back() {
+    let mut app = two_samples();
+    agent_call(&mut app, "create_gate", CELLS); // 1, sample 0
+    agent_call(&mut app, "get_gating_tree", "{}"); // 2, reads only
+    agent_call(&mut app, "create_gate", OTHER); // 3, sample 1
+    agent_call(&mut app, "create_gate", SMALL); // 4, sample 0, under step 1's gate
+    assert!(app.undo_plan(2).is_none(), "a read changed nothing");
+    let plan = app.undo_plan(1).unwrap();
+    assert_eq!((plan.steps.clone(), plan.pops.clone(), plan.by_hand), (vec![1, 4], vec![(0, 2)], 0), "step 4 depends on it, step 3 does not");
+    let before = format!("{:?}", app.session.tree(0));
+    assert!(app.undo_step(1));
+    assert!(app.session.tree(0).find(&["Cells"]).is_none());
+    assert!(app.session.tree(1).find(&["Big"]).is_some(), "the other sample keeps step 3");
+    assert!(app.ai.activity.iter().filter(|a| a.undone).map(|a| a.n).eq([1, 4]));
+    assert!(app.status.contains("Undid step 1 and 1 later step"), "{}", app.status);
+    assert!(app.undo_plan(1).is_none(), "already undone");
+    assert_eq!(app.restore_blocked(1), None);
+    assert!(app.restore_step(1));
+    assert_eq!(format!("{:?}", app.session.tree(0)), before, "the gating tree is back exactly");
+    assert!(app.ai.activity.iter().all(|a| !a.undone));
+    // undone again after the restore, it still takes both
+    assert_eq!(app.undo_plan(1).unwrap().pops, vec![(0, 2)]);
+}
+
+#[test]
+fn a_change_by_hand_is_counted_and_a_new_edit_blocks_restore() {
+    let mut app = two_samples();
+    agent_call(&mut app, "create_gate", CELLS);
+    app.run_tool("create_gate", &j(SMALL)); // the user's own change, not an agent step
+    let plan = app.undo_plan(1).unwrap();
+    assert_eq!((plan.pops.clone(), plan.by_hand), (vec![(0, 2)], 1));
+    assert!(app.undo_step(1));
+    assert!(app.status.contains("1 change made by hand"), "{}", app.status);
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"New","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":5000}"#));
+    assert!(app.restore_blocked(1).unwrap().contains("redo history is gone"));
+    assert!(!app.restore_step(1));
+    assert!(app.session.tree(0).find(&["Cells"]).is_none(), "nothing was redone");
+    // undone with Ctrl+Z instead of the tab: Restore points at Ctrl+Y
+    agent_call(&mut app, "create_gate", OTHER);
+    assert!(app.session.undo(1));
+    assert!(app.restore_blocked(2).unwrap().contains("Ctrl+Y"));
+}
+
+#[test]
+fn every_screen_has_activity_and_jobs_in_its_bottom_dock() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.open_tab(0, GateTree::ROOT).unwrap();
+    agent_call(&mut app, "create_gate", CELLS);
+    let all: Vec<Module> = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied()).collect();
+    for m in all {
+        app.set_module(m);
+        settle(&mut app, &ctx);
+        let own = app.own_bottom();
+        assert_eq!(app.bottom_tab(), if own.is_some() { agent_dock::Tab::Own } else { agent_dock::Tab::Activity }, "{m:?}");
+        app.open_activity(None);
+        frame(&mut app, &ctx);
+        let text = drawn_text(&frame(&mut app, &ctx));
+        assert!(text.iter().any(|t| t == "Activity (1)"), "{m:?} has no Activity tab: {text:?}");
+        assert!(text.iter().any(|t| t == "Jobs" || t.starts_with("Jobs (")), "{m:?} has no Jobs tab");
+        assert!(text.iter().any(|t| t.contains("create_gate")), "{m:?} does not list the step");
+        if let Some(title) = own {
+            assert!(text.iter().any(|t| t == title), "{m:?} lost its own bottom tab {title}");
+        }
+    }
+    // the workstation's own bottom panel is still what it opens on
+    let mut fresh = app_with_sample();
+    fresh.set_module(Module::Workstation);
+    assert_eq!(fresh.own_bottom(), Some("Statistics table"));
+    assert_eq!(fresh.bottom_tab(), agent_dock::Tab::Own);
+}
+
+#[test]
+fn the_agent_badge_opens_activity_and_says_the_session_mode() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let text = drawn_text(&frame(&mut app, &ctx));
+    let idle = if app.ai.enabled { "Agent" } else { "Agent off" };
+    assert!(text.iter().any(|t| t == idle), "{text:?}");
+    agent_call(&mut app, "create_gate", CELLS);
+    app.agent.mode = Some(crate::assist::modes::Mode::Audit);
+    app.open_activity(Some(1));
+    frame(&mut app, &ctx);
+    let text = drawn_text(&frame(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.contains("1 step")), "the badge counts steps: {text:?}");
+    assert!(text.iter().any(|t| t == "Session mode: audit"), "{text:?}");
+    assert!(text.iter().any(|t| t.contains("Undo this step")), "the selected step offers undo");
+}
+
+#[test]
+fn an_agents_analysis_replays_on_other_data_from_its_saved_log() {
+    use sf_core::json::Json;
+    let mut app = app_with_sample();
+    app.ai.client = Some("test-agent 1.0".into());
+    agent_call(&mut app, "create_gate", CELLS);
+    agent_call(&mut app, "set_marker", r#"{"channel":"CD3-A","marker":"CD3"}"#);
+    agent_call(&mut app, "create_gate", r#"{"sample":0,"parent":["Cells"],"name":"CD3+","type":"interval","x_channel":"CD3","x_min":10000,"x_max":20000}"#);
+    agent_call(&mut app, "population_stats", r#"{"populations":[["Cells"]],"metrics":["count"]}"#);
+    assert!(agent_call(&mut app, "create_gate", r#"{"parent":["Nope"],"name":"X","type":"interval","x_channel":"CD3","x_min":0,"x_max":1}"#).is_error);
+    let dir = std::env::temp_dir().join(format!("sf-replay-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("run1.md");
+    let path = Json::Str(log.display().to_string()).write();
+    let saved = agent_call(&mut app, "save_analysis_log", &format!(r#"{{"path":{path}}}"#));
+    assert!(!saved.is_error, "{}", saved.text);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains(crate::assist::replay::FENCE) && text.contains("AI agents in this session (as their MCP clients named themselves): test-agent 1.0"), "{text}");
+    let listed = app.run_tool("read_analysis_steps", &j(&format!(r#"{{"path":{path}}}"#)));
+    let steps = listed.data.as_ref().and_then(|d| d.get("steps")).and_then(Json::as_arr).map(|a| a.len());
+    assert_eq!(steps, Some(5), "every agent call but the log itself: {}", listed.text);
+    assert_eq!(app.workspace_document().get("agent_steps").and_then(Json::as_arr).map(|a| a.len()), Some(5), "the workspace keeps them too");
+    // other data (another seed), replayed headless as `streamflow run --steps run1.md` does
+    let mut other = App::new();
+    let mut rng = Rng::new(9);
+    let events = (0..2500).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (rng.next_f64() * 20_000.0 - 500.0) as f32, (rng.next_f64() * 20_000.0 - 500.0) as f32]).collect();
+    other.session.add_sample(LoadedSample::synthetic("u.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    let cmds = crate::cli::parse_run(&[format!("--steps"), log.display().to_string()]).unwrap().1;
+    let (out, code) = crate::cli::run_commands(&mut other, &cmds, None, None);
+    assert_eq!(code, 0, "{out}");
+    assert!(other.session.tree(0).find(&["Cells", "CD3+"]).is_some(), "the gates are made again on the new sample, the marker named first: {out}");
+    assert_eq!(other.session.marker("CD3-A").map(|m| m.to_string()), Some("CD3".to_string()));
+    assert!(out.contains("3 ran, 0 failed, 2 skipped") && out.contains("skipped: it failed when it was first run") && out.contains("then: ") && out.contains("now: "), "{out}");
+    // a replay with 'files' needs an empty workspace (sample numbers count from the first file)
+    let again = other.run_tool("replay_analysis", &j(&format!(r#"{{"path":{path},"files":["C:/x.fcs"]}}"#)));
+    assert!(again.is_error && again.text.contains("empty workspace"), "{}", again.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ask_before_each_change_holds_an_agents_changes_until_the_user_decides() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let dir = std::env::temp_dir().join(format!("sf-propose-{}", crate::assist::bridge::new_token()));
+    let server = crate::assist::bridge::Server::start_in(app.ai.hub(), Some(dir.clone())).unwrap();
+    // the session asks before each change: the gate is held, a look is not
+    let d2 = dir.clone();
+    let agent = std::thread::spawn(move || {
+        let mut c = crate::assist::bridge::Client::connect(Some(d2)).unwrap();
+        c.mode = Some(crate::assist::modes::Mode::Propose);
+        c.client_info = Some("test-agent 1.0".into());
+        let held = c.call("create_gate", &j(CELLS)).unwrap();
+        let look = c.call("get_overview", &j("{}")).unwrap();
+        (held, look)
+    });
+    while !agent.is_finished() {
+        frame(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let (held, look) = agent.join().unwrap();
+    assert_eq!(crate::assist::mcp::pending_proposal(&held), Some(1.0), "{}", held.text);
+    assert!(!look.is_error && look.data.is_some(), "a look goes ahead, with its numbers: {}", look.text);
+    assert!(app.session.tree(0).find(&["Cells"]).is_none(), "nothing changed before the user decided");
+    assert_eq!(app.pending_proposals(), 1);
+    let text = drawn_text(&frame(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "An AI agent asks to make a change") && text.iter().any(|t| t == "Accept") && text.iter().any(|t| t.contains("test-agent 1.0")), "{text:?}");
+    // the agent's server asks; the user accepts; the next ask returns the command's own answer
+    let status = app.proposal_request(&j(r#"{"proposal":1}"#));
+    assert_eq!(status.data.as_ref().and_then(|d| d.get("state")).and_then(sf_core::json::Json::as_str), Some("pending"));
+    assert!(app.decide_proposal(1, true));
+    assert!(app.session.tree(0).find(&["Cells"]).is_some() && app.session.can_undo(0), "accepted: run, one undo step");
+    let done = app.proposal_request(&j(r#"{"proposal":1}"#));
+    assert!(!done.is_error && done.text.contains("accepted") && done.text.contains("Cells"), "{}", done.text);
+    assert!(!app.decide_proposal(1, false), "decided once");
+    // the user's own switch holds changes from any session; a rejection carries the reason and changes nothing
+    app.set_ask_first(true);
+    let held = app.maybe_hold("delete_population", &j(r#"{"population":["Cells"]}"#), None, Some("test-agent 1.0".into())).expect("held by the user's switch");
+    assert!(held.text.contains("proposal 2"));
+    app.proposals.list.iter_mut().find(|p| p.id == 2).unwrap().reason = "keep the cells gate".into();
+    assert!(app.decide_proposal(2, false));
+    assert!(app.session.tree(0).find(&["Cells"]).is_some(), "rejected: nothing removed");
+    let no = app.proposal_request(&j(r#"{"proposal":2}"#));
+    assert!(no.is_error && no.text.contains("rejected") && no.text.contains("keep the cells gate"), "{}", no.text);
+    // a pending proposal the agent withdraws can no longer be accepted
+    app.maybe_hold("rename_population", &j(r#"{"population":["Cells"],"new_name":"X"}"#), None, None).unwrap();
+    assert!(app.proposal_request(&j(r#"{"proposal":3,"withdraw":true}"#)).text.contains("withdrawn"));
+    assert!(!app.decide_proposal(3, true) && app.session.tree(0).find(&["X"]).is_none());
+    // both decisions and the agent's name are in the Analysis Log
+    let log: Vec<&str> = app.journal.iter().map(|(_, m)| m.as_str()).collect();
+    assert!(log.iter().any(|m| m.starts_with("User accepted proposal 1 from the AI agent (test-agent 1.0)")), "{log:?}");
+    assert!(log.iter().any(|m| m.starts_with("Agent (test-agent 1.0) · create_gate")), "{log:?}");
+    assert!(log.iter().any(|m| m.starts_with("User rejected proposal 2") && m.contains("keep the cells gate")), "{log:?}");
+    app.set_ask_first(false);
+    assert!(app.maybe_hold("create_gate", &j(CELLS), None, None).is_none(), "switched off: applied at once");
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_range_gate_dialog_shows_the_count_before_the_gate_is_made_refuses_bad_settings_and_warns_on_a_negative_median() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let two = |app: &mut App| {
+        frame(app, &ctx);
+        drawn_text(&frame(app, &ctx))
+    };
+    // top 10 % of CD3-A: the preview counts 300 of 3,000 and the gate made keeps the same events
+    app.range_dlg = Some(super::range_gate::Dlg::new(0, GateTree::ROOT, "CD3-A"));
+    let text = two(&mut app);
+    assert!(text.iter().any(|t| t == "Range gate from percentiles") && text.iter().any(|t| t.starts_with("300 events · 10.00 % of the parent")), "{text:?}");
+    app.range_dlg.as_mut().unwrap().lo = 95.0;
+    app.range_dlg.as_mut().unwrap().hi = 90.0;
+    let text = two(&mut app);
+    assert!(text.iter().any(|t| t == "The From percentile must be below the To percentile."), "{text:?}");
+    app.range_dlg.as_mut().unwrap().hi = 100.0;
+    two(&mut app);
+    let name = app.range_dlg.as_ref().unwrap().name.clone();
+    assert_eq!(name, "CD3 P95-P100");
+    // Make gate, as the button does
+    let d = app.range_dlg.take().unwrap();
+    let scale = app.scale_of(0, "CD3-A");
+    let n = app.session.add_percentile_gate(0, GateTree::ROOT, &d.chan, &scale, d.lo, d.hi, &name).unwrap();
+    assert_eq!(app.session.count(0, n), 150);
+    // a tethered gate on a channel whose median is below zero: the dialog says the edge moved down
+    let mut rng = Rng::new(5);
+    let events = (0..2000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 40.0 - 52.0) as f32]).collect();
+    app.session.add_sample(LoadedSample::synthetic("neg.fcs", &["FSC-A", "BV421-A"], vec![262_144.0; 2], events));
+    let mut d = super::range_gate::Dlg::new(1, GateTree::ROOT, "BV421-A");
+    d.tethered = true;
+    app.range_dlg = Some(d);
+    let text = two(&mut app);
+    assert!(text.iter().any(|t| t.contains("at or below zero moves the edge down")), "{text:?}");
+    assert!(text.iter().any(|t| t == "Make gate"), "{text:?}");
+}
+
+#[test]
+fn a_waiting_change_can_go_to_the_activity_panel_and_its_window_can_be_closed_until_the_next_one() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.set_ask_first(true);
+    app.maybe_hold("create_gate", &j(CELLS), None, Some("test-agent 1.0".into())).expect("held");
+    let two = |app: &mut App| { frame(app, &ctx); drawn_text(&frame(app, &ctx)) };
+    let title = |t: &Vec<String>| t.iter().any(|t| t == "An AI agent asks to make a change");
+    let text = two(&mut app);
+    assert!(title(&text) && text.iter().any(|t| t == "Review in the Activity panel") && text.iter().any(|t| t == "1 waiting"), "{text:?}");
+    // closed with its x: the window goes, the change still waits (badge), until a newer change arrives
+    app.proposals.closed_at = Some(1);
+    let text = two(&mut app);
+    assert!(!title(&text) && text.iter().any(|t| t == "1 waiting"), "{text:?}");
+    app.maybe_hold("rename_population", &j(r#"{"population":["Cells"],"new_name":"X"}"#), None, None).unwrap();
+    assert!(title(&two(&mut app)), "a newer change shows the window again");
+    // "Review in the Activity panel": no window; the cards, with Accept, are in the Activity panel
+    app.proposals.docked = true;
+    app.open_activity(None);
+    let text = two(&mut app);
+    assert!(!title(&text), "docked: no floating window");
+    assert!(text.iter().any(|t| t == "Waiting for you") && text.iter().any(|t| t == "Accept") && text.iter().any(|t| t == "Show as a window"), "{text:?}");
+    assert!(app.decide_proposal(1, true) && app.session.tree(0).find(&["Cells"]).is_some());
+    app.set_ask_first(false);
+}
+
+#[test]
+fn the_session_mode_and_steps_arrive_over_the_local_link() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let dir = std::env::temp_dir().join(format!("sf-mode-{}", crate::assist::bridge::new_token()));
+    let server = crate::assist::bridge::Server::start_in(app.ai.hub(), Some(dir.clone())).unwrap();
+    let d2 = dir.clone();
+    let client = std::thread::spawn(move || {
+        let mut c = crate::assist::bridge::Client::connect(Some(d2)).unwrap();
+        c.mode = Some(crate::assist::modes::Mode::Targeted);
+        c.call("create_gate", &j(CELLS)).unwrap()
+    });
+    while !client.is_finished() {
+        frame(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!client.join().unwrap().is_error);
+    assert_eq!(app.agent.mode, Some(crate::assist::modes::Mode::Targeted));
+    let a = app.ai.activity.last().unwrap();
+    assert_eq!((a.n, a.touched.clone()), (1, vec![(0, 1)]));
+    assert!(app.undo_step(1) && app.session.tree(0).find(&["Cells"]).is_none(), "an agent step over the link undoes from the tab");
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn block_states_and_provenance_tags_draw_and_link_to_their_step() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    agent_call(&mut app, "create_gate", CELLS);
+    let mut retry = false;
+    let out = ctx.run(egui::RawInput { screen_rect: Some(screen()), ..Default::default() }, |c| {
+        egui::CentralPanel::default().show(c, |ui| {
+            for b in [agent_dock::Block::Loading("Running run_qc"), agent_dock::Block::Empty("Load a file first"), agent_dock::Block::Zero("No events"), agent_dock::Block::Error("bad channel")] {
+                retry |= agent_dock::block_state(ui, b);
+            }
+            app.prov_tag(ui, "create_gate", None, None, None);
+            app.prov_tag(ui, "run_clustering", Some("10:02"), Some("FlowSOM"), Some("k-means"));
+            agent_dock::no_engine_tag(ui);
+            agent_dock::predicted_word(ui, true);
+        });
+    });
+    assert!(!retry);
+    let text = drawn_text(&out);
+    for want in ["Running run_qc", "Load a file first", "No events", "bad channel", "Retry", "create_gate · step 1", "run_clustering · 10:02 · FlowSOM → k-means", "no engine", "PREDICTED"] {
+        assert!(text.iter().any(|t| t == want), "missing {want}: {text:?}");
+    }
+    let row = agent_dock::JobRow { time: String::new(), label: "x".into(), by: None, secs: 1.0, result: String::new(), ok: true, requested: Some("FlowSOM".into()), actual: Some("k-means".into()) };
+    assert!(row.fell_back());
+}
+
+/// Plan fuse step 3: the QC screen shows run_qc's numbers (score, margin, flow rate, slices, cause), lowest score
+/// first; its QC pass gate holds the events run_qc's create_gate keeps; the Instrument dock is fcs_diagnostics'
+/// text; the Levey-Jennings view is levey_jennings' target, SD and rejected runs; a view that cannot run says why.
+#[test]
+fn the_qc_screen_shows_the_qc_tools_numbers() {
+    let make = || {
+        let mut app = App::new();
+        let mut rng = Rng::new(31);
+        for s in 0..3 {
+            let mut ev: Vec<f32> = Vec::new();
+            let mut i = 0;
+            while ev.len() / 3 < 20_000 {
+                let t = rng.next_f64() * 1000.0;
+                i += 1;
+                if s == 1 && (400.0..450.0).contains(&t) && i % 10 != 0 {
+                    continue;
+                }
+                let fsc = if s == 1 && rng.next_f64() < 0.02 { 262_143.9 } else { 50_000.0 + 5000.0 * rng.next_f64() };
+                ev.extend([fsc as f32, (1000.0 * (0.8 + 0.4 * rng.next_f64()) + 30.0 * s as f64) as f32, t as f32]);
+            }
+            app.session.add_sample(LoadedSample::synthetic(&format!("q{s}.fcs"), &["FSC-A", "CD3-A", "Time"], vec![262_144.0, 262_144.0, 1000.0], ev));
+        }
+        app.set_headless();
+        app
+    };
+    let mut tool = make();
+    let r = tool.run_tool("run_qc", &j(r#"{"create_gate":true}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let mut app = make();
+    let ctx = egui::Context::default();
+    app.set_module(Module::Qc);
+    frame(&mut app, &ctx);
+    assert_eq!(app.qc_view_reason(qc_view::QcView::Library), Some("Needs an unmixing model (Spectral Unmixing) to compare with a saved library"));
+    assert!(app.qc_view_reason(qc_view::QcView::LeveyJennings).is_none() && app.qc_view_reason(qc_view::QcView::Limits).is_none());
+    app.qc.make_gate = true;
+    app.run_qc_screen();
+    let order: Vec<usize> = app.qc.scores.iter().map(|s| s.0).collect();
+    assert_eq!(order[0], 1, "lowest score first: {order:?}");
+    assert!(app.qc.scores.windows(2).all(|w| w[0].1.score <= w[1].1.score));
+    assert_eq!(app.qc.picked, Some(1));
+    for (si, q) in &app.qc.scores {
+        let line = r.text.lines().find(|l| l.trim_start().starts_with(&format!("sample {si} "))).unwrap();
+        let slices = if q.slow + q.fast > 0 { format!(" ({} slow / {} fast slices)", q.slow, q.fast) } else { String::new() };
+        let want = format!("score {:.0}; margin {:.2}%, flow rate {:.2}%{slices}", q.score, 100.0 * q.margin, 100.0 * q.flow);
+        assert!(line.contains(&want) && line.contains(&format!("main cause: {}", q.cause)), "screen {want} / {} vs tool {line}", q.cause);
+        let (a, b) = (app.session.tree(*si).find(&["QC pass"]).unwrap(), tool.session.tree(*si).find(&["QC pass"]).unwrap());
+        assert_eq!(app.session.count(*si, a), tool.session.count(*si, b), "QC pass of sample {si}");
+        assert!(q.keep.is_empty(), "the masks are dropped once used");
+    }
+    // every view draws, in both themes
+    for v in qc_view::QcView::ALL {
+        if app.qc_view_reason(v).is_none() {
+            app.qc.view = v;
+            for _ in 0..2 {
+                assert!(!frame(&mut app, &ctx).shapes.is_empty(), "{v:?} drew nothing");
+            }
+        }
+    }
+    app.qc.view = qc_view::QcView::Score;
+    // the Instrument dock starts folded (as in the demo); its text is made when it is drawn
+    app.set_dock(super::docks::Side::Right, true);
+    frame(&mut app, &ctx);
+    frame(&mut app, &ctx);
+    let d = tool.run_tool("fcs_diagnostics", &j(r#"{"sample":1}"#));
+    assert_eq!(app.qc.diag_text(), Some((1, d.text.as_str())), "the Instrument dock is fcs_diagnostics");
+    // Levey-Jennings over the three runs, median of CD3-A on All Events
+    let lj = app.lj_report(&[0, 1, 2], &[], &["CD3-A".to_string()], false, 3).unwrap();
+    let t = tool.run_tool("levey_jennings", &j(r#"{"samples":[0,1,2],"population":[],"channels":["CD3-A"]}"#));
+    assert!(!t.is_error, "{}", t.text);
+    let c = &lj.channels[0];
+    assert!(t.text.contains(&format!("target {} +/- {} (CV {:.1}%)", assistant_tools::fmt_val(c.mean), assistant_tools::fmt_val(c.sd), 100.0 * c.sd / c.mean.abs())), "{}", t.text);
+    assert_eq!(lj.rejected.is_empty(), t.text.contains("No run is rejected."));
+}
+
+/// Plan fuse step 4: the Compensation panels show compute_compensation's controls, condition number and spreading
+/// (the screen's Compute runs the tool itself); the Spectral Models tab is compare_unmixing's table and its Panel
+/// diagnostics tab is check_panel's dyes and measured spillover.
+#[test]
+fn the_compensation_and_spectral_panels_show_the_tools_numbers() {
+    let gated = || {
+        let mut app = comp_app();
+        app.set_headless();
+        app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":40000,"x_max":60000,"apply_to":"all_samples"}"#));
+        app
+    };
+    let mut app = gated();
+    app.comp.quick_pop = vec!["Cells".into()];
+    app.comp.method = 0;
+    let input = app.comp_compute_input();
+    app.comp_compute();
+    let mut tool = gated();
+    let t = tool.run_tool("compute_compensation", &input);
+    assert!(!t.is_error, "{}", t.text);
+    let r = app.comp.report.clone().expect("the screen keeps the tool's report");
+    assert_eq!(r.method, "refined");
+    assert_eq!(app.comp.matrix.as_ref().unwrap().spill, tool.comp.matrix.as_ref().unwrap().spill, "the screen's matrix is the tool's");
+    assert_eq!(r.controls.len(), 2);
+    for c in &r.controls {
+        let want = format!("sample {} ({}) on {}: {} of {} events used, {} positive above {}", c.sample, c.name, c.detector, c.n_clean, c.n_events, c.n_pos, assistant_tools::fmt_val(c.pos_min));
+        assert!(t.text.contains(&want) && t.text.contains(&format!("stain index {:.1}", c.stain_index)), "{want}\n{}", t.text);
+    }
+    let m = app.comp.matrix.clone().unwrap();
+    let q = assistant_comp::quality(&m.spill, m.detectors.len(), &m.detectors);
+    assert!(t.text.contains(&format!("Condition number {:.1} ({})", q.condition, assistant_comp::condition_word(q.condition))), "{}", t.text);
+    for (a, b, v) in r.spreading.as_ref().unwrap().iter().take(6) {
+        assert!(t.text.contains(&format!("{a} into {b} {v:.2}")), "{a} into {b} {v:.2}: {}", t.text);
+    }
+    let ctx = egui::Context::default();
+    app.set_module(Module::Compensation);
+    // a tall window, so the panels under the matrix are all on screen
+    let tall = |app: &mut App, ctx: &egui::Context| ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 2600.0))), ..Default::default() }, |c| app.show(c));
+    tall(&mut app, &ctx);
+    let text = drawn_text(&tall(&mut app, &ctx));
+    for want in ["Spillover estimate and quality", "made the matrix shown", "Controls", "FMO thresholds", "Applied matrix"] {
+        assert!(text.iter().any(|s| s == want), "missing {want}: {text:?}");
+    }
+    for c in &r.controls {
+        assert!(text.contains(&format!("{:.1}", c.stain_index)), "stain index {:.1} not drawn", c.stain_index);
+    }
+    assert!(text.contains(&format!("{:.1}", q.condition)));
+
+    // Spectral: needs the multi-stain fixtures
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED (spectral part): fixtures missing");
+        return;
+    }
+    let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "bv711 alone", "unstained", "multistain-bv421-pe-fitc-apc-bv711-AF700"].iter().map(|n| dir.join(format!("{n}.fcs"))).collect();
+    let mut app = App::new();
+    app.set_headless();
+    app.load_files(&files);
+    app.set_module(Module::Spectral);
+    frame(&mut app, &ctx);
+    let input = app.spectral_compare_input().with("max_events", sf_core::json::Json::Num(1500.0));
+    let u = app.run_tool("compare_unmixing", &input);
+    assert!(!u.is_error, "{}", u.text);
+    let c = app.spec.compare.clone().unwrap();
+    assert!(u.text.contains(&format!("{} tube(s)", c.tubes)) && u.text.contains(&c.verdict));
+    assert_eq!(c.rows.iter().filter(|r| r.recommended).count(), 1);
+    for row in &c.rows {
+        assert!(u.text.contains(&format!("  {}: {:.2}x the OLS spread; median offset from 0 up to {}", row.label, row.ratio, assistant_tools::fmt_val(row.offset))), "{}: {}", row.label, u.text);
+    }
+    app.set_dock(super::docks::Side::Right, true);
+    frame(&mut app, &ctx);
+    let text = drawn_text(&frame(&mut app, &ctx));
+    for want in ["Spread of absent dyes, relative to OLS", "Recommended"] {
+        assert!(text.iter().any(|s| s == want), "missing {want}: {text:?}");
+    }
+    for row in &c.rows {
+        assert!(text.contains(&format!("{:.2}", row.ratio)), "ratio {:.2} of {} not drawn", row.ratio, row.label);
+    }
+    // Panel diagnostics: check_panel on the same sample
+    app.spec.panel_tab = true;
+    let si = app.spectral_panel_sample();
+    assert_eq!(si, 7, "the stained sample, not a control");
+    let p = app.run_tool("check_panel", &j(&format!(r#"{{"sample":{si}}}"#)));
+    frame(&mut app, &ctx);
+    let text = drawn_text(&frame(&mut app, &ctx));
+    assert!(text.iter().any(|s| s == "Dyes on this panel"), "{text:?}");
+    let s = app.session.sample(si);
+    let chans: Vec<(String, Option<String>)> = s.base_channels().iter().map(|c| (c.clone(), app.session.marker(c))).collect();
+    let (matched, _) = crate::panel_check::conflicts(&chans, 30, None);
+    assert!(p.text.contains(&format!("{} channel(s) matched", matched.len())), "{}", p.text);
+    for x in &matched {
+        let (ch, f, e) = (&x.channel, &x.dye, x.em);
+        assert!(p.text.contains(&format!("{ch} = {f} ({e} nm)")), "{ch}: {}", p.text);
+        assert!(text.iter().any(|s| s == f) && text.contains(&format!("{e} nm")), "{f} not drawn");
+    }
+    for line in p.text.lines().filter(|l| l.contains(" into ") && l.trim_end().ends_with('%')) {
+        let pct = line.rsplit(": ").next().unwrap().trim_end_matches(" %").trim();
+        assert!(text.iter().any(|s| s == pct), "{pct} from '{line}' not drawn");
+    }
+}
+
+#[test]
+fn the_differential_panels_show_the_tools_numbers() {
+    use super::diff_view::{fmt_p, QUESTIONS};
+    use sf_core::json::Json;
+    // four donors, each a control and a treated sample; treatment raises the CD3+ share and pSTAT5 inside CD3+ cells;
+    // three index populations under All Events for the composition question
+    let base = [0.20, 0.35, 0.25, 0.40];
+    let mut app = App::new();
+    for s in 0..8 {
+        let (donor, treated) = (s / 2, s % 2 == 1);
+        let share = base[donor] * if treated { 1.25 } else { 1.0 };
+        let mut rng = Rng::new(900 + s as u64);
+        let n = 1200usize;
+        let events: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let hi = (i as f64 + 0.5) / (n as f64) < share;
+                let jit = |r: &mut Rng| 0.8 + 0.4 * r.next_f64();
+                let p5 = if hi && treated { 3000.0 } else { 800.0 };
+                [(if hi { 6000.0 } else { 150.0 } * jit(&mut rng)) as f32, (300.0 * jit(&mut rng)) as f32, (p5 * jit(&mut rng)) as f32]
+            })
+            .collect();
+        let mut smp = LoadedSample::synthetic(&format!("d{donor}{}.fcs", if treated { "t" } else { "c" }), &["CD3-A", "CD4-A", "pSTAT5-A"], vec![262_144.0; 3], events);
+        smp.keywords.insert("DONOR".into(), format!("d{donor}"));
+        smp.keywords.insert("AGE".into(), [31, 44, 52, 38, 35, 47, 58, 40][s].to_string());
+        app.session.add_sample(smp);
+        let a = (n as f64 * if treated { 0.35 } else { 0.2 } + 7.0 * rng.next_f64()) as u32;
+        let b = a + (n as f64 * 0.3) as u32;
+        let parts = vec![("P1".to_string(), (0..a).collect()), ("P2".to_string(), (a..b).collect()), ("P3".to_string(), (b..n as u32).collect())];
+        app.session.add_index_populations(s, GateTree::ROOT, parts).unwrap();
+    }
+    app.set_headless();
+    app.run_tool("set_panel", &j(r#"{"markers":{"CD3-A":"CD3","CD4-A":"CD4","pSTAT5-A":"pSTAT5"}}"#));
+    app.cmp.groups = (0..8).map(|s| if s % 2 == 0 { "C".to_string() } else { "T".to_string() }).collect();
+    app.cmp.subject_kw = "DONOR".into();
+    app.cmp.paired = true;
+    app.cmp.covariates = vec!["AGE".into()];
+
+    // what can run before clustering, and the inputs the screen builds
+    assert!(app.diff_blocked(1).is_some_and(|w| w.contains("needs clusters")) && app.diff_blocked(2).is_some() && app.diff_blocked(3).is_some());
+    assert!(app.diff_blocked(5).is_none(), "All Events has three parts");
+    let i1 = app.diff_input(1).unwrap();
+    assert_eq!(i1.get("subjects").and_then(|m| m.get("5")).and_then(Json::as_str), Some("d2"), "MASC takes the donor as its unit");
+    assert_eq!(i1.get("covariates").and_then(|c| c.get("AGE")).and_then(|m| m.get("3")).and_then(Json::as_f64), Some(38.0), "a numeric keyword is a numeric covariate");
+    let i3 = app.diff_input(3).unwrap();
+    assert!(i3.get("subjects").is_none() && i3.get("covariates").and_then(|c| c.get("subject")).and_then(|m| m.get("0")).and_then(Json::as_str) == Some("d0"), "the linear model blocks on the subject");
+    let i5 = app.diff_input(5).unwrap();
+    assert_eq!(i5.get("strata").and_then(Json::as_str), Some("subject"));
+    assert!(app.diff_input(4).unwrap().get("covariates").is_none(), "conditional_markers takes no covariates");
+    assert!(app.diff_keywords().contains(&"DONOR".to_string()) && app.diff_keywords().contains(&"AGE".to_string()));
+
+    let r = app.run_tool("run_clustering", &j(r#"{"method":"kmeans","k":2,"seed":4,"markers":["CD3-A","CD4-A"],"events_per_sample":1200}"#));
+    assert!(!r.is_error, "{}", r.text);
+    app.run_tool("wait_for_job", &j("{}"));
+    assert!((1..=5).all(|q| app.diff_blocked(q).is_none()), "{:?}", (1..=5).map(|q| app.diff_blocked(q)).collect::<Vec<_>>());
+
+    // each question through its tool, from the screen's input: the report the panel reads is what the tool printed
+    let mut texts = vec![String::new(); 6];
+    for q in 1..=5 {
+        let mut input = app.diff_input(q).unwrap();
+        if q == 2 {
+            input = input.with("hyperspheres", Json::Num(300.0));
+        }
+        if q == 4 {
+            input = input.with("cells_per_sample", Json::Num(300.0)).with("bootstrap", Json::Num(60.0));
+        }
+        let out = app.run_tool(QUESTIONS[q].2, &input);
+        assert!(!out.is_error, "{}: {}", QUESTIONS[q].2, out.text);
+        texts[q] = out.text;
+    }
+    let d = &app.cmp.diff;
+    let m = d.masc.clone().expect("MASC report");
+    assert!(m.by_subject && m.units == 4 && m.samples == 8 && m.rows.len() == 2, "{} units", m.units);
+    for x in &m.rows {
+        assert!(texts[1].contains(&format!("{:>9.3} {:>8.3} to {:<8.3}", x.or, x.lo, x.hi)) && texts[1].contains(&fmt_p(x.q)), "{}: {}", x.cluster, texts[1]);
+    }
+    let h = d.hyper.clone().expect("hypersphere report");
+    assert!(texts[2].contains(&format!("{} hypersphere(s) with spatial FDR < {}: {} more abundant in T", h.up + h.down, h.alpha, h.up)), "{}", texts[2]);
+    for t in &h.top {
+        assert!(texts[2].contains(&format!("logFC {:+.2}  p {}  q {}", t.logfc, fmt_p(t.p), fmt_p(t.q))), "{}", texts[2]);
+    }
+    let ds = d.ds.clone().expect("DS report");
+    assert!(!ds.rows.is_empty());
+    for x in ds.rows.iter().take(ds.top) {
+        assert!(texts[3].contains(&format!("{:>9.3} {:>9.3} {:>+9.3} {:>8.2}", x.mean_ref, x.mean_other, x.estimate, x.t)), "{} {}: {}", x.cluster, x.marker, texts[3]);
+    }
+    let cg = d.cg.clone().expect("CytoGLMM report");
+    assert_eq!(cg.subjects, 4, "paired by donor");
+    for x in &cg.rows {
+        assert!(texts[4].contains(&format!("{}: {:+.3} (95% {:+.3} to {:+.3}), p {}, q {}", x.marker, x.beta, x.lo, x.hi, fmt_p(x.p), fmt_p(x.q))), "{}: {}", x.marker, texts[4]);
+    }
+    let c = d.composition.clone().expect("composition report");
+    assert_eq!(c.rows.len(), 3);
+    for x in &c.rows {
+        let mut want = format!("  {:<22}", x.name);
+        for v in &x.means {
+            want.push_str(&format!(" {:>9.2}", v));
+        }
+        want.push_str(&format!(" {:>9} {:>9}", fmt_p(x.clr_p), fmt_p(x.clr_q)));
+        assert!(texts[5].contains(&want), "{want}\n{}", texts[5]);
+    }
+    assert!(texts[5].contains(&format!("pseudo-F {:.3}, R² {:.3}, p {}", c.permanova.0, c.permanova.1, fmt_p(c.permanova.2))) && texts[5].contains("within strata"), "{}", texts[5]);
+
+    // the screen draws them
+    let ctx = egui::Context::default();
+    app.set_module(Module::StatsComparison);
+    let tall = |app: &mut App, ctx: &egui::Context| ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 2600.0))), ..Default::default() }, |c| app.show(c));
+    let mx = m.rows[0].clone();
+    let checks: [(usize, String, String); 5] = [
+        (1, "Abundance per cluster: MASC mixed model".into(), format!("{:.3} ({:.3} to {:.3})", mx.or, mx.lo, mx.hi)),
+        (2, "Abundance without clusters: hyperspheres".into(), h.top.first().map_or("Top hyperspheres".into(), |t| format!("{:+.2}", t.logfc))),
+        (3, "Marker state in clusters: diffcyt-DS".into(), format!("{:+.3}", ds.rows[0].estimate)),
+        (4, format!("Which markers separate the groups in {}", cg.population), format!("{:+.3} ({:+.3} to {:+.3})", cg.rows[0].beta, cg.rows[0].lo, cg.rows[0].hi)),
+        (5, format!("Composition of {}", c.parent), format!("{:.2}", c.rows[0].means[0])),
+    ];
+    for (q, title, num) in &checks {
+        app.cmp.question = *q;
+        tall(&mut app, &ctx);
+        let text = drawn_text(&tall(&mut app, &ctx));
+        assert!(text.iter().any(|s| s == title), "q{q}: missing {title}: {text:?}");
+        assert!(text.iter().any(|s| s == num), "q{q}: {num} not drawn: {text:?}");
+        for want in ["QUESTION", "DESIGN", "Comparison C (4) vs T (4)", "The subject, never the cell, is the unit of every test.", "Subject from DONOR", QUESTIONS[*q].2] {
+            assert!(text.iter().any(|s| s == want), "q{q}: missing {want}");
+        }
+    }
+
+    // Compare on the screen runs the chosen question's tool
+    app.cmp.question = 3;
+    app.cmp.diff.ds = None;
+    app.run_comparison();
+    for _ in 0..6 {
+        tall(&mut app, &ctx);
+    }
+    assert!(app.cmp.diff.ds.is_some() && app.cmp.diff_error.is_none(), "{}", app.status);
+    // too few groups: the reason, not a run
+    app.cmp.groups[0].clear();
+    app.cmp.groups[1].clear();
+    app.cmp.groups[2] = "U".into();
+    app.run_comparison();
+    assert!(app.cmp.diff_error.as_deref().is_some_and(|e| e.contains("exactly two groups")), "{:?}", app.cmp.diff_error);
+}
+
+#[test]
+fn the_map_quality_stability_and_cluster_table_show_the_tools_numbers() {
+    use super::assistant_discover::fmt_n;
+    use super::discover_panels::clus_key;
+    use super::docks::Side;
+    // a and b: CD3- CD4-, CD3+ CD4+ and CD3+ CD4- cells; c is like them (it is added to the map later)
+    let mut app = App::new();
+    for (si, name) in ["a.fcs", "b.fcs", "c.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(60 + si as u64);
+        let events: Vec<f32> = (0..1200)
+            .flat_map(|i| {
+                let (cd3, cd4) = match i % 3 {
+                    0 => (8000.0, 6000.0),
+                    1 => (8000.0, 200.0),
+                    _ => (300.0, 200.0),
+                };
+                [(cd3 * (0.8 + 0.4 * rng.next_f64())) as f32, (cd4 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["CD3-A", "CD4-A"], vec![262_144.0; 2], events));
+    }
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    let ctx = egui::Context::default();
+    let tall = |app: &mut App, ctx: &egui::Context| ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), ..Default::default() }, |c| app.show(c));
+
+    // the Quality tab: run_dim_reduction's quality figures
+    run(&mut app, "run_dim_reduction", r#"{"samples":[0,1],"markers":["CD3-A","CD4-A"],"events_per_sample":300,"method":"umap","n_neighbors":10,"seed":1}"#);
+    let w = run(&mut app, "wait_for_job", "{}");
+    let q = app.disc.emb.as_ref().unwrap().quality.clone().expect("a map has quality figures");
+    assert!(w.text.contains(&embed::quality_text(&q)), "the tool prints the figures the tab shows: {}", w.text);
+    app.set_module(Module::DimReduction);
+    app.set_dock(Side::Right, true);
+    app.disc.quality_tab = true;
+    tall(&mut app, &ctx);
+    let text = drawn_text(&tall(&mut app, &ctx));
+    let mut want = vec![
+        "Map quality".to_string(),
+        "run_dim_reduction".into(),
+        format!("{:.3}", q.trustworthiness),
+        format!("{:.3}", q.continuity),
+        format!("{:.0}% (chance {:.1}%)", 100.0 * q.preservation, 100.0 * q.chance),
+        format!("{:.0}% of events", 100.0 * q.unreliable_share),
+        "Shade unreliable regions".into(),
+        "Add samples to this map…".into(),
+        "Quality".into(),
+    ];
+    if let Some((m, d)) = q.mixing {
+        want.push(format!("{m:.2} on the map · {d:.2} in the data"));
+    }
+    for s in &want {
+        assert!(text.iter().any(|t| t == s), "Quality tab: {s} not drawn: {text:?}");
+    }
+    // the Clusters tab is the dock's old content, untouched
+    app.disc.quality_tab = false;
+    let text = drawn_text(&tall(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "COLOUR BY"), "{text:?}");
+
+    // the Stability tab: the PAC curve run_clustering chose k from, then check_cluster_stability
+    run(&mut app, "run_clustering", r#"{"method":"flowsom","k":"auto","seed":3}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let c = app.disc.clus.clone().unwrap();
+    assert!(!c.pac.is_empty(), "k auto keeps PAC by k");
+    let desc = run(&mut app, "describe_clusters", "{}");
+    let pacs: Vec<String> = c.pac.iter().map(|(k, p)| format!("{k}: {p:.3}")).collect();
+    assert!(desc.text.contains(&format!("PAC by k: {}", pacs.join(", "))), "{}", desc.text);
+    let st = run(&mut app, "check_cluster_stability", "{}");
+    let r = app.disc.stability.clone().expect("the tool stores its report");
+    assert_eq!(r.key, clus_key(&c));
+    assert!(st.text.contains(&format!("Mean adjusted Rand index to the original: {:.2}.", r.stab.ari)), "{}", st.text);
+    for k in 0..c.n_clusters {
+        let line = format!("({} events): Jaccard {:.2}, dissolved in {} of {} runs: {}", fmt_n(c.counts[k]), r.stab.jaccard[k], r.stab.dissolved[k], r.stab.runs, super::discover_panels::stability_verdict(r.stab.jaccard[k]));
+        assert!(st.text.contains(&line), "{line}\n{}", st.text);
+    }
+    app.set_module(Module::Clustering);
+    app.set_dock(Side::Right, true);
+    app.disc.stability_tab = true;
+    tall(&mut app, &ctx);
+    let text = drawn_text(&tall(&mut app, &ctx));
+    // the Cluster table (its own bottom dock, open by default) computed the MEM labels with describe_clusters' function
+    let mem = app.disc.mem.clone().expect("the table computes MEM labels");
+    assert_eq!(mem.0, clus_key(&c));
+    let labels = mem.1.expect("labels cover the pooled events");
+    let mut want = vec![
+        "k by consensus (PAC)".to_string(),
+        "check_cluster_stability".into(),
+        format!("{:.2} to the original", r.stab.ari),
+        "Cluster table".into(),
+        "Stability".into(),
+        "Per cluster".into(),
+        format!("{} runs on seeded 90% subsets", r.stab.runs),
+    ];
+    for k in 0..c.n_clusters {
+        want.push(format!("{:.2}", r.stab.jaccard[k]));
+        want.push(fmt_n(c.counts[k]));
+        want.push(format!("{:.1}", 100.0 * c.counts[k] as f64 / c.counts.iter().sum::<usize>() as f64));
+        if labels[k].is_empty() {
+            assert!(desc.text.contains(&format!("MEM: no marker enriched or depleted")), "{}", desc.text);
+        } else {
+            assert!(desc.text.contains(&format!("\n  MEM: {}", labels[k])), "{}: {}", labels[k], desc.text);
+            want.push(labels[k].clone());
+        }
+    }
+    for s in &want {
+        assert!(text.iter().any(|t| t == s), "Clustering: {s} not drawn: {text:?}");
+    }
+
+    // a new clustering: the old report is not shown beside it, and Check stability judges the new one
+    run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":3}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let text = drawn_text(&tall(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "The clustering changed since the last check: check again."), "{text:?}");
+    app.check_stability_now();
+    for _ in 0..8 {
+        tall(&mut app, &ctx);
+    }
+    assert_eq!(app.disc.stability.as_ref().unwrap().key, clus_key(app.disc.clus.as_ref().unwrap()), "{}", app.status);
+    assert!(app.disc.mem.as_ref().is_some_and(|m| m.0 == clus_key(app.disc.clus.as_ref().unwrap())), "the MEM labels follow the new clustering");
+
+    // Add samples to this map: add_to_map, its answer under the button
+    app.set_module(Module::DimReduction);
+    app.disc.quality_tab = true;
+    app.map_add_sample(2, "c.fcs".into());
+    for _ in 0..8 {
+        tall(&mut app, &ctx);
+    }
+    let added = app.disc.added.clone().unwrap_or_else(|| panic!("not added: {}", app.status));
+    assert!(added.contains("Placed 300 events of 1 sample(s)") && added.contains("now holds 900 events"), "{added}");
+    let text = drawn_text(&tall(&mut app, &ctx));
+    let second = added.lines().nth(1).unwrap();
+    assert!(text.iter().any(|t| t == second), "{second}: {text:?}");
+    // a t-SNE map says why it cannot take samples
+    run(&mut app, "run_dim_reduction", r#"{"samples":[0],"markers":["CD3-A","CD4-A"],"events_per_sample":200,"method":"tsne","perplexity":10}"#);
+    run(&mut app, "wait_for_job", "{}");
+    let text = drawn_text(&tall(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.starts_with("Only a UMAP or densMAP map takes new samples")), "{text:?}");
+}
+
+/// Cross-Sample's Batches tab: the run batches from $CYT and $DATE, check_batches' medians, flags and Cramér's V,
+/// and compare_samples' distances, PERMANOVA and the sample that stands apart, all as the tools printed them.
+#[test]
+fn the_batches_tab_shows_check_batches_and_compare_samples_numbers() {
+    use super::cross_view;
+    // a and b ran on day 1, c and d on day 2; d's CD4 is three times brighter
+    let mut app = App::new();
+    for (si, (name, date)) in [("a.fcs", "01-JAN-2026"), ("b.fcs", "01-JAN-2026"), ("c.fcs", "02-JAN-2026"), ("d.fcs", "02-JAN-2026")].iter().enumerate() {
+        let mut rng = Rng::new(80 + si as u64);
+        let bright = if si == 3 { 3.0 } else { 1.0 };
+        let events: Vec<f32> = (0..900)
+            .flat_map(|i| {
+                let (cd3, cd4) = if i % 2 == 0 { (8000.0, 6000.0 * bright) } else { (300.0, 200.0) };
+                [(cd3 * (0.8 + 0.4 * rng.next_f64())) as f32, (cd4 * (0.8 + 0.4 * rng.next_f64())) as f32]
+            })
+            .collect();
+        let mut s = LoadedSample::synthetic(name, &["CD3-A", "CD4-A"], vec![262_144.0; 2], events);
+        s.keywords.insert("$CYT".into(), "FACSAria".into());
+        s.keywords.insert("$DATE".into(), date.to_string());
+        app.session.add_sample(s);
+    }
+    app.set_headless();
+    let ctx = egui::Context::default();
+    let tall = |app: &mut App, ctx: &egui::Context| ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), ..Default::default() }, |c| app.show(c));
+    let settle = |app: &mut App, ctx: &egui::Context| {
+        for _ in 0..12 {
+            tall(app, ctx);
+            if !app.is_busy() {
+                break;
+            }
+        }
+        assert!(!app.is_busy());
+    };
+    let batches = crate::fcs_diag::run_batches(app.session.samples(), &[0, 1, 2, 3]);
+    assert_eq!(batches, vec![("FACSAria, 01-JAN-2026".to_string(), vec![0, 1]), ("FACSAria, 02-JAN-2026".to_string(), vec![2, 3])]);
+    app.set_module(Module::CrossSample);
+    app.xs.tab = cross_view::Tab::Batches;
+    tall(&mut app, &ctx);
+    app.cmp.groups = vec!["G1".into(), "G1".into(), "G2".into(), "G2".into()];
+
+    // Check batches from the tab: the report the tool fills, and the tool's own text
+    app.run_check_batches();
+    settle(&mut app, &ctx);
+    let r = app.xs.batch.clone().expect("check_batches stores its report");
+    assert_eq!(r.batches, batches);
+    let (v, m) = r.cramer.expect("groups give Cramér's V");
+    assert!((v - 1.0).abs() < 1e-9 && m == 4, "each group in its own batch: {v} over {m}");
+    let out = app.run_tool("check_batches", &j(r#"{"batches":{"FACSAria, 01-JAN-2026":[0,1],"FACSAria, 02-JAN-2026":[2,3]},"groups":{"G1":[0,1],"G2":[2,3]}}"#));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("Cramér's V 1.00 over 4 samples"), "{}", out.text);
+    for f in &r.flags {
+        assert!(out.text.contains(f.as_str()), "the tab's flag is the tool's line: {f}\n{}", out.text);
+    }
+    let text = drawn_text(&tall(&mut app, &ctx));
+    let mut want = vec!["Batch check".to_string(), "check_batches".into(), "2 batches".into(), "FACSAria, 01-JAN-2026: 2 file(s)".into(), "Check again".into(), "Normalise batches…".into()];
+    want.push("Batch and group: Cramér's V 1.00 over 4 samples: tangled, a batch effect would look like a group difference".into());
+    for row in &r.medians {
+        for v in row.iter().flatten() {
+            let shown = super::assistant_tools::fmt_val(*v);
+            assert!(out.text.contains(&shown), "the tool prints the median {shown}");
+            want.push(shown);
+        }
+    }
+    if r.flags.is_empty() {
+        want.push("No batch stands out".into());
+    } else {
+        want.extend(r.flags.iter().cloned());
+    }
+    for w in &want {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+
+    // Compare samples from the tab: distances, PERMANOVA, the sample that stands apart
+    app.run_sample_distances();
+    settle(&mut app, &ctx);
+    let d = app.xs.dist.clone().expect("compare_samples stores its report");
+    assert_eq!(d.samples, vec![0, 1, 2, 3]);
+    let g = d.groups.clone().expect("the groups give a PERMANOVA");
+    let out = app.run_tool("compare_samples", &j(r#"{"samples":[0,1,2,3],"groups":{"G1":[0,1],"G2":[2,3]}}"#));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains(&format!("within groups {:.3}, between groups {:.3}; PERMANOVA on these distances pseudo-F {:.3}, R² {:.3}", g.within, g.between, g.pseudo_f, g.r2)), "{}", out.text);
+    assert_eq!(d.top, 3, "d stands apart");
+    assert!(out.text.contains(&format!("Sample 3 differs from the others most on: {} {:.3}", d.top_markers[0].0, d.top_markers[0].1)), "{}", out.text);
+    let text = drawn_text(&tall(&mut app, &ctx));
+    let names = theme::distinct_names(&app.session.samples().iter().map(|s| s.name.trim_end_matches(".fcs").to_string()).collect::<Vec<_>>());
+    let mut want = vec![
+        "Sample distances (sliced Wasserstein-2, arcsinh units)".to_string(),
+        "compare_samples".into(),
+        format!("{:.3}", d.dist[1]),
+        format!("{:.3}", g.within),
+        format!("{:.3}", g.between),
+        format!("pseudo-F {:.3}, R² {:.3}, {} permutations", g.pseudo_f, g.r2, g.perms),
+        format!("{} in Workstation ▸ Gate review", names[3]),
+    ];
+    if d.z[3] > 3.0 {
+        want.push(format!("⚠ {} differs most (robust z {:.1}), most on {} {:.3}", names[3], d.z[3], d.top_markers[0].0, d.top_markers[0].1));
+    } else {
+        want.push("No sample stands apart".into());
+    }
+    for w in &want {
+        assert!(text.iter().any(|t| t == w || (w.starts_with('⚠') && t.starts_with(w.as_str()))), "missing {w:?} in {text:?}");
+    }
+
+    // other samples ticked: both answers are stale, and one batch greys Normalise
+    app.xs.sel = vec![true, true, false, false];
+    let text = drawn_text(&tall(&mut app, &ctx));
+    for w in ["One batch", "every tube: FACSAria, 01-JAN-2026", "Normalise batches…", "The samples or the population changed since the comparison: compare again."] {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+    app.xs.sel = vec![true, true, true, false];
+    let text = drawn_text(&tall(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "The samples or the population changed since the check: check again."), "{text:?}");
+}
+
+/// Drives the Assays screen headless on a tall window until no work is pending.
+fn assays_settle(app: &mut App, ctx: &egui::Context) -> egui::FullOutput {
+    let tall = |app: &mut App| ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), ..Default::default() }, |c| app.show(c));
+    for _ in 0..12 {
+        tall(app);
+        if !app.is_busy() {
+            break;
+        }
+    }
+    assert!(!app.is_busy());
+    tall(app)
+}
+
+/// Assays ▸ Dose-response: doses from an FCS keyword, controls ticked for Z′; the plot and fit table show
+/// fit_dose_response's own numbers.
+#[test]
+fn the_dose_response_tab_shows_fit_dose_response_numbers() {
+    use super::assays_view::Tab as ATab;
+    use super::assistant_dose::g;
+    let curve = |x: f64| 100.0 + 900.0 / (1.0 + (x / 1.0).powf(-1.2));
+    let doses = [0.0, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0];
+    let mut app = App::new();
+    let add = |app: &mut App, name: &str, dose: f64, level: f64, seed: u64| {
+        let mut rng = Rng::new(seed);
+        let ev: Vec<f32> = (0..1500).flat_map(|_| [50_000.0f32, (level * (0.9 + 0.2 * rng.next_f64())) as f32]).collect();
+        let mut s = LoadedSample::synthetic(name, &["FSC-A", "CD69-A"], vec![262_144.0; 2], ev);
+        s.keywords.insert("DOSE".into(), format!("{dose}"));
+        app.session.add_sample(s);
+    };
+    for (k, &x) in doses.iter().enumerate() {
+        add(&mut app, &format!("d{k}.fcs"), x, curve(x), 700 + k as u64);
+    }
+    for (k, level) in [1000.0, 1000.0, 100.0, 100.0].iter().enumerate() {
+        add(&mut app, &format!("ctl{k}.fcs"), 0.0, *level, 800 + k as u64);
+    }
+    app.set_headless();
+    let ctx = egui::Context::default();
+    app.set_module(Module::Assays);
+    assays_settle(&mut app, &ctx);
+    // nothing to fit yet: the button says why
+    assert_eq!(app.assays_reason(), Some("Give the doses first"));
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Give a dose per sample (or an FCS keyword) and press Fit."), "{text:?}");
+    assert_eq!(app.numeric_keywords(), vec!["DOSE".to_string()]);
+    app.assays.tab = ATab::Dose;
+    app.assays.dose_kw = Some("DOSE".into());
+    app.assays.median = true;
+    app.assays.channel = "CD69-A".into();
+    for i in [10, 11] {
+        app.assays.pos[i] = true;
+    }
+    for i in [12, 13] {
+        app.assays.neg[i] = true;
+    }
+    assert_eq!(app.assays_reason(), None);
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.assays.dose.clone().expect("fit_dose_response stores its report");
+    assert_eq!(r.points.len(), 10, "the four controls are off the curve");
+    let f = &r.fit;
+    assert!((f.ec50 - 1.0).abs() < 0.1, "EC50 {}", f.ec50);
+    // the tool's text for the same input carries the same numbers
+    let (tool, input) = app.assays_input();
+    let out = app.run_tool(tool, &input);
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains(&format!("{} (SE {}); 95% CI {} to {}", g(f.ec50), g(f.ec50_se), g(f.ec50_ci.0), g(f.ec50_ci.1))), "{}", out.text);
+    assert!(out.text.contains(&format!("R² {:.4}", f.r_squared)), "{}", out.text);
+    let Some(Ok((z, 2, 2))) = r.z else { panic!("Z' from 2 + 2 controls: {:?}", r.z) };
+    assert!(out.text.contains(&format!("{z:.3}")), "{}", out.text);
+    let (c, d) = (f.params[1], f.params[2]);
+    for w in ["fit_dose_response".to_string(), g(c.min(d)), g(c.max(d)), format!("{} ({} to {})", g(f.ec50), g(f.ec50_ci.0), g(f.ec50_ci.1)), g(f.params[0]), format!("{:.4}", f.r_squared), format!("{z:.3}"), "Excellent window".into(), format!("EC50 {}", g(f.ec50))] {
+        assert!(text.iter().any(|t| *t == w), "missing {w:?} in {text:?}");
+    }
+}
+
+/// Assays ▸ Titration: one concentration per sample; the recommendation, the saturation fit and each row's stain
+/// index are analyze_titration's.
+#[test]
+fn the_titration_tab_shows_analyze_titration_numbers() {
+    use super::assays_view::Tab as ATab;
+    use super::assistant_dose::g;
+    let conc = [0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0];
+    let mut app = App::new();
+    for (s, &c) in conc.iter().enumerate() {
+        let mut rng = Rng::new(60 + s as u64);
+        let neg_level = if s == 6 { 500.0 } else { 200.0 };
+        let pos_level = neg_level + 4000.0 * c / (0.1 + c);
+        let ev: Vec<f32> = (0..3000)
+            .flat_map(|i| {
+                let z = sf_core::distrib::norm_ppf((rng.next_f64() * 0.998) + 0.001);
+                let v = if i % 10 < 3 { pos_level * (1.0 + 0.15 * z) } else { neg_level + 40.0 * z };
+                [50_000.0f32, v as f32]
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("t{s}.fcs"), &["FSC-A", "CD4-A"], vec![262_144.0; 2], ev));
+    }
+    app.set_headless();
+    let ctx = egui::Context::default();
+    app.set_module(Module::Assays);
+    app.assays.tab = ATab::Titration;
+    assays_settle(&mut app, &ctx);
+    assert!(app.assays_reason().is_some());
+    app.assays.t_channel = "CD4-A".into();
+    for (i, c) in conc.iter().enumerate() {
+        app.assays.concs[i] = format!("{c}");
+    }
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.assays.titr.clone().expect("analyze_titration stores its report");
+    assert_eq!(r.rows.len(), 7);
+    assert_eq!(r.rows.iter().filter(|x| x.nonspecific).count(), 1);
+    let (tool, input) = app.assays_input();
+    let out = app.run_tool(tool, &input);
+    assert!(!out.is_error, "{}", out.text);
+    let rec = r.rows[r.rec].conc;
+    assert!(out.text.contains(&format!("Recommendation: {} (", g(rec))), "{}", out.text);
+    let Ok((smax, k, c90)) = r.fit.clone() else { panic!("{:?}", r.fit) };
+    assert!(out.text.contains(&format!("SImax {smax:.2}, K {}, 90% of SImax at c90 = {}", g(k), g(c90))), "{}", out.text);
+    let mut want = vec!["analyze_titration".to_string(), format!("Use {}", g(rec)), "Negatives brighter".into()];
+    for row in &r.rows {
+        assert!(out.text.contains(&format!("{:>6.2}", row.si)), "{}", out.text);
+        want.push(format!("{:.2}", row.si));
+        want.push(format!("{:.1}", row.pct_pos));
+    }
+    for w in &want {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+}
+
+/// Assays ▸ Absolute counts: by counting beads, then by $VOL; cells per µL and the Poisson CV are absolute_counts'.
+#[test]
+fn the_absolute_counts_tab_shows_absolute_counts_numbers() {
+    use super::assays_view::Tab as ATab;
+    let mut app = App::new();
+    let ev = |cells: usize, beads: usize| -> Vec<f32> { (0..cells).flat_map(|i| [50_000.0f32 + (i % 7) as f32, 300.0]).chain((0..beads).flat_map(|i| [5_000.0f32 + (i % 5) as f32, 200_000.0])).collect() };
+    app.session.add_sample(LoadedSample::synthetic("bead.fcs", &["FSC-A", "Bead-A"], vec![262_144.0; 2], ev(3000, 1000)));
+    let mut vol = LoadedSample::synthetic("vol.fcs", &["FSC-A", "Bead-A"], vec![262_144.0; 2], ev(3000, 0));
+    vol.keywords.insert("$VOL".into(), "2000".into());
+    app.session.add_sample(vol);
+    for si in 0..2 {
+        let gate = |name: &str, lo: f64, hi: f64| format!(r#"{{"sample":{si},"parent":[],"name":"{name}","type":"interval","x_channel":"FSC-A","x_min":{lo},"x_max":{hi}}}"#);
+        assert!(!app.run_tool("create_gate", &j(&gate("Cells", 30_000.0, 80_000.0))).is_error);
+        assert!(!app.run_tool("create_gate", &j(&gate("Beads", 1_000.0, 10_000.0))).is_error);
+    }
+    app.set_headless();
+    let ctx = egui::Context::default();
+    app.set_module(Module::Assays);
+    app.assays.tab = ATab::Counts;
+    assays_settle(&mut app, &ctx);
+    assert_eq!(app.assays_reason(), Some("Tick the populations to count first"));
+    app.assays.count_pops = vec![vec!["Cells".into()]];
+    app.assays.beads = Some(vec!["Beads".into()]);
+    assert_eq!(app.assays_reason(), Some("Give the beads per test and the sample volume"));
+    app.assays.beads_per_test = "50000".into();
+    app.assays.volume = "50".into();
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.assays.counts.clone().expect("absolute_counts stores its report");
+    let row = &r.samples[0].rows[0];
+    assert_eq!((row.events, format!("{:.1}", row.per_ul), format!("{:.1}%", row.cv)), (3000, "3000.0".to_string(), "3.7%".to_string()));
+    let (tool, input) = app.assays_input();
+    let out = app.run_tool(tool, &input);
+    assert!(out.text.contains(&format!("{:>12.1} cells/uL  CV {:.1}%", row.per_ul, row.cv)), "{}", out.text);
+    assert_eq!(r.samples[1].none.as_deref(), Some("no events in the bead gate; no count"));
+    for w in ["absolute_counts", "Cells per µL by counting beads (Beads)", "3000.0", "3.7%", "no events in the bead gate; no count"] {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+    // without beads: the acquired volume, where a file has $VOL
+    app.assays.beads = None;
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.assays.counts.clone().unwrap();
+    assert_eq!(format!("{:.1}", r.samples[1].rows[0].per_ul), "1500.0");
+    for w in ["Cells per µL by acquired volume", "1500.0", "no $VOL keyword and no volume; no count"] {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+}
+
+/// Panel Designer: the dyes are the workspace's single-stain controls and the markers the names on their detectors.
+/// Each row is assign_panel's, first with every dye equally bright, then with each dye's stain index from
+/// compute_compensation.
+#[test]
+fn the_panel_designer_shows_assign_panel_rows() {
+    use super::panel_view::Level;
+    let mut app = comp_app();
+    app.set_headless();
+    let ctx = egui::Context::default();
+    app.set_module(Module::PanelDesigner);
+    app.pb.tab = super::panel_builder::Tab::Controls;
+    assays_settle(&mut app, &ctx);
+    assert_eq!(app.pd_dyes().iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["FITC", "PE"]);
+    assert!(app.pd_reason().unwrap().starts_with("Name the markers"), "{:?}", app.pd_reason());
+    assert!(!app.run_tool("set_panel", &j(r#"{"markers":{"FITC-A":"CD25","PE-A":"CD4"}}"#)).is_error);
+    app.pd.expr.insert("CD25".into(), Level::Dim);
+    app.pd.expr.insert("CD4".into(), Level::Bright);
+    assert_eq!(app.pd_reason(), None);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Press Assign dyes: each named marker gets a dye from this workspace's single-stain controls."), "{text:?}");
+    // every dye equally bright
+    app.pd_assign();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.pd.report.clone().expect("assign_panel stores its report");
+    assert!(!r.given_brightness);
+    assert_eq!(r.rows.iter().map(|(m, ..)| m.as_str()).collect::<Vec<_>>(), ["CD25", "CD4"]);
+    let input = app.pd_input();
+    let out = app.run_tool("assign_panel", &input);
+    assert!(!out.is_error, "{}", out.text);
+    for (m, e, d) in &r.rows {
+        assert!(out.text.contains(&format!("  {m} -> {d} (expression {e}, importance 1, dye brightness 1)")), "{m} -> {d}: {}", out.text);
+    }
+    assert!(out.text.contains(&format!("Score {:.3} =", r.score)) && out.text.contains(&format!("would score {:.3}", r.brightness_only)), "{}", out.text);
+    let score = format!("Score {:.3}; by brightness alone {:.3}.", r.score, r.brightness_only);
+    for w in ["Panel: 2 markers", "every dye equally bright", "assign_panel", "CD25", "CD4", "dim", "bright", "equal", "Predicted, not measured", score.as_str()] {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+    // each dye's stain index on this instrument
+    assert!(app.pd_stain_indexes().is_none());
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":40000,"x_max":60000,"apply_to":"all_samples"}"#));
+    let c = app.run_tool("compute_compensation", &j(r#"{"method":"refined","population":["Cells"],"unstained":-1}"#));
+    assert!(!c.is_error, "{}", c.text);
+    let si = app.pd_stain_indexes().expect("stain indexes from compute_compensation");
+    assert_eq!(si.len(), 2);
+    app.pd.measured = true;
+    app.pd_assign();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.pd.report.clone().unwrap();
+    assert!(r.given_brightness);
+    for (d, s, ..) in &si {
+        assert_eq!(r.brightness_of(d), Some(*s), "{d}");
+    }
+    let input = app.pd_input();
+    let out = app.run_tool("assign_panel", &input);
+    for (m, e, d) in &r.rows {
+        let b = r.brightness_of(d).unwrap();
+        assert!(out.text.contains(&format!("  {m} -> {d} (expression {e}, importance 1, dye brightness {b})")), "{m} -> {d}: {}", out.text);
+        let shown = format!("{b:.1}");
+        assert!(text.iter().any(|t| *t == shown), "missing {shown:?} in {text:?}");
+    }
+    assert!(text.iter().any(|t| t == "dye brightness = stain index measured on this instrument"), "{text:?}");
+}
+
+/// Panel Designer with a dye library: each dye's library rating as its brightness, the library facts on the dye
+/// list, and the library's spectra of the panel's dyes drawn under the results.
+#[test]
+fn the_panel_designer_uses_the_dye_library_ratings_and_draws_its_spectra() {
+    use super::panel_view::Level;
+    use sf_core::dyelib::{Dye, DyeLibrary};
+    let g = |c: f64| (300..=850).map(|x| (x as f64, (-((x as f64) - c).powi(2) / 800.0).exp())).collect::<Vec<_>>();
+    let d = |name: &str, ex: f64, em: f64, laser: f64, b: u8| Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: None, brightness: Some(b), tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "test.json".into(), note: None };
+    crate::dye_library::set_override(Some(DyeLibrary::from_dyes(vec![d("FITC", 495.0, 519.0, 488.0, 3), d("PE", 565.0, 578.0, 561.0, 5)])));
+    let mut app = comp_app();
+    app.set_headless();
+    let ctx = egui::Context::default();
+    app.set_module(Module::PanelDesigner);
+    app.pb.tab = super::panel_builder::Tab::Controls;
+    assert!(!app.run_tool("set_panel", &j(r#"{"markers":{"FITC-A":"CD25","PE-A":"CD4"}}"#)).is_error);
+    app.pd.expr.insert("CD25".into(), Level::Dim);
+    app.pd.expr.insert("CD4".into(), Level::Bright);
+    assert_eq!(app.pd_library_brightness(), Some(vec![("FITC".to_string(), Some(3)), ("PE".to_string(), Some(5))]));
+    app.pd.library = true;
+    let input = app.pd_input();
+    let out = app.run_tool("assign_panel", &input);
+    assert!(!out.is_error && out.text.contains("CD25 -> PE (expression 0.1, importance 1, dye brightness 5)"), "the brightest dye goes to the dim marker: {}", out.text);
+    app.pd_assign();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    for w in ["dye brightness = the dye library's 1-5 rating", "Spectra of this panel's dyes", "FITC", "PE", "561"] {
+        assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
+    }
+    let f = app.run_tool("find_dyes", &j(r#"{"compare":["FITC","PE"]}"#));
+    assert!(!f.is_error && f.text.contains("FITC ~ PE: 0."), "{}", f.text);
+    crate::dye_library::set_override(None);
+}
+
+/// ALTRA-21/22/23: a quadrant goes to a group as all four parts (they still add up to the parent), an edit of a
+/// group-owned quadrant reaches the whole group, and another group's quadrant (a different position on purpose) is
+/// neither touched nor called a copy left behind.
+#[test]
+fn a_quadrant_copies_and_edits_as_one_gate_within_its_group_only() {
+    let mut app = App::new();
+    for i in 0..4 {
+        let mut rng = Rng::new(70 + i as u64);
+        let events: Vec<f32> = (0..2000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 200_000.0) as f32]).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("q{i}.fcs"), &["FSC-A", "SSC-A"], vec![262_144.0, 262_144.0], events));
+    }
+    app.session.create_group("Batch1", &[0, 1]).unwrap();
+    app.session.create_group("Batch3", &[2, 3]).unwrap();
+    for (s, at) in [(0, 50_000), (2, 100_000)] {
+        let q = app.run_tool("create_gate", &j(&format!(r#"{{"sample":{s},"parent":[],"type":"quadrant","x_channel":"FSC-A","y_channel":"SSC-A","x":{at},"y":{at}}}"#)));
+        assert!(!q.is_error, "{}", q.text);
+    }
+    let names: Vec<String> = { let t = app.session.tree(2); t.children(GateTree::ROOT).unwrap().iter().map(|&k| t.name(k).unwrap().to_string()).collect() };
+    assert_eq!(names.len(), 4);
+    let one = &names[0];
+    // ALTRA-21: applying one part copies all four
+    for (s, g) in [(0, "Batch1"), (2, "Batch3")] {
+        let a = app.run_tool("apply_to_samples", &j(&format!(r#"{{"sample":{s},"population":["{}"],"target":"{g}"}}"#, one)));
+        assert!(!a.is_error, "{}", a.text);
+    }
+    let sum = |app: &mut App, s: usize| -> usize { names.iter().map(|n| { let k = app.session.tree(s).find(&[n.as_str()]).unwrap_or_else(|| panic!("sample {s} lacks {n}")); app.session.count(s, k) }).sum() };
+    for s in 0..4 {
+        assert_eq!(sum(&mut app, s), 2000, "sample {s}: the four parts partition the parent");
+    }
+    let cross = |app: &App, s: usize| app.session.gate_of(s, app.session.tree(s).find(&[names[1].as_str()]).unwrap()).unwrap().xs[0];
+    let (b1, b3) = (cross(&app, 1), cross(&app, 3));
+    assert!(b1 != b3, "the batches sit at different crosshairs on purpose");
+    // ALTRA-22: an edit of a group-owned part moves the whole quadrant in the whole group
+    let e = app.run_tool("edit_gate", &j(&format!(r#"{{"sample":2,"population":["{}"],"x":150000,"y":150000}}"#, one)));
+    assert!(!e.is_error && e.text.contains("group 'Batch3'") && !e.text.contains("Only sample 2 changed"), "{}", e.text);
+    assert_eq!(cross(&app, 3), cross(&app, 2), "sample 3 follows its group");
+    assert_ne!(cross(&app, 3), b3);
+    // ALTRA-23: Batch1 keeps its own position and is not listed as a copy
+    assert_eq!(cross(&app, 1), b1);
+    assert!(!e.text.contains("sample(s) 0") && !e.text.contains("sample(s) 1"), "{}", e.text);
+    for s in 0..4 {
+        assert_eq!(sum(&mut app, s), 2000, "sample {s} after the edit");
+    }
+    // this sample only, when asked
+    let o = app.run_tool("edit_gate", &j(&format!(r#"{{"sample":2,"population":["{}"],"x":120000,"y":120000,"only_this_sample":true}}"#, one)));
+    assert!(!o.is_error && o.text.contains("only_this_sample"), "{}", o.text);
+    assert_ne!(cross(&app, 3), cross(&app, 2));
+    // Batch1's edit stays in Batch1
+    let c2 = cross(&app, 2);
+    let a = app.run_tool("edit_gate", &j(&format!(r#"{{"sample":0,"population":["{}"],"x":60000,"y":60000}}"#, one)));
+    assert!(!a.is_error && a.text.contains("group 'Batch1'"), "{}", a.text);
+    assert_eq!(cross(&app, 1), cross(&app, 0));
+    assert_eq!(cross(&app, 2), c2, "Batch3 untouched by Batch1's edit");
+}
+
+/// ALTRA-2, -5, -14: FlowJo's FJComp- export of unmixed data is recognised as already compensated (never offered for
+/// compensation again), and check_compensation judges it as it is, without a matrix: where each negative population
+/// sits and whether one marker's negatives drift as another rises.
+#[test]
+fn already_compensated_channels_are_recognised_and_checked_without_a_matrix() {
+    let mut app = App::new();
+    let mut rng = Rng::new(21);
+    let mut gauss = move |m: f64, sd: f64| {
+        let (u1, u2) = (rng.next_f64().max(1e-300), rng.next_f64());
+        m + sd * (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    };
+    let mut ev = Vec::new();
+    for i in 0..20_000 {
+        let fsc = gauss(80_000.0, 10_000.0);
+        let a = if i % 10 < 3 { gauss(20_000.0, 4_000.0) } else { gauss(0.0, 150.0) };
+        let c = if i % 11 < 2 { gauss(25_000.0, 4_000.0) } else { gauss(0.0, 150.0) } + 0.08 * a;
+        let d = if i % 13 < 2 { gauss(30_000.0, 4_000.0) } else { gauss(3_000.0, 200.0) };
+        ev.extend([fsc as f32, a as f32, c as f32, d as f32]);
+    }
+    app.session.add_sample(LoadedSample::synthetic("b1.fcs", &["FSC-A", "FJComp-BV421-A", "FJComp-PE-A", "FJComp-APC-A"], vec![262_144.0; 4], ev));
+    let ov = app.run_tool("get_overview", &j("{}"));
+    assert!(ov.text.contains("ALREADY COMPENSATED: 1 of 1") && !ov.text.contains("NOT COMPENSATED"), "{}", ov.text);
+    let g = app.run_tool("get_compensation", &j("{}"));
+    assert!(g.text.contains("already compensated in the file") && !g.text.contains("detectors that can be compensated"), "{}", g.text);
+    let c = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(!c.is_error, "{}", c.text);
+    assert!(c.text.contains("no matrix") && c.text.contains("FJComp-APC-A: negatives centre at 29") || c.text.contains("FJComp-APC-A: negatives centre at 30"), "{}", c.text);
+    assert!(c.text.contains("FJComp-BV421-A -> FJComp-PE-A: B's negatives rise"), "{}", c.text);
+    // raw data still need a matrix
+    let mut raw = App::new();
+    raw.session.add_sample(LoadedSample::synthetic("r.fcs", &["FSC-A", "FITC-A", "PE-A"], vec![262_144.0; 3], vec![1.0; 300]));
+    let e = raw.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(e.is_error && e.text.contains("no matrix to check"), "{}", e.text);
+}
+
+/// ALTRA-11, -31, -37, -24, -1: groups from a metadata table, edited and deleted by an agent; members without the
+/// parent are named when a gate is applied; deleting everywhere counts the samples it really left.
+#[test]
+fn an_agent_groups_samples_from_a_table_edits_the_groups_and_hears_what_was_skipped() {
+    let mut app = three_sample_app();
+    let dir = std::env::temp_dir().join(format!("sf-meta-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("design.csv");
+    std::fs::write(&csv, "\u{feff}File name;Condition;Donor\nC:\\data\\s0.fcs;Stim;HC1\ns1;Unstim;HC1\nS2.FCS;Stim;\"ARI, 2\"\nmissing.fcs;Stim;X\n").unwrap();
+    let p = sf_core::json::Json::Str(csv.display().to_string()).write();
+    let r = app.run_tool("create_sample_group", &j(&format!(r#"{{"path":{p},"columns":["Condition"]}}"#)));
+    assert!(!r.is_error && r.text.contains("Stim (2)") && r.text.contains("Unstim (1)") && r.text.contains("missing.fcs"), "{}", r.text);
+    assert_eq!(app.session.member_indices("Stim"), vec![0, 2]);
+    let r = app.run_tool("create_sample_group", &j(&format!(r#"{{"path":{p}}}"#)));
+    assert!(r.text.contains("Donor: ARI, 2 (1)") && r.text.contains("Condition: Stim (2)"), "{}", r.text);
+    // edit: rename, add, remove, sync
+    let e = app.run_tool("edit_sample_group", &j(r#"{"name":"Stim","new_name":"Stimulated","add":[1],"remove":[0],"synced":true}"#));
+    assert!(!e.is_error && e.text.contains("'Stimulated' (was 'Stim'): 2 sample(s) (1, 2)") && e.text.contains("synchronized"), "{}", e.text);
+    // a gate applied to a group whose member lacks the parent: named
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":150000}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":["Cells"],"name":"Small","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":50000}"#));
+    let a = app.run_tool("apply_to_samples", &j(r#"{"sample":1,"population":["Cells","Small"],"target":"Stimulated"}"#));
+    assert!(!a.is_error && a.text.contains("1 member(s) did not receive it") && a.text.contains("2 s2.fcs"), "{}", a.text);
+    // deleting a group that owns gates needs "release"
+    let d = app.run_tool("edit_sample_group", &j(r#"{"name":"Stimulated","delete":true}"#));
+    assert!(d.is_error && d.text.contains("gates \"release\""), "{}", d.text);
+    // delete everywhere: counted by what is really gone
+    app.run_tool("apply_to_samples", &j(r#"{"sample":1,"population":["Cells"],"target":"all_samples"}"#));
+    let del = app.run_tool("delete_population", &j(r#"{"population":["Cells"],"all_samples":true}"#));
+    assert!(!del.is_error && del.text.contains("from 3 sample(s)"), "{}", del.text);
+    let d = app.run_tool("edit_sample_group", &j(r#"{"name":"Stimulated","delete":true,"gates":"release"}"#));
+    assert!(!d.is_error && app.session.group("Stimulated").is_none(), "{}", d.text);
+    // the agent is told every command that takes a file, from the same table that checks them
+    let f = app.run_tool("agent_folders", &j("{}"));
+    assert!(f.text.contains("create_sample_group reads .csv/.tsv/.txt") && f.text.contains("summary_plot writes"), "{}", f.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ALTRA-10: an experiment of stained samples is summed up, not listed one line per sample.
+#[test]
+fn finding_controls_among_many_stained_samples_sums_them_up() {
+    let mut app = comp_app();
+    let found = app.run_tool("find_single_stain_controls", &j("{}")).text;
+    assert!(found.contains("2: sample.fcs - not named as a control") && !found.contains("No single-stain"), "{found}");
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    for i in 0..9 {
+        let ev: Vec<f32> = (0..400).flat_map(|_| [50_000.0, 20_000.0, (rng.next_f64() * 5000.0) as f32, (rng.next_f64() * 9000.0) as f32]).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("donor{i}.fcs"), &["FSC-A", "SSC-A", "FITC-A", "PE-A"], vec![262_144.0; 4], ev));
+    }
+    let found = app.run_tool("find_single_stain_controls", &j("{}")).text;
+    assert!(found.contains("9 samples are not named as controls") && found.contains("No single-stain, FMO or unstained tube") && !found.contains("4: donor4.fcs"), "{found}");
+}
+
+/// ALTRA-13: view_plot of different samples shares one range per channel, so a value sits at the same place on each
+/// picture; "axes": "own" fits one sample.
+#[test]
+fn view_plot_shares_its_axes_across_samples() {
+    let mut app = App::new();
+    for (i, shift) in [0.0f32, 30_000.0].iter().enumerate() {
+        let ev: Vec<f32> = (0..2000).flat_map(|k| [10_000.0 + shift + (k % 100) as f32 * 100.0, 5_000.0 + (k % 50) as f32 * 100.0]).collect();
+        app.session.add_sample(LoadedSample::synthetic(&format!("s{i}.fcs"), &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+    }
+    let a = app.run_tool("view_plot", &j(r#"{"sample":0,"x_channel":"FSC-A","y_channel":"SSC-A"}"#));
+    assert!(!a.is_error && a.text.contains("Axes shared with 1 other sample(s)"), "{}", a.text);
+    let b = app.run_tool("view_plot", &j(r#"{"sample":1,"x_channel":"FSC-A","y_channel":"SSC-A"}"#));
+    assert_eq!(a.png.as_ref().map(|p| p.len() > 0), Some(true));
+    assert!(b.text.contains("Axes shared"), "{}", b.text);
+    let own = app.run_tool("view_plot", &j(r#"{"sample":1,"x_channel":"FSC-A","y_channel":"SSC-A","axes":"own"}"#));
+    assert!(!own.is_error && !own.text.contains("Axes shared"), "{}", own.text);
+    assert!(app.run_tool("view_plot", &j(r#"{"sample":1,"x_channel":"FSC-A","axes":"mine"}"#)).is_error);
+}
+
+/// FR-21, FR-23: the methods text lists the markers of every panel, and a population first met in a later sample
+/// sits under its parent in the hierarchy; a Boolean gives its expression.
+#[test]
+fn the_methods_text_covers_every_panel_and_nests_every_population_under_its_parent() {
+    let mut app = App::new();
+    let ev: Vec<f32> = (0..400).flat_map(|i| [i as f32 * 100.0, 50.0, (i % 40) as f32 * 100.0]).collect();
+    app.session.add_sample(LoadedSample::synthetic("p1.fcs", &["FSC-A", "SSC-A", "FITC-A"], vec![262_144.0; 3], ev.clone()));
+    app.session.add_sample(LoadedSample::synthetic("p2.fcs", &["FSC-A", "SSC-A", "PE-A"], vec![262_144.0; 3], ev));
+    app.session.set_marker("FITC-A", Some("CD3"));
+    app.session.set_marker("PE-A", Some("CD19"));
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":30000}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Other","type":"interval","x_channel":"FSC-A","x_min":30000,"x_max":40000}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":30000}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":["Cells"],"name":"Small","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":10000}"#));
+    app.run_tool("create_gate", &j(r#"{"sample":1,"parent":["Cells"],"name":"Big","type":"interval","x_channel":"FSC-A","x_min":20000,"x_max":30000}"#));
+    let r = app.run_tool("create_boolean", &j(r#"{"sample":1,"parent":["Cells"],"name":"Ends","op":"or","populations":[["Cells","Small"],["Cells","Big"]]}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let m = app.methods_text();
+    assert!(m.contains("Markers, 2 panels:") && m.contains("CD3") && m.contains("CD19"), "{m}");
+    let (cells, small, other) = (m.find("  Cells:").unwrap(), m.find("    Small:").unwrap(), m.find("  Other:").unwrap());
+    assert!(cells < small && small < other, "Small (first met in sample 1) goes under Cells, before Other:\n{m}");
+    assert!(m.contains("Ends: Boolean: Cells/Small OR Cells/Big"), "{m}");
+}
+
+/// ALTRA-32: compare_groups stratified by batch (van Elteren) finds a difference that a batch shift hides.
+#[test]
+fn compare_groups_stratified_by_batch_sees_through_a_batch_shift() {
+    let mut app = App::new();
+    // event counts: within each batch group A has more; batch 2 has 1000 more for everyone
+    let counts = [[150, 160, 170, 180, 110, 120, 130, 140], [1150, 1160, 1170, 1180, 1110, 1120, 1130, 1140]];
+    for (b, row) in counts.iter().enumerate() {
+        for (k, &n) in row.iter().enumerate() {
+            let ev: Vec<f32> = (0..n).flat_map(|i| [i as f32, 1.0]).collect();
+            app.session.add_sample(LoadedSample::synthetic(&format!("b{b}_{k}.fcs"), &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+        }
+    }
+    for (name, s) in [("A", "[0,1,2,3,8,9,10,11]"), ("B", "[4,5,6,7,12,13,14,15]"), ("Batch1", "[0,1,2,3,4,5,6,7]"), ("Batch2", "[8,9,10,11,12,13,14,15]")] {
+        assert!(!app.run_tool("create_sample_group", &j(&format!(r#"{{"name":"{name}","samples":{s}}}"#))).is_error);
+    }
+    let plain = app.run_tool("compare_groups", &j(r#"{"groups":["A","B"],"metric":"count"}"#));
+    let strat = app.run_tool("compare_groups", &j(r#"{"groups":["A","B"],"metric":"count","strata":["Batch1","Batch2"]}"#));
+    assert!(!strat.is_error && strat.text.contains("Van Elteren test") && strat.text.contains("(A higher)") && strat.text.contains("Batch2: A n = 4"), "{}", strat.text);
+    let p = |t: &str, key: &str| -> f64 { let i = t.find(key).unwrap() + key.len(); t[i..].split(|c: char| !(c.is_ascii_digit() || c == '.')).next().unwrap().parse().unwrap() };
+    assert!(p(&strat.text, "p = ") < p(&plain.text, "p = "), "stratified\n{}\nplain\n{}", strat.text, plain.text);
+    // overlapping strata are refused
+    assert!(app.run_tool("compare_groups", &j(r#"{"groups":["A","B"],"metric":"count","strata":["Batch1","A"]}"#)).is_error);
+}
+
+/// ALTRA-16: a threshold from a pooled group of control tubes, per batch, placed as bisectors in every tube of the batch.
+#[test]
+fn a_threshold_from_pooled_control_tubes_is_set_per_batch_and_placed() {
+    let mut app = App::new();
+    let mut rng = Rng::new(9);
+    // batch b shifts everything by 1000 x b; tube 2 of each batch is stimulated (half its events bright)
+    for b in 0..2 {
+        for k in 0..3 {
+            let ev: Vec<f32> = (0..2000).flat_map(|i| {
+                let bright = k == 2 && i % 2 == 0;
+                [50_000.0, (1000.0 * b as f64 + if bright { 20_000.0 } else { 0.0 } + rng.next_f64() * 500.0) as f32]
+            }).collect();
+            app.session.add_sample(LoadedSample::synthetic(&format!("b{b}_{k}.fcs"), &["FSC-A", "FITC-A"], vec![262_144.0; 2], ev));
+        }
+    }
+    for (name, s) in [("Unstim", "[0,1,3,4]"), ("Batch1", "[0,1,2]"), ("Batch2", "[3,4,5]")] {
+        assert!(!app.run_tool("create_sample_group", &j(&format!(r#"{{"name":"{name}","samples":{s}}}"#))).is_error);
+    }
+    let look = app.run_tool("threshold_from_group", &j(r#"{"group":"Unstim","population":[],"channel":"FITC-A","strata":["Batch1","Batch2"]}"#));
+    assert!(!look.is_error && look.text.contains("Batch1: ") && look.text.contains("Batch2: ") && look.text.contains("of 2 tube(s)") && look.text.contains("Nothing was changed"), "{}", look.text);
+    assert!(app.session.tree(2).children(GateTree::ROOT).unwrap().is_empty());
+    let r = app.run_tool("threshold_from_group", &j(r#"{"group":"Unstim","population":[],"channel":"FITC-A","strata":["Batch1","Batch2"],"place_bisectors":true}"#));
+    assert!(!r.is_error && r.text.contains("Bisectors placed") && r.text.contains("in 6 sample(s)"), "{}", r.text);
+    // each batch's cut sits above its own negatives: about half of each stimulated tube is positive
+    for s in [2usize, 5] {
+        let kids = app.session.tree(s).children(GateTree::ROOT).unwrap().to_vec();
+        let pos = kids.iter().copied().find(|&k| app.session.tree(s).name(k).unwrap().ends_with('+')).unwrap();
+        let share = app.session.count(s, pos) as f64 / 2000.0;
+        assert!((share - 0.5).abs() < 0.03, "sample {s}: {share}");
+    }
+}
+
+/// Found on real Aurora files (Spasic PBMC reference group): an unmixed file from a spectral cytometer carries an
+/// identity $SPILLOVER; it is recognised as unmixed and checked as such, not "compensated" with the identity.
+#[test]
+fn an_unmixed_spectral_file_with_an_identity_matrix_is_checked_as_unmixed() {
+    let mut app = App::new();
+    let mut rng = Rng::new(4);
+    let ev: Vec<f32> = (0..4000).flat_map(|i| [50_000.0, if i % 3 == 0 { 30_000.0 } else { 0.0 } as f32 + (rng.next_f64() * 400.0 - 200.0) as f32, (rng.next_f64() * 400.0 - 200.0) as f32]).collect();
+    let mut s = LoadedSample::synthetic("CD4 BV421 (Cells).fcs", &["FSC-A", "BV421-A", "PE-A"], vec![4_194_304.0; 3], ev);
+    s.keywords.insert("$CYT".into(), "Aurora".into());
+    s.keywords.insert("$SPILLOVER".into(), "2,BV421-A,PE-A,1,0.000001,0.000001,1".into());
+    assert!(s.unmixed_in_file() && s.precompensated() == vec!["BV421-A".to_string(), "PE-A".to_string()]);
+    app.session.add_sample(s);
+    let r = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(!r.is_error && r.text.contains("no matrix") && r.text.contains("already compensated or unmixed"), "{}", r.text);
+}
+
+/// Found on the Spasic Aurora reference group: an unmixed single-stain control is judged only through its own dye's
+/// channel, with the spectral cofactor, and the autofluorescence parameter is named as such.
+#[test]
+fn an_unmixed_single_stain_control_is_judged_through_its_own_channel() {
+    // BV421 stained (30 %); AF carries its own bright events and PE's negatives fall as AF rises (an AF residual
+    // between two channels without this control's stain)
+    let make = |name: &str| {
+        let mut rng = Rng::new(12);
+        let mut g = move |sd: f64| (rng.next_f64() + rng.next_f64() + rng.next_f64() - 1.5) * 2.0 * sd;
+        let ev: Vec<f32> = (0..6000)
+            .flat_map(|i| {
+                let bv = if i % 10 < 3 { 60_000.0 + g(8000.0) } else { g(900.0) };
+                let af = if i % 7 < 2 { 40_000.0 + g(6000.0) } else { g(900.0) };
+                let pe = g(900.0) - if af > 20_000.0 { 1500.0 } else { 0.0 };
+                [50_000.0, bv as f32, pe as f32, af as f32]
+            })
+            .collect();
+        let mut s = LoadedSample::synthetic(name, &["FSC-A", "BV421-A", "PE-A", "AF-A"], vec![4_194_304.0; 4], ev);
+        s.keywords.insert("$CYT".into(), "Aurora".into());
+        s.keywords.insert("$SPILLOVER".into(), "3,BV421-A,PE-A,AF-A,1,0.000001,0,0,1,0,0,0,1".into());
+        s
+    };
+    let mut app = App::new();
+    app.session.add_sample(make("CD3 BV421 (Cells).fcs"));
+    let r = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(!r.is_error && r.text.contains("single-stain control for BV421-A") && r.text.contains("spectral cofactor"), "{}", r.text);
+    assert!(!r.text.contains("-> PE-A"), "only BV421-A is A in its own control: {}", r.text);
+    // a fully stained sample: every pair is measured, and the AF residual is named as autofluorescence
+    let mut app = App::new();
+    app.session.add_sample(make("donor 7.fcs"));
+    let r = app.run_tool("check_compensation", &j(r#"{"sample":0}"#));
+    assert!(!r.is_error && !r.text.contains("single-stain") && r.text.contains("AF-A (autofluorescence) -> PE-A"), "{}", r.text);
+}
+
+/// QC benchmark (run by hand): every .fcs in $SF_QC_BENCH is cleaned by the four methods exactly as the QC screen and
+/// run_qc clean it (defaults), and each mask is written next to it as <name>.SF_<method> (one byte per event, 1 kept).
+#[test]
+#[ignore]
+fn qc_bench_writes_the_apps_cleaning_masks() {
+    let Some(dir) = std::env::var_os("SF_QC_BENCH").map(std::path::PathBuf::from) else { return };
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "fcs")).collect();
+    files.sort();
+    let tag = std::env::var("SF_QC_TAG").unwrap_or_else(|_| "SF".into());
+    let paper = std::env::var_os("SF_QC_PAPER").is_some();
+    // SF_QC_METHODS=a,b runs only those methods; masks already written are kept (a run that stops can be resumed)
+    let only: Option<Vec<String>> = std::env::var("SF_QC_METHODS").ok().map(|v| v.split(',').map(str::to_string).collect());
+    for p in files {
+        let name = p.file_stem().unwrap().to_string_lossy().to_string();
+        let todo: Vec<&str> = super::assistant_qc::CLEAN_METHODS
+            .iter()
+            .map(|(m, _)| *m)
+            .filter(|m| only.as_ref().is_none_or(|o| o.iter().any(|x| x == m)) && !dir.join(format!("{name}.{tag}_{m}")).exists())
+            .collect();
+        if todo.is_empty() {
+            continue;
+        }
+        let s = LoadedSample::from_fcs(&p).unwrap();
+        for m in todo {
+            let t0 = std::time::Instant::now();
+            match super::assistant_qc::clean_sample(&s, m, paper) {
+                Ok((keep, detail)) => {
+                    std::fs::write(dir.join(format!("{name}.{tag}_{m}")), keep.iter().map(|&k| k as u8).collect::<Vec<u8>>()).unwrap();
+                    let gone = keep.iter().filter(|k| !**k).count();
+                    println!("BENCH {name:<13} {m:<9} removed {:6.2} %  ({:.1} s)  {detail}", 100.0 * gone as f64 / keep.len() as f64, t0.elapsed().as_secs_f64());
+                }
+                Err(e) => println!("BENCH {name:<13} {m:<9} ERROR {e}"),
+            }
+        }
+    }
+}
+
+/// Four clusters (CD3 low/high x CD4 low/high, 1,000 events each) with a negative tail on both channels.
+fn app_with_clusters() -> App {
+    let mut app = App::new();
+    let mut rng = Rng::new(11);
+    let mut n = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let mut ev = Vec::new();
+    for (mx, my) in [(0.0, 0.0), (20_000.0, 0.0), (0.0, 20_000.0), (20_000.0, 20_000.0)] {
+        for _ in 0..1000 {
+            let x: f64 = mx + n() * (150.0 + 0.1 * mx);
+            let y: f64 = my + n() * (150.0 + 0.1 * my);
+            ev.extend([100_000.0 + 5000.0 * n(), 50_000.0 + 5000.0 * n(), x, y].map(|v| v as f32));
+        }
+    }
+    app.session.add_sample(LoadedSample::synthetic("c.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], ev));
+    app
+}
+
+/// CD3/CD4/CD8/CD56 events: T cells (CD3+) are CD4+ or CD8+, never both; NK cells (CD3- CD56+); a rare CD3+ CD4+ CD8+
+/// population of `rare` events; and the rest negative. Values in raw units, logicle-separated.
+fn lineage_app(rare: usize) -> App {
+    fn g(r: &mut Rng) -> f64 {
+        let (u, v) = (r.next_f64().max(1e-300), r.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    }
+    fn push(ev: &mut Vec<f32>, r: &mut Rng, cd3: bool, cd4: bool, cd8: bool, cd56: bool) {
+        let val = |on: bool, m: f64, r: &mut Rng| if on { (m * (1.0 + 0.15 * g(r))) as f32 } else { (150.0 * g(r)) as f32 };
+        ev.extend([(60_000.0 + 5000.0 * g(r)) as f32, (20_000.0 + 3000.0 * g(r)) as f32]);
+        let a = val(cd3, 20_000.0, r);
+        let b = val(cd4, 8_000.0, r);
+        let c = val(cd8, 30_000.0, r);
+        let d = val(cd56, 12_000.0, r);
+        ev.extend([a, b, c, d]);
+    }
+    let mut app = App::new();
+    let mut r = Rng::new(21);
+    let mut ev: Vec<f32> = Vec::new();
+    for (count, cd3, cd4, cd8, cd56) in [(1200, true, true, false, false), (700, true, false, true, false), (500, false, false, false, true), (600, false, false, false, false), (rare, true, true, true, false)] {
+        for _ in 0..count {
+            push(&mut ev, &mut r, cd3, cd4, cd8, cd56);
+        }
+    }
+    app.session.add_sample(LoadedSample::synthetic("lin.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A", "CD8-A", "CD56-A"], vec![262_144.0; 6], ev));
+    for (c, m) in [("CD3-A", "CD3"), ("CD4-A", "CD4"), ("CD8-A", "CD8"), ("CD56-A", "CD56")] {
+        assert!(!app.run_tool("set_marker", &j(&format!(r#"{{"channel":"{c}","marker":"{m}"}}"#))).is_error);
+    }
+    app
+}
+
+#[test]
+fn the_agent_makes_flowjo_gate_tools_and_suggests_transforms() {
+    let mut app = app_with_clusters();
+    // gates on peaks: two peaks on CD3, every event in one of them
+    let p = app.run_tool("create_gate", &j(r#"{"parent":[],"type":"peaks","x_channel":"CD3-A"}"#));
+    assert!(!p.is_error && p.text.contains("2 peak(s)") && p.text.matches("Created").count() == 2, "{}", p.text);
+    let t = app.session.tree(0);
+    let (a, b) = (t.find(&["CD3 peak 1"]).unwrap(), t.find(&["CD3 peak 2"]).unwrap());
+    assert_eq!((app.session.count(0, a), app.session.count(0, b)), (2000, 2000));
+    // automatic curly quadrant: four sectors, each holding one cluster
+    let q = app.run_tool("create_gate", &j(r#"{"parent":[],"type":"auto_quadrant","x_channel":"CD3-A","y_channel":"CD4-A","curly":true}"#));
+    assert!(!q.is_error && q.text.contains("Crosshair at the valleys") && q.text.contains("Curliness fitted"), "{}", q.text);
+    for name in ["CD3+ CD4+", "CD3- CD4+", "CD3- CD4-", "CD3+ CD4-"] {
+        let k = app.session.tree(0).find(&[name]).unwrap_or_else(|| panic!("{name}"));
+        assert!(matches!(app.session.gate_of(0, k).unwrap().kind, GateKind::CurlyQuad(_)));
+        assert_eq!(app.session.count(0, k), 1000, "{name}");
+    }
+    // straighten it through edit_gate: the four move together
+    let e = app.run_tool("edit_gate", &j(r#"{"population":["CD3+ CD4+"],"curliness_x":0,"curliness_y":0}"#));
+    assert!(!e.is_error && e.text.matches("→").count() == 4, "{}", e.text);
+    // percentile and tethered range gates report their edges and follow the parent
+    let pc = app.run_tool("create_gate", &j(r#"{"parent":["CD3 peak 2"],"name":"Top","type":"percentile","x_channel":"CD4-A","low_percentile":75,"high_percentile":100}"#));
+    assert!(!pc.is_error && pc.text.contains("Edges on this sample") && pc.text.contains("500 events"), "{}", pc.text);
+    let pc1 = app.run_tool("create_gate", &j(r#"{"parent":["CD3 peak 1"],"name":"Top","type":"percentile","x_channel":"CD4-A","low_percentile":50,"high_percentile":100}"#));
+    assert!(!pc1.is_error && pc1.text.contains("1,000 events"), "{}", pc1.text);
+    let th = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Bright","type":"tethered","x_channel":"CD4-A","percentile":50,"factor":1}"#));
+    assert!(!th.is_error && th.text.contains("2,000 events") && !th.text.contains("at or below zero"), "{}", th.text);
+    let ed = app.run_tool("edit_gate", &j(r#"{"population":["CD3 peak 1","Top"],"low_percentile":75}"#));
+    assert!(!ed.is_error && ed.text.contains("1,000 → 500"), "{}", ed.text);
+    // clone: the "Top" under peak 2 already has this rule, so nothing changes; after another edit it follows
+    let cl = app.run_tool("edit_gate", &j(r#"{"population":["CD3 peak 1","Top"],"clone_same_named":true}"#));
+    assert!(!cl.is_error && cl.text.contains("nothing changed"), "{}", cl.text);
+    let ed2 = app.run_tool("edit_gate", &j(r#"{"population":["CD3 peak 1","Top"],"low_percentile":90}"#));
+    assert!(!ed2.is_error, "{}", ed2.text);
+    let cl2 = app.run_tool("edit_gate", &j(r#"{"population":["CD3 peak 1","Top"],"clone_same_named":true}"#));
+    assert!(!cl2.is_error && cl2.text.contains("onto 1 same-named"), "{}", cl2.text);
+    let top2 = app.session.tree(0).find(&["CD3 peak 2", "Top"]).unwrap();
+    assert_eq!(app.session.count(0, top2), 200);
+    // the transform suggestion: linear for scatter, logicle for the fluorescence with its negative tail
+    let s = app.run_tool("suggest_transform", &j(r#"{"population":[],"channels":["FSC-A","CD3-A"]}"#));
+    // known truth: the negatives are half of a normal of SD 150, so r ~ -1.96 x 150 and W = (4.5 - log10(262144/r))/2 ~ 0.77
+    assert!(!s.is_error && s.text.contains("FSC-A: linear") && s.text.contains("CD3-A: logicle (T 262144, W 0.770, M 4.500, A 0.000)") && s.text.contains("Nothing was changed"), "{}", s.text);
+    assert!(s.text.contains("as Hyperlog"), "{}", s.text);
+    let bad = app.run_tool("create_gate", &j(r#"{"parent":[],"type":"peaks","x_channel":"FSC-A"}"#));
+    assert!(bad.is_error && bad.text.contains("Too few peaks"), "{}", bad.text);
+}
+
+#[test]
+fn the_agent_sees_the_samples_as_their_plate_with_a_value_per_well() {
+    let mut app = App::new();
+    let none = app.run_tool("plate_map", &j("{}"));
+    assert!(none.is_error);
+    for (name, n) in [("Specimen_001_A1_A01_001.fcs", 400usize), ("Specimen_001_A2_A02_002.fcs", 200), ("Specimen_001_H12_H12_096.fcs", 100), ("beads.fcs", 50)] {
+        let ev: Vec<f32> = (0..n).flat_map(|i| [i as f32, 1.0]).collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A"], vec![1024.0; 2], ev));
+    }
+    let out = app.run_tool("plate_map", &j(r#"{"metric":"count"}"#));
+    assert!(!out.is_error && out.png.is_some(), "{}", out.text);
+    assert!(out.text.starts_with("96 wells · 3 samples placed · 1 with no well; each well: events of All Events"), "{}", out.text);
+    assert!(out.text.contains("Colour scale (viridis, perceptually uniform): 100 (dark purple) to 400 (yellow)"), "{}", out.text);
+    assert!(out.text.contains("\nA\t400\t200\t.\t") && out.text.contains("Note: beads.fcs: no well"), "{}", out.text);
+    let med = app.run_tool("plate_map", &j(r#"{"metric":"median","channel":"FSC-A"}"#));
+    assert!(!med.is_error && med.text.contains("\nA\t200\t99.50\t"), "{}", med.text);
+    assert!(app.run_tool("plate_map", &j(r#"{"metric":"median"}"#)).is_error, "median needs a channel");
+}
+
+/// Plan I6: `hyperfinder` for agents reproduces a population made of two gates (a rectangle on A/B, then an interval
+/// on C) from All Events, reports training and validation scores, adds HyFi- gates that keep their search, and the
+/// search runs again from the gate to the same result.
+#[test]
+fn an_agent_finds_sortable_hyfi_gates_and_runs_the_saved_search_again() {
+    let mut app = App::new();
+    let mut rng = Rng::new(91);
+    let events: Vec<f32> = (0..8000).flat_map(|_| (0..4).map(|_| (200.0 + 9800.0 * rng.next_f64()) as f32).collect::<Vec<_>>()).collect();
+    app.session.add_sample(LoadedSample::synthetic("hf.fcs", &["A-A", "B-A", "C-A", "D-A"], vec![10_000.0; 4], events));
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    run(&mut app, "create_gate", r#"{"parent":[],"name":"Box","type":"rectangle","x_channel":"A-A","y_channel":"B-A","x_min":3000,"x_max":7000,"y_min":2000,"y_max":6000}"#);
+    run(&mut app, "create_gate", r#"{"parent":["Box"],"name":"Target","type":"interval","x_channel":"C-A","x_min":5000,"x_max":10000}"#);
+    let r = run(&mut app, "hyperfinder", r#"{"target":["Box","Target"],"parent":[],"channels":["A-A","B-A","C-A","D-A"],"seed":3}"#);
+    eprintln!("{}", r.text);
+    assert!(r.text.contains("Nothing was changed"), "{}", r.text);
+    let r = run(&mut app, "hyperfinder", r#"{"target":["Box","Target"],"parent":[],"channels":["A-A","B-A","C-A","D-A"],"seed":3,"apply":true}"#);
+    assert!(r.text.contains("Added HyFi-Target"), "{}", r.text);
+    let t = app.session.tree(0).clone();
+    let all = t.self_and_descendants(GateTree::ROOT).unwrap();
+    let last = all.iter().copied().find(|&n| t.name(n).ok() == Some("HyFi-Target")).expect("the last gate is named HyFi-Target");
+    let target = t.find(&["Box", "Target"]).unwrap();
+    let (got, want) = (app.session.count(0, last) as f64, app.session.count(0, target) as f64);
+    assert!((got - want).abs() / want < 0.05, "HyFi-Target {got} vs Target {want}");
+    assert!(app.session.node_settings(0, last).is_some(), "the last gate keeps its search");
+    let path = t.path(last).unwrap();
+    let rr = run(&mut app, "hyperfinder", &format!(r#"{{"rerun":{}}}"#, sf_core::json::Json::Arr(path.iter().map(|p| sf_core::json::Json::Str(p.clone())).collect()).write()));
+    let body = |s: &str| s.lines().filter(|l| l.contains("F1") || l.contains("F-beta")).map(str::to_string).collect::<Vec<_>>();
+    assert!(!body(&r.text).is_empty(), "{}", r.text);
+    assert_eq!(body(&rr.text), body(&r.text), "the saved search gives the same gates");
+    // FlowJo export carries the gates
+    let (xml, _) = app.session.to_wsp();
+    assert!(xml.contains("HyFi-Target"));
+    assert!(app.run_tool("hyperfinder", &j(r#"{"target":["Nope"]}"#)).is_error);
+    assert!(app.run_tool("hyperfinder", &j(r#"{"rerun":["Box"]}"#)).text.contains("keeps no search"));
+}
+
+/// Plan I4/I5: parameter classes and the file's matrix through the agent tools, and scaling rules (preview, apply,
+/// estimate W) that change nothing until applied.
+#[test]
+fn an_agent_reads_parameter_classes_reunmixes_an_s8_file_and_sets_scaling_rules() {
+    let mut app = App::new();
+    let (path, _) = crate::s8_fixture::write("ui_classes", 2000, 5);
+    app.session.add_sample(LoadedSample::from_fcs(&path).unwrap());
+    crate::s8_fixture::remove(&path);
+    app.set_headless();
+    let run = |app: &mut App, name: &str, input: &str| {
+        let out = app.run_tool(name, &j(input));
+        assert!(!out.is_error, "{name}: {}", out.text);
+        out
+    };
+    let c = run(&mut app, "parameter_classes", "{}");
+    eprintln!("{}", c.text);
+    assert!(c.text.to_lowercase().contains("unmixed by the instrument"), "{}", c.text);
+    assert!(c.text.contains("Raw detectors are hidden") && c.text.contains("UNMIXING_MATRIX") && c.text.contains("not reproduce"), "{}", c.text);
+    let u = run(&mut app, "reunmix_from_file", "{}");
+    assert!(u.text.contains("3 dyes over 6 detectors"), "{}", u.text);
+    assert!(app.session.sample(0).channels.iter().any(|c| c.starts_with("Unmix-")));
+    // rules: nothing saved in tests; preview and apply take them inline
+    let before = app.session.default_scale_of(0, "UV1-A");
+    let rules = r#"[{"condition":"class","value":"raw_detector","transform":{"kind":"arcsinh","cofactor":150}},{"cytometer":"S8","condition":"regex","value":"::","transform":{"kind":"logicle","w":"auto"}}]"#;
+    let p = run(&mut app, "scale_rules", &format!(r#"{{"action":"preview","rules":{rules}}}"#));
+    assert!(p.text.contains("UV1-A: rule 1 -> arcsinh"), "{}", p.text);
+    assert!(p.text.contains("BV421-A :: CD4-A: rule 2 -> logicle"), "{}", p.text);
+    assert!(p.text.contains("FSC-A: no rule"), "{}", p.text);
+    assert_eq!(app.session.default_scale_of(0, "UV1-A"), before, "preview changes nothing");
+    run(&mut app, "scale_rules", &format!(r#"{{"action":"apply","rules":{rules}}}"#));
+    assert_eq!(app.session.default_scale_of(0, "UV1-A"), ScaleSpec::Arcsinh { cofactor: 150.0 });
+    // saved with the workspace
+    let ws = app.session.to_workspace_json().write();
+    assert!(ws.contains("scale_defaults"));
+    run(&mut app, "scale_rules", r#"{"action":"clear"}"#);
+    assert_eq!(app.session.default_scale_of(0, "UV1-A"), before);
+    let w = run(&mut app, "scale_rules", r#"{"action":"estimate_width","channel":"BV421-A :: CD4-A"}"#);
+    assert!(w.text.contains("logicle W =") && w.text.contains("Nothing changed"), "{}", w.text);
+    run(&mut app, "scale_rules", r#"{"action":"robust_range","on":true}"#);
+    assert!(app.session.robust_range);
+    assert!(app.run_tool("scale_rules", &j(r#"{"action":"set","rules":[{"condition":"regex","value":"(","transform":{"kind":"linear"}}]}"#)).is_error);
+}
+
+/// A tethered gate tied to a percentile at or below zero says the factor moves its edge the wrong way: 2 x a median
+/// of -30 is -60, below the median (uncompensated BV421 on a real Treg tube had a median of -31.6).
+#[test]
+fn a_tethered_gate_on_a_negative_median_warns_that_the_factor_goes_the_wrong_way() {
+    let mut app = App::new();
+    let ev: Vec<f32> = (0..1000).flat_map(|i| [1000.0 + i as f32, -80.0 + 0.1 * i as f32]).collect();
+    app.session.add_sample(LoadedSample::synthetic("neg.fcs", &["FSC-A", "BV421-A"], vec![262144.0; 2], ev));
+    let t = app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Above 2x","type":"tethered","x_channel":"BV421-A","percentile":50,"factor":2}"#));
+    assert!(!t.is_error && t.text.contains("at or below zero") && t.text.contains("lies below it"), "{}", t.text);
+    let k = app.session.tree(0).find(&["Above 2x"]).unwrap();
+    assert!(app.session.count(0, k) > 500, "the edge fell below the median, so more than half stay in");
+}
+
+#[test]
+fn coexpression_finds_exclusive_and_linked_markers_and_the_combinations_independence_misses() {
+    use sf_core::json::Json;
+    let mut app = lineage_app(30);
+    let out = app.run_tool("inspect_marker_coexpression", &j(r#"{"population":[],"markers":["CD3","CD4","CD8","CD56"]}"#));
+    assert!(!out.is_error, "{}", out.text);
+    let d = out.data.clone().expect("numbers too");
+    // every marker's valley sits between its populations: the shares positive are known
+    let pct = |m: &str| d.get("markers").and_then(Json::as_arr).unwrap().iter().find(|x| x.get("marker").and_then(Json::as_str) == Some(m)).and_then(|x| x.get("pct_positive")).and_then(Json::as_f64).unwrap();
+    let n = 3030.0;
+    assert!((pct("CD3") - 100.0 * 1930.0 / n).abs() < 0.5, "CD3 {}", pct("CD3"));
+    assert!((pct("CD4") - 100.0 * 1230.0 / n).abs() < 0.5, "CD4 {}", pct("CD4"));
+    assert!((pct("CD56") - 100.0 * 500.0 / n).abs() < 0.5);
+    let pair = |a: &str, b: &str| d.get("pairs").and_then(Json::as_arr).unwrap().iter().find(|p| p.get("a").and_then(Json::as_str) == Some(a) && p.get("b").and_then(Json::as_str) == Some(b)).cloned().unwrap();
+    let phi = |a: &str, b: &str| pair(a, b).get("phi").and_then(Json::as_f64).unwrap();
+    assert!(phi("CD3", "CD56") < -0.3, "NK cells are CD3-: {}", phi("CD3", "CD56"));
+    assert!(phi("CD3", "CD4") > 0.3);
+    assert_eq!(pair("CD4", "CD8").get("pp").and_then(Json::as_f64), Some(30.0), "the 30 double positives");
+    // CD4 and CD8 exclude each other, so independence predicts many more double positives than the 30 there are
+    let names = |key: &str| -> Vec<String> { d.get(key).and_then(Json::as_arr).unwrap().iter().filter_map(|c| c.get("phenotype").and_then(Json::as_str).map(String::from)).collect() };
+    assert!(names("depleted").iter().any(|p| p == "CD3+ CD4+ CD8+ CD56-"), "{:?}", names("depleted"));
+    assert!(names("enriched").iter().any(|p| p == "CD3- CD4- CD8- CD56+") && names("enriched").iter().any(|p| p == "CD3+ CD4+ CD8- CD56-"), "{:?}", names("enriched"));
+    assert!(out.text.contains("exclusive") && out.text.contains("Independence is rarely the biology"), "{}", out.text);
+    // a given threshold wins
+    let given = app.run_tool("inspect_marker_coexpression", &j(r#"{"population":[],"markers":["CD3","CD4"],"thresholds":{"CD4":1000000}}"#));
+    assert!(given.text.contains("CD4 (CD4-A): threshold 1000000, given -> 0.00% positive"), "{}", given.text);
+    assert!(app.run_tool("inspect_marker_coexpression", &j(r#"{"population":[],"markers":["CD3"]}"#)).is_error);
+}
+
+#[test]
+fn rare_populations_are_found_with_their_count_interval_and_what_sets_them_apart() {
+    use sf_core::json::Json;
+    let mut app = lineage_app(30);
+    let out = app.run_tool("detect_rare_populations", &j(r#"{"population":[],"markers":["CD3","CD4","CD8","CD56"]}"#));
+    assert!(!out.is_error, "{}", out.text);
+    let d = out.data.clone().unwrap();
+    let rare = d.get("rare").and_then(Json::as_arr).unwrap();
+    assert_eq!(rare.len(), 1, "{}", out.text);
+    let r = &rare[0];
+    let events = r.get("events").and_then(Json::as_f64).unwrap();
+    assert!((28.0..=32.0).contains(&events), "{}", out.text);
+    let ci = r.get("pct_ci").and_then(Json::as_arr).unwrap();
+    let pct = r.get("pct").and_then(Json::as_f64).unwrap();
+    assert!(ci[0].as_f64().unwrap() < pct && pct < ci[1].as_f64().unwrap());
+    assert!(r.get("neighbour_purity").and_then(Json::as_f64).unwrap() > 0.8, "an island: {}", out.text);
+    assert!(out.text.contains("CD8high") || out.text.contains("CD4high"), "{}", out.text);
+    assert_eq!(d.get("method").and_then(|m| m.get("actual")).and_then(Json::as_str), Some("xshift"));
+    assert_eq!(d.get("analysed_events").and_then(Json::as_f64), Some(3030.0));
+    // a seeded sample when capped, and the same answer twice
+    let capped = app.run_tool("detect_rare_populations", &j(r#"{"population":[],"markers":["CD3","CD4","CD8","CD56"],"max_events":1000,"min_events":5}"#));
+    assert_eq!(capped.data.as_ref().and_then(|d| d.get("analysed_events")).and_then(Json::as_f64), Some(1000.0), "{}", capped.text);
+    assert!(capped.text.contains("a seeded sample of"), "{}", capped.text);
+    assert_eq!(app.run_tool("detect_rare_populations", &j(r#"{"population":[],"markers":["CD3","CD4","CD8","CD56"],"max_events":1000,"min_events":5}"#)).text, capped.text);
+    // without the rare cells there is none
+    let mut clean = lineage_app(0);
+    let none = clean.run_tool("detect_rare_populations", &j(r#"{"population":[],"markers":["CD3","CD4","CD8","CD56"]}"#));
+    assert_eq!(none.data.as_ref().and_then(|d| d.get("rare")).and_then(Json::as_arr).map(|a| a.len()), Some(0), "{}", none.text);
+}
+
+#[test]
+fn gate_candidates_are_compared_by_count_edge_and_overlap() {
+    use sf_core::json::Json;
+    let mut app = lineage_app(0);
+    // a CD3 gate in the empty valley and one cutting through the positives
+    let valley = r#"{"sample":0,"parent":[],"name":"T valley","type":"interval","x_channel":"CD3-A","x_min":3000,"x_max":262144}"#;
+    let tight = r#"{"sample":0,"parent":[],"name":"T tight","type":"interval","x_channel":"CD3-A","x_min":20000,"x_max":262144}"#;
+    assert!(!app.run_tool("create_gate", &j(valley)).is_error && !app.run_tool("create_gate", &j(tight)).is_error);
+    let out = app.run_tool("compare_gate_candidates", &j(r#"{"candidates":[["T valley"],["T tight"]]}"#));
+    assert!(!out.is_error, "{}", out.text);
+    let d = out.data.clone().unwrap();
+    let cands = d.get("candidates").and_then(Json::as_arr).unwrap();
+    let ev = |i: usize| cands[i].get("events").and_then(Json::as_f64).unwrap();
+    assert_eq!(ev(0), 1900.0);
+    assert!(ev(1) > 700.0 && ev(1) < 1300.0, "about half the positives: {}", ev(1));
+    let sens = |i: usize| cands[i].get("edge_sensitivity_pct").and_then(Json::as_f64).unwrap();
+    assert!(sens(0) < 0.5 && sens(1) > 2.0, "{} {}", sens(0), sens(1));
+    assert_eq!(d.get("steadiest").and_then(Json::as_f64), Some(0.0));
+    let pair = &d.get("pairs").and_then(Json::as_arr).unwrap()[0];
+    let jac = pair.get("jaccard").and_then(Json::as_f64).unwrap();
+    assert!((jac - ev(1) / ev(0)).abs() < 1e-9, "the tight gate lies inside the other: {jac}");
+    assert_eq!(pair.get("only_b").and_then(Json::as_f64), Some(0.0));
+    assert!(out.text.contains("Steadiest edge: T valley") && out.text.contains("more than the counting error"), "{}", out.text);
+    assert!(app.run_tool("compare_gate_candidates", &j(r#"{"candidates":[["T valley"]]}"#)).is_error);
+    assert!(app.run_tool("compare_gate_candidates", &j(r#"{"candidates":[["T valley"],[]]}"#)).is_error);
+}
+
+/// `annotate_cells` (GateMeClass): a marker table names the lineage populations; counts per type come back, the
+/// CD4+CD8+ events no row fits stay unassigned, a CSV table gives the same answer, and the types become populations
+/// only when asked (one undo step).
+#[test]
+fn an_agent_annotates_cell_types_from_a_marker_table() {
+    use sf_core::json::Json;
+    let mut app = lineage_app(30);
+    let table = r#"{"Th":"CD3+CD4+CD8-","Tc":{"CD3":"+","CD4":"-","CD8":"+"},"NK":"CD3-CD56+","Other":{"CD3":"-","CD56":"-"}}"#;
+    let out = app.run_tool("annotate_cells", &j(&format!(r#"{{"population":[],"marker_table":{table}}}"#)));
+    assert!(!out.is_error, "{}", out.text);
+    eprintln!("{}", out.text);
+    let d = out.data.clone().unwrap();
+    let s0 = &d.get("samples").and_then(Json::as_arr).unwrap()[0];
+    let count = |t: &str| s0.get("types").and_then(Json::as_arr).unwrap().iter().find(|x| x.get("type").and_then(Json::as_str) == Some(t)).and_then(|x| x.get("count")).and_then(Json::as_f64).unwrap();
+    for (t, want) in [("Th", 1200.0), ("Tc", 700.0), ("NK", 500.0), ("Other", 600.0)] {
+        assert!((count(t) - want).abs() <= 0.01 * want, "{t}: {} of {want}", count(t));
+    }
+    let unassigned = s0.get("unassigned").and_then(Json::as_f64).unwrap();
+    assert!((25.0..=50.0).contains(&unassigned), "the 30 CD4+CD8+ T cells fit no row: {unassigned}");
+    assert!(out.text.contains("Nothing was changed") && out.text.contains("CD3 in all events"), "{}", out.text);
+    assert_eq!(app.session.tree(0).children(GateTree::ROOT).unwrap().len(), 0);
+    // the same table from a CSV file (wide: type, then a column per marker)
+    let path = std::env::temp_dir().join(format!("sf_annotate_{}.csv", std::process::id()));
+    std::fs::write(&path, "Cell,CD3,CD4,CD8,CD56\nTh,+,+,-,*\nTc,+,-,+,*\nNK,-,*,*,+\nOther,-,*,*,-\n").unwrap();
+    let csv = app.run_tool("annotate_cells", &j(&format!(r#"{{"population":[],"path":{}}}"#, Json::Str(path.display().to_string()).write())));
+    let _ = std::fs::remove_file(&path);
+    assert!(!csv.is_error, "{}", csv.text);
+    assert_eq!(csv.data.as_ref().unwrap().get("samples"), d.get("samples"), "a CSV table annotates as the inline one");
+    // populations on request, one undo step
+    let made = app.run_tool("annotate_cells", &j(&format!(r#"{{"population":[],"marker_table":{table},"make_populations":true}}"#)));
+    assert!(!made.is_error && made.text.contains("Made 4 population(s)"), "{}", made.text);
+    let th = app.session.tree(0).find(&["GMC: Th"]).expect("GMC: Th");
+    assert_eq!(app.session.count(0, th) as f64, count("Th"));
+    assert!(!app.run_tool("undo", &j(r#"{"sample":0}"#)).is_error);
+    assert!(app.session.tree(0).find(&["GMC: Th"]).is_none(), "one undo step takes all four back");
+    // a drawn gate of the same name is never replaced
+    assert!(!app.run_tool("create_gate", &j(r#"{"parent":[],"name":"GMC: NK","type":"interval","x_channel":"CD56-A","x_min":5000,"x_max":100000}"#)).is_error);
+    let clash = app.run_tool("annotate_cells", &j(&format!(r#"{{"population":[],"marker_table":{table},"make_populations":true}}"#)));
+    assert!(clash.is_error && clash.text.contains("already has a drawn gate"), "{}", clash.text);
+    // bad tables say what is wrong
+    assert!(app.run_tool("annotate_cells", &j(r#"{"population":[],"marker_table":{"X":"CD99+"}}"#)).text.contains("known marker"));
+    assert!(app.run_tool("annotate_cells", &j(r#"{"population":[],"marker_table":{"X":{"CD3":"maybe"}}}"#)).is_error);
+    assert!(app.run_tool("annotate_cells", &j(r#"{"population":[]}"#)).text.contains("marker_table"));
+}
+
+/// `dafi_refine_gate` (DAFi): a rectangle drawn too tight on the CD4 T cells' CD3 axis cuts the population; the
+/// clusters whose centres lie inside it bring the whole population back. Requested and used k are reported, and the
+/// refined population is made only on request.
+#[test]
+fn an_agent_refines_a_tight_gate_by_dafi() {
+    use sf_core::json::Json;
+    let mut app = lineage_app(0);
+    assert!(!app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Th box","type":"rectangle","x_channel":"CD3-A","y_channel":"CD4-A","x_min":18000,"x_max":200000,"y_min":4000,"y_max":200000}"#)).is_error);
+    let gate_count = app.session.count(0, app.session.tree(0).find(&["Th box"]).unwrap());
+    assert!(gate_count < 1100, "the drawn gate cuts the 1200 CD4 T cells: {gate_count}");
+    let out = app.run_tool("dafi_refine_gate", &j(r#"{"gate":["Th box"],"channels":["CD3","CD4","CD8","CD56"],"k":4}"#));
+    assert!(!out.is_error, "{}", out.text);
+    eprintln!("{}", out.text);
+    let s = &out.data.as_ref().unwrap().get("samples").and_then(Json::as_arr).unwrap()[0];
+    let v = |k: &str| s.get(k).and_then(Json::as_f64).unwrap();
+    assert_eq!((v("k_requested"), v("k_used")), (4.0, 4.0));
+    assert_eq!(v("gate_events"), gate_count as f64);
+    assert!((1190.0..=1210.0).contains(&v("dafi_events")), "DAFi keeps the whole population: {}", v("dafi_events"));
+    assert_eq!(v("added") - v("removed"), v("dafi_events") - v("gate_events"));
+    assert!(out.text.contains("Nothing was changed"), "{}", out.text);
+    // k above the events' cap is reported as used
+    let capped = app.run_tool("dafi_refine_gate", &j(r#"{"gate":["Th box"],"k":100000}"#));
+    assert!(capped.text.contains("k requested 100000, used 300"), "{}", capped.text);
+    let made = app.run_tool("dafi_refine_gate", &j(r#"{"gate":["Th box"],"channels":["CD3","CD4","CD8","CD56"],"k":4,"make_population":true}"#));
+    assert!(!made.is_error, "{}", made.text);
+    let n = app.session.tree(0).find(&["DAFi Th box"]).expect("the refined population");
+    assert_eq!(app.session.count(0, n) as f64, v("dafi_events"));
+    // an event set cannot be refined; a missing gate is named
+    assert!(app.run_tool("dafi_refine_gate", &j(r#"{"gate":["DAFi Th box"]}"#)).text.contains("drawn gate"));
+    assert!(app.run_tool("dafi_refine_gate", &j(r#"{"gate":["Nope"]}"#)).is_error);
+}
+
+#[test]
+fn the_applied_matrix_caption_and_its_command_never_overlap() {
+    // the Applied matrix dock opens at 300 px: its caption and the agent's command (get_compensation) must not be
+    // drawn over each other there, nor at a wide dock
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.set_headless();
+    let out = app.run_tool("apply_compensation", &j(r#"{"matrix":"custom","detectors":["CD3-A","CD4-A"],"spillover":[[1,0.01],[0,1]]}"#));
+    assert!(!out.is_error, "{}", out.text);
+    app.set_module(Module::Compensation);
+    app.set_dock(docks::Side::Right, true);
+    // the default dock (300 px) and the narrowest one the user can drag it to (220 px), in a small and a wide window
+    for (wpx, dock) in [(960.0, None), (1490.0, None), (960.0, Some(220.0)), (1490.0, Some(220.0))] {
+        let id = egui::Id::new(("dock", Module::Compensation, docks::Side::Right));
+        ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(id));
+        if let Some(w) = dock {
+            let rect = Rect::from_min_max(Pos2::new(wpx - w, 80.0), Pos2::new(wpx, 860.0));
+            ctx.data_mut(|d| d.insert_persisted(id, egui::containers::panel::PanelState { rect }));
+        }
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() }, |c| app.show(c)));
+        }
+        let mut found: Vec<(String, Rect)> = Vec::new();
+        fn walk(s: &egui::Shape, found: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text().to_string();
+                    if txt.starts_with("% of the row dye") || txt == "get_compensation" {
+                        found.push((txt, t.visual_bounding_rect()));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, found)),
+                _ => {}
+            }
+        }
+        for c in &out.unwrap().shapes {
+            walk(&c.shape, &mut found);
+        }
+        let cap = found.iter().find(|f| f.0.starts_with("% of")).unwrap_or_else(|| panic!("no caption at {wpx} px, dock {dock:?}: {found:?}"));
+        // the screen's own toolbar may also name get_compensation: only the one in the caption's dock counts
+        let cmd = found.iter().filter(|f| f.0 == "get_compensation" && (f.1.top() - cap.1.top()).abs() < 40.0).min_by(|a, b| (a.1.top() - cap.1.top()).abs().total_cmp(&(b.1.top() - cap.1.top()).abs()));
+        let cmd = cmd.unwrap_or_else(|| panic!("no command near the caption at {wpx} px, dock {dock:?}: {found:?}"));
+        assert!(!cap.1.intersects(cmd.1), "at {wpx} px, dock {dock:?}, the caption {:?} and the command {:?} overlap", cap.1, cmd.1);
+    }
+}
+
+// ---------------------------------------------------------------- Panel Builder
+
+/// A dye database of Gaussian spectra under real fluorochrome names, and a product list selling them, for the
+/// Panel Builder tests (the user's own files are never read by tests).
+fn panel_builder_data() -> (sf_core::dyelib::DyeLibrary, sf_core::antibodies::Products) {
+    use sf_core::antibodies::{Product, Products};
+    use sf_core::dyelib::{Dye, DyeLibrary};
+    let g = |mu: f64, s: f64| (300..=850).step_by(2).map(|x| (x as f64, (-((x as f64 - mu) / s).powi(2) / 2.0).exp())).collect::<Vec<_>>();
+    let spec = [
+        ("Brilliant Violet 421", 407.0, 421.0, 5),
+        ("Brilliant Violet 510", 405.0, 510.0, 3),
+        ("Brilliant Violet 605", 405.0, 603.0, 4),
+        ("Brilliant Violet 650", 405.0, 645.0, 4),
+        ("Brilliant Violet 711", 405.0, 711.0, 4),
+        ("Brilliant Violet 786", 405.0, 786.0, 4),
+        ("FITC", 495.0, 519.0, 3),
+        ("PerCP-Cy5.5", 482.0, 695.0, 3),
+        ("PE", 565.0, 578.0, 5),
+        ("PE-Dazzle 594", 566.0, 610.0, 4),
+        ("PE-Cy5", 565.0, 667.0, 4),
+        ("PE-Cy7", 565.0, 778.0, 4),
+        ("APC", 650.0, 660.0, 4),
+        ("Alexa Fluor 700", 696.0, 719.0, 2),
+        ("APC-Cy7", 650.0, 785.0, 3),
+    ];
+    let dyes: Vec<Dye> = spec
+        .iter()
+        .map(|&(n, ex, em, b)| Dye {
+            name: n.into(),
+            aliases: vec![],
+            ex_max_nm: Some(ex),
+            em_max_nm: Some(em),
+            laser_nm: None,
+            filter: None,
+            brightness: Some(b),
+            tandem: None,
+            excitation: g(ex, 30.0),
+            emission: g(em, 16.0),
+            excitation_is_absorption: false,
+            source: "test".into(),
+            note: None,
+        })
+        .collect();
+    let mut p = Products { source: "a test list".into(), retrieved: "2026-12-11".into(), by_antigen: Default::default() };
+    let antigens = ["CD45", "CD3", "CD4", "CD8", "CD45RA", "CCR7", "CD27", "CD25", "CD127", "HLA-DR", "CD38", "PD-1", "MHC II"];
+    for (k, a) in antigens.iter().enumerate() {
+        let rows = spec
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| (j + k) % 3 != 0)
+            .map(|(j, s)| Product {
+                dye: s.0.into(),
+                vendor: if j % 2 == 0 { "Vendor A".into() } else { "Vendor B".into() },
+                catalogue: format!("{k}-{j}"),
+                clone: format!("C{k}"),
+                name: format!("{} anti-{a}", s.0),
+                rrid: format!("AB_{k}{j:02}"),
+                species: if *a == "MHC II" { vec!["mouse".into()] } else { vec!["human".into()] },
+                url: String::new(),
+                discontinued: false,
+            })
+            .collect();
+        p.by_antigen.insert(a.to_string(), rows);
+    }
+    (DyeLibrary::from_dyes(dyes), p)
+}
+
+/// The Panel Builder suggests one fluorochrome per antigen from what the vendors sell, every hard rule holds, the
+/// order list carries each antibody's RRID, and the screen fits every window width without anything cut.
+#[test]
+fn the_panel_builder_suggests_a_panel_and_fits_every_width() {
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    assert_eq!(Module::PanelDesigner.label(), "Panel Builder");
+    app.pb_suggest();
+    let r = app.pb.result.clone().expect("a suggestion").1;
+    assert!(r.check.is_empty(), "{:?}", r.check);
+    assert!(r.placed() >= 10, "{} of 12 placed: {:?}", r.placed(), r.unplaced);
+    let placed: Vec<&String> = r.assign.iter().flatten().collect();
+    let mut u = placed.clone();
+    u.sort();
+    u.dedup();
+    assert_eq!(u.len(), placed.len());
+    let rows = app.pb_order_rows();
+    for (m, row) in app.pb.markers.iter().zip(&rows) {
+        assert_eq!(row[0], m.name);
+        if !row[2].is_empty() {
+            assert!(row[11].starts_with("RRID:AB_"), "{row:?}");
+        }
+    }
+    assert!(app.pb_csv().starts_with("Antigen,Density,Fluorochrome,Laser,Detector,Filter,Reactivity,Vendor,Catalogue number,Clone,Product,RRID\r\n"));
+    // locking a fluorochrome keeps it and refits the rest
+    let alt = r.alternatives[0].iter().find(|a| Some(&a.dye) != r.assign[0].as_ref() && a.delta.is_some()).map(|a| a.dye.clone());
+    if let Some(d) = alt {
+        app.pb.markers[0].lock = Some(d.clone());
+        app.pb_suggest();
+        let r2 = &app.pb.result.as_ref().unwrap().1;
+        assert_eq!(r2.assign[0].as_ref(), Some(&d));
+        assert!(r2.check.is_empty());
+    }
+    // a changed input marks the suggestion stale
+    app.pb.markers[1].density = sf_core::panelbuild::Density::Dim;
+    let ctx = egui::Context::default();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.starts_with("The inputs changed since the last suggestion")), "{text:?}");
+    app.pb_suggest();
+    // with every kind of row in the panel too
+    {
+        use super::panel_builder::Act;
+        use sf_core::panelbuild::Kind;
+        app.pb_apply(vec![Act::AddRow(Kind::Viability { fixable: true, in_dump: true }), Act::AddRow(Kind::Dump(Vec::new())), Act::AddRow(Kind::Reserved(None)), Act::AddRow(Kind::Reporter)]);
+        let n = app.pb.markers.len();
+        app.pb_apply(vec![Act::DumpMembers(n - 3, "CD14, CD19".into()), Act::Reserve(n - 2, Some((1, 1)))]);
+        app.pb_suggest();
+        assert!(app.pb.result.as_ref().unwrap().1.check.is_empty());
+    }
+    app.pb.sel = Some(0);
+    app.pb.show_spread = true;
+    // every tab at every width: nothing cut by an edge, no widget only partly visible
+    for tab in [super::panel_builder::Tab::Panel, super::panel_builder::Tab::Viewer, super::panel_builder::Tab::Order] {
+        app.pb.tab = tab;
+        for wpx in [960.0, 1280.0, 1490.0, 1900.0] {
+            app.set_dock(docks::Side::Left, true);
+            let mut out = None;
+            for _ in 0..3 {
+                out = Some(ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() }, |c| app.show(c)));
+            }
+            let out = out.unwrap();
+            let mut bad = Vec::new();
+            for c in &out.shapes {
+                if let egui::Shape::Text(t) = &c.shape {
+                    let rr = t.visual_bounding_rect();
+                    if t.angle == 0.0 && (rr.right() > c.clip_rect.right() + 2.0 && rr.left() < c.clip_rect.right() - 2.0 || rr.left() < c.clip_rect.left() - 2.0 && rr.right() > c.clip_rect.left() + 2.0) {
+                        bad.push(format!("text {:?} at {:.0}..{:.0}, area ends {:.0}", t.galley.text(), rr.left(), rr.right(), c.clip_rect.right()));
+                    }
+                }
+            }
+            ctx.viewport(|v| {
+                for (_, ws) in v.this_pass.widgets.layers() {
+                    for w in ws {
+                        let (r, seen) = (w.rect, w.interact_rect);
+                        if r.width() > 4.0 && r.width() < wpx && seen.height() > 0.0 && (seen.right() < r.right() - 2.0 || seen.left() > r.left() + 2.0) {
+                            bad.push(format!("widget at {:.0}..{:.0}, y {:.0}: only {:.0}..{:.0} visible", r.left(), r.right(), r.top(), seen.left(), seen.right()));
+                        }
+                    }
+                }
+            });
+            assert!(bad.is_empty(), "{tab:?} at {wpx} px:\n{}", bad.join("\n"));
+        }
+    }
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// Typing suggests antigens by any name; a new antigen takes the table's starting values and its usual partners;
+/// another name finds the products; viability, dump, kept-free and reporter rows are placed by their rules; the
+/// order list gives each dumped antigen a row; the web search names antigen, dye and species; a panel file reads
+/// back as it was.
+#[test]
+fn the_panel_builder_suggests_names_adds_every_kind_of_row_and_keeps_panels() {
+    use super::panel_builder::{row_for, Act};
+    use sf_core::panelbuild::{Density, Kind, Priority};
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    app.pb.markers = vec![row_for("CD3"), row_for("CD4"), row_for("PD-1")];
+    assert_eq!((app.pb.markers[0].priority, app.pb.markers[2].density), (Priority::Must, Density::Dim));
+    app.pb.pairs.clear();
+    // another name for one already in the panel
+    app.pb_apply(vec![Act::AddMarker("CD279".into())]);
+    assert_eq!(app.pb.markers.len(), 3);
+    assert!(app.status.contains("already in the panel, as PD-1"), "{}", app.status);
+    // a new antigen: starting values and the pairs usually on the same cells
+    app.pb_apply(vec![Act::AddMarker("CD25".into())]);
+    let m = app.pb.markers.last().unwrap();
+    assert_eq!((m.name.as_str(), m.density, m.priority), ("CD25", Density::Dim, Priority::Wanted));
+    assert!(app.pb.pairs.contains(&("CD4".to_string(), "CD25".to_string())), "{:?}", app.pb.pairs);
+    assert!(app.status.contains("on the same cells as CD4"), "{}", app.status);
+    // a CD number finds the products listed under the common name
+    app.pb.markers[2].name = "CD279".into();
+    app.pb_suggest();
+    let r = app.pb.result.clone().unwrap().1;
+    assert!(r.assign[2].is_some(), "{:?}", r.unplaced);
+    let rows = app.pb_order_rows();
+    assert!(rows[2][11].starts_with("RRID:"), "{:?}", rows[2]);
+    // every kind of row
+    app.pb_apply(vec![Act::AddRow(Kind::Dump(Vec::new())), Act::AddRow(Kind::Viability { fixable: true, in_dump: true }), Act::AddRow(Kind::Reserved(None)), Act::AddRow(Kind::Reporter)]);
+    let n = app.pb.markers.len();
+    let (dump, viab, free, rep) = (n - 4, n - 3, n - 2, n - 1);
+    app.pb_apply(vec![Act::DumpMembers(dump, "CD45RA, CD27 ; CD45RA".into()), Act::Reserve(free, Some((0, 0)))]);
+    assert_eq!(app.pb.markers[dump].kind, Kind::Dump(vec!["CD45RA".into(), "CD27".into()]));
+    app.pb_suggest();
+    let r = app.pb.result.clone().unwrap().1;
+    assert!(r.check.is_empty(), "{:?}", r.check);
+    assert!(r.assign[free].is_none() && !r.unplaced.iter().any(|u| u.0 == free));
+    assert!(r.why.iter().flatten().all(|w| w.detector != (0, 0)), "nothing in the detector kept free");
+    // the test dye database has no viability or reporter dyes: those rows say so
+    for k in [viab, rep] {
+        assert!(r.assign[k].is_none());
+    }
+    assert!(r.assign[dump].is_some(), "a viability dye with nothing on offer never costs the dump its place: {:?}", r.unplaced);
+    {
+        let rows = app.pb_order_rows();
+        assert!(rows.iter().any(|row| row[0] == "CD45RA (Dump)") && rows.iter().any(|row| row[0] == "CD27 (Dump)"), "{:?}", rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>());
+        assert!(!rows.iter().any(|row| row[0] == "Kept free"));
+    }
+    // the web search
+    let d = r.assign[0].clone().unwrap();
+    assert_eq!(crate::web_search::query(&["CD3"], &d, &app.pb.species), format!("anti-human CD3 {d} antibody"));
+    // typing suggests from the antigen table, with what each marks
+    let ctx = egui::Context::default();
+    let _ = assays_settle(&mut app, &ctx);
+    ctx.data_mut(|m| m.insert_temp(egui::Id::new("pb_add_text"), "treg".to_string()));
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "FOXP3"), "{text:?}");
+    assert!(text.iter().any(|t| t.contains("regulatory T cells")), "{text:?}");
+    // a panel file reads back as it was
+    let dir = std::env::temp_dir().join(format!("sf-panel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("p.sfpanel");
+    std::fs::write(&f, sf_core::panelfile::to_json(&app.pb_doc()).write()).unwrap();
+    let before = app.pb_doc();
+    app.pb.markers.clear();
+    app.pb_open_path(&f).unwrap();
+    assert_eq!(app.pb_doc(), before);
+    assert!(!app.pb.autosave, "tests never write the user's last panel");
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// Picking a fluorochrome that clashes with another antigen's chosen one: the newest choice wins, the other is
+/// let go (and said), and the suggestion keeps every rule.
+#[test]
+fn the_panel_builder_lets_go_of_a_choice_the_newest_one_clashes_with() {
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    app.pb_suggest();
+    let r = app.pb.result.clone().expect("a suggestion").1;
+    // an alternative for some antigen that clashes with another antigen's fluorochrome or detector
+    let (i, alt, k) = r.alternatives.iter().enumerate().find_map(|(i, alts)| alts.iter().find(|a| a.clash.is_some() && !a.weak).map(|a| (i, a.dye.clone(), a.clash.unwrap()))).expect("a clashing alternative");
+    // the other antigen's fluorochrome is a choice too: both cannot stay
+    app.pb.markers[k].lock = r.assign[k].clone();
+    app.pb.markers[i].lock = Some(alt.clone());
+    let released = app.pb_release_clashing_locks(i);
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert!(released[0].starts_with(&format!("{}'s ", app.pb.markers[k].name)), "{released:?}");
+    assert_eq!((app.pb.markers[k].lock.clone(), app.pb.markers[i].lock.clone()), (None, Some(alt.clone())));
+    app.pb_suggest();
+    let r2 = app.pb.result.clone().unwrap().1;
+    assert_eq!(r2.assign[i].as_ref(), Some(&alt), "the newest choice stays");
+    assert!(r2.check.is_empty(), "{:?}", r2.check);
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// A starting list is only a start: every row of every list can be renamed, reclassed, re-prioritised, moved inside
+/// the cell, unpaired, turned into another kind, removed and added to; the panel before it comes back; an edited
+/// list saves and reads back as edited; and the species, vendors and instrument stay free to change.
+#[test]
+fn every_starting_list_of_the_panel_builder_is_fully_editable() {
+    use super::panel_builder::Act;
+    use sf_core::antigens::STARTING_LISTS;
+    use sf_core::panelbuild::{Density, Kind, Priority};
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    let mine = app.pb_doc();
+    for (k, (_, title, names)) in STARTING_LISTS.iter().enumerate() {
+        app.pb_apply(vec![Act::Start(k)]);
+        assert_eq!(app.pb.markers.len(), names.len() + 1, "{title}");
+        assert!(app.pb.markers.iter().all(|m| m.lock.is_none()), "{title}: nothing is fixed");
+        for i in 0..names.len() {
+            let to = format!("Mine {i}");
+            app.pb_apply(vec![Act::Rename(i, to.clone()), Act::Density(i, Density::Dim), Act::Priority(i, Priority::Optional), Act::Inside(i, true), Act::Key(i, true)]);
+            let m = &app.pb.markers[i];
+            assert_eq!((m.name.as_str(), m.density, m.priority, m.intracellular, m.key), (to.as_str(), Density::Dim, Priority::Optional, true, true), "{title}");
+        }
+        app.pb_apply(vec![Act::Pair("Mine 0".into(), "Mine 1".into(), true)]);
+        assert!(app.pb.pairs.contains(&("Mine 0".into(), "Mine 1".into())));
+        app.pb_apply(vec![Act::Pair("Mine 1".into(), "Mine 0".into(), false)]);
+        assert!(!app.pb.pairs.iter().any(|p| p.0 == "Mine 0" && p.1 == "Mine 1"));
+        // another kind and back
+        app.pb_apply(vec![Act::Kind(0, Kind::Dump(Vec::new()))]);
+        assert_eq!(app.pb.markers[0].kind, Kind::Dump(vec!["Mine 0".into()]));
+        app.pb_apply(vec![Act::Kind(0, Kind::Antigen)]);
+        assert_eq!((app.pb.markers[0].name.as_str(), &app.pb.markers[0].kind), ("Mine 0", &Kind::Antigen));
+        // any name is taken, in the antigen table or not
+        app.pb_apply(vec![Act::AddMarker("My own antibody".into())]);
+        assert_eq!(app.pb.markers.last().unwrap().name, "My own antibody");
+        let edited = app.pb_doc();
+        app.pb_apply(vec![Act::Previous]);
+        assert_eq!(app.pb_doc(), mine, "{title}: the panel before is back");
+        let back = sf_core::panelfile::from_json(&sf_core::json::Json::parse(&sf_core::panelfile::to_json(&edited).write()).unwrap()).unwrap();
+        assert_eq!(back, edited, "{title}: the edited list saves as edited");
+        app.pb_apply(vec![Act::Start(k)]);
+        while !app.pb.markers.is_empty() {
+            app.pb_apply(vec![Act::RmMarker(0)]);
+        }
+        app.pb_apply(vec![Act::AddMarker("CD4".into())]);
+        assert_eq!(app.pb.markers.len(), 1, "{title}: cleared and begun again");
+        app.pb_apply(vec![Act::Previous]);
+        app.pb_set_doc(mine.clone());
+    }
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// Trying a row on another detector shows what it would take there and changes nothing until it is kept; kept, the
+/// row stays on that detector and the rest is fitted around it.
+#[test]
+fn a_row_of_the_panel_builder_is_tried_on_another_detector() {
+    use super::panel_builder::Act;
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    app.pb_suggest();
+    let r = app.pb.result.clone().unwrap().1;
+    let (i, a) = r.alternatives.iter().enumerate().find_map(|(i, v)| v.iter().find(|a| a.delta.is_some() && r.why[i].as_ref().is_some_and(|w| w.detector != a.detector)).map(|a| (i, a.clone()))).expect("a move");
+    app.pb_apply(vec![Act::TryOn(i, a.detector)]);
+    let t = app.pb.try_move.clone().expect("trying");
+    let alt = t.alt.clone().expect("a fluorochrome there");
+    assert_eq!((t.row, t.det, alt.detector), (i, a.detector, a.detector));
+    assert_eq!(app.pb.result.as_ref().unwrap().1.assign, r.assign, "nothing changes while trying");
+    let ctx = egui::Context::default();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.starts_with("Trying ")) && text.iter().any(|t| t == "Keep it there"), "{text:?}");
+    app.pb_apply(vec![Act::Untry]);
+    assert!(app.pb.try_move.is_none() && app.pb.markers[i].lock.is_none());
+    app.pb_apply(vec![Act::TryOn(i, a.detector), Act::Lock(i, Some(alt.dye.clone()))]);
+    let r = app.pb.result.clone().unwrap().1;
+    assert_eq!((r.assign[i].as_ref(), r.why[i].as_ref().map(|w| w.detector)), (Some(&alt.dye), Some(a.detector)));
+    assert!(r.check.is_empty() && app.pb.try_move.is_none(), "{:?}", r.check);
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// Mouse cells: only products that react with mouse count, so CD3 (human-only here) is left out and MHC II placed.
+#[test]
+fn the_panel_builder_switches_species() {
+    let (lib, prods) = panel_builder_data();
+    crate::dye_library::set_override(Some(lib));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    let ctx = egui::Context::default();
+    let _ = assays_settle(&mut app, &ctx);
+    app.pb.species = "mouse".into();
+    for m in &mut app.pb.markers {
+        if m.name == "HLA-DR" {
+            m.name = "MHC II".into();
+        }
+    }
+    app.pb.any_dye = false;
+    app.pb_suggest();
+    let r = app.pb.result.clone().unwrap().1;
+    let i = app.pb.markers.iter().position(|m| m.name == "MHC II").unwrap();
+    assert!(r.assign[i].is_some(), "{:?}", r.unplaced);
+    let k = app.pb.markers.iter().position(|m| m.name == "CD3").unwrap();
+    assert_eq!(r.assign[k], None);
+    assert!(r.unplaced.iter().any(|(u, why)| *u == k && why == "no selected vendor sells it conjugated"));
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
 }

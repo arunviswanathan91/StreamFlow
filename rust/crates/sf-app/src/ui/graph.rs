@@ -161,11 +161,30 @@ fn hash_of<T: std::hash::Hash>(t: T) -> u64 {
     h.finish()
 }
 
+/// The Hyperlog parameters, kept inside the Gating-ML 2.0 limits (0 < W <= M/2, -W <= A <= M - 2W).
+fn hyperlog_params(ui: &mut egui::Ui, t: &mut f64, w: &mut f64, m: &mut f64, a: &mut f64) {
+    ui.label("Top of scale (T)");
+    ui.add(egui::DragValue::new(t).speed(100.0).range(1.0..=1.0e9));
+    ui.label("Linear width (W, decades)");
+    ui.add(egui::DragValue::new(w).speed(0.01).range(0.01..=2.0));
+    ui.label("Decades (M)");
+    ui.add(egui::DragValue::new(m).speed(0.05).range(1.0..=8.0));
+    ui.label("Extra negative (A)");
+    ui.add(egui::DragValue::new(a).speed(0.05).range(0.0..=3.0));
+    if 2.0 * *w > *m {
+        *w = *m / 2.0;
+    }
+    if *a > *m - 2.0 * *w {
+        *a = *m - 2.0 * *w;
+    }
+}
+
 fn scale_name(s: &ScaleSpec) -> &'static str {
     match s {
         ScaleSpec::Identity | ScaleSpec::Linear { .. } => "Linear",
         ScaleSpec::Arcsinh { .. } => "Arcsinh",
         ScaleSpec::Logicle { .. } => "Logicle",
+        ScaleSpec::Hyperlog { .. } => "Hyperlog",
         ScaleSpec::Biex { .. } => "Biex",
         ScaleSpec::Log { .. } => "Log",
     }
@@ -173,10 +192,12 @@ fn scale_name(s: &ScaleSpec) -> &'static str {
 
 /// The channel list of an axis menu, in sections so derived channels are easy to find: unmixed (spectral), then
 /// compensated, then the measured channels. Headings appear only when a section is not the only one.
-/// `labels[i]` is what is shown for `channels[i]` (the channel with its marker).
+/// `labels[i]` is what is shown for `channels[i]` (the channel with its marker). A search box above the list keeps
+/// only the parameters whose name or label holds every word typed (plan I4); the list scrolls under it.
 pub(super) fn channel_list(ui: &mut egui::Ui, chan: &mut String, channels: &[String], labels: &[String]) {
     let shown_as = |c: &String| channels.iter().position(|x| x == c).and_then(|i| labels.get(i)).cloned().unwrap_or_else(|| c.clone());
     use crate::sample::{COMP_PREFIX, MAP_PREFIX, UNMIX_PREFIX};
+    let query = theme::param_search(ui, "channels", channels.len(), true);
     let sections: [(&str, Vec<&String>); 4] = [
         ("Map (t-SNE / UMAP)", channels.iter().filter(|c| c.starts_with(MAP_PREFIX)).collect()),
         ("Unmixed", channels.iter().filter(|c| c.starts_with(UNMIX_PREFIX)).collect()),
@@ -184,39 +205,73 @@ pub(super) fn channel_list(ui: &mut egui::Ui, chan: &mut String, channels: &[Str
         ("Measured", channels.iter().filter(|c| !c.starts_with(UNMIX_PREFIX) && !c.starts_with(COMP_PREFIX) && !c.starts_with(MAP_PREFIX)).collect()),
     ];
     let shown = sections.iter().filter(|(_, v)| !v.is_empty()).count();
-    for (title, list) in &sections {
-        if list.is_empty() {
-            continue;
+    let mut any = false;
+    egui::ScrollArea::vertical().max_height(360.0).id_salt("chan_list").show(ui, |ui| {
+        for (title, list) in &sections {
+            let hits: Vec<&&String> = list.iter().filter(|c| theme::param_matches(&query, &[c.as_str(), &shown_as(c)])).collect();
+            if hits.is_empty() {
+                continue;
+            }
+            any = true;
+            if shown > 1 {
+                ui.label(RichText::new(format!("{title}  ({})", list.len())).size(11.0).strong().color(if *title != "Measured" && *title != "Compensated" { theme::accent() } else { theme::muted() }));
+            }
+            for c in hits {
+                ui.selectable_value(chan, (*c).clone(), shown_as(c));
+            }
         }
-        if shown > 1 {
-            ui.label(RichText::new(format!("{title}  ({})", list.len())).size(10.5).strong().color(if *title != "Measured" && *title != "Compensated" { theme::accent() } else { theme::muted() }));
+        if !any {
+            ui.label(RichText::new("No parameter matches.").color(theme::muted()));
         }
-        for c in list {
-            ui.selectable_value(chan, (*c).clone(), shown_as(c));
+    });
+}
+
+/// What a parameter picker lists for one sample: channels, their labels (with markers), ranges and the workspace's
+/// default scales (plan I4).
+pub(super) struct ParamMenu {
+    pub channels: Vec<String>,
+    pub labels: Vec<String>,
+    pub ranges: Vec<f64>,
+    pub defaults: std::collections::BTreeMap<String, ScaleSpec>,
+}
+
+impl ParamMenu {
+    /// The scale a channel opens on: the workspace's (scaling rules), else the built-in default.
+    pub fn default_scale(&self, chan: &str) -> ScaleSpec {
+        if let Some(s) = self.defaults.get(chan) {
+            return s.clone();
         }
+        let r = self.channels.iter().position(|c| c == chan).map_or(262_144.0, |i| self.ranges[i]);
+        default_scale(chan, r)
+    }
+}
+
+impl App {
+    /// The parameter menu of sample `si`.
+    pub(super) fn param_menu(&self, si: usize) -> ParamMenu {
+        let s = self.session.sample(si);
+        ParamMenu { labels: s.channels.iter().map(|c| self.session.channel_label(c)).collect(), channels: s.channels.clone(), ranges: s.ranges.clone(), defaults: self.session.scale_defaults.clone() }
     }
 }
 
 /// Channel + scale pickers for one axis. Returns true when anything changed.
 /// `histogram`, when given, adds a "Histogram" entry above the channels and is set when it is picked.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[String], labels: &[String], ranges: &[f64], chan: &mut String, scale: &mut ScaleSpec, width: f32, histogram: Option<&mut bool>) -> bool {
+pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), menu: &ParamMenu, chan: &mut String, scale: &mut ScaleSpec, width: f32, histogram: Option<&mut bool>) -> bool {
+    let (channels, labels, ranges) = (&menu.channels, &menu.labels, &menu.ranges);
     let (before_c, before_s) = (chan.clone(), scale.clone());
     let shown = channels.iter().position(|c| c == chan).and_then(|i| labels.get(i)).cloned().unwrap_or_else(|| chan.clone());
     super::theme::combo((id, "chan")).width(width).truncate().selected_text(shown).show_ui(ui, |ui| {
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            if let Some(h) = histogram {
-                if ui.selectable_label(false, "Histogram").on_hover_text("Show the X channel alone, as a histogram").clicked() {
-                    *h = true;
-                }
-                ui.separator();
+        if let Some(h) = histogram {
+            if ui.selectable_label(false, "Histogram").on_hover_text("Show the X channel alone, as a histogram").clicked() {
+                *h = true;
             }
-            channel_list(ui, chan, channels, labels)
-        });
+            ui.separator();
+        }
+        channel_list(ui, chan, channels, labels)
     });
     if *chan != before_c {
-        let r = channels.iter().position(|c| c == chan).map_or(262_144.0, |i| ranges[i]);
-        *scale = default_scale(chan, r);
+        *scale = menu.default_scale(chan);
     }
     let range = channels.iter().position(|c| c == chan).map_or(262_144.0, |i| ranges[i]);
     ui.horizontal(|ui| {
@@ -229,6 +284,9 @@ pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[Stri
             }
             if ui.selectable_label(matches!(scale, ScaleSpec::Logicle { .. }), "Logicle").clicked() {
                 *scale = ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 };
+                }
+                if ui.selectable_label(matches!(scale, ScaleSpec::Hyperlog { .. }), "Hyperlog").on_hover_text("Bagwell's hyperlog (Gating-ML 2.0): linear near zero, logarithmic at the top, like Logicle with a linear instead of an exponential term near zero").clicked() {
+                    *scale = ScaleSpec::Hyperlog { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 };
             }
             if ui.selectable_label(matches!(scale, ScaleSpec::Biex { .. }), "Biex").on_hover_text("FlowJo's biexponential (width basis -10, 4.42 positive decades)").clicked() {
                 *scale = ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: range.max(262_144.0) };
@@ -267,6 +325,7 @@ pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), channels: &[Stri
                     ui.label("Lowest value shown");
                     ui.add(egui::DragValue::new(offset).speed(0.1).range(1e-6..=1.0e6));
                 }
+                ScaleSpec::Hyperlog { t, w, m, a } => hyperlog_params(ui, t, w, m, a),
                 ScaleSpec::Logicle { t, w, m, a } => {
                     ui.label("Top of scale (T)");
                     ui.add(egui::DragValue::new(t).speed(100.0).range(1.0..=1.0e9));
@@ -340,7 +399,7 @@ impl App {
             let tool_key = if i.modifiers.command || i.modifiers.alt {
                 None
             } else {
-                [(egui::Key::P, Tool::Polygon), (egui::Key::R, Tool::Rectangle), (egui::Key::E, Tool::Ellipse), (egui::Key::I, Tool::Interval), (egui::Key::Q, Tool::Quadrant), (egui::Key::B, Tool::Bisector), (egui::Key::N, Tool::Pointer)]
+                [(egui::Key::P, Tool::Polygon), (egui::Key::R, Tool::Rectangle), (egui::Key::E, Tool::Ellipse), (egui::Key::I, Tool::Interval), (egui::Key::Q, Tool::Quadrant), (egui::Key::B, Tool::Bisector), (egui::Key::N, Tool::Pointer), (egui::Key::W, Tool::Wand), (egui::Key::L, Tool::Lasso)]
                     .into_iter()
                     .find(|(k, _)| i.key_pressed(*k))
                     .map(|(_, t)| t)
@@ -370,6 +429,22 @@ impl App {
             (_, _, _, true, _) => self.axis_action(id, false, 1),
             (.., true) => self.axis_action(id, false, -1),
             _ => {}
+        }
+        // Ctrl+arrows nudge the selected gate by 0.4% of the visible axis, Ctrl+Shift+arrows by 2% (plain arrows step
+        // through the samples). Checked with Shift first: Ctrl alone would also match Ctrl+Shift.
+        let nudge = ctx.input_mut(|i| {
+            let mut out = None;
+            for (mods, frac) in [(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, 0.02), (egui::Modifiers::CTRL, 0.004)] {
+                for (key, dir) in [(egui::Key::ArrowLeft, (-1.0, 0.0)), (egui::Key::ArrowRight, (1.0, 0.0)), (egui::Key::ArrowDown, (0.0, -1.0)), (egui::Key::ArrowUp, (0.0, 1.0))] {
+                    if out.is_none() && i.consume_key(mods, key) {
+                        out = Some((dir, frac));
+                    }
+                }
+            }
+            out
+        });
+        if let Some(((dx, dy), frac)) = nudge {
+            self.nudge_gate(id, dx * frac, dy * frac);
         }
         let (left, right, del) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Delete)));
         if left {
@@ -405,6 +480,34 @@ impl App {
         }
         if paste && self.ws.gate_clip.is_some() {
             self.gate_paste(w.sample, w.node);
+        }
+    }
+
+    /// Move the gate selected on this graph by a fraction of the visible axis span (`fx`, `fy`), as one undoable step.
+    pub fn nudge_gate(&mut self, id: u64, fx: f64, fy: f64) {
+        let Some(w) = self.session.window(id).cloned() else { return };
+        let Some(node) = self.session.selected.filter(|&(s, n)| s == w.sample && self.session.tree(s).parent(n).ok().flatten() == Some(w.node)).map(|(_, n)| n) else {
+            self.status = "Select a gate on this plot first (click its outline or name), then Ctrl+arrows move it.".into();
+            return;
+        };
+        let Ok(NodeKind::Gate(g)) = self.session.tree(w.sample).kind(node).cloned() else { return };
+        if !gate_on_axes(&g, &w) || matches!(g.kind, GateKind::Quadrant(_)) {
+            self.status = "That gate is not drawn on these axes (or is a quadrant), so it cannot be nudged here.".into();
+            return;
+        }
+        let Some(r) = self.ws.graphs.get(&id).and_then(|g| g.range) else { return };
+        let (dx, dy) = (fx * (r.x1 - r.x0), if g.y_chan.is_some() { fy * (r.y1 - r.y0) } else { 0.0 });
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        let Some(new) = gate_edit::apply(&g, gate_edit::Handle::Body, (0.0, 0.0), (dx, dy)) else { return };
+        let name = self.session.tree(w.sample).name(node).unwrap_or("gate").to_string();
+        self.status = match self.session.edit_gate(w.sample, node, new) {
+            Ok(after) => format!("Moved '{name}' ({after} events). Ctrl+arrows nudge 0.4%, Ctrl+Shift+arrows 2%; Ctrl+Z undoes each step."),
+            Err(e) => format!("Could not move the gate: {e}"),
+        };
+        if let Some(gu) = self.ws.graphs.get_mut(&id) {
+            gu.key = 0;
         }
     }
 
@@ -445,13 +548,10 @@ impl App {
         }
         let at = chans.iter().position(|c| *c == w.x_chan).map_or(0, |i| (i + 1) % chans.len());
         let (cx, cy) = (chans[at].clone(), chans[(at + 1) % chans.len()].clone());
-        let (xr, yr) = {
-            let s = self.session.sample(w.sample);
-            (s.range_of(&cx), s.range_of(&cy))
-        };
+        let (xs, ys) = (self.session.default_scale_of(w.sample, &cx), self.session.default_scale_of(w.sample, &cy));
         if let Some(win) = self.session.window_mut(id) {
-            win.x_scale = crate::session::default_scale(&cx, xr);
-            win.y_scale = crate::session::default_scale(&cy, yr);
+            win.x_scale = xs;
+            win.y_scale = ys;
             win.x_chan = cx.clone();
             win.y_chan = cy.clone();
             win.kind = PlotKind::Pseudocolor;
@@ -519,8 +619,8 @@ impl App {
                 }
             }
             ui.separator();
-            for (tool, icon) in [(Tool::Pointer, "↖"), (Tool::Polygon, "⬠"), (Tool::Rectangle, "▭"), (Tool::Ellipse, "◯"), (Tool::Interval, "↔"), (Tool::Quadrant, "✚")] {
-                let disabled = w.kind == PlotKind::Histogram && !matches!(tool, Tool::Interval | Tool::Pointer);
+            for (tool, icon) in [(Tool::Pointer, "↖"), (Tool::Polygon, "⬠"), (Tool::Rectangle, "▭"), (Tool::Ellipse, "◯"), (Tool::Interval, "↔"), (Tool::Quadrant, "✚"), (Tool::Wand, "✳"), (Tool::Lasso, "➰")] {
+                let disabled = w.kind == PlotKind::Histogram && !matches!(tool, Tool::Interval | Tool::Pointer | Tool::Wand);
                 let r = ui.add_enabled(!disabled, egui::SelectableLabel::new(w.tool == tool, RichText::new(icon).size(15.0))).on_hover_text(tool.label());
                 if r.clicked() {
                     if let Some(win) = self.session.window_mut(id) {
@@ -830,12 +930,9 @@ impl App {
 
     fn graph_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, axis_selectors: bool) {
         let Some(w) = self.session.window(id).cloned() else { return };
-        let (channels, ranges) = {
-            let s = self.session.sample(w.sample);
-            (s.channels.clone(), s.ranges.clone())
-        };
+        let menu = self.param_menu(w.sample);
+        let (channels, ranges, labels) = (&menu.channels, &menu.ranges, &menu.labels);
         let hist = w.kind == PlotKind::Histogram;
-        let labels: Vec<String> = channels.iter().map(|c| self.session.channel_label(c)).collect();
         if !hist {
             if let Some(g) = self.ws.graphs.get_mut(&id) {
                 g.last_2d = Some(w.kind);
@@ -853,21 +950,18 @@ impl App {
             if hist {
                 let mut pick = String::new();
                 super::theme::combo(("y", id, "chan_hist")).width(116.0).selected_text("Histogram").show_ui(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        let _ = ui.selectable_label(true, "Histogram");
-                        ui.separator();
-                        channel_list(ui, &mut pick, &channels, &labels);
-                    });
+                    let _ = ui.selectable_label(true, "Histogram");
+                    ui.separator();
+                    channel_list(ui, &mut pick, channels, labels);
                 });
                 if !pick.is_empty() {
-                    let r = channels.iter().position(|c| *c == pick).map_or(262_144.0, |i| ranges[i]);
-                    ys = default_scale(&pick, r);
+                    ys = menu.default_scale(&pick);
                     ny = pick;
                     to_2d = true;
                     changed = true;
                 }
             } else {
-                changed |= axis_controls(ui, ("y", id), &channels, &labels, &ranges, &mut ny, &mut ys, 116.0, Some(&mut to_hist));
+                changed |= axis_controls(ui, ("y", id), &menu, &mut ny, &mut ys, 116.0, Some(&mut to_hist));
             }
         });
         // ---- X axis row
@@ -876,16 +970,15 @@ impl App {
                 ui.label(RichText::new("X axis").size(11.0).strong().color(theme::muted()));
                 let x_shown = channels.iter().position(|c| *c == nx).map_or_else(|| nx.clone(), |i| labels[i].clone());
                 super::theme::combo(("x", id, "chan")).width(190.0).truncate().selected_text(x_shown).show_ui(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| channel_list(ui, &mut nx, &channels, &labels));
+                    channel_list(ui, &mut nx, channels, labels);
                 });
                 if nx != w.x_chan {
-                    let r = channels.iter().position(|c| *c == nx).map_or(262_144.0, |i| ranges[i]);
-                    xs = default_scale(&nx, r);
+                    xs = menu.default_scale(&nx);
                     changed = true;
                 }
                 // reuse the compact scale picker for X (its channel combo above is the primary one)
                 let mut dummy = nx.clone();
-                let c2 = axis_controls_scale_only(ui, ("x", id), &mut dummy, &mut xs, &ranges, &channels);
+                let c2 = axis_controls_scale_only(ui, ("x", id), &mut dummy, &mut xs, ranges, channels);
                 changed |= c2;
             });
         });
@@ -995,6 +1088,8 @@ impl App {
 
         // ---- zoom & pan
         let hovered_in_plot = resp.hover_pos().filter(|p| plot.contains(*p));
+        // imaging (plan I2): the picked event ringed in orange, and the nearest event's image under the pointer
+        self.image_overlays(ctx, &painter, &map, &w, id, hovered_in_plot);
         if let Some(p) = hovered_in_plot {
             let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.5 {
@@ -1080,6 +1175,7 @@ impl App {
         let mut finished: Option<Shape> = None;
         let mut quadrant_at: Option<(f64, f64)> = None;
         let mut bisect_at: Option<f64> = None;
+        let mut wand_at: Option<(f64, f64)> = None;
         let mut clicked_gate: Option<(Option<NodeId>, bool)> = None;
         if let Some(win) = self.session.window_mut(id) {
             match win.tool {
@@ -1099,6 +1195,11 @@ impl App {
                 Tool::Bisector => {
                     if resp.clicked() {
                         bisect_at = pointer.map(|p| p.0);
+                    }
+                }
+                Tool::Wand => {
+                    if resp.clicked() {
+                        wand_at = pointer;
                     }
                 }
                 Tool::Polygon => {
@@ -1151,6 +1252,12 @@ impl App {
                 finished = win.drawing.finish_polygon();
             }
         }
+        if let Some(at) = wand_at {
+            match self.wand_shape(&w, at, hist) {
+                Ok(shape) => finished = Some(shape),
+                Err(e) => self.status = format!("The wand found no region there: {e}"),
+            }
+        }
         if let Some(cx) = bisect_at {
             self.status = match self.session.add_bisector(w.sample, w.node, &w.x_chan, &w.x_scale, cx) {
                 Ok(ids) => {
@@ -1181,7 +1288,8 @@ impl App {
             }
         }
         if let Some(shape) = finished {
-            let name = self.session.next_name(w.sample, w.node);
+            // a name from the axes and the side the gate sits on (Singlets, Live, CD4+ CD8-), else Population n
+            let name = self.session.suggest_name(id, &shape).unwrap_or_else(|| self.session.next_name(w.sample, w.node));
             match self.session.commit_shape(id, &shape, &name) {
                 Ok(nid) => {
                     let c = self.session.count(w.sample, nid);
@@ -1370,6 +1478,18 @@ impl App {
     }
 
     /// Maps a data position to the nearest valley within 12 px on each axis (identity when snapping is off).
+    /// The W tool: the region the wand outlines around a click (display units), by the same function as auto_gate.
+    /// On a histogram, the valley threshold, keeping the side that was clicked.
+    pub(super) fn wand_shape(&mut self, w: &GraphWindow, at: (f64, f64), hist: bool) -> Result<Shape, String> {
+        if hist {
+            let (v, lo, hi) = super::assistant_wand::wand_1d_on(&mut self.session, w.sample, w.node, &w.x_chan, &w.x_scale)?;
+            let far = 10.0 * (hi - lo);
+            return Ok(if at.0 >= v.threshold { Shape::Interval { x0: v.threshold, x1: hi + far } } else { Shape::Interval { x0: lo - far, x1: v.threshold } });
+        }
+        let (r, _) = super::assistant_wand::wand_2d_on(&mut self.session, w.sample, w.node, &w.x_chan, &w.y_chan, &w.x_scale, &w.y_scale, Some(at))?;
+        Ok(Shape::Polygon(r.polygon))
+    }
+
     fn snapper(&self, id: u64, map: &Mapper, hist: bool) -> impl Fn((f64, f64)) -> (f64, f64) {
         let g = self.ws.graphs.get(&id);
         let on = g.map_or(false, |g| g.style.snap);
@@ -1924,6 +2044,10 @@ impl App {
     }
 
     fn fit_range(&mut self, id: u64, w: &GraphWindow) -> Option<Range> {
+        // auto range per workspace (plan I4, opt-in): a few events far beyond the rest no longer squeeze the plot
+        if self.session.robust_range {
+            return self.session.auto_range(id);
+        }
         let pts = self.session.window_points(id).ok()?;
         let finite: Vec<&(f64, f64)> = pts.iter().filter(|p| p.0.is_finite() && p.1.is_finite()).collect();
         if finite.is_empty() {
@@ -2165,6 +2289,9 @@ pub(super) fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan
         }
         if ui.selectable_label(matches!(scale, ScaleSpec::Logicle { .. }), "Logicle").clicked() {
             *scale = ScaleSpec::Logicle { t: range, w: 0.5, m: 4.5, a: 0.0 };
+            }
+            if ui.selectable_label(matches!(scale, ScaleSpec::Hyperlog { .. }), "Hyperlog").clicked() {
+                *scale = ScaleSpec::Hyperlog { t: range, w: 0.5, m: 4.5, a: 0.0 };
         }
         if ui.selectable_label(matches!(scale, ScaleSpec::Biex { .. }), "Biex").clicked() {
             *scale = ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: range };
@@ -2196,6 +2323,7 @@ pub(super) fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan
                 ui.label("Lowest value shown");
                 ui.add(egui::DragValue::new(offset).speed(0.1).range(1e-6..=1.0e6));
             }
+            ScaleSpec::Hyperlog { t, w, m, a } => hyperlog_params(ui, t, w, m, a),
             ScaleSpec::Logicle { t, w, m, a } => {
                 ui.label("Top of scale (T)");
                 ui.add(egui::DragValue::new(t).speed(100.0).range(1.0..=1.0e9));
@@ -2338,7 +2466,26 @@ fn draw_gate(p: &egui::Painter, map: &Mapper, g: &Gate, stroke: Stroke, hist: bo
             p.rect_stroke(r, 0.0, stroke);
             Some(r.left_top())
         }
-        GateKind::Interval => {
+        GateKind::CurlyQuad(q) => {
+            let c = map.to_screen((g.xs[0], g.ys[0]));
+            let (r, t) = (map.rect, stroke);
+            // straight below and left of the centre; the arms above and to the right bend with sqrt(signal)
+            p.line_segment([c, Pos2::new(c.x, r.bottom())], t);
+            p.line_segment([Pos2::new(r.left(), c.y), c], t);
+            if let Some((up, right)) = g.curly_arms(map.range.x1, map.range.y1, 64) {
+                for arm in [up, right] {
+                    p.add(egui::Shape::line(arm.iter().map(|&q| map.to_screen(q)).collect(), t));
+                }
+            }
+            use sf_gating::Quad;
+            Some(match q {
+                Quad::Q1 => Pos2::new(r.right() - 60.0, r.top() + 26.0),
+                Quad::Q2 => Pos2::new(r.left() + 6.0, r.top() + 26.0),
+                Quad::Q3 => Pos2::new(r.left() + 6.0, r.bottom() - 4.0),
+                Quad::Q4 => Pos2::new(r.right() - 60.0, r.bottom() - 4.0),
+            })
+        }
+        GateKind::Interval | GateKind::Percentile { .. } | GateKind::Tethered { .. } => {
             let (a, b) = (map.to_screen((lo(&g.xs), map.range.y0)), map.to_screen((hi(&g.xs), map.range.y1)));
             if fill || hist {
                 p.rect_filled(Rect::from_min_max(Pos2::new(a.x, map.rect.top()), Pos2::new(b.x, map.rect.bottom())), 0.0, tint);
@@ -2390,6 +2537,9 @@ fn draw_in_progress(p: &egui::Painter, map: &Mapper, d: &Drawing, tool: Tool) {
     let stroke = Stroke::new(1.5_f32, Color32::from_rgb(10, 124, 255));
     let pts = d.points();
     match tool {
+        Tool::Lasso if pts.len() >= 2 => {
+            p.add(egui::Shape::line(pts.iter().map(|&q| map.to_screen(q)).collect(), stroke));
+        }
         Tool::Polygon => {
             let mut s: Vec<Pos2> = pts.iter().map(|&q| map.to_screen(q)).collect();
             if let Some(h) = d.hover().filter(|_| !pts.is_empty()) {

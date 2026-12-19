@@ -74,6 +74,9 @@ fn gate_type_name(g: &Gate) -> &'static str {
         GateKind::Ellipse => "Ellipse",
         GateKind::Polygon => "Polygon",
         GateKind::Quadrant(_) => "Quadrant",
+        GateKind::CurlyQuad(_) => "Curly quad",
+        GateKind::Percentile { .. } => "Percentile range",
+        GateKind::Tethered { .. } => "Tethered range",
         GateKind::Indexed(_) => "Event list",
     }
 }
@@ -331,6 +334,14 @@ impl App {
                 ui.close_menu();
                 self.gate_copy(si, node);
             }
+            if ui
+                .add_enabled(gate.is_some(), egui::Button::new("Clone to same-named gates"))
+                .on_hover_text("Give every other gate of this name, type and channels in this sample (e.g. the same gate under CD4+ and under CD8+) this gate's shape")
+                .clicked()
+            {
+                ui.close_menu();
+                self.gate_clone_same_named(si, node);
+            }
             ui.menu_button("Apply gate → group", |ui| self.apply_group_menu(ui, si, node));
             if let Some(o) = self.session.gate_owner(si, node) {
                 ui.separator();
@@ -426,7 +437,13 @@ impl App {
                 ui.close_menu();
                 self.axis_action(id, x, d);
             }
+            ui.separator();
+            if ui.button("Suggest scales from the data").on_hover_text("Logicle width from the negative tail (Parks 2006), log for all-positive data, linear for scatter and time; display only").clicked() {
+                ui.close_menu();
+                self.status = self.suggest_axes(id);
+            }
         });
+        ui.menu_button("Gate tools", |ui| self.gate_tools_menu(ui, id));
         let fmo_set = self.session.fmo(&w.x_chan).is_some() || (!hist && self.session.fmo(&w.y_chan).is_some());
         if ui.button(if fmo_set { "Clear FMO" } else { "Set FMO from this population" }).clicked() {
             ui.close_menu();
@@ -740,7 +757,7 @@ impl App {
         let s = self.session.sample(si);
         let chans: Vec<(String, Option<String>)> = s.base_channels().iter().map(|c| (c.clone(), self.session.marker(c))).collect();
         let m = s.comp.clone().or_else(|| s.embedded_spillover().and_then(Result::ok));
-        format!("Sample {si} ({}).\n{}", s.name, crate::panel_check::report(&chans, m.as_ref()))
+        format!("Sample {si} ({}).\n{}", s.name, crate::panel_check::report(&chans, m.as_ref(), crate::dye_library::loaded().as_deref()))
     }
 
     /// The QC verdict of a sample against the median event count of everything loaded.
@@ -907,7 +924,8 @@ impl App {
                 }
                 ui.add_enabled_ui(STAT_CHOICES[mi].needs_channel(), |ui| {
                     super::theme::combo("gs_chan").width(200.0).selected_text(ch.clone()).show_ui(ui, |ui| {
-                        for c in &channels {
+                        let q = super::theme::param_search(ui, "gs_chan", channels.len(), true);
+                        for c in channels.iter().filter(|c| super::theme::param_matches(&q, &[c.as_str()])) {
                             ui.selectable_value(&mut ch, c.clone(), c);
                         }
                     });
@@ -1177,22 +1195,33 @@ impl App {
             DrawTarget::Group(g) => g.clone(),
         };
         super::theme::combo("draw_target").width(150.0).selected_text(format!("New gates: {label}")).show_ui(ui, |ui| {
-            if ui.selectable_label(cur == DrawTarget::ThisSample, "This sample only").clicked() {
-                self.session.draw_target = DrawTarget::ThisSample;
-            }
-            let all = DrawTarget::Group(ALL_SAMPLES.to_string());
-            if ui.selectable_label(cur == all, ALL_SAMPLES).on_hover_text("A gate drawn in one sample appears in every sample").clicked() {
-                self.session.draw_target = all;
-            }
-            for g in self.session.groups.clone() {
-                let t = DrawTarget::Group(g.name.clone());
-                if ui.selectable_label(cur == t, &g.name).clicked() {
-                    self.session.draw_target = t;
-                }
-            }
+            self.draw_target_items(ui);
         })
         .response
         .on_hover_text("Gates owned by a group are the same gate in every member sample. Editing one in a single sample marks it as edited; synchronized groups move together.");
+    }
+
+    /// The choices of the draw-target combo (also the toolbar's More ▸ New gates); true when one was picked.
+    pub(super) fn draw_target_items(&mut self, ui: &mut egui::Ui) -> bool {
+        let cur = self.session.draw_target.clone();
+        let mut picked = false;
+        if ui.selectable_label(cur == DrawTarget::ThisSample, "This sample only").clicked() {
+            self.session.draw_target = DrawTarget::ThisSample;
+            picked = true;
+        }
+        let all = DrawTarget::Group(ALL_SAMPLES.to_string());
+        if ui.selectable_label(cur == all, ALL_SAMPLES).on_hover_text("A gate drawn in one sample appears in every sample").clicked() {
+            self.session.draw_target = all;
+            picked = true;
+        }
+        for g in self.session.groups.clone() {
+            let t = DrawTarget::Group(g.name.clone());
+            if ui.selectable_label(cur == t, &g.name).clicked() {
+                self.session.draw_target = t;
+                picked = true;
+            }
+        }
+        picked
     }
 
     pub(crate) fn group_dialogs(&mut self, ctx: &egui::Context) {

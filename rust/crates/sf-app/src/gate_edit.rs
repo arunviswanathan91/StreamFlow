@@ -70,7 +70,7 @@ pub fn handles(g: &Gate, y_mid: f64) -> Vec<(Handle, (f64, f64))> {
             ]
         }
         GateKind::Polygon => g.xs.iter().zip(&g.ys).enumerate().map(|(i, (x, y))| (Handle::Vertex(i), (*x, *y))).collect(),
-        GateKind::Quadrant(_) | GateKind::Indexed(_) => vec![],
+        GateKind::Quadrant(_) | GateKind::CurlyQuad(_) | GateKind::Percentile { .. } | GateKind::Tethered { .. } | GateKind::Indexed(_) => vec![],
     }
 }
 

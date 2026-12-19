@@ -215,6 +215,8 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
 
     // ---- data
     let mut clipped: Vec<Item> = Vec::new();
+    // the base layer's binned events, kept for placing gate names off dense data
+    let mut density_grid: Option<crate::density::Grid> = None;
     if hist {
         let base = fr.t + fr.h;
         let many = layers.len() > 1;
@@ -255,9 +257,26 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
             }
         }
         clipped.push(Item::Image { x: fr.l, y: fr.t, w: fr.w, h: fr.h, px_w: gw as u32, px_h: gh as u32, rgb });
+        density_grid = Some(grid);
     }
 
     // ---- gates and FMO lines
+    // share of the plot's events under a page rectangle (x0, y0, x1, y1): a label is kept off dense data (FR-14)
+    let ink = |b: (f32, f32, f32, f32)| -> f32 {
+        let Some(g) = &density_grid else { return 0.0 };
+        let total = g.inside.max(1) as f32;
+        let cx = |x: f32| ((((x - fr.l) / fr.w) * g.w as f32).floor().max(0.0) as usize).min(g.w - 1);
+        // grid row 0 is the LOWEST y: the page's top is the last row
+        let cy = |y: f32| ((((fr.t + fr.h - y) / fr.h) * g.h as f32).floor().max(0.0) as usize).min(g.h - 1);
+        let (x0, x1, y0, y1) = (cx(b.0), cx(b.2), cy(b.3), cy(b.1));
+        let mut n = 0u64;
+        for r in y0..=y1 {
+            for c in x0..=x1 {
+                n += g.counts[r * g.w + c] as u64;
+            }
+        }
+        n as f32 / total
+    };
     let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new(); // label blocks already drawn: x0, y0, x1, y1
     for pg in &spec.gates {
         let (items, anchor) = gate_items(&pg.gate, &fr, hist);
@@ -278,16 +297,27 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
                 Some(b) => (b.0 + 1.0, b.1 + bh + 5.0),
                 None => (ax, ay),
             };
-            let x = (ax + 2.0 + pg.label_offset.0 * fr.w).clamp(fr.l + 2.0, (fr.l + fr.w - bw - 2.0).max(fr.l + 2.0));
-            let mut bottom = (ay - 2.0 + pg.label_offset.1 * fr.h).clamp(lo, (fr.t + fr.h - 2.0).max(lo));
-            // two gates meeting at one corner put their names on top of each other: move this one below
-            for _ in 0..placed.len() {
-                let hit = placed.iter().find(|r| x < r.2 && x + bw > r.0 && bottom - bh < r.3 && bottom > r.1);
-                match hit {
-                    Some(r) if r.3 + bh + 2.0 <= fr.t + fr.h - 2.0 => bottom = r.3 + bh + 2.0,
-                    _ => break,
-                }
-            }
+            let fit_x = |x: f32| x.clamp(fr.l + 2.0, (fr.l + fr.w - bw - 2.0).max(fr.l + 2.0));
+            let fit_b = |b: f32| b.clamp(lo, (fr.t + fr.h - 2.0).max(lo));
+            let (x0, b0) = (fit_x(ax + 2.0 + pg.label_offset.0 * fr.w), fit_b(ay - 2.0 + pg.label_offset.1 * fr.h));
+            let overlap = |x: f32, b: f32| -> f32 {
+                placed.iter().map(|r| ((x + bw).min(r.2) - x.max(r.0)).max(0.0) * (b.min(r.3) - (b - bh).max(r.1)).max(0.0)).sum()
+            };
+            let (x, bottom) = if pg.label_offset != (0.0, 0.0) {
+                // dragged by hand: stays where it was put
+                (x0, b0)
+            } else {
+                // FR-14: near the gate, the spot that touches no other name and covers the fewest events; moving
+                // further from the gate costs a little, so a name stays by its gate when there is room there
+                let mut cands = vec![(x0, b0), (x0, b0 + bh + 2.0), (x0, b0 - bh - 2.0), (x0 - bw - 4.0, b0), (x0 + bw + 4.0, b0), (x0, b0 + 2.0 * (bh + 2.0)), (x0, b0 - 2.0 * (bh + 2.0))];
+                cands.extend(placed.iter().flat_map(|r| [(x0, r.3 + bh + 2.0), (x0, r.1 - 2.0), (r.2 + 3.0, b0), (r.0 - bw - 3.0, b0)]));
+                let area = (bw * bh).max(1.0);
+                let cost = |&(x, b): &(f32, f32)| {
+                    let d = ((x - x0).powi(2) + (b - b0).powi(2)).sqrt() / (fr.w.max(fr.h)).max(1.0);
+                    10.0 * overlap(x, b) / area + 4.0 * ink((x, b - bh, x + bw, b)) + d
+                };
+                cands.into_iter().map(|(x, b)| (fit_x(x), fit_b(b))).min_by(|a, b| cost(a).total_cmp(&cost(b))).unwrap_or((x0, b0))
+            };
             placed.push((x, bottom - bh, x + bw, bottom));
             for (i, ln) in lines.iter().enumerate() {
                 clipped.push(Item::Text(Text::new(x, bottom - (lines.len() - 1 - i) as f32 * lh, ln.to_string(), 6.6 * k).align(Align::Left, VAlign::Bottom).color(GATE_TEXT)));
@@ -315,12 +345,14 @@ pub fn plot_figure(spec: &PlotSpec) -> Figure {
         fig.push(a);
     }
     fig.push(Item::Rect { x: fr.l, y: fr.t, w: fr.w, h: fr.h, fill: None, stroke: Some(Stroke::new(AXIS, 0.6)) });
-    if spec.legend && spec.layers.len() > 1 {
-        let widest = spec.layers.iter().map(|l| text_width(&l.label, 6.6, false)).fold(0.0f32, f32::max);
-        let (bw, bh) = (widest + 18.0, spec.layers.len() as f32 * 9.0 + 4.0);
+    // a layer without a label (an empty base under coloured overlays) has no legend entry
+    let named: Vec<&PlotLayer> = spec.layers.iter().filter(|l| !l.label.is_empty()).collect();
+    if spec.legend && spec.layers.len() > 1 && !named.is_empty() {
+        let widest = named.iter().map(|l| text_width(&l.label, 6.6, false)).fold(0.0f32, f32::max);
+        let (bw, bh) = (widest + 18.0, named.len() as f32 * 9.0 + 4.0);
         let (bx, by) = (fr.l + fr.w - bw - 4.0, fr.t + 4.0);
         fig.push(Item::Rect { x: bx, y: by, w: bw, h: bh, fill: Some([255, 255, 255, 215]), stroke: Some(Stroke::new([190, 190, 190, 255], 0.4)) });
-        for (i, l) in spec.layers.iter().enumerate() {
+        for (i, l) in named.iter().enumerate() {
             let y = by + 3.0 + i as f32 * 9.0;
             fig.push(Item::Rect { x: bx + 3.0, y: y + 0.5, w: 7.0, h: 5.0, fill: Some(l.color), stroke: None });
             let mut t = Text::new(bx + 13.0, y + 3.0, l.label.clone(), 6.6 * k).align(Align::Left, VAlign::Middle).color(INK);
@@ -392,6 +424,21 @@ fn gate_box(g: &Gate, fr: &Frame) -> Option<(f32, f32, f32, f32)> {
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
 }
 
+/// Whether `g` is a one-channel gate (an interval) on `y_chan` drawn on that scale: on a 2-D plot it is shown as two
+/// horizontal lines (see [`y_interval`]).
+pub fn on_y_only(g: &Gate, y_chan: &str, y_scale: &sf_core::scale::ScaleSpec) -> bool {
+    matches!(g.kind, GateKind::Interval) && g.y_chan.is_none() && g.x_chan == y_chan && g.x_scale == *y_scale
+}
+
+/// The same interval laid on the y axis, for drawing only: its bounds move to `ys` and `xs` is left empty.
+pub fn y_interval(g: &Gate) -> Gate {
+    let mut t = g.clone();
+    t.y_chan = Some(std::mem::take(&mut t.x_chan));
+    t.ys = std::mem::take(&mut t.xs);
+    t.y_scale = std::mem::replace(&mut t.x_scale, sf_core::scale::ScaleSpec::Identity);
+    t
+}
+
 /// The items of one gate in plot coordinates, and where its label goes.
 fn gate_items(g: &Gate, fr: &Frame, hist: bool) -> (Vec<Item>, Option<(f32, f32)>) {
     let lo = |v: &[f64]| v.iter().cloned().fold(f64::INFINITY, f64::min);
@@ -403,15 +450,51 @@ fn gate_items(g: &Gate, fr: &Frame, hist: bool) -> (Vec<Item>, Option<(f32, f32)
             let (x0, x1, y0, y1) = (fr.gx(lo(&g.xs)), fr.gx(hi(&g.xs)), fr.gy(hi(&g.ys)), fr.gy(lo(&g.ys)));
             (vec![Item::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0, fill: None, stroke: st() }], Some((x0, y0)))
         }
-        GateKind::Interval => {
+        GateKind::Interval if g.xs.is_empty() && !g.ys.is_empty() => {
+            // on the y axis (see `y_interval`): two horizontal lines
+            let (y0, y1) = (fr.gy(hi(&g.ys)), fr.gy(lo(&g.ys)));
+            (vec![line((fr.l, y0), (fr.l + fr.w, y0), GATE, 1.0), line((fr.l, y1), (fr.l + fr.w, y1), GATE, 1.0)], Some((fr.l + 2.0, y0)))
+        }
+        GateKind::CurlyQuad(q) => {
+            let (x, y) = (fr.gx(g.xs[0]), fr.gy(g.ys[0]));
+            let (r, b) = (fr.l + fr.w, fr.t + fr.h);
+            // straight below and left of the centre, curved above and to the right
+            let mut v = vec![line((x, y), (x, b), GATE, 1.0), line((fr.l, y), (x, y), GATE, 1.0)];
+            if let Some((up, right)) = g.curly_arms(fr.range.x1, fr.range.y1, 64) {
+                for arm in [up, right] {
+                    v.push(Item::Poly { pts: arm.iter().map(|&(a, c)| (fr.gx(a), fr.gy(c))).collect(), closed: false, fill: None, stroke: st() });
+                }
+            }
+            let corner = match q {
+                sf_gating::Quad::Q1 => (r, fr.t),
+                sf_gating::Quad::Q2 => (fr.l, fr.t),
+                sf_gating::Quad::Q3 => (fr.l, b),
+                sf_gating::Quad::Q4 => (r, b),
+            };
+            (v, Some(corner))
+        }
+        GateKind::Interval | GateKind::Percentile { .. } | GateKind::Tethered { .. } => {
             let (x0, x1) = (fr.gx(lo(&g.xs)), fr.gx(hi(&g.xs)));
+            // which ends lie inside the view: a bisector's halves each run off one side, and shading both made the
+            // whole histogram pink and put both names on the cut (ALTRA-18)
+            let (in0, in1) = (x0 > fr.l + 0.5, x1 < fr.l + fr.w - 0.5);
             let mut v = Vec::new();
-            if hist {
+            if hist && in0 && in1 {
                 v.push(Item::Rect { x: x0, y: fr.t, w: x1 - x0, h: fr.h, fill: Some(tint), stroke: None });
             }
-            v.push(line((x0, fr.t), (x0, fr.t + fr.h), GATE, 1.0));
-            v.push(line((x1, fr.t), (x1, fr.t + fr.h), GATE, 1.0));
-            (v, Some((x0, fr.t + 9.0)))
+            if in0 {
+                v.push(line((x0, fr.t), (x0, fr.t + fr.h), GATE, 1.0));
+            }
+            if in1 {
+                v.push(line((x1, fr.t), (x1, fr.t + fr.h), GATE, 1.0));
+            }
+            // the name beside the line, on its own side: the upper half right of the cut, the lower half at the left
+            let ax = match (in0, in1) {
+                (true, false) => x0 + 3.0,
+                (false, true) => fr.l,
+                _ => x0,
+            };
+            (v, Some((ax, fr.t + 9.0)))
         }
         GateKind::Ellipse => {
             let (cx, cy) = ((lo(&g.xs) + hi(&g.xs)) / 2.0, (lo(&g.ys) + hi(&g.ys)) / 2.0);
@@ -541,6 +624,53 @@ mod tests {
         assert_eq!(validate_pdf(&to_pdf(&[f], "t")), Ok(1));
     }
 
+    /// Every gate name drawn in the clip, as its page box (x0, y0, x1, y1).
+    fn label_boxes(f: &Figure, names: &[&str]) -> Vec<(String, (f32, f32, f32, f32))> {
+        let clip = f.items.iter().find_map(|i| if let Item::Clip { items, .. } = i { Some(items) } else { None }).unwrap();
+        clip.iter()
+            .filter_map(|i| if let Item::Text(t) = i { names.contains(&t.text.as_str()).then(|| (t.text.clone(), (t.x, t.y - t.size * 7.6 / 6.6, t.x + text_width(&t.text, t.size, false), t.y))) } else { None })
+            .collect()
+    }
+
+    /// FR-14: two small gates side by side at the bottom of the plot: there is no room below, so the second name used
+    /// to be drawn over the first. It now goes where it touches no other name.
+    #[test]
+    fn two_gate_names_at_the_bottom_of_a_plot_do_not_overlap() {
+        let pts = points(500);
+        let mut s = spec(&pts, PlotKind::Pseudocolor);
+        let a = Gate::rectangle("FSC-A", "SSC-A", 100.0, 110.0, 0.0, 8.0).unwrap();
+        let b = Gate::rectangle("FSC-A", "SSC-A", 112.0, 122.0, 0.0, 8.0).unwrap();
+        s.gates = vec![PlotGate { gate: a, label: Some("Debris low".into()), label_offset: (0.0, 0.0) }, PlotGate { gate: b, label: Some("Beads low".into()), label_offset: (0.0, 0.0) }];
+        let f = plot_figure(&s);
+        let boxes = label_boxes(&f, &["Debris low", "Beads low"]);
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        let (p, q) = (boxes[0].1, boxes[1].1);
+        let ov = ((p.2.min(q.2) - p.0.max(q.0)).max(0.0)) * ((p.3.min(q.3) - p.1.max(q.1)).max(0.0));
+        assert!(ov < 0.5, "names overlap: {boxes:?}");
+    }
+
+    /// FR-14: a name is moved off a dense blob of events beside its spot, but stays near its gate.
+    #[test]
+    fn a_gate_name_avoids_dense_data_near_its_spot() {
+        let mut rng = Rng::new(8);
+        // a dense blob over the gate's top-left corner, where its name would go, and sparse events elsewhere
+        let mut pts: Vec<(f64, f64)> = (0..4000).map(|_| (100.0 + rng.next_f64() * 120.0, 320.0 + rng.next_f64() * 80.0)).collect();
+        pts.extend((0..300).map(|_| (rng.next_f64() * 1000.0, rng.next_f64() * 500.0)));
+        let mut s = spec(&pts, PlotKind::Pseudocolor);
+        s.gates = vec![PlotGate { gate: Gate::rectangle("FSC-A", "SSC-A", 100.0, 700.0, 100.0, 400.0).unwrap(), label: Some("Big".into()), label_offset: (0.0, 0.0) }];
+        let f = plot_figure(&s);
+        let b = label_boxes(&f, &["Big"])[0].1;
+        // the blob on the page: x 100..220 and y 320..400 of the 0..1000 x 0..500 range
+        let fr = (f.items.iter().find_map(|i| if let Item::Clip { x, y, w, h, .. } = i { Some((*x, *y, *w, *h)) } else { None })).unwrap();
+        let (bx0, bx1) = (fr.0 + 0.10 * fr.2, fr.0 + 0.22 * fr.2);
+        let (by0, by1) = (fr.1 + (1.0 - 400.0 / 500.0) * fr.3, fr.1 + (1.0 - 320.0 / 500.0) * fr.3);
+        let ov = ((b.2.min(bx1) - b.0.max(bx0)).max(0.0)) * ((b.3.min(by1) - b.1.max(by0)).max(0.0));
+        assert!(ov < 0.25 * (b.2 - b.0) * (b.3 - b.1), "the name sits on the blob: {b:?} vs blob x {bx0}..{bx1} y {by0}..{by1}");
+        // and it is still next to the gate (within a quarter of the plot of its top-left corner)
+        let (gx, gy) = (fr.0 + 0.1 * fr.2, fr.1 + 0.2 * fr.3);
+        assert!((b.0 - gx).abs() < 0.25 * fr.2 && (b.3 - gy).abs() < 0.25 * fr.3, "{b:?} far from the gate at {gx},{gy}");
+    }
+
     #[test]
     fn every_gate_kind_is_drawn_labelled_and_clipped_to_the_plot() {
         let pts = points(500);
@@ -562,6 +692,36 @@ mod tests {
         let r = clip.iter().find_map(|i| if let Item::Rect { x, w, .. } = i { Some((*x, *w)) } else { None }).unwrap();
         assert!((r.0 - (46.0 + 0.1 * 204.0)).abs() < 0.01 && (r.1 - 0.2 * 204.0).abs() < 0.01, "{r:?}");
         assert_eq!(validate_pdf(&to_pdf(&[f], "g")), Ok(1));
+    }
+
+    #[test]
+    fn a_bisector_on_a_histogram_shades_neither_half_and_names_each_beside_the_cut() {
+        let pts = points(3000);
+        let mut s = spec(&pts, PlotKind::Histogram);
+        let low = Gate::interval("FSC-A", -1e9, 400.0).unwrap();
+        let high = Gate::interval("FSC-A", 400.0, 1e9).unwrap();
+        s.gates = vec![PlotGate { gate: low, label: Some("X-".into()), label_offset: (0.0, 0.0) }, PlotGate { gate: high, label: Some("X+".into()), label_offset: (0.0, 0.0) }];
+        let f = plot_figure(&s);
+        let clip = f.items.iter().find_map(|i| if let Item::Clip { items, .. } = i { Some(items) } else { None }).unwrap();
+        assert!(!clip.iter().any(|i| matches!(i, Item::Rect { fill: Some(c), .. } if c[3] == 28)), "no half is shaded");
+        let cuts: Vec<f32> = clip.iter().filter_map(|i| if let Item::Line { a, b, stroke } = i { (a.0 == b.0 && stroke.dash.is_none() && (b.1 - a.1) > 50.0).then_some(a.0) } else { None }).collect();
+        assert!(!cuts.is_empty() && cuts.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01), "only the cut is drawn: {cuts:?}");
+        let label_x = |t: &str| clip.iter().find_map(|i| if let Item::Text(x) = i { (x.text == t).then_some(x.x) } else { None }).unwrap();
+        assert!(label_x("X+") > cuts[0] + 2.0 && label_x("X-") < cuts[0] - 10.0, "names beside the cut, each on its side: {} {} {}", label_x("X-"), cuts[0], label_x("X+"));
+    }
+
+    #[test]
+    fn a_one_channel_gate_on_the_y_channel_is_drawn_across() {
+        let pts = points(2000);
+        let mut s = spec(&pts, PlotKind::Pseudocolor);
+        let g = Gate::interval("SSC-A", 100.0, 300.0).unwrap();
+        assert!(on_y_only(&g, "SSC-A", &sf_core::scale::ScaleSpec::Identity) && !on_y_only(&g, "FSC-A", &sf_core::scale::ScaleSpec::Identity));
+        s.gates = vec![PlotGate { gate: y_interval(&g), label: Some("Mid".into()), label_offset: (0.0, 0.0) }];
+        let f = plot_figure(&s);
+        let clip = f.items.iter().find_map(|i| if let Item::Clip { items, .. } = i { Some(items) } else { None }).unwrap();
+        let across: Vec<f32> = clip.iter().filter_map(|i| if let Item::Line { a, b, stroke } = i { (a.1 == b.1 && (b.0 - a.0) > 150.0 && stroke.dash.is_none()).then_some(a.1) } else { None }).collect();
+        assert_eq!(across.len(), 2, "two horizontal lines: {across:?}");
+        assert!(f.texts().iter().any(|t| t.contains("Mid")), "{:?}", f.texts());
     }
 
     #[test]

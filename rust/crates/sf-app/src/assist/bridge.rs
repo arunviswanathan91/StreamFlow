@@ -179,6 +179,9 @@ fn answer(out: &ToolOutput) -> String {
     if let Some(b) = png {
         doc = doc.with("png", Json::Str(b));
     }
+    if let Some(d) = &out.data {
+        doc = doc.with("data", d.clone());
+    }
     doc.write()
 }
 
@@ -222,7 +225,12 @@ fn serve(conn: TcpStream, hub: &Hub, token: &str) {
             let input = req.get("input").cloned().unwrap_or_else(Json::obj);
             let given = req.get("proof").and_then(Json::as_str).unwrap_or("");
             match req.get("tool").and_then(Json::as_str) {
-                Some(tool) if same(given, &request_proof(token, &sn, &cn, tool, &input.write())) => hub.call(tool, input),
+                // the mode is enforced in the agent's MCP process (the window shows it, and holds a propose session's
+                // changes for the user); the client name goes in the Analysis Log
+                Some(tool) if same(given, &request_proof(token, &sn, &cn, tool, &input.write())) => {
+                    let client = req.get("client").and_then(Json::as_str).map(|c| c.chars().take(120).collect::<String>());
+                    hub.call_from(tool, input, req.get("mode").and_then(Json::as_str).and_then(super::modes::Mode::parse), client)
+                }
                 Some(_) => ToolOutput::err("refused: the request was not signed with this StreamFLOW's key (or was changed on the way)"),
                 None => ToolOutput::err("bad request: no tool"),
             }
@@ -239,6 +247,8 @@ pub struct Reply {
     pub text: String,
     pub png_b64: Option<String>,
     pub is_error: bool,
+    /// The answer as numbers ([`super::ToolOutput::data`]), for MCP's `structuredContent`.
+    pub data: Option<Json>,
 }
 
 /// Why a command did not come back.
@@ -248,12 +258,14 @@ pub enum LinkError {
     NotReached(String),
     /// The command was delivered but its answer was lost: it may have run. Never sent again automatically.
     Lost(String),
+    /// Not sent: the session's window closed and another is open (MR07-4). Never a reason to start a window.
+    Switched(String),
 }
 
 impl std::fmt::Display for LinkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LinkError::NotReached(e) => write!(f, "{e}"),
+            LinkError::NotReached(e) | LinkError::Switched(e) => write!(f, "{e}"),
             LinkError::Lost(e) => write!(f, "{e}. The command reached StreamFLOW and may have run: look (get_gating_tree, job_status, get_overview) before trying it again."),
         }
     }
@@ -263,33 +275,105 @@ impl std::fmt::Display for LinkError {
 /// and connects afresh, so the app can be closed, reopened or moved to another port between commands.
 pub struct Client {
     dir: std::path::PathBuf,
+    /// The window this MCP session works in, kept from call to call by the caller (MR07-4: a second window opened
+    /// mid-session used to receive the rest of the session's commands).
+    pub pin: Option<Pin>,
     /// Tests: sign with this instead of the published token.
     pub token_override: Option<String>,
+    /// The session mode this MCP server enforces, told to the window so its Activity tab can show it.
+    pub mode: Option<super::modes::Mode>,
+    /// The agent's MCP client as it named itself, for the window's Analysis Log.
+    pub client_info: Option<String>,
 }
 
 const NOT_OPEN: &str = "StreamFLOW is not open (or its assistant link is switched off)";
+
+/// One published window link.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub port: u16,
+    pub token: String,
+    pub pid: u32,
+}
+
+/// The window an MCP session is pinned to.
+#[derive(Debug, Clone)]
+pub struct Pin {
+    pub link: Link,
+    /// The session was told another window opened (said once).
+    told_other: bool,
+}
+
+fn listening(port: u16) -> bool {
+    TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok()
+}
 
 impl Client {
     /// A client for the app that publishes `assistant-bridge.json` in `dir` (default: the user folder). Fails when no
     /// app is reachable right now.
     pub fn connect(dir: Option<std::path::PathBuf>) -> Result<Client, String> {
         let dir = dir.or_else(user_dir).ok_or("no user folder")?;
-        let c = Client { dir, token_override: None };
+        let c = Client { dir, pin: None, token_override: None, mode: None, client_info: None };
         c.published().map_err(|e| e.to_string())?;
         Ok(c)
     }
 
-    fn published(&self) -> Result<(u16, String), LinkError> {
+    fn published(&self) -> Result<Link, LinkError> {
         let text = std::fs::read_to_string(self.dir.join(FILE)).map_err(|_| LinkError::NotReached(NOT_OPEN.into()))?;
         let doc = Json::parse(&text).map_err(|e| LinkError::NotReached(format!("bad {FILE}: {e}")))?;
         let port = doc.get("port").and_then(Json::as_f64).ok_or(LinkError::NotReached(format!("bad {FILE}")))? as u16;
         let token = doc.get("token").and_then(Json::as_str).ok_or(LinkError::NotReached(format!("bad {FILE}")))?.to_string();
-        Ok((port, token))
+        let pid = doc.get("pid").and_then(Json::as_f64).unwrap_or(0.0) as u32;
+        Ok(Link { port, token, pid })
+    }
+
+    /// The window this call goes to: the pinned one while it is open; the published one for the first call. When the
+    /// pinned window has closed and another is open, nothing is sent: the session is told, once, and pinned to it.
+    fn target(&mut self) -> Result<(Link, Option<String>), LinkError> {
+        let published = self.published();
+        let Some(pin) = self.pin.clone() else {
+            let l = published?;
+            self.pin = Some(Pin { link: l.clone(), told_other: false });
+            return Ok((l, None));
+        };
+        match published {
+            Ok(l) if l == pin.link => Ok((l, None)),
+            published if listening(pin.link.port) => {
+                let note = match &published {
+                    Ok(l) if !pin.told_other => Some(format!("(Another StreamFLOW window, process {}, was opened; this session keeps working in its own window, process {}.)", l.pid, pin.link.pid)),
+                    _ => None,
+                };
+                if note.is_some() {
+                    self.pin = Some(Pin { told_other: true, ..pin.clone() });
+                }
+                Ok((pin.link, note))
+            }
+            Ok(l) => {
+                self.pin = Some(Pin { link: l.clone(), told_other: false });
+                Err(LinkError::Switched(format!(
+                    "The StreamFLOW window this session was working in (process {}) has closed. Another window (process {}) is open, with its own samples and gates; nothing was sent to it. The next command goes to that window: check it with get_overview first.",
+                    pin.link.pid, l.pid
+                )))
+            }
+            Err(e) => {
+                self.pin = None;
+                Err(e)
+            }
+        }
     }
 
     pub fn call(&mut self, tool: &str, input: &Json) -> Result<Reply, LinkError> {
-        let (port, token) = self.published()?;
-        let token = self.token_override.clone().unwrap_or(token);
+        let (link, note) = self.target()?;
+        let mut r = self.call_link(&link, tool, input)?;
+        if let Some(n) = note {
+            r.text = format!("{n}\n{}", r.text);
+        }
+        Ok(r)
+    }
+
+    fn call_link(&mut self, link: &Link, tool: &str, input: &Json) -> Result<Reply, LinkError> {
+        let port = link.port;
+        let token = self.token_override.clone().unwrap_or_else(|| link.token.clone());
         let s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)).map_err(|_| LinkError::NotReached(NOT_OPEN.into()))?;
         let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
         let mut w = s.try_clone().map_err(|e| LinkError::NotReached(e.to_string()))?;
@@ -305,6 +389,14 @@ impl Client {
             return Err(LinkError::NotReached(format!("the program on port {port} could not prove it is the StreamFLOW that wrote {FILE}; nothing was sent")));
         }
         let req = Json::obj().with("proof", Json::Str(request_proof(&token, &sn, &cn, tool, &input.write()))).with("tool", Json::Str(tool.to_string())).with("input", input.clone());
+        let req = match self.mode {
+            Some(m) => req.with("mode", Json::Str(m.label().to_string())),
+            None => req,
+        };
+        let req = match &self.client_info {
+            Some(c) => req.with("client", Json::Str(c.clone())),
+            None => req,
+        };
         writeln!(w, "{}", req.write()).map_err(|e| LinkError::NotReached(format!("lost the link before sending: {e}")))?;
         let _ = r.get_ref().set_read_timeout(None); // a command may take minutes (a large map)
         let line = read_line(&mut r, MAX_REPLY).ok_or(LinkError::Lost("StreamFLOW closed the link before answering (or the answer was too long)".into()))?;
@@ -313,6 +405,7 @@ impl Client {
             text: doc.get("text").and_then(Json::as_str).unwrap_or("").to_string(),
             png_b64: doc.get("png").and_then(Json::as_str).map(str::to_string),
             is_error: doc.get("is_error").and_then(Json::as_bool).unwrap_or(true),
+            data: doc.get("data").filter(|d| matches!(d, Json::Obj(_))).cloned(),
         })
     }
 }
@@ -345,6 +438,51 @@ mod tests {
         b.stop();
         assert_eq!(published(&dir), None, "a dead link is never restored");
         assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".tmp-")), "no temporary file is left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in UI thread answering every command with `who`.
+    fn answer_as(inbox: super::super::Inbox, who: &'static str, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(r) = inbox.try_next() {
+                    let _ = r.reply.send(ToolOutput::ok(who));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    }
+
+    #[test]
+    fn a_session_stays_with_its_window_when_another_opens() {
+        let dir = std::env::temp_dir().join(format!("sf-bridge3-{}-{}", std::process::id(), new_token()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (hub_a, inbox_a) = super::super::channel();
+        let (hub_b, inbox_b) = super::super::channel();
+        let (ta, tb) = (answer_as(inbox_a, "window A", stop.clone()), answer_as(inbox_b, "window B", stop.clone()));
+        let a = Server::start_in(hub_a, Some(dir.clone())).unwrap();
+        let mut pin = None;
+        let call = |pin: &mut Option<Pin>| {
+            let mut c = Client::connect(Some(dir.clone())).unwrap();
+            c.pin = pin.take();
+            let r = c.call("get_overview", &Json::obj());
+            *pin = c.pin.take();
+            r
+        };
+        assert_eq!(call(&mut pin).unwrap().text, "window A");
+        let b = Server::start_in(hub_b, Some(dir.clone())).unwrap();
+        let r = call(&mut pin).unwrap();
+        assert!(r.text.ends_with("window A") && r.text.contains("Another StreamFLOW window"), "{}", r.text);
+        assert_eq!(call(&mut pin).unwrap().text, "window A", "told once");
+        // A closes: one refusal naming the change, then B
+        a.stop();
+        std::thread::sleep(Duration::from_millis(100));
+        let e = call(&mut pin).unwrap_err().to_string();
+        assert!(e.contains("has closed") && e.contains("nothing was sent"), "{e}");
+        assert_eq!(call(&mut pin).unwrap().text, "window B");
+        b.stop();
+        stop.store(true, Ordering::Relaxed);
+        let _ = (ta.join(), tb.join());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
