@@ -243,3 +243,13 @@ This product includes or derives from the following third-party work.
 12. burn (Tracel AI), MIT OR Apache-2.0.
    The deep image classifier (rust/crates/sf-deep) is built on the burn deep-learning
    framework; its licence texts are in THIRD-PARTY-NOTICES.txt with the other crates.
+
+13. FPbase (https://www.fpbase.org; Lambert TJ, Nature Methods 2019;16:277-278), CC BY-SA 4.0.
+   Excitation and emission spectra in the StreamFLOW data pack (dyes.json), a separate
+   download that is not part of the program. A selection, renamed and scaled to a peak of 1;
+   that file is shared under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
+
+14. The Antibody Registry (https://www.antibodyregistry.org), CC BY 4.0.
+   Product records in the StreamFLOW data pack (antibody-products.json), a separate download.
+   A selection of antigens, conjugate names matched to one spelling; cite products by RRID
+   (https://creativecommons.org/licenses/by/4.0/).
