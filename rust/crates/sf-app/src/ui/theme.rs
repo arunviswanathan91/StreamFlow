@@ -345,7 +345,11 @@ pub fn pill(ui: &mut Ui, kind: Pill, label: &str) -> Response {
 /// Every drop-down of the app: a long selected value (a sample name) is cut with "…" at the space the row has,
 /// never allowed to widen its panel. The full text is in the open list.
 pub fn combo(id_salt: impl std::hash::Hash) -> egui::ComboBox {
-    egui::ComboBox::from_id_salt(id_salt).truncate()
+    // the arrow always points down: egui turns it up near the window's lower edge, and a column of them then disagrees
+    egui::ComboBox::from_id_salt(id_salt).truncate().icon(|ui: &Ui, rect: egui::Rect, v: &egui::style::WidgetVisuals, _open: bool, _: egui::AboveOrBelow| {
+        let r = egui::Rect::from_center_size(rect.center(), Vec2::new(rect.width() * 0.7, rect.height() * 0.45));
+        ui.painter().add(egui::Shape::convex_polygon(vec![r.left_top(), r.right_top(), r.center_bottom()], v.fg_stroke.color, Stroke::NONE));
+    })
 }
 
 /// Lists of parameters longer than this get a search box (plan I4).
@@ -448,4 +452,44 @@ pub fn section(ui: &mut Ui, text: &str) {
 pub fn rule(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, raised());
+}
+
+/// Where a panel was scrolled to: `want` is the place the user left it, `at` where egui could put it last frame.
+#[derive(Clone, Copy, Default)]
+struct Kept {
+    want: Vec2,
+    at: Vec2,
+}
+
+/// Shows a scroll area that keeps its place. egui cuts the offset down as soon as the content is shorter, even for one
+/// frame (clusters that vanish while they are recomputed, a method with fewer settings), and leaves it there when the
+/// content comes back. This remembers the place and returns to it, unless the user scrolled in between.
+pub fn keep_scroll<R>(ui: &mut Ui, area: egui::ScrollArea, add: impl FnOnce(&mut Ui) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let out = area.show(ui, add);
+    let key = out.id.with("kept");
+    let kept: Kept = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+    let max = (out.content_size - out.inner_rect.size()).max(Vec2::ZERO);
+    let mut state = out.state;
+    let mut now = Kept { want: state.offset, at: state.offset };
+    for d in 0..2 {
+        // egui moved it, not the user: it sits at the end of content that is too short, or where it was left there
+        let cut = kept.want[d] > kept.at[d] + 0.5 && (state.offset[d] - kept.at[d]).abs() < 0.5;
+        let cut_now = kept.want[d] > max[d] + 0.5 && (state.offset[d] - max[d]).abs() < 0.5;
+        if cut || cut_now {
+            now.want[d] = kept.want[d];
+            now.at[d] = kept.want[d].min(max[d]);
+        }
+    }
+    if (now.at - state.offset).length() > 0.5 {
+        state.offset = now.at;
+        state.store(ui.ctx(), out.id);
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| d.insert_temp(key, now));
+    out
+}
+
+/// The scrolling body of a panel: vertical, as large as the panel, and it keeps its place.
+pub fn panel_scroll<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
+    keep_scroll(ui, egui::ScrollArea::vertical().auto_shrink([false, false]), add)
 }

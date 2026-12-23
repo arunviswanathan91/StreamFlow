@@ -23,6 +23,12 @@ impl Prepared {
         Prepared { n: 0, c, size, px: Vec::new() }
     }
 
+    /// Make room for `more` images at once, so a buffer whose final size is known is allocated once and exactly
+    /// (growing it image by image would leave up to half of it as spare capacity).
+    pub fn reserve_exact(&mut self, more: usize) {
+        self.px.reserve_exact(more * self.per_image());
+    }
+
     fn per_image(&self) -> usize {
         self.c * self.size * self.size
     }

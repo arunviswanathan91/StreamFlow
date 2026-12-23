@@ -105,7 +105,7 @@ impl App {
         match self.write_workspace(path) {
             Ok(()) => true,
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 false
             }
         }

@@ -25,6 +25,10 @@ impl DoseModel {
             DoseModel::Ll5 => "5-parameter log-logistic (LL.5)",
         }
     }
+    /// What each of [`DoseFit::params`] is, in order.
+    pub fn param_names(self) -> &'static [&'static str] {
+        &["slope b", "lower c", "upper d", "midpoint e", "asymmetry f"][..self.n_params()]
+    }
     fn n_params(self) -> usize {
         match self {
             DoseModel::Ll4 => 4,
@@ -39,6 +43,8 @@ pub struct DoseFit {
     pub model: DoseModel,
     pub params: Vec<f64>,
     pub se: Vec<f64>,
+    /// Covariance of `params`, k x k row-major: `s^2 (J'J)^-1`.
+    pub cov: Vec<f64>,
     /// The dose giving the response half-way between the plateaus, its standard error (delta method) and the
     /// `level` confidence interval `ec50 +- t se` (as drc's ED reports it), plus the interval on the log scale
     /// (`exp(ln ec50 +- t se(ln ec50))`, never below 0).
@@ -169,6 +175,7 @@ pub fn fit_dose_response(x: &[f64], y: &[f64], model: DoseModel, level: f64) -> 
         model,
         params: p,
         se,
+        cov,
         ec50,
         ec50_se,
         ec50_ci: ((ec50 - t * ec50_se).max(0.0), ec50 + t * ec50_se),

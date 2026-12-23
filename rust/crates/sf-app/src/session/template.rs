@@ -36,7 +36,8 @@ pub fn template_json(session: &Session, sample: usize) -> Json {
             }
         }
     }
-    doc = doc.with("markers", markers);
+    let has: Vec<Vec<String>> = st.tree.self_and_descendants(GateTree::ROOT).unwrap_or_default().into_iter().filter_map(|n| st.tree.path(n).ok()).collect();
+    doc = doc.with("markers", markers).with("expected", session.expected_json(|p| has.iter().any(|h| h == p)));
     if let Some(c) = &session.samples[sample].comp {
         doc = doc.with(
             "compensation",

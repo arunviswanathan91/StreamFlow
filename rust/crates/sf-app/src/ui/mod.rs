@@ -27,6 +27,12 @@ mod assistant_ep17;
 mod assistant_vfmo;
 mod assistant_investigate;
 mod assistant_autogate;
+mod assistant_beadarray;
+mod asks;
+mod explore;
+mod glance;
+mod linked;
+mod shared;
 mod assistant_beadqc;
 mod assistant_cytoglm;
 mod assistant_gatingtree;
@@ -62,9 +68,13 @@ mod panel_result;
 mod panel_view;
 mod batches_view;
 mod discover_view;
+mod cluster_look;
 mod discover_panels;
 mod map_compare_view;
 mod positivity_view;
+mod qc_charts;
+mod qc_run;
+mod qc_rule;
 mod qc_view;
 mod layout_editor;
 mod gate_menu;
@@ -237,6 +247,13 @@ pub struct App {
     /// can forget to log itself.
     pub journal: Vec<(String, String)>,
     journal_last: String,
+    /// The status text that reports a problem (shown as one, with Close, for as long as it is the status).
+    problem: Option<String>,
+    /// The status text that reported a gating change, and the undo number from before it: shown with an Undo link.
+    undo_offer: Option<(String, u64)>,
+    undo_seen: u64,
+    /// The Inspector's "Can I trust it?" numbers, for one state of every sample.
+    trust: Option<graph_area::TrustCache>,
     /// The app's warnings already on screen when the module last changed: the status bar shows only newer ones.
     log_seen: usize,
     /// The screen and the status line as the last frame ended (to tell a stale message from a new one).
@@ -291,10 +308,11 @@ impl App {
             session: {
                 let mut s = Session::new();
                 s.draw_target = crate::session::DrawTarget::app_default();
+                s.all_synced = true;
                 s
             },
             module: Module::Workstation,
-            nav_expanded: false,
+            nav_expanded: !shell::load_names_off(),
             ws: workstation::State::default(),
             stats: stats_view::State::default(),
             comp: comp_view::State::default(),
@@ -312,13 +330,17 @@ impl App {
             disc_last_click: None,
             spec: spectral_view::State::default(),
             act: activity::State::default(),
-            qc: qc_view::State::default(),
+            qc: qc_view::State::new(),
             assays: assays_view::State::default(),
             pd: panel_view::State::default(),
             pb: panel_builder::State::default(),
             status: "Open FCS files from the File menu (Ctrl+O).".into(),
             journal: Vec::new(),
             journal_last: "Open FCS files from the File menu (Ctrl+O).".into(),
+            problem: None,
+            undo_offer: None,
+            undo_seen: 0,
+            trust: None,
             log_seen: 0,
             shown: (Module::Workstation, String::new()),
             themed: None,
@@ -359,6 +381,22 @@ impl App {
         self.status = s.into();
     }
 
+    /// Report a problem: the status line shows it as one until the user closes it or another action reports.
+    pub(crate) fn fail(&mut self, s: impl Into<String>) {
+        self.status = s.into();
+        self.problem = Some(self.status.clone());
+    }
+
+    /// Whether the status line now shows a problem.
+    pub fn status_is_problem(&self) -> bool {
+        self.problem.as_ref().is_some_and(|p| *p == self.status)
+    }
+
+    /// The undo number to go back to when the status line reports a gating change that can still be taken back.
+    pub fn status_undo(&self) -> Option<u64> {
+        self.undo_offer.as_ref().filter(|(t, seq)| *t == self.status && self.session.changed_since(*seq)).map(|(_, seq)| *seq)
+    }
+
     pub fn module(&self) -> Module {
         self.module
     }
@@ -380,7 +418,7 @@ impl App {
     // ---- file actions -------------------------------------------------------------------------
 
     pub(crate) fn open_fcs(&mut self) {
-        let Some(files) = rfd::FileDialog::new().add_filter("FCS files", &["fcs"]).set_title("Open FCS files").pick_files() else { return };
+        let Some(files) = rfd::FileDialog::new().add_filter("FCS files", &["fcs"]).add_filter("Event tables (CSV, TSV)", &["csv", "tsv"]).set_title("Open FCS files").pick_files() else { return };
         self.run_busy(format!("Loading {} file(s)…", files.len()), move |app| app.load_files(&files));
     }
 
@@ -454,9 +492,13 @@ impl App {
     /// The workspace without its analysis log: what "unsaved changes" compares (saving is itself logged, so the log
     /// would make every saved workspace look changed).
     pub(crate) fn workspace_content(&mut self) -> Json {
+        // the user's own graphs are what is remembered, not what is only being looked at
+        self.end_looks();
+        self.swap_across();
         for w in self.session.windows.iter().map(|w| w.id).collect::<Vec<_>>() {
             self.session.remember_view(w);
         }
+        self.swap_across();
         let mut doc = self.session.to_workspace_json();
         if !self.lay.ed.doc.tiles.is_empty() || !self.lay.ed.doc.texts.is_empty() {
             doc = doc.with("layout", self.lay.ed.doc.to_json());
@@ -583,7 +625,12 @@ impl App {
             theme::apply(ctx, dark);
             self.themed = Some(dark);
         }
+        self.linked_frame(ctx);
+        self.look_frame(ctx);
         self.record_activity();
+        if !self.qc_idle() {
+            self.qc_step(ctx); // cleaning goes on while another screen is open
+        }
         self.assistant_frame(ctx);
         self.dock_shortcuts(ctx);
         self.shortcuts(ctx);
@@ -639,6 +686,7 @@ impl App {
         if let Some((rect, dest)) = req.and_then(|r| r.lock().ok().and_then(|mut g| g.take())) {
             self.begin_capture(rect, dest);
         }
+        self.keep_place();
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -665,7 +713,36 @@ impl App {
             let w = ui.available_width();
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(egui::vec2(w * 0.68, 18.0), Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(&self.status).size(12.0)).truncate()).on_hover_text(&self.status);
+                    if let Some(t) = self.peek_text().or_else(|| self.look_text()) {
+                        ui.add(egui::Label::new(RichText::new(t).size(12.0)).truncate());
+                        return;
+                    }
+                    let (bad, undo) = (self.status_is_problem(), self.status_undo());
+                    // the links keep their room: a long message is cut before them
+                    let other = self.share_offer().filter(|_| undo.is_some());
+                    let wide = |t: &str| ui.fonts(|f| f.layout_no_wrap(t.to_string(), eframe::egui::FontId::proportional(12.0), theme::text()).size().x);
+                    let room = ui.available_width() - if bad || undo.is_some() { 70.0 } else { 0.0 } - other.as_ref().map_or(0.0, |t| wide(t) + 14.0);
+                    let text = RichText::new(&self.status).size(12.0);
+                    let text = if bad { text.color(theme::warn()).strong() } else { text };
+                    ui.scope(|ui| {
+                        ui.set_max_width(room.max(60.0));
+                        ui.add(egui::Label::new(text).truncate()).on_hover_text(&self.status);
+                    });
+                    if let Some(seq) = undo {
+                        if ui.link(RichText::new("Undo").size(12.0)).on_hover_text("Take this change back, on every sample it touched").clicked() {
+                            self.session.undo_since(seq);
+                            self.status = format!("Undone: {}.", linked::step_name(&self.status));
+                        }
+                    }
+                    if let Some(t) = other {
+                        if ui.link(RichText::new(t).size(12.0)).clicked() {
+                            self.take_share_offer();
+                        }
+                    }
+                    if bad && ui.link(RichText::new("Close").size(12.0)).clicked() {
+                        self.status.clear();
+                        self.problem = None;
+                    }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(a) = self.agent_line() {
@@ -703,7 +780,7 @@ impl App {
                 Ok(r)
             }
             Err(e) => {
-                self.status = format!("Could not import {}: {e}", path.display());
+                self.fail(format!("Could not import {}: {e}", path.display()));
                 Err(self.status.clone())
             }
         }
@@ -713,6 +790,17 @@ impl App {
 
     /// Keep every finished action the status line reported (progress messages ending in "…" are not actions).
     pub(crate) fn record_activity(&mut self) {
+        let seq = self.session.undo_seq();
+        if seq != self.undo_seen {
+            // a change of the gating, reported by the status text set in the same frame
+            let told = self.status != self.journal_last && !self.status.starts_with("Redone") && !self.status_is_problem();
+            self.undo_offer = told.then(|| (self.status.clone(), self.undo_seen));
+            if told {
+                let status = self.status.clone();
+                self.name_steps(self.undo_seen, &status);
+            }
+            self.undo_seen = seq;
+        }
         if self.status == self.journal_last {
             return;
         }
@@ -733,21 +821,7 @@ impl App {
     pub fn methods_text(&mut self) -> String {
         /// A Boolean population as words: "CD4+ AND NOT CD8+", with each population by its path.
         fn bool_text(t: &GateTree, e: &sf_gating::BoolExpr) -> String {
-            use sf_gating::BoolExpr;
-            let name = |r: NodeId| t.path(r).map(|p| p.join("/")).unwrap_or_else(|_| "?".into());
-            let part = |x: &BoolExpr| match x {
-                BoolExpr::Ref(r) => name(*r),
-                BoolExpr::Not(inner) => match &**inner {
-                    BoolExpr::Ref(r) => format!("NOT {}", name(*r)),
-                    _ => "NOT (...)".into(),
-                },
-                _ => "(...)".into(),
-            };
-            match e {
-                BoolExpr::And(v) => v.iter().map(part).collect::<Vec<_>>().join(" AND "),
-                BoolExpr::Or(v) => v.iter().map(part).collect::<Vec<_>>().join(" OR "),
-                other => part(other),
-            }
+            sf_gating::expr::to_text(e, &|r| t.path(r).map(|p| p.join("/")).unwrap_or_else(|_| "?".into()))
         }
         let s = &self.session;
         let n = s.samples().len();
@@ -882,7 +956,7 @@ impl App {
             });
             theme::caption(ui, "Every action the app completed, newest first, and below it the warnings from loading, evaluation and imports. Nothing is hidden: a gate that could not be evaluated is reported here.");
             ui.add_space(8.0);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            theme::panel_scroll(ui, |ui| {
                 theme::section(ui, "Steps");
                 if self.journal.is_empty() {
                     ui.label(RichText::new("Nothing has been done yet.").color(theme::muted()));

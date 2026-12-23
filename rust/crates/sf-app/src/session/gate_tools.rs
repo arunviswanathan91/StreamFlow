@@ -24,6 +24,10 @@ fn quad_names(x: &str, y: &str) -> [(Quad, String); 4] {
 impl Session {
     /// Add `gates` under `parent` as one undo step: refused (nothing changed) when a name is taken or a gate is bad.
     pub fn add_gate_set(&mut self, sample: usize, parent: NodeId, gates: Vec<(String, Gate)>) -> Result<Vec<NodeId>, String> {
+        self.as_one_step(|s| s.add_gate_set_step(sample, parent, gates))
+    }
+
+    fn add_gate_set_step(&mut self, sample: usize, parent: NodeId, gates: Vec<(String, Gate)>) -> Result<Vec<NodeId>, String> {
         if sample >= self.states.len() || !self.states[sample].tree.is_alive(parent) {
             return Err("that population no longer exists".into());
         }
@@ -94,6 +98,10 @@ impl Session {
 
     /// Move / re-bend a curly quad: its four populations change together (one undo step). `None` keeps a value.
     pub fn edit_curly_quads(&mut self, sample: usize, node: NodeId, cx: Option<f64>, cy: Option<f64>, kx: Option<f64>, ky: Option<f64>) -> Result<usize, String> {
+        self.as_one_step(|s| s.edit_curly_quads_step(sample, node, cx, cy, kx, ky))
+    }
+
+    fn edit_curly_quads_step(&mut self, sample: usize, node: NodeId, cx: Option<f64>, cy: Option<f64>, kx: Option<f64>, ky: Option<f64>) -> Result<usize, String> {
         let set = self.curly_set(sample, node);
         if set.is_empty() {
             return Err("That population is not part of a curly quad".into());

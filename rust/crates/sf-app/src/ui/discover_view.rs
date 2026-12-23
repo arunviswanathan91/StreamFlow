@@ -100,11 +100,16 @@ pub struct State {
     pub emb: Option<Embedding>,
     pub clus: Option<ClusterResult>,
     pub names: Vec<String>,
+    /// The clusters ticked: ready to approve.
     pub picked: Vec<bool>,
+    /// What is looked at, the names given and where the approved clusters are.
+    pub look: super::cluster_look::Look,
+    /// Earlier maps and clusterings, to go back to: a new one does not cost the last.
+    pub(crate) shelf: Vec<Earlier>,
     pub color: ColorBy,
     embed_job: Option<Job<Embedding>>,
     cluster_job: Option<Job<ClusterResult>>,
-    range: Option<Range>,
+    pub(super) range: Option<Range>,
     pub(super) tex: Option<TextureHandle>,
     tex_key: u64,
     /// The map shown as one panel per group or per sample.
@@ -183,6 +188,8 @@ impl Default for State {
             clus: None,
             names: vec![],
             picked: vec![],
+            look: Default::default(),
+            shelf: vec![],
             color: ColorBy::Density,
             embed_job: None,
             cluster_job: None,
@@ -274,6 +281,7 @@ pub enum MapVariant {
     Localmap,
     Trimap,
     EmbedSom,
+    Phate,
 }
 
 /// Default markers: unmixed channels if the sample has them, else compensated, else raw fluorescence.
@@ -289,7 +297,101 @@ pub fn default_features(s: &crate::sample::LoadedSample) -> Vec<String> {
     spectral_detectors(s)
 }
 
+/// A map or a clustering that a newer one replaced, with the names, ticks and thresholds it had.
+pub(crate) struct Earlier {
+    pub title: String,
+    input: EmbedInput,
+    emb: Option<Embedding>,
+    clus: Option<ClusterResult>,
+    names: Vec<String>,
+    picked: Vec<bool>,
+    given: BTreeMap<usize, String>,
+    placed: Vec<Option<super::cluster_look::Placed>>,
+    thresholds: BTreeMap<String, f64>,
+    thr_basis: BTreeMap<String, String>,
+}
+
+/// What a map is, short enough for a list.
+fn map_title(input: &EmbedInput, mapped: bool, clus: Option<&ClusterResult>) -> String {
+    let n = super::assistant_tools::fmt_count(input.n());
+    let map = match (&input.request.method, mapped) {
+        (_, false) => format!("{n} events"),
+        (Method::Tsne { perplexity, .. }, _) => format!("{} (perplexity {perplexity}), {n} events", input.request.method.label()),
+        (Method::Umap { n_neighbors, min_dist } | Method::Densmap { n_neighbors, min_dist }, _) => format!("{} ({n_neighbors} neighbours, {min_dist}), {n} events", input.request.method.label()),
+        (m, _) => format!("{}, {n} events", m.label()),
+    };
+    match clus {
+        Some(c) => format!("{}: {} clusters · {map}", c.actual.label(), c.n_clusters),
+        None => map,
+    }
+}
+
 impl App {
+    /// Put the current map and clustering aside before another takes their place.
+    fn disc_put_aside(&mut self) {
+        let d = &mut self.disc;
+        let Some(input) = d.input.clone().filter(|_| d.emb.is_some() || d.clus.is_some()) else { return };
+        let it = Earlier { title: map_title(&input, d.emb.is_some(), d.clus.as_ref()), input, emb: d.emb.clone(), clus: d.clus.clone(), names: d.names.clone(), picked: d.picked.clone(), given: d.look.given.clone(), placed: d.look.placed.clone(), thresholds: d.thresholds.clone(), thr_basis: d.thr_basis.clone() };
+        // a map alone is not kept beside the same map with its clusters
+        d.shelf.push(it);
+        if d.shelf.len() > 6 {
+            d.shelf.remove(0);
+        }
+    }
+
+    /// Show an earlier map or clustering again; the one shown now takes its place in the list.
+    pub(crate) fn disc_bring_back(&mut self, i: usize) {
+        if i >= self.disc.shelf.len() || self.disc.is_busy() {
+            return;
+        }
+        let (rows, n) = (&self.disc.shelf[i].input.rows, self.session.samples());
+        if rows.iter().any(|r| n.get(r.0).map_or(true, |s| r.1 as usize >= s.n_events)) {
+            self.disc.shelf.remove(i);
+            self.fail("Its files are no longer loaded, so that result was taken off the list.".to_string());
+            return;
+        }
+        let e = self.disc.shelf.remove(i);
+        self.disc_put_aside();
+        if let Some(now) = self.disc.shelf.pop() {
+            self.disc.shelf.insert(i.min(self.disc.shelf.len()), now);
+        }
+        let d = &mut self.disc;
+        (d.input, d.emb, d.clus, d.names, d.picked, d.thresholds, d.thr_basis) = (Some(e.input), e.emb, e.clus, e.names, e.picked, e.thresholds, e.thr_basis);
+        d.look.reset(d.clus.as_ref().map_or(0, |c| c.n_clusters));
+        (d.look.given, d.look.placed) = (e.given, e.placed);
+        (d.range, d.tex) = (None, None);
+        d.split_tex.clear();
+        d.cmp.reset();
+        let known = match d.color {
+            ColorBy::Changed => false,
+            ColorBy::Cluster => d.clus.is_some(),
+            ColorBy::Marker(j) => d.input.as_ref().is_some_and(|x| j < x.d()),
+            _ => true,
+        };
+        if !known {
+            d.color = ColorBy::Density;
+        }
+        self.status = format!("Showing {} again.", e.title);
+    }
+
+    /// The earlier maps and clusterings, one press away.
+    fn disc_shelf(&mut self, ui: &mut egui::Ui) {
+        if self.disc.shelf.is_empty() {
+            return;
+        }
+        theme::section(ui, "Go back to");
+        let mut pick = None;
+        for (i, e) in self.disc.shelf.iter().enumerate().rev() {
+            let r = ui.add_enabled(!self.disc.is_busy(), egui::Link::new(RichText::new(&e.title).size(12.0)));
+            if r.on_hover_text(format!("{} markers, {} samples, seed {}. What is shown now stays in this list.", e.input.d(), e.input.request.samples.len(), e.input.request.seed)).clicked() {
+                pick = Some(i);
+            }
+        }
+        if let Some(i) = pick {
+            self.disc_bring_back(i);
+        }
+    }
+
     /// Collect finished background jobs (called every frame by the Dim. Reduction and Clustering screens).
     pub fn poll_jobs(&mut self) {
         self.disc_sync();
@@ -325,6 +427,7 @@ impl App {
                 let m = r.as_ref().ok().map(|e| e.input.request.method.label().to_string());
                 match r {
                     Ok(e) => {
+                        self.disc_put_aside();
                         self.status = format!("Embedded {} events with {}.{}", e.input.n(), e.input.request.method.label(), e.quality.as_ref().map(|q| format!(" {}", embed::quality_text(q))).unwrap_or_default());
                         { let session = &self.session; self.disc.thresholds = self.disc.thresholds_for(&e.input, &|c| session.fmo(c).map(|f| f.level)); }
                         self.disc.input = Some(e.input.clone());
@@ -336,6 +439,8 @@ impl App {
                             self.disc.color = ColorBy::Density;
                         }
                         self.disc.emb = Some(e);
+                        self.disc.look.reset(0);
+                        self.fold_setup_once();
                     }
                     Err(e) => self.status = format!("Embedding failed: {e}"),
                 }
@@ -350,8 +455,16 @@ impl App {
                 let backend = r.as_ref().ok().map(|c| (c.requested.label().to_string(), c.actual.label().to_string()));
                 match r {
                     Ok(c) => {
+                        if self.disc.clus.is_some() {
+                            self.disc_put_aside();
+                        }
                         self.status = format!("{} made {} clusters. Separation {:.2} ({}).{}", c.actual.label(), c.n_clusters, c.separation, embed::separation_verdict(c.separation), c.notes.iter().map(|n| format!(" {n}.")).collect::<String>());
                         self.disc.picked = vec![false; c.n_clusters];
+                        self.disc.look.reset(c.n_clusters);
+                        self.fold_setup_once();
+                        if self.disc.color == ColorBy::Density {
+                            self.disc.color = ColorBy::Cluster;
+                        }
                         self.disc.clus = Some(c);
                         self.disc.cmp.inside = None; // tested on the previous clusters
                         self.disc_rename();
@@ -389,6 +502,7 @@ impl App {
                 (true, MapVariant::Localmap) => Method::Pacmap { local: true },
                 (true, MapVariant::Trimap) => Method::Trimap,
                 (true, MapVariant::EmbedSom) => Method::EmbedSom,
+                (true, MapVariant::Phate) => Method::Phate,
             },
             seed: self.disc.seed,
             clean: self.disc.clean.clone(),
@@ -403,7 +517,7 @@ impl App {
         let req = match self.disc_request() {
             Ok(r) => r,
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 return;
             }
         };
@@ -425,18 +539,20 @@ impl App {
         let req = match self.disc_request() {
             Ok(r) => r,
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 return false;
             }
         };
         match embed::build_input(&mut self.session, &req) {
             Ok(input) => {
+                self.disc_put_aside();
                 for n in &input.notes {
                     self.session.log.push(n.clone());
                 }
                 { let session = &self.session; self.disc.thresholds = self.disc.thresholds_for(&input, &|c| session.fmo(c).map(|f| f.level)); }
                 self.disc.input = Some(input);
                 self.disc.clus = None;
+                self.disc.look.reset(0);
                 // the map belongs to the events it was made from: with new pooled events it is gone too (its
                 // positions would be read against other events' rows and clusters)
                 self.disc.emb = None;
@@ -450,7 +566,7 @@ impl App {
                 true
             }
             Err(e) => {
-                self.status = format!("Cannot pool events: {e}");
+                self.fail(format!("Cannot pool events: {e}"));
                 false
             }
         }
@@ -471,14 +587,25 @@ impl App {
         self.status = "Clustering…".into();
     }
 
+    /// The names the clusters get from their markers, by the naming method, rules and thresholds chosen.
+    pub(super) fn names_by_markers(&self) -> Vec<String> {
+        let (Some(input), Some(res)) = (&self.disc.input, &self.disc.clus) else { return vec![] };
+        let rules: Vec<Rule> = self.rules_core();
+        let tag = self.tag_of();
+        embed::name_clusters(input, res, self.disc.name_method, &self.disc.thresholds, &rules, &tag)
+    }
+
+    /// Name every cluster by its markers, except those the user or an agent gave a name.
     pub(crate) fn disc_rename(&mut self) {
-        let (Some(input), Some(res)) = (&self.disc.input, &self.disc.clus) else { return };
-        let rules: Vec<Rule> = self.disc.rules.iter().filter(|r| !r.clauses.is_empty()).map(|r| Rule { name: r.name.clone(), clauses: r.clauses.iter().map(|(c, p)| sf_core::discovery::Clause { channel: c.clone(), positive: *p }).collect() }).collect();
-        let names = {
-            let tag = self.tag_of();
-            embed::name_clusters(input, res, self.disc.name_method, &self.disc.thresholds, &rules, &tag)
-        };
-        self.disc.names = names;
+        let mut names = self.names_by_markers();
+        for (&c, n) in &self.disc.look.given {
+            if let Some(x) = names.get_mut(c) {
+                *x = n.clone();
+            }
+        }
+        if self.disc.clus.is_some() {
+            self.disc.names = names;
+        }
     }
 
     fn rules_core(&self) -> Vec<Rule> {
@@ -490,7 +617,8 @@ impl App {
     fn disc_config(&mut self, ui: &mut egui::Ui, with_embedding: bool) {
         ui.label(RichText::new(if with_embedding { "Dimensionality reduction" } else { "Clustering" }).strong().size(16.0));
         theme::caption(ui, if with_embedding { "Pool equal numbers of events from each sample, embed them, then discover populations." } else { "Cluster the pooled events on their marker values; approve clusters as populations." });
-        theme::section(ui, "Samples");
+        self.disc_shelf(ui);
+        self.setup_section(ui, "Samples");
         ui.horizontal(|ui| {
             if ui.small_button("All").clicked() {
                 self.disc.sel.iter_mut().for_each(|s| *s = true);
@@ -538,7 +666,7 @@ impl App {
                 }
             });
         }
-        theme::section(ui, "Clean-up (technical noise)");
+        self.setup_section(ui, "Clean-up (technical noise)");
         {
             let c = &mut self.disc.clean;
             ui.checkbox(&mut c.margins, "Margin / saturated events").on_hover_text("Events pinned at the top of a channel's range, or at zero on scatter");
@@ -576,13 +704,9 @@ impl App {
                 theme::caption(ui, "Events at or above the limit are dead; automatic finds the edge of the live population.");
             }
         }
-        theme::section(ui, "Markers");
+        self.setup_section(ui, "Markers");
         let q = theme::param_search(ui, "disc_feats", self.disc.features.len(), false);
-        egui::ScrollArea::vertical().id_salt("disc_feats").max_height(150.0).show(ui, |ui| {
-            for (c, on) in self.disc.features.iter_mut().filter(|(c, _)| theme::param_matches(&q, &[c.as_str()])) {
-                ui.checkbox(on, c.as_str());
-            }
-        });
+        egui::ScrollArea::vertical().id_salt("disc_feats").max_height(220.0).show(ui, |ui| self.marker_checks(ui, &q));
         ui.horizontal(|ui| {
             ui.label("Transform");
             ui.radio_value(&mut self.disc.logicle, false, "arcsinh");
@@ -598,9 +722,9 @@ impl App {
             theme::caption(ui, "0 = no transform");
         }
         if with_embedding {
-            theme::section(ui, "Method");
+            self.setup_section(ui, "Method");
             ui.horizontal_wrapped(|ui| {
-                for (umap, variant, name) in [(true, MapVariant::Standard, "UMAP"), (true, MapVariant::Densmap, "densMAP"), (true, MapVariant::Pacmap, "PaCMAP"), (true, MapVariant::Localmap, "LocalMAP"), (false, MapVariant::Standard, "t-SNE")] {
+                for (umap, variant, name) in [(true, MapVariant::Standard, "UMAP"), (true, MapVariant::Densmap, "densMAP"), (true, MapVariant::Pacmap, "PaCMAP"), (true, MapVariant::Localmap, "LocalMAP"), (true, MapVariant::Phate, "PHATE"), (false, MapVariant::Standard, "t-SNE")] {
                     let on = self.disc.umap == umap && (!umap || self.disc.variant == variant);
                     if ui.radio(on, name).clicked() {
                         (self.disc.umap, self.disc.variant) = (umap, variant);
@@ -609,6 +733,8 @@ impl App {
             });
             if self.disc.umap && matches!(self.disc.variant, MapVariant::Trimap | MapVariant::EmbedSom) {
                 theme::caption(ui, "TriMap and EmbedSOM choose their own neighbours");
+            } else if self.disc.umap && self.disc.variant == MapVariant::Phate {
+                theme::caption(ui, "Keeps cells that change gradually on one path (activation, differentiation). It chooses its own neighbours.");
             } else if self.disc.umap && matches!(self.disc.variant, MapVariant::Pacmap | MapVariant::Localmap) {
                 theme::caption(ui, "PaCMAP chooses its own neighbours (10 up to 10 000 events)");
             } else if self.disc.umap {
@@ -651,6 +777,7 @@ impl App {
     // ---- clustering + naming + rules panel --------------------------------------------------------
 
     fn disc_discovery(&mut self, ui: &mut egui::Ui) {
+        let list_here = self.module != super::Module::Clustering;
         if self.disc.emb.is_some() {
             theme::section(ui, "Compare");
             if ui.add(egui::Button::new("Compare on the map…").min_size(egui::vec2(240.0, 26.0))).on_hover_text("Cross entropy test between groups, samples, clusters or populations gated on the map, and the regions that changed between two groups").clicked() {
@@ -697,8 +824,6 @@ impl App {
         }
         let n_clusters = self.disc.clus.as_ref().map_or(0, |c| c.n_clusters);
         if n_clusters > 0 {
-            let counts = self.disc.clus.as_ref().unwrap().counts.clone();
-            let total: usize = counts.iter().sum::<usize>().max(1);
             let actual = self.disc.clus.as_ref().unwrap().actual;
             theme::caption(ui, format!("{} · named by marker medians · unclustered events are not listed", actual.label()));
             let sep = self.disc.clus.as_ref().unwrap().separation;
@@ -714,44 +839,19 @@ impl App {
                 ui.label(RichText::new(format!("Assignment confidence: median {:.2}; {:.1} % of events below 0.8", sf_core::stats::median(&conf), 100.0 * low as f64 / conf.len() as f64)).size(11.0).color(if low * 10 > conf.len() { theme::warn() } else { theme::muted() }))
                     .on_hover_text("The Bayesian mixture gives every event the probability of belonging to its cluster. Many events below 0.8 means clusters overlap: those events sit between populations.");
             }
-            egui::ScrollArea::vertical().id_salt("clus_list").max_height(230.0).show(ui, |ui| {
-                for c in 0..n_clusters {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                        ui.painter().rect_filled(r, 3.0, PALETTE[c % PALETTE.len()]);
-                        if let Some(p) = self.disc.picked.get_mut(c) {
-                            ui.checkbox(p, "");
-                        }
-                        if let Some(nm) = self.disc.names.get_mut(c) {
-                            // as wide as the dock allows, so names are not cut at 15 characters
-                            ui.add(egui::TextEdit::singleline(nm).desired_width((ui.available_width() - 90.0).clamp(120.0, 320.0))).on_hover_text(nm.as_str());
-                        }
-                        ui.label(RichText::new(format!("{}  {:.1}%", counts[c], 100.0 * counts[c] as f64 / total as f64)).monospace().size(11.0).color(theme::muted()));
-                    });
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.small_button("select all").clicked() {
-                    self.disc.picked.iter_mut().for_each(|p| *p = true);
-                }
-                if ui.small_button("none").clicked() {
-                    self.disc.picked.iter_mut().for_each(|p| *p = false);
-                }
-                if ui.small_button("colour by cluster").clicked() {
-                    self.disc.color = ColorBy::Cluster;
-                    self.disc.tex = None;
-                }
-            });
-            let can_full = self.disc.clus.as_ref().unwrap().model.is_some();
-            let how = self.disc.clus.as_ref().unwrap().model.as_ref().map(|m| m.how()).unwrap_or_default();
+            if list_here {
+                egui::ScrollArea::vertical().id_salt("clus_list").max_height(260.0).show(ui, |ui| self.cluster_rows(ui));
+                ui.horizontal(|ui| {
+                    if ui.small_button("Tick all").clicked() {
+                        self.disc_tick(&(0..n_clusters).collect::<Vec<_>>(), true);
+                    }
+                    if ui.small_button("Untick all").clicked() {
+                        self.disc_tick(&(0..n_clusters).collect::<Vec<_>>(), false);
+                    }
+                });
+            }
             if ui.button("Compare clusters between groups…").on_hover_text("How common each cluster is in every sample, by sample group, with a test between the groups").clicked() {
                 self.disc.by_group_open = true;
-            }
-            if ui.add(egui::Button::new("Approve selected → populations (pooled events)").min_size(egui::vec2(260.0, 26.0))).clicked() {
-                self.disc_approve_clusters(Scope::Embedded);
-            }
-            if ui.add_enabled(can_full, egui::Button::new("Approve selected → populations (whole files)").min_size(egui::vec2(260.0, 26.0))).on_hover_text(if can_full { format!("Every event of each sample is placed: {how}") } else { "These clusters cannot place events that were not clustered".to_string() }).clicked() {
-                self.disc_approve_clusters(Scope::FullFile);
             }
         }
         // ---- rules (label-based discovery)
@@ -1386,7 +1486,7 @@ impl App {
         let n = panels.len();
         let per_row = ((n as f32).sqrt().ceil() as usize).max(1);
         let side = ((ui.available_width() - 12.0 * (per_row as f32 + 1.0)) / per_row as f32).clamp(140.0, 460.0);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        super::theme::panel_scroll(ui, |ui| {
             for row in 0..n.div_ceil(per_row) {
                 ui.horizontal(|ui| {
                     for k in row * per_row..((row + 1) * per_row).min(n) {
@@ -1440,7 +1540,7 @@ impl App {
         let done = match embed::attach_map(&mut self.session, &emb) {
             Ok(d) => d,
             Err(e) => {
-                self.status = format!("Could not open the map for gating: {e}");
+                self.fail(format!("Could not open the map for gating: {e}"));
                 return;
             }
         };
@@ -1462,21 +1562,22 @@ impl App {
                 self.module = super::Module::Workstation;
                 self.status = format!("The map is now a plot: {} events of {} sample(s) under '{}', on the channels Map-1 / Map-2. Gates drawn here are ordinary gates and go to every sample of the draw target.{}", done.events, done.samples, embed::MAP_POPULATION, if done.frozen > 0 { format!(" {} gate(s) drawn on the earlier map were kept as fixed sets of events, because positions on a new map mean something else.", done.frozen) } else { String::new() });
             }
-            Err(e) => self.status = e,
+            Err(e) => self.fail(e),
         }
     }
 
+    /// Approve the ticked clusters (agents, tests and the command line; the button is in the column beside the map).
     pub fn disc_approve_clusters(&mut self, scope: Scope) {
-        let (Some(input), Some(res)) = (self.disc.input.clone(), self.disc.clus.clone()) else { return };
-        let which = self.disc.picked.clone();
-        if !which.iter().any(|&p| p) {
+        let which: Vec<usize> = (0..self.disc.picked.len()).filter(|&c| self.disc.picked[c]).collect();
+        if which.is_empty() {
             self.status = "Tick the clusters to approve first.".into();
             return;
         }
-        self.status = match embed::approve_clusters(&mut self.session, &input, &res, &self.disc.names, &which, scope) {
-            Ok(a) => format!("Added {} population(s) across {} sample(s) ({}). Ctrl+Z undoes it per sample.", a.populations, a.samples, if scope == Scope::FullFile { "whole files" } else { "pooled events only" }),
-            Err(e) => format!("Not approved: {e}"),
-        };
+        if self.approve_now(&which, scope) {
+            if let Some(s) = self.disc_placed(which[0]).and_then(|p| p.nodes.first().map(|n| n.0)) {
+                self.keep_trees(s);
+            }
+        }
     }
 
     pub fn disc_approve_rules(&mut self, scope: Scope) {
@@ -1484,7 +1585,12 @@ impl App {
         let rules = self.rules_core();
         let which = vec![true; rules.len()];
         self.status = match embed::approve_rules(&mut self.session, &input, &rules, &which, &self.disc.thresholds, scope) {
-            Ok(a) => format!("Added {} rule population(s) across {} sample(s).", a.populations, a.samples),
+            Ok(a) => {
+                if let Some(s) = a.made.iter().find_map(|m| m.2.first()).map(|n| n.0) {
+                    self.keep_trees(s);
+                }
+                format!("Added {} rule population(s) across {} sample(s). One Undo takes them back.", a.populations, a.samples)
+            }
             Err(e) => format!("Not approved: {e}"),
         };
     }
@@ -1500,24 +1606,30 @@ impl App {
         self.clusters_by_group_window(ctx);
         self.positivity_window(ctx);
         self.map_compare_window(ctx);
+        self.disc_keys(ctx);
+        self.disc_background(ctx);
         if self.disc.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         self.dock(ui, super::docks::Side::Left, 290.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.disc_config(ui, true));
+            super::theme::panel_scroll(ui, |ui| app.disc_config(ui, true));
         });
         });
         self.dock(ui, super::docks::Side::Right, 310.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 theme::section(ui, "Colour by");
                 app.colour_picker(ui);
                 app.disc_discovery(ui);
             });
         });
         });
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| self.embedding_canvas(ui, ctx));
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| {
+            ui.horizontal_wrapped(|ui| self.setup_line(ui));
+            self.look_panel(ui);
+            self.embedding_canvas(ui, ctx);
+        });
     }
 
     /// What the map is coloured by, in words.
@@ -1593,10 +1705,26 @@ impl App {
     }
 
     fn colour_picker(&mut self, ui: &mut egui::Ui) {
+        self.colour_combo(ui, 240.0);
+        if self.disc.color == ColorBy::Population {
+            self.disc_prepare_population_labels();
+            self.population_legend(ui);
+        }
+        if self.disc.color == ColorBy::AllRules {
+            for (name, c) in self.rules_legend() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("■").color(Color32::from_rgb(c[0], c[1], c[2])));
+                    ui.label(RichText::new(name).size(11.0));
+                });
+            }
+        }
+    }
+
+    fn colour_combo(&mut self, ui: &mut egui::Ui, width: f32) {
         let feats: Vec<String> = self.disc.input.as_ref().map(|i| i.request.features.clone()).unwrap_or_default();
         let label = self.color_label();
         let mut next = self.disc.color;
-        super::theme::combo("disc_color").width(240.0).selected_text(label).show_ui(ui, |ui| {
+        super::theme::combo("disc_color").width(width).selected_text(label).show_ui(ui, |ui| {
             ui.selectable_value(&mut next, ColorBy::Density, "Density");
             ui.selectable_value(&mut next, ColorBy::Sample, "Sample");
             if self.disc.clus.is_some() {
@@ -1620,18 +1748,6 @@ impl App {
         if next != self.disc.color {
             self.disc.color = next;
             self.disc.tex = None;
-        }
-        if self.disc.color == ColorBy::Population {
-            self.disc_prepare_population_labels();
-            self.population_legend(ui);
-        }
-        if self.disc.color == ColorBy::AllRules {
-            for (name, c) in self.rules_legend() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("■").color(Color32::from_rgb(c[0], c[1], c[2])));
-                    ui.label(RichText::new(name).size(11.0));
-                });
-            }
         }
     }
 
@@ -1700,7 +1816,7 @@ impl App {
                     self.disc.drawing.cancel();
                 }
             }
-            theme::caption(ui, "Draw a region to turn the events inside it into a population.");
+            theme::caption(ui, if self.disc.tool == Tool::Pointer && self.disc.clus.is_some() { "Click a cluster to look at it; Ctrl+click adds another." } else { "Draw a region to turn the events inside it into a population." });
             // a combo box does not wrap by itself in a wrapping row: start a new row when it would not fit
             if ui.available_size_before_wrap().x < 140.0 {
                 ui.end_row();
@@ -1710,6 +1826,9 @@ impl App {
                     ui.selectable_value(&mut self.disc.split, s, s.label());
                 }
             });
+            if self.module == super::Module::Clustering && self.disc.emb.is_some() {
+                self.colour_combo(ui, 130.0);
+            }
             if self.disc.emb.is_some() && self.disc.split == crate::map_split::SplitBy::Off && ui.button("Export…").on_hover_text("Save the map with its colours (and a legend) as PDF, SVG or PNG").clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).add_filter("SVG", &["svg"]).add_filter("PNG", &["png"]).set_file_name("map.pdf").save_file() {
                     self.status = match self.save_map(&p) {
@@ -1727,10 +1846,11 @@ impl App {
             }
         });
         let Some(emb) = self.disc.emb.clone() else {
-            ui.centered_and_justified(|ui| {
-                let msg = if self.disc.embed_job.is_some() { "Embedding…" } else { "Choose samples and markers, then press “Run embedding”." };
-                ui.add(egui::Label::new(RichText::new(msg).color(theme::muted()).size(15.0)).wrap())
-            });
+            if self.disc.embed_job.is_some() {
+                ui.label(RichText::new("Embedding…").color(theme::muted()).size(15.0));
+            } else {
+                self.marker_sheet(ui, "A map that puts events with alike markers close together", "Run embedding");
+            }
             return;
         };
         let n = emb.input.n();
@@ -1757,7 +1877,7 @@ impl App {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (n, gw, gh, range.x0.to_bits(), range.x1.to_bits(), range.y0.to_bits(), range.y1.to_bits(), format!("{:?}", self.disc.color), self.disc.clus.as_ref().map(|c| c.n_clusters), self.disc.picked.clone()).hash(&mut h);
+            (n, gw, gh, range.x0.to_bits(), range.x1.to_bits(), range.y0.to_bits(), range.y1.to_bits(), format!("{:?}", self.disc.color), self.disc.clus.as_ref().map(super::discover_panels::clus_key)).hash(&mut h);
             if matches!(self.disc.color, ColorBy::Rule(_) | ColorBy::AllRules) {
                 format!("{:?}", self.disc.thresholds).hash(&mut h);
             }
@@ -1771,8 +1891,6 @@ impl App {
                 pixels = render(&grid).into_iter().map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect();
             } else {
                 let cols = self.point_colours(&emb);
-                let dim = self.disc.color == ColorBy::Cluster && self.disc.picked.iter().any(|&p| p);
-                let labels = self.disc.clus.as_ref().map(|c| c.labels.clone()).filter(|l| l.len() == n);
                 for i in 0..n {
                     let (x, y) = (emb.xy[2 * i], emb.xy[2 * i + 1]);
                     if x < range.x0 || x > range.x1 || y < range.y0 || y > range.y1 {
@@ -1780,14 +1898,7 @@ impl App {
                     }
                     let cx = (((x - range.x0) / (range.x1 - range.x0)) * gw as f64) as usize;
                     let cy = gh - 1 - ((((y - range.y0) / (range.y1 - range.y0)) * gh as f64) as usize).min(gh - 1);
-                    let mut c = cols[i];
-                    if dim {
-                        if let Some(Some(l)) = labels.as_ref().map(|l| l[i]) {
-                            if !self.disc.picked.get(l).copied().unwrap_or(false) {
-                                c = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 60);
-                            }
-                        }
-                    }
+                    let c = cols[i];
                     for (dx, dy) in [(0usize, 0usize), (1, 0), (0, 1), (1, 1)] {
                         let (px, py) = ((cx + dx).min(gw - 1), (cy + dy).min(gh - 1));
                         pixels[py * gw + px] = c;
@@ -1800,6 +1911,8 @@ impl App {
         if let Some(t) = &self.disc.tex {
             painter.image(t.id(), plot, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
+        let under = resp.hover_pos().filter(|p| plot.contains(*p) && self.disc.tool == Tool::Pointer && !resp.dragged()).and_then(|p| self.disc_cluster_at(&emb, &map, p));
+        self.draw_outlines(&painter, plot, range, under);
         painter.rect_stroke(plot, 0.0, Stroke::new(1.0_f32, Color32::from_gray(150)));
         painter.text(Pos2::new(plot.left() + 6.0, plot.top() + 4.0), Align2::LEFT_TOP, self.map_label(&emb.input), FontId::proportional(11.0), Color32::from_gray(60));
         // zoom / pan
@@ -1831,6 +1944,11 @@ impl App {
         }
         if resp.double_clicked() && self.disc.tool == Tool::Pointer {
             self.disc.range = None;
+        } else if resp.clicked() && self.disc.tool == Tool::Pointer && self.disc.clus.is_some() {
+            if let Some(p) = resp.interact_pointer_pos().filter(|p| plot.contains(*p)) {
+                let c = self.disc_cluster_at(&emb, &map, p);
+                self.disc_look_at(c, ctx.input(|i| i.modifiers.command || i.modifiers.shift));
+            }
         }
         // region drawing -> population
         let pointer = resp.interact_pointer_pos().filter(|p| plot.contains(*p)).map(|p| map.to_data(p));
@@ -1891,6 +2009,27 @@ impl App {
         }
     }
 
+    /// The cluster under a point of the map: the one most of the nine nearest events within 12 points belong to, so one
+    /// stray event does not take the click. `None` on empty ground and on events no cluster holds.
+    fn disc_cluster_at(&self, emb: &Embedding, map: &Mapper, at: Pos2) -> Option<usize> {
+        let labels = &self.disc.clus.as_ref()?.labels;
+        if labels.len() != emb.input.n() {
+            return None;
+        }
+        let mut near: Vec<(f32, Option<usize>)> = (0..labels.len()).map(|i| (map.to_screen((emb.xy[2 * i], emb.xy[2 * i + 1])).distance_sq(at), labels[i])).filter(|q| q.0 <= 144.0).collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        near.truncate(9);
+        let votes = |c: Option<usize>| near.iter().filter(|q| q.1 == c).count();
+        // nearest first, so a tie goes to the nearer cluster
+        let mut best = near.first()?.1;
+        for q in &near {
+            if votes(q.1) > votes(best) {
+                best = q.1;
+            }
+        }
+        best
+    }
+
     /// Events of the pooled set inside a drawn region become a population in each sample they came from.
     pub fn disc_region_to_population(&mut self, emb: &Embedding, shape: &Shape) {
         let Ok(gate) = to_gate(shape, "x", "y", &sf_core::scale::ScaleSpec::Identity, &sf_core::scale::ScaleSpec::Identity) else { return };
@@ -1907,13 +2046,18 @@ impl App {
             return;
         }
         let mut total = 0;
+        let first = *per.keys().next().unwrap();
+        self.session.begin_step();
         for (s, rows) in per {
             total += rows.len();
             if let Err(e) = self.session.add_index_populations(s, sf_gating::GateTree::ROOT, vec![(name.clone(), rows)]) {
-                self.status = e;
+                self.session.close_step();
+                self.fail(e);
                 return;
             }
         }
+        self.session.close_step();
+        self.keep_trees(first);
         self.status = format!("'{name}': {total} pooled events added as a population per sample (pooled events only). Ctrl+Z undoes it.");
     }
 
@@ -1926,85 +2070,49 @@ impl App {
         self.clusters_by_group_window(ctx);
         self.positivity_window(ctx);
         self.map_compare_window(ctx);
+        self.disc_keys(ctx);
+        self.disc_background(ctx);
         if self.disc.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         self.dock(ui, super::docks::Side::Left, 290.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.disc_config(ui, false));
+            super::theme::panel_scroll(ui, |ui| app.disc_config(ui, false));
         });
         });
         self.dock(ui, super::docks::Side::Right, 310.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.disc_discovery(ui));
+            super::theme::panel_scroll(ui, |ui| app.disc_discovery(ui));
         });
         });
-        self.dock(ui, super::docks::Side::Bottom, 230.0, |app, ui| app.cluster_table(ui));
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
-            let (Some(input), Some(res)) = (&self.disc.input, &self.disc.clus) else {
-                ui.centered_and_justified(|ui| ui.label(RichText::new(if self.disc.cluster_job.is_some() { "Clustering…" } else { "Pool events, then cluster them." }).color(theme::muted()).size(15.0)));
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| {
+            if self.disc.clus.is_none() {
+                if self.disc.cluster_job.is_some() {
+                    ui.label(RichText::new("Clustering…").color(theme::muted()).size(15.0));
+                } else {
+                    self.marker_sheet(ui, "Groups of events with alike markers, and what each group expresses", "Pool events, then cluster them");
+                }
                 return;
-            };
-            ui.label(RichText::new(format!("Cluster heat map · {} on {} events", res.actual.label(), input.n())).strong());
-            theme::caption(ui, "Colour = the cluster's median of each marker, relative to the other clusters (z-score). Numbers are medians in transformed units.");
-            ui.add_space(6.0);
-            let (k, d) = (res.n_clusters, input.d());
-            // per-marker mean / sd of the cluster medians, for the z-scores
-            let stat: Vec<(f64, f64)> = (0..d).map(|j| {
-                let col: Vec<f64> = (0..k).map(|c| res.medians[c * d + j]).collect();
-                (stats::mean(&col), stats::sd(&col))
-            }).collect();
-            let mut asked: Option<super::CaptureDest> = None;
-            ui.horizontal(|ui| {
-                if ui.small_button("Copy image").clicked() {
-                    asked = Some(super::CaptureDest::Clipboard);
-                }
-                if ui.small_button("Save PNG…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name("cluster_heat_map.png").save_file() {
-                        asked = Some(super::CaptureDest::File(p));
-                    }
-                }
-                if ui.small_button("Copy table").on_hover_text("Cluster medians as tab-separated text").clicked() {
-                    let mut t = format!("cluster\t{}\tevents\n", input.request.features.iter().map(|f| self.session.marker(f).unwrap_or_else(|| short_name(f))).collect::<Vec<_>>().join("\t"));
-                    for c in 0..k {
-                        t += &format!("{}\t{}\t{}\n", self.disc.names.get(c).cloned().unwrap_or_else(|| format!("Cluster {}", c + 1)), (0..d).map(|j| format!("{:.4}", res.medians[c * d + j])).collect::<Vec<_>>().join("\t"), res.counts[c]);
-                    }
-                    ui.ctx().copy_text(t);
-                }
-            });
-            let session = &self.session;
-            let grid = egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new("heat").spacing([3.0, 3.0]).show(ui, |ui| {
-                    ui.label("");
-                    ui.label("");
-                    for f in &input.request.features {
-                        ui.label(RichText::new(session.marker(f).unwrap_or_else(|| short_name(f))).size(11.0).color(theme::muted())).on_hover_text(f.as_str());
-                    }
-                    ui.label(RichText::new("events").size(11.0).color(theme::muted()));
-                    ui.end_row();
-                    for c in 0..k {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                        ui.painter().rect_filled(r, 3.0, PALETTE[c % PALETTE.len()]);
-                        ui.label(RichText::new(self.disc.names.get(c).cloned().unwrap_or_default()).size(12.0));
-                        for j in 0..d {
-                            let v = res.medians[c * d + j];
-                            let z = if stat[j].1 > 0.0 { ((v - stat[j].0) / stat[j].1).clamp(-2.0, 2.0) } else { 0.0 };
-                            let col = if z >= 0.0 { Color32::from_rgba_unmultiplied(0, 180, 216, (z / 2.0 * 200.0) as u8 + 20) } else { Color32::from_rgba_unmultiplied(214, 39, 40, (-z / 2.0 * 160.0) as u8 + 20) };
-                            egui::Frame::none().fill(col).rounding(4.0).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| ui.label(RichText::new(format!("{v:.2}")).monospace().size(11.0)));
-                        }
-                        ui.label(RichText::new(format!("{}", res.counts[c])).monospace().size(11.0).color(theme::muted()));
-                        ui.end_row();
-                    }
-                })
-                .response
-                .rect
-            });
-            if let Some(dest) = asked {
-                // the part of the heat map that is on screen
-                let rect = grid.inner.intersect(grid.inner_rect);
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(super::PLOT_CAPTURE), std::sync::Arc::new(std::sync::Mutex::new(Some((rect.expand(4.0), dest))))));
+            }
+            ui.horizontal_wrapped(|ui| self.setup_line(ui));
+            if self.disc.emb.is_some() {
+                let h = ui.available_height();
+                egui::TopBottomPanel::bottom("cluster_list_panel").resizable(true).default_height((h * 0.42).max(150.0)).height_range(90.0..=(h - 160.0).max(120.0)).frame(egui::Frame::none().inner_margin(egui::Margin { left: 0.0, right: 0.0, top: 8.0, bottom: 0.0 })).show_inside(ui, |ui| self.cluster_list(ui));
+                self.look_panel(ui);
+                self.embedding_canvas(ui, ctx);
+            } else {
+                self.look_panel(ui);
+                self.cluster_list(ui);
             }
         });
+    }
+
+    /// The column beside the map (or the list, without a map) on both cluster screens.
+    fn look_panel(&mut self, ui: &mut egui::Ui) {
+        if self.disc.clus.is_some() {
+            let w = (ui.available_width() * 0.32).clamp(210.0, 290.0);
+            egui::SidePanel::right(egui::Id::new(("cluster_look", self.module))).resizable(true).default_width(w).width_range(190.0..=420.0).frame(egui::Frame::none().fill(theme::panel())).show_inside(ui, |ui| self.look_column(ui));
+        }
     }
 }
 

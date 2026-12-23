@@ -3,6 +3,7 @@
 pub mod adapt;
 pub mod curly;
 pub mod discover;
+pub mod expr;
 pub mod gate;
 pub mod gatingml;
 pub mod gatingml_import;

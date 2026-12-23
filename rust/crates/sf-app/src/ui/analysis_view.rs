@@ -65,6 +65,21 @@ pub struct State {
     /// Per screen (by [`Kind`]), the graph window the screen opened for its live graph, closed again when it shows
     /// another sample. A window the user already had open is borrowed, never recorded here, so never closed.
     pub live_win: [Option<u64>; 3],
+    /// Results by screen and by the settings and cells they were worked out from, newest last.
+    pub(super) kept: Vec<((usize, u64), Kept)>,
+    /// Per screen: the settings the result shown was worked out with, and the settings as of the last frame.
+    ran: [Option<u64>; 3],
+    seen: [Option<u64>; 3],
+    /// The population's cells in one number, for the state they were last read in.
+    cells: Option<((usize, u64, Vec<String>), u64)>,
+}
+
+/// One kept result.
+#[derive(Clone)]
+pub(super) enum Kept {
+    Cycle((String, CycleResult), Option<Source>),
+    Prolif((String, ProliferationResult)),
+    Apop((String, ApoptosisResult, Vec<(f64, f64)>), Option<Source>),
 }
 
 /// The sample, population path and channels a result was computed on.
@@ -102,6 +117,10 @@ impl Default for State {
             apop_src: None,
             shown: None,
             live_win: [None; 3],
+            kept: vec![],
+            ran: [None; 3],
+            seen: [None; 3],
+            cells: None,
         }
     }
 }
@@ -181,7 +200,76 @@ impl App {
         Source { sample: self.ana.sample, restrict: self.ana.restrict.clone(), channels: channels.iter().map(|c| c.as_ref().to_string()).collect() }
     }
 
+    /// The settings and the cells a run of this screen would use now.
+    fn ana_key(&mut self, kind: Kind) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let hash = |f: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            f(&mut h);
+            h.finish()
+        };
+        let si = self.ana.sample.min(self.session.samples().len().saturating_sub(1));
+        let at = (si, self.session.version(si), self.ana.restrict.clone());
+        let cells = match &self.ana.cells {
+            Some((k, v)) if *k == at => *v,
+            _ => {
+                let rows = self.node_at(si, &at.2).ok().and_then(|n| self.session.population_rows(si, n).ok());
+                let v = hash(&|h| rows.iter().for_each(|r| r.iter().for_each(|x| x.hash(h))));
+                self.ana.cells = Some((at, v));
+                v
+            }
+        };
+        let a = &self.ana;
+        let set = match kind {
+            Kind::Cycle => format!("{:?}", (&a.cycle_channel, a.dj_fox, &a.cycle_model, a.use_hint, a.mu_hint, a.use_g2_hint, a.g2_hint, a.cycle_bins)),
+            Kind::Prolif => format!("{:?}", (&a.prolif_channel, a.generations)),
+            Kind::Apoptosis => format!("{:?}", (&a.annexin_channel, &a.pi_channel, a.cofactor, &a.control, a.control_percentile)),
+        };
+        let run = super::qc_run::run_id(self.session.sample(si));
+        hash(&|h| (si, run, cells, &a.restrict, &set).hash(h))
+    }
+
+    /// Put the result shown aside under the settings it was worked out with.
+    fn ana_put_aside(&mut self, kind: Kind) {
+        let k = kind as usize;
+        let Some(key) = self.ana.ran[k] else { return };
+        let a = &self.ana;
+        let it = match kind {
+            Kind::Cycle => a.cycle.clone().map(|r| Kept::Cycle(r, a.cycle_src.clone())),
+            Kind::Prolif => a.prolif.clone().map(Kept::Prolif),
+            Kind::Apoptosis => a.apop.clone().map(|r| Kept::Apop(r, a.apop_src.clone())),
+        };
+        let Some(it) = it else { return };
+        self.ana.kept.retain(|x| x.0 != (k, key));
+        self.ana.kept.push(((k, key), it));
+        if self.ana.kept.len() > 60 {
+            self.ana.kept.remove(0);
+        }
+    }
+
+    /// Settings, sample or population changed: a result worked out for them earlier comes back.
+    fn ana_follow(&mut self, kind: Kind) {
+        let (k, key) = (kind as usize, self.ana_key(kind));
+        if self.ana.seen[k] == Some(key) {
+            return;
+        }
+        self.ana.seen[k] = Some(key);
+        if self.ana.ran[k] == Some(key) {
+            return;
+        }
+        self.ana_put_aside(kind);
+        let Some(it) = self.ana.kept.iter().find(|x| x.0 == (k, key)).map(|x| x.1.clone()) else { return };
+        match it {
+            Kept::Cycle(r, src) => (self.ana.cycle, self.ana.cycle_src) = (Some(r), src),
+            Kept::Prolif(r) => self.ana.prolif = Some(r),
+            Kept::Apop(r, src) => (self.ana.apop, self.ana.apop_src) = (Some(r), src),
+        }
+        self.ana.ran[k] = Some(key);
+    }
+
     pub fn run_cell_cycle(&mut self) {
+        self.ana_put_aside(Kind::Cycle);
+        self.ana.ran[Kind::Cycle as usize] = None;
         // a run that fails must never leave the previous run's numbers looking like this run's
         self.ana.cycle = None;
         self.ana.cycle_src = None;
@@ -205,15 +293,18 @@ impl App {
                 self.status = format!("Cell cycle: G0/G1 {:.1}%, S {:.1}%, G2/M {:.1}% (R² {:.3}).", r.g1_pct, r.s_pct, r.g2_pct, r.r2);
                 self.ana.cycle = Some((self.ana_label(), r));
                 self.ana.cycle_src = Some(self.ana_source(&[&ch]));
+                self.ana.ran[Kind::Cycle as usize] = Some(self.ana_key(Kind::Cycle));
             }
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 self.ana.cycle = None;
             }
         }
     }
 
     pub fn run_proliferation(&mut self) {
+        self.ana_put_aside(Kind::Prolif);
+        self.ana.ran[Kind::Prolif as usize] = None;
         self.ana.prolif = None;
         if self.session.samples().is_empty() {
             self.status = "Load a sample first.".into();
@@ -226,15 +317,18 @@ impl App {
             Ok(r) => {
                 self.status = format!("Proliferation: {} generations, PI {:.2}, DI {:.2}, {:.1}% divided.", r.generations.len(), r.pi, r.di, r.pct_divided);
                 self.ana.prolif = Some((self.ana_label(), r));
+                self.ana.ran[Kind::Prolif as usize] = Some(self.ana_key(Kind::Prolif));
             }
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 self.ana.prolif = None;
             }
         }
     }
 
     pub fn run_apoptosis(&mut self) {
+        self.ana_put_aside(Kind::Apoptosis);
+        self.ana.ran[Kind::Apoptosis as usize] = None;
         // cleared first: every early return below leaves no result rather than the previous sample's numbers
         self.ana.apop = None;
         self.ana.apop_src = None;
@@ -278,9 +372,10 @@ impl App {
                 self.status = format!("Apoptosis: live {:.1}%, early {:.1}%, late {:.1}%, necrotic {:.1}%.{}", q.live, q.early, q.late, q.necrotic, if r.annexin_basis.is_doubtful() || r.pi_basis.is_doubtful() { " The thresholds are an automatic guess with weak support: check them against a control." } else { "" });
                 self.ana.apop = Some((self.ana_label(), r, pts));
                 self.ana.apop_src = Some(self.ana_source(&[&a_ch, &p_ch]));
+                self.ana.ran[Kind::Apoptosis as usize] = Some(self.ana_key(Kind::Apoptosis));
             }
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 self.ana.apop = None;
             }
         }
@@ -300,7 +395,7 @@ impl App {
                 self.status = format!("Apoptosis at thresholds set by hand ({a_ch} {annexin:.0}, {p_ch} {viability:.0}): live {:.1}%, early {:.1}%, late {:.1}%, necrotic {:.1}%.", q.live, q.early, q.late, q.necrotic);
                 self.ana.apop = Some((label, r, pts));
             }
-            Err(e) => self.status = e,
+            Err(e) => self.fail(e),
         }
     }
 
@@ -349,6 +444,14 @@ impl App {
     /// cycle). From then on they are gates like any other: dragged on the plot, compared across samples, counted
     /// in Statistics, exported. Running again moves the existing gates instead of adding new ones.
     pub fn ana_make_gates(&mut self, kind: Kind) -> Result<String, String> {
+        // all of its gates, in every sample, are one step to undo
+        self.session.begin_step();
+        let done = self.ana_gates_made(kind);
+        self.session.close_step();
+        done
+    }
+
+    fn ana_gates_made(&mut self, kind: Kind) -> Result<String, String> {
         use crate::density::PlotKind;
         use crate::drawing::{Shape as Drawn, Tool};
         use sf_core::scale::ScaleSpec;
@@ -471,7 +574,11 @@ impl App {
                     Err(e) => format!("Could not make the gates: {e}"),
                 };
             }
-            ui.checkbox(&mut self.session.all_synced, "Moving a gate moves it in every sample").on_hover_text("The All Samples group's synchronisation. Off: a gate you move changes in that sample only and is marked edited.");
+            if self.session.all_synced {
+                theme::caption(ui, "Moving a gate moves it in every sample; Alt+drag moves it in one.");
+            } else {
+                self.together_box(ui, crate::session::ALL_SAMPLES);
+            }
         });
         if !have {
             return;
@@ -784,13 +891,14 @@ impl App {
             return;
         }
         self.ana_sync();
+        self.ana_follow(kind);
         self.dock(ui, super::docks::Side::Left, 300.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.ana_panel(ui, kind));
+            super::theme::panel_scroll(ui, |ui| app.ana_panel(ui, kind));
         });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| body(self, ui));
+            super::theme::panel_scroll(ui, |ui| body(self, ui));
         });
     }
 
@@ -814,8 +922,18 @@ impl App {
                 frame.line(ui, x, &r.debris, egui::Color32::GRAY, 1.2);
             }
             frame.line(ui, x, &r.total, FIT, 1.8);
-            for (b, name) in [(r.boundaries[1], "G0/G1 | S"), (r.boundaries[2], "S | G2/M")] {
-                frame.vline(ui, b, Color32::from_gray(150), name);
+            for b in [r.boundaries[1], r.boundaries[2]] {
+                frame.vline(ui, b, Color32::from_gray(150), "");
+            }
+            // each phase named inside its own part, so that a narrow S never runs into the next name
+            let (left, right) = (frame.x0, frame.x1);
+            for (a, b, name) in [(left, r.boundaries[1], "G0/G1"), (r.boundaries[1], r.boundaries[2], "S"), (r.boundaries[2], right, "G2/M")] {
+                let mid = frame.to_screen(((a.max(left) + b.min(right)) / 2.0).clamp(left, right), ymax);
+                let g = ui.painter().layout_no_wrap(name.to_string(), FontId::proportional(11.0), theme::plot_ink());
+                // the numbers under the plot name the phases too, so a part too narrow for its name goes without
+                if frame.to_screen(b.min(right), 0.0).x - frame.to_screen(a.max(left), 0.0).x > g.size().x + 6.0 {
+                    ui.painter().galley(mid + egui::vec2(-g.size().x / 2.0, 3.0), g, theme::plot_ink());
+                }
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1023,7 +1141,7 @@ fn phase_card(ui: &mut egui::Ui, name: &str, pct: f64, colour: Color32, cv: Opti
 }
 
 pub(super) fn plot_area(ui: &mut egui::Ui, height: f32) -> Rect {
-    let w = ui.available_width().min(900.0);
+    let w = ui.available_width().min(1400.0);
     // Copy / Save above the plot (outside it, so they are never part of the picture)
     let mut asked: Option<super::CaptureDest> = None;
     ui.allocate_ui_with_layout(egui::vec2(w, 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {

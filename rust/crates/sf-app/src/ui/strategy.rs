@@ -70,6 +70,7 @@ impl App {
         if let Some(m) = &comp {
             out.push_str(&format!("The template's {0}×{0} compensation was applied to {1} sample(s){2}. ", m.detectors.len(), o.comp_applied, if o.comp_failed.is_empty() { String::new() } else { format!(" (not to {}: their gates on Comp- channels were skipped)", o.comp_failed.join("; ")) }));
         }
+        self.session.add_expected(&doc);
         let (n, notes) = (o.added, o.notes);
         out.push_str(&format!("Template applied to {} sample(s): {n} population(s) added{}{}", samples.len(), if notes.is_empty() { String::new() } else { format!("; {} skipped: ", notes.len()) }, notes.join("; ")));
         if !o.remapped.is_empty() {

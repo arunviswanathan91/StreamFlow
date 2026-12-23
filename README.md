@@ -56,8 +56,17 @@ Notes:
   tables.
 - **Spectral unmixing** — signatures from controls, OLS / WLS / NNLS unmixing, per-cell
   autofluorescence and signature quality checks.
-- **Discovery** — UMAP and t-SNE embeddings; FlowSOM, PhenoGraph and k-means clustering; cluster
-  naming by marker; approve a cluster and it becomes a population in the gating tree.
+- **Discovery** — UMAP, densMAP, PaCMAP, PHATE and t-SNE maps; FlowSOM, PhenoGraph, HDBSCAN,
+  X-Shift, t mixture, k-means and more for clustering, each checked for stability; click a cluster
+  to see its markers and its share of every file, give it a name, and it becomes a population in
+  the gating tree.
+- **Quality control** — one cleaning rule for the whole experiment (StreamFLOW QC, PeacoQC, flowAI,
+  flowCut or flowClean, written from their papers), with what each rule would remove from every
+  file side by side, and a warning wherever files cleaned by different rules are compared.
+- **Batch correction** — quantile splines (the CytoNorm method) or ComBat, also inside groups of
+  similar cells (the cyCombine approach). The originals stay; corrected channels are added.
+- **Imaging flow cytometry** — BD S8 images, Amnis `.cif` and `.rif` files and folders of images;
+  an Image Wall beside the plots, image features to gate on, and image classifiers.
 - **Analysis modules** — Statistics, Cell Cycle (Watson / Dean-Jett-Fox), Proliferation,
   Apoptosis, Stats Comparison (Mann-Whitney, Wilcoxon, Kruskal-Wallis, Dunn), Kinetic,
   Cross-Sample and Classifier (PCA + random forest).
@@ -188,7 +197,9 @@ equality is not possible, against these projects.
 Compensation follows the **Bagwell–Adams** median method. The Logicle scale implements
 **Parks–Moore–Roederer** (Cytometry A, 2012). Spectral unmixing follows **Novo, Grégori &
 Rajwa** (Cytometry A, 2013). FlowSOM follows **Van Gassen et al.** (Cytometry A, 2015) and
-consensus clustering **Monti et al.** (2003). FlowJo and FCS Express set the bar we aim to clear.
+consensus clustering **Monti et al.** (2003). Batch correction follows **Johnson et al.** (2007,
+ComBat), **Pedersen et al.** (2022, cyCombine) and **Van Gassen et al.** (2020, CytoNorm); the
+t mixture **Lo, Brinkman & Gottardo** (2008); PHATE **Moon et al.** (2019). FlowJo and FCS Express set the bar we aim to clear.
 
 ## License
 

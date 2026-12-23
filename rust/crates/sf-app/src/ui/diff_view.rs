@@ -294,7 +294,7 @@ impl App {
             Ok(i) => i,
             Err(e) => {
                 self.cmp.diff_error = Some(e.clone());
-                self.status = e;
+                self.fail(e);
                 return;
             }
         };
@@ -390,8 +390,9 @@ impl App {
             ui.label(RichText::new(e).color(theme::warn()));
             ui.add_space(6.0);
         }
+        let need = self.needs_groups();
         let empty = |ui: &mut egui::Ui| {
-            ui.label(RichText::new("Name two groups and press Compare; the first group is the reference.").color(theme::muted()));
+            super::glance::ready(ui, "The difference between two groups; the first is the reference", &[need.clone()], "Compare");
         };
         let d = &self.cmp.diff;
         match q {

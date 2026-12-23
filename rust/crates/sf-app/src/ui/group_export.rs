@@ -12,7 +12,8 @@ use sf_gating::{GateTree, NodeId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataFormat {
     Fcs,
-    /// Values as plotted (after each channel's default display scale).
+    /// Values as plotted (after each channel's default display scale). Not FlowJo's "scale values": those are the
+    /// measured ones, `CsvChannel` here, so the labels avoid both of FlowJo's names.
     CsvScale,
     /// The channel numbers as recorded.
     CsvChannel,
@@ -23,8 +24,8 @@ impl DataFormat {
     pub fn label(self) -> &'static str {
         match self {
             DataFormat::Fcs => "FCS file",
-            DataFormat::CsvScale => "CSV, scale values",
-            DataFormat::CsvChannel => "CSV, channel values",
+            DataFormat::CsvScale => "CSV, plot positions (0 to 1)",
+            DataFormat::CsvChannel => "CSV, measured values",
         }
     }
     pub fn ext(self) -> &'static str {
@@ -85,6 +86,13 @@ impl App {
 
     /// The files of a group export: `(file name, bytes)`; samples that lack the population are listed in the notes.
     pub fn group_data_files(&mut self, group: &str, pop: &[String], fmt: DataFormat, concat: bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>), String> {
+        self.group_data_files_as(group, pop, fmt, concat, false)
+    }
+
+    /// [`App::group_data_files`], or with `anonymous` the same events without who, when and where: files named
+    /// `sample_001`, ... in the group's order, and only the keywords [`crate::deidentify`] keeps. The key from the new
+    /// names to the samples is in the notes, never in a file.
+    pub fn group_data_files_as(&mut self, group: &str, pop: &[String], fmt: DataFormat, concat: bool, anonymous: bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>), String> {
         let members = self.session.member_indices(group);
         if members.is_empty() {
             return Err(format!("The group '{group}' has no samples"));
@@ -138,7 +146,7 @@ impl App {
                             }
                         }
                     }
-                    let mut extra: Vec<(String, String)> = first.keywords.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let mut extra: Vec<(String, String)> = if anonymous { crate::deidentify::keywords(first.keywords.iter()).0 } else { first.keywords.iter().map(|(k, v)| (k.clone(), v.clone())).collect() };
                     extra.sort();
                     sf_fcs::write_fcs(&params, &ev, &extra)
                 }
@@ -176,15 +184,29 @@ impl App {
         };
         let mut files = Vec::new();
         if concat {
-            let name = format!("{}_{}_concatenated.{}", file_stem(group), file_stem(&pop_name), fmt.ext());
+            let name = format!("{}_{}_concatenated.{}", if anonymous { "samples".to_string() } else { file_stem(group) }, file_stem(&pop_name), fmt.ext());
             files.push((name, make(self, &chunks, true)?));
             let map: Vec<String> = parts.iter().enumerate().map(|(k, (m, _))| format!("{} = {}", k + 1, self.session.sample(*m).name)).collect();
             notes.push(format!("SampleID: {}", map.join("; ")));
         } else {
-            for c in &chunks {
-                let name = format!("{}_{}.{}", file_stem(&self.session.sample(c.0).name), file_stem(&pop_name), fmt.ext());
+            for (k, c) in chunks.iter().enumerate() {
+                let stem = if anonymous { format!("sample_{:03}", k + 1) } else { file_stem(&self.session.sample(c.0).name) };
+                let name = format!("{stem}_{}.{}", file_stem(&pop_name), fmt.ext());
                 files.push((name, make(self, std::slice::from_ref(c), false)?));
             }
+        }
+        if anonymous {
+            if !concat {
+                let key: Vec<String> = parts.iter().enumerate().map(|(k, (m, _))| format!("sample_{:03} = {}", k + 1, self.session.sample(*m).name)).collect();
+                notes.push(format!("Key (in no file; keep it apart from them): {}.", key.join("; ")));
+            }
+            let mut dropped: Vec<String> = parts.iter().flat_map(|(m, _)| crate::deidentify::keywords(self.session.sample(*m).keywords.iter()).1).collect();
+            dropped.sort();
+            dropped.dedup();
+            if fmt == DataFormat::Fcs {
+                notes.push(if dropped.is_empty() { "No keyword had to be left out.".into() } else { format!("Keywords left out: {}.", dropped.join(", ")) });
+            }
+            notes.push("Channel names, marker labels and the population's name are kept as they are: check that none of them names a person.".into());
         }
         Ok((files, notes))
     }
@@ -327,7 +349,7 @@ impl App {
         let (files, notes) = match self.group_data_files(group, pop, fmt, concat) {
             Ok(x) => x,
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 return;
             }
         };
@@ -340,7 +362,7 @@ impl App {
         let mut done = 0;
         for (name, bytes) in &files {
             if let Err(e) = std::fs::write(dir.join(name), bytes) {
-                self.status = format!("Could not write {name}: {e} ({done} file(s) written)");
+                self.fail(format!("Could not write {name}: {e} ({done} file(s) written)"));
                 return;
             }
             done += 1;
@@ -357,7 +379,7 @@ impl App {
         let bytes = match self.group_table_bytes(group, fmt) {
             Ok(b) => b,
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 return;
             }
         };

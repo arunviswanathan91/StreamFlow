@@ -111,12 +111,12 @@ impl App {
         Ok((idx.clone(), idx.iter().map(|&k| names[k].clone()).collect()))
     }
 
-    /// Prepare `rows`' images for the network: `(prepared, rows kept, unreadable count, first error)`.
-    fn deep_prepare(&mut self, si: usize, rows: &[usize], use_idx: &[usize], size: usize, seed: u64) -> (sf_deep::prep::Prepared, Vec<usize>, usize, Option<String>) {
-        let mut pr = sf_deep::prep::Prepared::new(use_idx.len(), size);
-        let (mut kept, mut bad, mut first) = (Vec::new(), 0, None);
+    /// Prepare `rows`' images for the network into `pr` (`pr.c` channels: `use_idx`): `(rows kept, unreadable count,
+    /// first error)`. Images are read past the cache: a pass reads each once.
+    fn deep_prepare(&self, pr: &mut sf_deep::prep::Prepared, si: usize, rows: &[usize], use_idx: &[usize], seed: u64) -> (Vec<usize>, usize, Option<String>) {
+        let (mut kept, mut bad, mut first) = (Vec::with_capacity(rows.len()), 0, None);
         for &r in rows {
-            match self.session.event_image(si, r) {
+            match self.session.event_image_once(si, r) {
                 Ok(img) => {
                     let planes: Vec<&sf_core::imgfeat::Plane> = use_idx.iter().filter_map(|&k| img.planes.get(k)).collect();
                     match pr.push(&planes, seed, r as u64) {
@@ -133,7 +133,15 @@ impl App {
                 }
             }
         }
-        (pr, kept, bad, first)
+        (kept, bad, first)
+    }
+
+    /// A chunk of `rows` prepared on its own: `(prepared, rows kept)`.
+    fn deep_prepare_chunk(&self, si: usize, rows: &[usize], use_idx: &[usize], size: usize, seed: u64) -> (sf_deep::prep::Prepared, Vec<usize>) {
+        let mut pr = sf_deep::prep::Prepared::new(use_idx.len(), size);
+        pr.reserve_exact(rows.len());
+        let (kept, _, _) = self.deep_prepare(&mut pr, si, rows, use_idx, seed);
+        (pr, kept)
     }
 
     /// `train_image_classifier` with `method: "deep"`: gather and prepare the images now, train on a worker.
@@ -161,12 +169,18 @@ impl App {
             balance: flag(input, "balance", true),
         };
         let requested = text(input, "device").unwrap_or("cpu").to_ascii_lowercase();
+        let validation = text(input, "validation").unwrap_or("auto").to_ascii_lowercase();
+        if !["auto", "samples", "cells"].contains(&validation.as_str()) {
+            return Err(format!("'validation' is auto, samples or cells, not {validation}"));
+        }
+        let mut groups: Vec<usize> = Vec::new();
         let wanted = strings(input, "channels");
         let mut labels: Vec<String> = Vec::new();
         let mut chans: Option<Vec<String>> = None;
-        let mut data: Option<sf_deep::prep::Prepared> = None;
         let mut y: Vec<usize> = Vec::new();
         let (mut unread, mut first_err) = (0usize, None);
+        // first every class's rows, then one buffer of their total size, filled once
+        let mut plan: Vec<(String, usize, Vec<usize>, Vec<usize>)> = Vec::new();
         for (k, c) in classes.iter().enumerate() {
             let label = c.get("label").and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("each class needs a 'label'")?.to_string();
             let si = self.sample_arg(c)?;
@@ -177,31 +191,32 @@ impl App {
                 Some(prev) if *prev != use_names => return Err(format!("sample {si}'s image channels ({}) differ from the first class's ({}): one classifier reads one set of channels", use_names.join(", "), prev.join(", "))),
                 _ => {}
             }
-            let link = self.session.images.link(&self.session.sample(si).name).unwrap().clone();
-            let mut rows: Vec<usize> = self.session.population_rows(si, node)?.into_iter().filter(|&r| link.has_image(self.session.sample(si), r)).collect();
+            let all = self.session.population_rows(si, node)?;
+            let link = self.session.images.link(&self.session.sample(si).name).unwrap();
+            let mut rows: Vec<usize> = all.into_iter().filter(|&r| link.has_image(self.session.sample(si), r)).collect();
             if rows.len() > max {
                 let pick = sf_core::rng::Rng::new(seed.wrapping_add(k as u64)).choose_sorted(rows.len(), max);
                 rows = pick.into_iter().map(|q| rows[q]).collect();
             }
-            let (pr, kept, bad, first) = self.deep_prepare(si, &rows, &use_idx, spec.size, seed);
+            plan.push((label, si, use_idx, rows));
+        }
+        let n_channels = chans.as_ref().map_or(0, Vec::len);
+        let mut data = sf_deep::prep::Prepared::new(n_channels, spec.size);
+        data.reserve_exact(plan.iter().map(|p| p.3.len()).sum());
+        for (label, si, use_idx, rows) in &plan {
+            let (kept, bad, first) = self.deep_prepare(&mut data, *si, rows, use_idx, seed);
             unread += bad;
             if first_err.is_none() {
                 first_err = first;
             }
-            let li = labels.iter().position(|l| *l == label).unwrap_or_else(|| {
+            let li = labels.iter().position(|l| l == label).unwrap_or_else(|| {
                 labels.push(label.clone());
                 labels.len() - 1
             });
             y.extend(std::iter::repeat(li).take(kept.len()));
-            match &mut data {
-                None => data = Some(pr),
-                Some(d) => {
-                    d.px.extend(pr.px);
-                    d.n += pr.n;
-                }
-            }
+            groups.extend(std::iter::repeat(*si).take(kept.len()));
         }
-        let data = data.unwrap();
+        drop(plan);
         let channels = chans.unwrap();
         if labels.len() < 2 {
             return Err("two different labels are needed".into());
@@ -211,8 +226,30 @@ impl App {
             return Err(format!("class {} has only {} readable images; at least 4 are needed (training and validation)", labels[l], counts[l]));
         }
         let shape = sf_deep::net::NetShape { channels: channels.len(), classes: labels.len(), width: spec.width, blocks: spec.blocks };
+        // samples per label: cells of one sample resemble each other, so with several samples per label the honest
+        // validation holds out whole samples (auto); a label from one sample can only be split by image
+        let samples_of = |l: usize| {
+            let mut v: Vec<usize> = (0..y.len()).filter(|&i| y[i] == l).map(|i| groups[i]).collect();
+            v.sort_unstable();
+            v.dedup();
+            v.len()
+        };
+        let per_label: Vec<usize> = (0..labels.len()).map(samples_of).collect();
+        let multi_sample = per_label.iter().any(|&n| n >= 2);
+        let by_sample = match validation.as_str() {
+            "cells" => false,
+            "samples" => true,
+            _ => per_label.iter().all(|&n| n >= 2),
+        };
+        let val_text = if spec.val_share <= 0.0 {
+            "no validation images".to_string()
+        } else if by_sample {
+            format!("validation holds out whole samples, about {:.0}% of each class's images (seeded)", 100.0 * spec.val_share)
+        } else {
+            format!("{:.0}% of each class held out for validation (stratified by image, seeded)", 100.0 * spec.val_share)
+        };
         let mut preface = format!(
-            "Deep image classifier \"{name}\": {} on the images themselves (channels {}), {} x {} px each, prepared after deepometry's method (each channel clipped at its own 0.5th-99.5th percentiles and scaled to 0..1, cropped about the centre or padded with seeded noise like its border).\nImages per class: {}{}.\nTraining: Adam, learning rate {} falling along a cosine to 0, weight decay {}, {} epochs, batches of {}, {}{}; seed {seed}; {:.0}% of each class held out for validation (stratified, seeded); the epoch with the best {} is kept.\n",
+            "Deep image classifier \"{name}\": {} on the images themselves (channels {}), {} x {} px each, prepared after deepometry's method (each channel clipped at its own 0.5th-99.5th percentiles and scaled to 0..1, cropped about the centre or padded with seeded noise like its border).\nImages per class: {}{}.\nTraining: Adam, learning rate {} falling along a cosine to 0, weight decay {}, {} epochs, batches of {}, {}{}; seed {seed}; {}; the epoch with the best {} is kept.\n",
             shape.label(),
             channels.join(", "),
             spec.size,
@@ -225,7 +262,7 @@ impl App {
             spec.batch,
             if spec.augment { "random flips and quarter turns" } else { "no augmentation" },
             if spec.balance { ", loss weighted by the square root of the inverse class share (a rare class is not ignored, nor does a class of a dozen images outweigh thousands)" } else { "" },
-            100.0 * spec.val_share,
+            val_text,
             if spec.balance { "balanced validation accuracy (mean recall over the classes)" } else { "validation accuracy" }
         );
         if unread > 0 {
@@ -237,10 +274,11 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         let epochs = spec.epochs;
         let (pg, cc, lab) = (progress.clone(), cancel.clone(), labels.clone());
+        let grp = by_sample.then_some(groups);
         let job = crate::jobs::spawn(format!("training the deep image classifier {name}"), move || {
-            sf_deep::train(&data, &y, &lab, &spec, &|e| pg.lock().unwrap().push(*e), &cc)
+            sf_deep::train_grouped(&data, &y, grp.as_deref(), &lab, &spec, &|e| pg.lock().unwrap().push(*e), &cc)
         });
-        self.session.images.deep_job = Some(DeepJob { name: name.clone(), job, progress, cancel, channels, epochs, preface: preface.clone(), requested: req_note.clone() });
+        self.session.images.deep_job = Some(DeepJob { name: name.clone(), job, progress, cancel, channels, epochs, preface: preface.clone(), requested: req_note.clone(), validation: validation.clone(), multi_sample });
         self.status = format!("Training the deep image classifier {name}…");
         Ok(format!("{preface}Backend: requested {req_note}, actual {actual}.\nTraining started in the background: wait_for_job, then classify_images with model \"{name}\"."))
     }
@@ -270,6 +308,17 @@ impl App {
                     t.push_str(&format!("  {:>3}: {:.4}  {:.1}%  {:.1}%  {:.1}%{}\n", e.epoch, e.train_loss, 100.0 * e.train_acc, 100.0 * e.val_acc, 100.0 * e.val_balanced, if e.epoch == tr.best_epoch { "  <- kept" } else { "" }));
                 }
                 if tr.n_val > 0 {
+                    let k = tr.model.classes.len();
+                    let by: Vec<&str> = tr.val_by_group.iter().map(|&c| tr.model.classes[c].as_str()).collect();
+                    let cells: Vec<&str> = (0..k).filter(|c| !tr.val_by_group.contains(c)).map(|c| tr.model.classes[c].as_str()).collect();
+                    t.push_str(&format!("Validation split: requested {}; actual {}.\n", j.validation, match (by.is_empty(), cells.is_empty()) {
+                        (false, true) => "whole samples held out for every class".to_string(),
+                        (true, _) => "by image".to_string(),
+                        (false, false) => format!("whole samples held out for {}; by image for {} (all their images come from one sample)", by.join(", "), cells.join(", ")),
+                    }));
+                    if by.is_empty() && j.multi_sample {
+                        t.push_str("Caution: the validation images come from the same samples as the training images. Cells of one sample (donor, tube, run) resemble each other, so expect lower accuracy on new samples; validation \"samples\" measures that.\n");
+                    }
                     t.push_str(&format!("Validation confusion matrix ({} held-out images never trained on; rows = true class, columns = predicted):\n", tr.n_val));
                     t.push_str(&confusion_text(&tr.model.classes, &tr.val_confusion));
                     if let Some(w) = near_chance(&tr.val_confusion) {
@@ -306,7 +355,7 @@ impl App {
         let (use_idx, _) = self.deep_channels(si, &dm.channels)?;
         let min_p = num(input, "min_probability").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
         let all = self.session.population_rows(si, node)?;
-        let link = self.session.images.link(&self.session.sample(si).name).unwrap().clone();
+        let link = self.session.images.link(&self.session.sample(si).name).unwrap();
         let with: Vec<usize> = all.iter().copied().filter(|&r| link.has_image(self.session.sample(si), r)).collect();
         let k = dm.model.classes.len();
         let mut groups: Vec<Vec<u32>> = vec![Vec::new(); k + 1];
@@ -319,7 +368,7 @@ impl App {
         }
         let t0 = std::time::Instant::now();
         for chunk in with.chunks(2048) {
-            let (pr, kept, _, _) = self.deep_prepare(si, chunk, &use_idx, dm.model.size, dm.model.seed);
+            let (pr, kept) = self.deep_prepare_chunk(si, chunk, &use_idx, dm.model.size, dm.model.seed);
             let ks: std::collections::HashSet<usize> = kept.iter().copied().collect();
             for &r in chunk.iter().filter(|r| !ks.contains(r)) {
                 groups[k].push(r as u32);
@@ -363,7 +412,7 @@ impl App {
         let (use_idx, _) = self.deep_channels(si, &dm.channels)?;
         let (mut keep, mut out) = (Vec::new(), Vec::new());
         for chunk in rows.chunks(2048) {
-            let (pr, kept, _, _) = self.deep_prepare(si, chunk, &use_idx, dm.model.size, dm.model.seed);
+            let (pr, kept) = self.deep_prepare_chunk(si, chunk, &use_idx, dm.model.size, dm.model.seed);
             let e = dm.model.embed(&pr)?;
             keep.extend(kept);
             out.extend(e.into_iter().map(|v| v.into_iter().map(f64::from).collect::<Vec<_>>()));
@@ -458,6 +507,48 @@ mod tests {
         assert!(near_chance(&fair).is_none());
     }
 
+    fn wait_done(app: &mut App) -> String {
+        for _ in 0..40 {
+            let w = app.run_tool("wait_for_job", &j(r#"{"max_seconds":50}"#));
+            if !w.text.starts_with("running") {
+                return w.text;
+            }
+        }
+        panic!("training did not finish");
+    }
+
+    #[test]
+    fn with_each_class_from_two_samples_validation_holds_out_whole_samples() {
+        // 2026-12-20, VCU epithelial cells: validation by image said 88%; donors never trained on gave 67%
+        let (a, b) = (class_folders("donorA", 12), class_folders("donorB", 12));
+        let mut app = App::new();
+        app.ai.headless = true;
+        for d in [&a, &b] {
+            assert!(!app.run_tool("open_images", &Json::obj().with("path", Json::Str(d.display().to_string()))).is_error);
+        }
+        let classes = r#"[{"label":"disc","sample":0,"population":["disc"]},{"label":"disc","sample":1,"population":["disc"]},{"label":"bar","sample":0,"population":["bar"]},{"label":"bar","sample":1,"population":["bar"]}]"#;
+        let train = |app: &mut App, extra: &str| {
+            let t = app.run_tool("train_image_classifier", &j(&format!(r#"{{"name":"g","method":"deep","classes":{classes},"epochs":1,"image_size":20,"width":4,"blocks":1,"batch":8,"seed":2{extra}}}"#)));
+            assert!(!t.is_error, "{}", t.text);
+            t.text
+        };
+        let start = train(&mut app, "");
+        assert!(start.contains("validation holds out whole samples"), "{start}");
+        let done = wait_done(&mut app);
+        assert!(done.contains("Validation split: requested auto; actual whole samples held out for every class.") && !done.contains("Caution"), "{done}");
+        assert!(done.contains("(24 held-out images"), "one whole sample of 12 images per class held out: {done}");
+        let _ = train(&mut app, r#","validation":"cells""#);
+        let cells = wait_done(&mut app);
+        assert!(cells.contains("requested cells; actual by image.") && cells.contains("Caution: the validation images come from the same samples"), "{cells}");
+        assert!(app.run_tool("train_image_classifier", &j(&format!(r#"{{"name":"x","method":"deep","classes":{classes},"validation":"donors"}}"#))).text.contains("auto, samples or cells"));
+        // the classical route cannot hold out samples in its out-of-bag score, so it says so
+        let c = app.run_tool("train_image_classifier", &j(&format!(r#"{{"name":"c","classes":{classes}}}"#)));
+        assert!(!c.is_error && c.text.contains("Caution: the trees that judge an event were trained on other cells of the same samples"), "{}", c.text);
+        assert!(!c.text.contains("CenterX features") && c.text.contains("CenterX and CenterY, is not used"), "{}", c.text);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
     #[test]
     fn an_agent_opens_class_folders_trains_a_deep_classifier_classifies_and_saves_it() {
         let d = class_folders("e2e", 60);
@@ -486,6 +577,8 @@ mod tests {
             }
         }
         assert!(done.contains("Validation confusion matrix") && done.contains("balanced accuracy") && done.contains("<- kept"), "{done}");
+        // one sample: validation can only be by image, and that is no cause for caution
+        assert!(done.contains("Validation split: requested auto; actual by image.") && !done.contains("Caution"), "{done}");
         assert!(app.session.images.deep_models.contains_key("shape"));
         let c = app.run_tool("classify_images", &j(r#"{"model":"shape"}"#));
         assert!(!c.is_error, "{}", c.text);

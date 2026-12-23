@@ -112,7 +112,7 @@ fn snap(v: f32, ppp: f32) -> f32 {
 
 /// One picture of an event at its native size, square (a non-square image is centred on black): the shown channels
 /// overlaid in their colours, or channel `only` alone in grey. The engine's own drawing at scale 1.
-fn native_picture(img: &EventImage, disp: &[ChannelDisplay], ranges: &[(f32, f32)], only: Option<usize>) -> (usize, Vec<u8>) {
+fn native_picture(img: &EventImage, disp: &[ChannelDisplay], ranges: &[imaging::Range], only: Option<usize>) -> (usize, Vec<u8>) {
     let n = img.planes.first().map_or(1, |p| p.w.max(p.h)).max(1);
     let mut out = vec![0u8; n * n * 4];
     for px in out.chunks_exact_mut(4) {
@@ -238,14 +238,14 @@ impl App {
         match self.im_open_images(&Json::obj().with("path", Json::Str(p.display().to_string()))) {
             Ok(t) => self.status = t.lines().next().unwrap_or("").to_string(),
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 return;
             }
         }
         let si = self.session.samples().len() - 1;
         let _ = self.open_tab(si, GateTree::ROOT);
         if let Err(e) = self.open_image_wall(si, GateTree::ROOT) {
-            self.status = e;
+            self.fail(e);
         }
     }
 
@@ -255,20 +255,20 @@ impl App {
         match self.im_link(&Json::obj().with("sample", Json::num(si as f64)).with("path", Json::Str(dir.to_string()))) {
             Ok(t) => self.status = t.lines().next().unwrap_or("").to_string(),
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 return;
             }
         }
         if features {
             if let Err(e) = self.im_features(&Json::obj().with("samples", Json::Arr(vec![Json::num(si as f64)])).with("texture", Json::Bool(true))) {
-                self.status = e;
+                self.fail(e);
             }
         }
         if !self.session.windows.iter().any(|w| w.sample == si && w.node == GateTree::ROOT) {
             let _ = self.open_tab(si, GateTree::ROOT);
         }
         if let Err(e) = self.open_image_wall(si, GateTree::ROOT) {
-            self.status = e;
+            self.fail(e);
         }
     }
 
@@ -579,7 +579,7 @@ impl App {
                 let cname = names.get(k).cloned().unwrap_or_else(|| format!("Ch{}", k + 1));
                 ui.add_sized([56.0, 18.0], egui::Checkbox::new(&mut d.show, RichText::new(cname).size(11.5)));
                 // the colour swatch, with a border so a pale or dark colour still reads as a swatch
-                let r = ui.color_edit_button_srgb(&mut d.colour).on_hover_text("Colour (display only)");
+                let r = ui.color_edit_button_srgb(&mut d.colour).on_hover_text("Display only. In the overlay a coloured channel starts at each picture's own background; grey shows the whole range (brightfield).");
                 ui.painter().rect_stroke(r.rect, 2.0, Stroke::new(1.0_f32, theme::line()));
                 ui.painter().rect_stroke(r.rect.shrink(1.0), 1.0, Stroke::new(1.0_f32, Color32::from_black_alpha(90)));
                 for (label, v, range) in [("Exposure", &mut d.exposure, 0.1..=10.0), ("Gamma", &mut d.gamma, 0.2..=5.0)] {

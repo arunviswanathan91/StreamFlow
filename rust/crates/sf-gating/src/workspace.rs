@@ -34,6 +34,9 @@ pub struct NodeMeta {
     /// The settings a population was found with (a JSON text), so it can be found again: a HyperFinder (`HyFi-`)
     /// gate keeps its search here. Saved as `hyfi`.
     pub settings: Option<String>,
+    /// How a population that is not a drawn gate was made ("qc: PeacoQC", "cluster: whole files"), so files cleaned or
+    /// placed differently can be told apart. Saved as `made`.
+    pub made: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +170,7 @@ pub fn gates_to_json(tree: &GateTree, meta: &HashMap<NodeId, NodeMeta>) -> Json 
                 r = r.with("parent_pct", Json::Num(p));
             }
             r = s("hyfi", &m.settings, r);
+            r = s("made", &m.made, r);
         }
         out.push(r);
     }
@@ -267,6 +271,7 @@ fn parse_record(j: &Json) -> Result<Rec, String> {
         parent_pct: j.get("parent_pct").and_then(Json::as_f64),
         type_hint: None,
         settings: opt_str(j, "hyfi"),
+        made: opt_str(j, "made"),
     };
     let body = match ty {
         "boolean" => Body::Boolean(RawExpr::parse(j.get("expr").ok_or_else(|| format!("'{name}': boolean gate has no expr"))?).map_err(|e| format!("'{name}': {e}"))?),

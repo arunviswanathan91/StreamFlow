@@ -35,6 +35,9 @@ pub enum Method {
     /// EmbedSOM (Kratochvíl et al. 2019, `sf_core::embedsom`): a 10 x 10 self-organizing map, every event placed
     /// between the map positions of its nearest nodes; fast on many events.
     EmbedSom,
+    /// PHATE (Moon et al. 2019, `sf_core::phate`): distances along random walks between neighbours, so cells that
+    /// change gradually (activation, differentiation) stay on one path.
+    Phate,
 }
 
 impl Method {
@@ -47,6 +50,7 @@ impl Method {
             Method::Pacmap { local: true } => "LocalMAP",
             Method::Trimap => "TriMap",
             Method::EmbedSom => "EmbedSOM",
+            Method::Phate => "PHATE",
         }
     }
 }
@@ -347,6 +351,13 @@ pub fn run_embedding(input: &EmbedInput) -> Result<Vec<f64>, String> {
             let grid = if n >= 2000 { 10 } else { 6 };
             sf_core::embedsom::embedsom(&input.feats, n, d, grid, grid, 10, input.request.seed, &Default::default()).map(|e| e.embedding)
         }
+        Method::Phate => {
+            if n > sf_core::phate::MAX_EVENTS {
+                return Err(format!("PHATE maps up to {} events ({n} pooled): pool fewer events per sample", sf_core::phate::MAX_EVENTS));
+            }
+            // landmarks from 1000 events on: the same map within seconds instead of most of a minute
+            sf_core::phate::phate(&input.feats, n, d, &sf_core::phate::PhateOptions { seed: input.request.seed, exact_max: 1000, ..Default::default() }).map(|r| r.embedding)
+        }
     }
 }
 
@@ -471,7 +482,13 @@ pub enum ClusterMethod {
     /// immunoClust's cell-event stage (after Sörensen et al. 2015, `sf_core::immunoclust`): a t-mixture on a fitted
     /// asinh scale, clusters split while the ICL improves.
     ImmunoClust,
+    /// A mixture of t distributions (Lo, Brinkman & Gottardo 2008, `sf_core::tmix`): stretched clusters with heavy
+    /// tails that a few stray events do not pull away; each event gets a confidence.
+    TMix,
 }
+
+/// The t mixture refits every event in every round: above this many pooled events it is refused.
+pub const TMIX_MAX_EVENTS: usize = 50_000;
 
 /// flowPeaks' k-means with hundreds of centres and its density climb: above this many pooled events it is refused.
 pub const FLOWPEAKS_MAX_EVENTS: usize = 50_000;
@@ -490,7 +507,7 @@ pub const XSHIFT_MAX_EVENTS: usize = 20_000;
 pub const XSHIFT_KS: [usize; 7] = [80, 60, 45, 35, 25, 18, 12];
 
 impl ClusterMethod {
-    pub const ALL: [ClusterMethod; 8] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::Leiden, ClusterMethod::KMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid, ClusterMethod::Hdbscan, ClusterMethod::XShift];
+    pub const ALL: [ClusterMethod; 9] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::Leiden, ClusterMethod::KMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid, ClusterMethod::Hdbscan, ClusterMethod::XShift, ClusterMethod::TMix];
     pub fn label(self) -> &'static str {
         match self {
             ClusterMethod::FlowSom => "FlowSOM",
@@ -503,6 +520,7 @@ impl ClusterMethod {
             ClusterMethod::XShift => "X-Shift",
             ClusterMethod::FlowPeaks => "flowPeaks",
             ClusterMethod::ImmunoClust => "immunoClust",
+            ClusterMethod::TMix => "t mixture",
         }
     }
     /// PhenoGraph and FlowGrid choose their own number of clusters (Bayesian uses k as a guide: up to 2k).
@@ -950,6 +968,22 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             }
             (r.labels.iter().map(|&l| Some(l)).collect(), r.n_clusters, None)
         }
+        ClusterMethod::TMix => {
+            if n > TMIX_MAX_EVENTS {
+                return Err(format!("the t mixture refits every event in every round: beyond {TMIX_MAX_EVENTS} events ({n} pooled) pool fewer events per sample, or use flowsom"));
+            }
+            // the values are already on the pool's scale, so the paper's Box-Cox step (which cannot take a 0) is left out
+            let o = sf_core::tmix::TmixOptions { transform: sf_core::tmix::Transform::None, seed: req.seed, ..Default::default() };
+            let r = sf_core::tmix::tmix(&x, n, d, req.k.max(1), &o)?;
+            let out = r.outliers.iter().filter(|o| **o).count();
+            notes.push(format!("t mixture (Lo, Brinkman & Gottardo 2008) with {} clusters on the pooled values, {} degrees of freedom, start {} of 10{}; {} events ({:.1} %) lie outside the 90 % region of their cluster; BIC {:.0} (compare runs with other k on the same events: larger is better)", r.k, r.nu, r.start_used, r.start_subsample.map_or(String::new(), |m| format!(" (starts tried on {m} events)")), out, 100.0 * out as f64 / n.max(1) as f64, r.bic));
+            if !r.converged {
+                notes.push(format!("the fit did not converge in {} iterations", r.iterations));
+            }
+            let k = r.k;
+            confidence = Some((0..n).map(|i| r.membership[i * k..(i + 1) * k].iter().copied().fold(0.0, f64::max)).collect());
+            (r.labels.iter().map(|&l| Some(l)).collect(), k, None)
+        }
         ClusterMethod::Bayesian => {
             // the old engine's model (2k components, reg_covar 1e-4); five k-means starts, the best lower bound kept
             let p = sf_core::bgmm::BgmmParams { n_init: 5, ..sf_core::bgmm::BgmmParams::engine(req.k.max(1), n, req.seed) };
@@ -1377,7 +1411,7 @@ pub enum Scope {
     FullFile,
 }
 
-fn feature_matrix(session: &Session, sample: usize, features: &[String], tf: FeatureTransform) -> Result<Vec<f64>, String> {
+pub(crate) fn feature_matrix(session: &Session, sample: usize, features: &[String], tf: FeatureTransform) -> Result<Vec<f64>, String> {
     let s = session.sample(sample);
     let cols: Vec<usize> = features.iter().map(|f| s.channel_index(f).ok_or_else(|| format!("{}: channel '{f}' is not in this sample", s.name))).collect::<Result<_, _>>()?;
     let d = s.channels.len();
@@ -1385,13 +1419,33 @@ fn feature_matrix(session: &Session, sample: usize, features: &[String], tf: Fea
 }
 
 /// Row sets per sample for each selected group, grouped for [`Session::add_index_populations`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Approval {
     pub populations: usize,
     pub samples: usize,
+    /// The populations' names in the gating tree, in the order of `which`; a name a drawn gate holds is numbered.
+    pub names: Vec<String>,
+    /// For each of `names`: the name asked for, the name in the tree, and where it is.
+    pub made: Vec<(String, String, Vec<(usize, NodeId)>)>,
 }
 
-/// Approve clusters (`which[c]` selects) as populations named `names[c]` under the root of every pooled sample.
+/// The name an approved population gets: its own, or numbered when some sample has a DRAWN gate of that name there
+/// (approving never replaces a gate the user drew). The same in every sample.
+pub fn free_name(session: &Session, places: &[(usize, sf_gating::NodeId)], name: &str) -> String {
+    let drawn = |n: &str| {
+        places.iter().any(|&(s, parent)| {
+            let t = session.tree(s);
+            t.children(parent).is_ok_and(|k| k.iter().any(|&c| t.name(c).ok() == Some(n) && !matches!(t.kind(c), Ok(sf_gating::NodeKind::Gate(g)) if matches!(g.kind, sf_gating::GateKind::Indexed(_)))))
+        })
+    };
+    if !drawn(name) {
+        return name.to_string();
+    }
+    (2..).map(|i| format!("{name} ({i})")).find(|n| !drawn(n)).unwrap()
+}
+
+/// Approve clusters (`which[c]` selects) as populations named `names[c]` in every pooled sample, under the population
+/// the events were pooled from. Clusters of one name become ONE population.
 pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &ClusterResult, names: &[String], which: &[bool], scope: Scope) -> Result<Approval, String> {
     if scope == Scope::FullFile && res.model.is_none() {
         return Err(format!("{} cannot place new events; use the embedded events, or cluster with FlowSOM", res.actual.label()));
@@ -1406,7 +1460,12 @@ pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &Cluster
         let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
         // whole files: only the events of the population the map was made of are labelled (debris, doublets or
         // CD45- events outside it would otherwise be put in their nearest cluster)
-        let (parent, member) = pooled_parent(session, si, &input.request.restrict)?;
+        let (parent, member) = match pooled_parent(session, si, &input.request.restrict) {
+            Ok(p) => p,
+            // a sample without that population gave no events to the map: it has nothing to approve
+            Err(_) if !input.rows.iter().any(|r| r.0 == si) => continue,
+            Err(e) => return Err(e),
+        };
         match scope {
             Scope::Embedded => {
                 let mut per: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
@@ -1448,24 +1507,23 @@ pub fn approve_clusters(session: &mut Session, input: &EmbedInput, res: &Cluster
         if groups.is_empty() {
             continue;
         }
-        // two clusters with the same phenotype name must not overwrite each other
-        let mut seen = std::collections::HashSet::new();
-        for (name, _) in groups.iter_mut() {
-            if !seen.insert(name.clone()) {
-                let base = name.clone();
-                let mut k = 2;
-                while !seen.insert(format!("{base} ({k})")) {
-                    k += 1;
-                }
-                *name = format!("{base} ({k})");
+        // one name, one population: the user (or an agent) merges clusters by giving them the same name
+        let mut merged: Vec<(String, Vec<u32>)> = Vec::new();
+        for (name, rows) in groups {
+            match merged.iter_mut().find(|m| m.0 == name) {
+                Some(m) => m.1.extend(rows),
+                None => merged.push((name, rows)),
             }
         }
-        plan.push((si, parent, groups));
+        merged.iter_mut().for_each(|m| m.1.sort_unstable());
+        plan.push((si, parent, merged));
     }
     if plan.is_empty() {
         return Err("no events fall in the selected clusters".into());
     }
-    place_all(session, plan)
+    let mut order: Vec<&String> = Vec::new();
+    (0..res.n_clusters).filter(|&c| which.get(c).copied().unwrap_or(false)).for_each(|c| if !order.contains(&&names[c]) { order.push(&names[c]) });
+    place_all(session, plan, &order, if scope == Scope::FullFile { "cluster: whole files" } else { "cluster: map events" })
 }
 
 /// Place each sample's index populations under its root, all or none: a sample that refuses takes back the samples
@@ -1488,18 +1546,35 @@ pub fn pooled_parent(session: &mut Session, sample: usize, restrict: &[String]) 
     Ok((node, Some(member)))
 }
 
-fn place_all(session: &mut Session, plan: Vec<(usize, sf_gating::NodeId, Vec<(String, Vec<u32>)>)>) -> Result<Approval, String> {
-    let (mut pops, mut done) = (0, Vec::new());
-    for (si, parent, groups) in plan {
-        let k = groups.len();
-        if let Err(e) = session.add_index_populations(si, parent, groups) {
-            session.roll_back(&done);
-            return Err(format!("{}: {e}. Nothing was added to any sample.", session.sample(si).name));
+fn place_all(session: &mut Session, plan: Vec<(usize, sf_gating::NodeId, Vec<(String, Vec<u32>)>)>, order: &[&String], made: &str) -> Result<Approval, String> {
+    let places: Vec<(usize, sf_gating::NodeId)> = plan.iter().map(|p| (p.0, p.1)).collect();
+    let as_named: BTreeMap<String, String> = order.iter().map(|n| (n.to_string(), free_name(session, &places, n))).collect();
+    // one action: one Undo takes the populations back in every sample
+    session.as_one_step(|session| {
+        let (mut pops, mut done) = (0, Vec::new());
+        let mut made_of: Vec<(String, String, Vec<(usize, NodeId)>)> = order.iter().map(|n| (n.to_string(), as_named[*n].clone(), vec![])).collect();
+        for (si, parent, mut groups) in plan {
+            groups.iter_mut().for_each(|g| if let Some(n) = as_named.get(&g.0) { g.0 = n.clone() });
+            let given: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
+            match session.add_index_populations(si, parent, groups) {
+                Err(e) => {
+                    session.roll_back(&done);
+                    return Err(format!("{}: {e}. Nothing was added to any sample.", session.sample(si).name));
+                }
+                Ok(ids) => {
+                    pops += ids.len();
+                    for (n, name) in ids.into_iter().zip(given) {
+                        session.set_node_made(si, n, Some(made.into()));
+                        if let Some(m) = made_of.iter_mut().find(|m| m.1 == name) {
+                            m.2.push((si, n));
+                        }
+                    }
+                }
+            }
+            done.push(si);
         }
-        done.push(si);
-        pops += k;
-    }
-    Ok(Approval { populations: pops, samples: done.len() })
+        Ok(Approval { populations: pops, samples: done.len(), names: order.iter().map(|n| as_named[*n].clone()).collect(), made: made_of })
+    })
 }
 
 /// Approve rules as populations. `FullFile` evaluates the rule on every event of each sample.
@@ -1535,7 +1610,8 @@ pub fn approve_rules(session: &mut Session, input: &EmbedInput, rules: &[Rule], 
     if plan.is_empty() {
         return Err("no events satisfy the selected rules (are the thresholds set?)".into());
     }
-    place_all(session, plan)
+    let order: Vec<&String> = rules.iter().enumerate().filter(|(i, _)| which.get(*i).copied().unwrap_or(false)).map(|(_, r)| &r.name).collect();
+    place_all(session, plan, &order, if scope == Scope::FullFile { "rule: whole files" } else { "rule: map events" })
 }
 
 // ---- adding samples to a finished map (plan B7) ----------------------------------------------------------------
@@ -1756,8 +1832,8 @@ mod tests {
             }
             assert_eq!(res.counts.iter().sum::<usize>(), l.len());
             assert!(res.model.is_some(), "{method:?} can place the whole file");
-            // only the Bayesian mixture gives each event a confidence; FlowGrid says how much it left as noise
-            assert_eq!(res.confidence.as_ref().map(|c| c.len()), (method == ClusterMethod::Bayesian).then_some(input.n()));
+            // only the two mixtures give each event a confidence; FlowGrid says how much it left as noise
+            assert_eq!(res.confidence.as_ref().map(|c| c.len()), matches!(method, ClusterMethod::Bayesian | ClusterMethod::TMix).then_some(input.n()));
             assert_eq!(res.notes.iter().any(|n| n.contains("noise")), matches!(method, ClusterMethod::FlowGrid | ClusterMethod::Hdbscan), "{:?}", res.notes);
         }
     }
@@ -1864,14 +1940,26 @@ mod tests {
             let purity = best.values().map(|m| m.values().max().copied().unwrap_or(0)).sum::<usize>() as f64 / placed.max(1) as f64;
             assert!(placed >= 1980 && purity > 0.97, "{method:?}: {placed} placed, purity {purity}");
         }
-        // same names for two clusters get a suffix
+        // clusters of one name are one population
         let dup = vec!["X".to_string(); 4];
         let (mut s2, _) = session(800);
         let inp2 = build_input(&mut s2, &req(vec![0], 400)).unwrap();
         let r2 = cluster(&inp2, &ClusterRequest { method: ClusterMethod::KMeans, k: 4, scale: Scale::ZScore, seed: 1 }).unwrap();
         approve_clusters(&mut s2, &inp2, &r2, &dup, &all, Scope::Embedded).unwrap();
         let kids = s2.tree(0).children(GateTree::ROOT).unwrap().len();
-        assert_eq!(kids, 4, "all four survived under distinct names");
+        assert_eq!(kids, 1, "one name, one population");
+        let x = s2.tree(0).find(&["X"]).unwrap();
+        assert_eq!(s2.count(0, x), 400, "it holds the events of all four");
+        assert_eq!(s2.node_made(0, x), Some("cluster: map events"));
+        // a gate the user drew keeps its name and place; approving again updates the population approved before
+        s2.undo(0);
+        let mine = s2.paste_gate(0, GateTree::ROOT, sf_gating::Gate::interval("CD3", 0.0, 1.0).unwrap(), "X").unwrap();
+        for _ in 0..2 {
+            let a = approve_clusters(&mut s2, &inp2, &r2, &dup, &all, Scope::Embedded).unwrap();
+            assert_eq!(a.names, vec!["X (2)".to_string()]);
+        }
+        assert!(s2.tree(0).is_alive(mine) && s2.tree(0).name(mine).unwrap() == "X");
+        assert_eq!(s2.tree(0).children(GateTree::ROOT).unwrap().len(), 2);
     }
 
     #[test]

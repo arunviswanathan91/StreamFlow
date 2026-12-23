@@ -341,12 +341,13 @@ impl App {
         }
         self.dock(ui, super::docks::Side::Left, 330.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.layout_panel(ui));
+            super::theme::panel_scroll(ui, |ui| app.layout_panel(ui));
         });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             if self.lay.pages.is_empty() {
-                ui.label(RichText::new("Choose the population, axes and samples, then press Build layout.").color(theme::muted()));
+                let has = [self.has_population(&self.lay.population)];
+                super::glance::ready(ui, "The same graph of every sample, laid out on pages", &has, "Build layout");
                 return;
             }
             self.lay_textures(ctx);
@@ -378,7 +379,7 @@ impl App {
         ui.add_space(4.0);
         if ui.add(egui::Button::new(RichText::new("Build layout").strong()).fill(theme::accent_dim()).min_size(egui::vec2(290.0, 32.0))).clicked() {
             if let Err(e) = self.build_layout() {
-                self.status = e;
+                self.fail(e);
             }
         }
         let have = !self.lay.pages.is_empty();

@@ -45,7 +45,7 @@ impl App {
 
     /// A population path written as one string, split at " > ", "▸" and '/' (a '/' inside an existing population
     /// name of `sample` is kept); a leading "All Events" is dropped.
-    fn path_from_text(&self, text: &str, sample: usize) -> Vec<String> {
+    pub(super) fn path_from_text(&self, text: &str, sample: usize) -> Vec<String> {
         let t = text.trim();
         let split = |sep: &[&str]| -> Vec<String> {
             let mut parts = vec![t.to_string()];

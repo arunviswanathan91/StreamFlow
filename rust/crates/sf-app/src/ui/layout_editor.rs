@@ -293,7 +293,7 @@ impl App {
             if (ok.clicked() || enter) && !text.trim().is_empty() {
                 let done = if what == Naming::SaveAs { self.layout_save_as(&text) } else { self.layout_rename(&text) };
                 if let Err(e) = done {
-                    self.status = e;
+                    self.fail(e);
                     self.lay.ed.naming = Some((what, text));
                 }
             } else if !(cancel.clicked() || escape) {
@@ -342,7 +342,7 @@ impl App {
             bar.push(("delete", r.rect, saved));
             if r.clicked() {
                 if let Err(e) = self.layout_delete() {
-                    self.status = e;
+                    self.fail(e);
                 }
             }
         }
@@ -450,7 +450,7 @@ impl App {
     pub(super) fn editor_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.dock(ui, super::docks::Side::Left, 330.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.editor_panel(ui, ctx));
+            super::theme::panel_scroll(ui, |ui| app.editor_panel(ui, ctx));
         });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| self.editor_canvas(ui, ctx));
@@ -559,7 +559,7 @@ impl App {
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new(RichText::new("Run batch").strong()).fill(theme::accent_dim())).clicked() {
                 if let Err(e) = self.editor_run_batch(Some(ctx)) {
-                    self.status = e;
+                    self.fail(e);
                 } else {
                     self.lay.ed.preview = Some(0);
                 }

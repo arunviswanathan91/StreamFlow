@@ -335,7 +335,7 @@ impl App {
             wiz.inspect = Some(i);
         }
         if let Some(m) = export_msg {
-            self.status = m;
+            self.fail(m);
         }
         if calc {
             wiz.after_calc = true;
@@ -624,7 +624,7 @@ impl App {
                     ui.label(RichText::new("No control assigned yet.").strong());
                     theme::caption(ui, "Pick the parameter each single-stain control is for in the table (or use Guess from file names / Guess from signal). Its histogram appears here, with the negative and positive lines to adjust.");
                 }
-                egui::ScrollArea::vertical().id_salt("wiz_hists").auto_shrink([false, false]).show(ui, |ui| {
+                super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt("wiz_hists").auto_shrink([false, false]), |ui| {
                     // wrapped by hand: a block of widgets does not wrap by itself
                     for line in shown.chunks(cols) {
                         ui.horizontal(|ui| {

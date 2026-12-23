@@ -121,7 +121,11 @@ pub struct LoadedSample {
 }
 
 impl LoadedSample {
+    /// A sample from a file: FCS, or a CSV / TSV table of events.
     pub fn from_fcs(path: &Path) -> Result<LoadedSample, String> {
+        if crate::csv_events::is_table(path) {
+            return crate::csv_events::read(path);
+        }
         let f = sf_fcs::Fcs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let n_base = f.params.len();
         let repairs = f.repairs.iter().map(|r| format!("{}: {}", r.code, r.message)).collect();

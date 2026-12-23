@@ -30,12 +30,14 @@ pub struct State {
     pub bpop: Vec<String>,
     pub batch: Option<super::batches_view::BatchReport>,
     pub norm_text: Option<String>,
+    /// Normalise batches: an index into `NORM_METHODS`.
+    pub norm_method: usize,
     pub dist: Option<super::batches_view::DistReport>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { sel: vec![], tab: Tab::Matrix, matrix: None, drift_pop: 0, drift: None, use_pop: vec![], class: None, seed: 42, bpop: vec![], batch: None, norm_text: None, dist: None }
+        State { sel: vec![], tab: Tab::Matrix, matrix: None, drift_pop: 0, drift: None, use_pop: vec![], class: None, seed: 42, bpop: vec![], batch: None, norm_text: None, norm_method: 0, dist: None }
     }
 }
 
@@ -83,7 +85,7 @@ pub(super) fn heat_table(ui: &mut egui::Ui, id: &str, rows: &[String], cols: &[S
     let col_labels: Vec<String> = if cols_are_samples { theme::distinct_names(cols) } else { cols.iter().map(|c| c.trim_end_matches(".fcs").to_string()).collect() };
     let row_labels: Vec<String> = if cols_are_samples { rows.to_vec() } else { theme::distinct_names(rows) };
     let (lw, cw, rh, hh) = (230.0_f32, 74.0_f32, 22.0_f32, 48.0_f32);
-    egui::ScrollArea::both().id_salt(id.to_string()).auto_shrink([false, false]).show(ui, |ui| {
+    super::theme::keep_scroll(ui, egui::ScrollArea::both().id_salt(id.to_string()).auto_shrink([false, false]), |ui| {
         let size = egui::vec2(lw + cw * cols.len() as f32, hh + rh * rows.len() as f32);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter_at(rect);
@@ -209,7 +211,7 @@ impl App {
                 self.xs.class = Some(r);
             }
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 self.xs.class = None;
             }
         }
@@ -256,6 +258,8 @@ impl App {
         });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
+            let used: Vec<usize> = (0..self.xs.sel.len()).filter(|&i| self.xs.sel[i]).collect();
+            self.qc_mixed_note(ui, &used);
             ui.horizontal(|ui| {
                 for (t, l) in [(Tab::Matrix, "Matrix"), (Tab::Consistency, "Consistency"), (Tab::Radar, "Radar"), (Tab::Drift, "MFI drift"), (Tab::Batches, "Batches")] {
                     if theme::toggle(ui, self.xs.tab == t, l).clicked() {
@@ -270,7 +274,9 @@ impl App {
                 return;
             }
             let Some(m) = self.xs.matrix.clone() else {
-                ui.label(RichText::new("Tick the samples and press Compute.").color(theme::muted()));
+                let on = self.xs.sel.iter().filter(|x| **x).count();
+                let has = [(on > 0, if on > 0 { super::glance::count_of(on, "sample ticked", "samples ticked") } else { "Tick at least one sample".into() }), self.needs_gates()];
+                super::glance::ready(ui, "Every population's share in every sample, side by side", &has, "Compute");
                 return;
             };
             let pops: Vec<String> = m.populations.iter().map(|p| pop_label(p)).collect();
@@ -283,7 +289,7 @@ impl App {
                 Tab::Consistency => {
                     theme::caption(ui, "Mean, standard deviation (population SD) and CV of each population over the samples that have it. A CV above 50% is flagged.");
                     let rows = cross_sample::consistency(&m);
-                    egui::ScrollArea::vertical().id_salt("xs_cons").auto_shrink([false, false]).show(ui, |ui| {
+                    super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt("xs_cons").auto_shrink([false, false]), |ui| {
                         egui::Grid::new("cons").num_columns(6).spacing([22.0, 5.0]).striped(true).show(ui, |ui| {
                             for h in ["Population", "Samples", "Mean %", "SD", "CV %", ""] {
                                 ui.label(RichText::new(h).color(theme::muted()));
@@ -379,7 +385,7 @@ impl App {
         self.xs_sync();
         self.dock(ui, super::docks::Side::Left, 320.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 ui.label(RichText::new("Classifier").strong().size(16.0));
                 theme::caption(ui, "Each sample becomes a vector of population frequencies. PCA shows how the samples relate; with two or more groups a Random Forest reports how well the groups can be told apart and which populations do it.");
                 theme::section(ui, "Samples and groups");
@@ -417,10 +423,12 @@ impl App {
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             let Some(r) = self.xs.class.clone() else {
-                ui.label(RichText::new("Assign groups (optional) and press Run classifier.").color(theme::muted()));
+                let k = self.gated_samples();
+                let has = [(k >= 2, if k >= 2 { format!("Populations are gated in {k} samples") } else { "Gate at least one population in two samples or more".into() }), (true, "Groups are optional".into())];
+                super::glance::ready(ui, "Samples placed by how alike their populations are", &has, "Run classifier");
                 return;
             };
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 ui.label(RichText::new(format!("{} · {} samples × {} populations", r.method, r.n_samples, r.n_features)).strong());
                 let rect = plot_area(ui, 380.0);
                 let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);

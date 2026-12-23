@@ -21,6 +21,8 @@ pub struct State {
     pub options_open: bool,
     /// Graph windows shown in their own floating window instead of a tab.
     pub detached: HashSet<u64>,
+    /// Detached windows that show their axes and plot options.
+    pub own_options: HashSet<u64>,
     pub tab: Tab,
     pub graphs: HashMap<u64, GraphUi>,
     pub collapsed: HashSet<(usize, NodeId)>,
@@ -60,6 +62,15 @@ pub struct State {
     /// The right dock shows Gate review instead of the Inspector.
     pub review_tab: bool,
     pub review: super::gate_review::Review,
+    /// The Samples list, lit cells, held samples and named undo steps.
+    pub linked: super::linked::State,
+    pub glance: super::glance::State,
+    /// The way back, looks inside a gate and at how it was, and the cells under the pointer.
+    pub explore: super::explore::State,
+    /// Where gates are shared, and one graph on every sample.
+    pub shared: super::shared::State,
+    /// Questions to the cells.
+    pub asks: super::asks::State,
 }
 
 impl Default for State {
@@ -73,7 +84,13 @@ impl Default for State {
             drop: None,
             review_tab: false,
             review: Default::default(),
+            linked: super::linked::State::new(super::linked::load_lit_off()),
+            glance: Default::default(),
+            explore: Default::default(),
+            shared: Default::default(),
+            asks: Default::default(),
             detached: HashSet::new(),
+            own_options: HashSet::new(),
             tab: Tab::Overview,
             graphs: HashMap::new(),
             collapsed: HashSet::new(),
@@ -109,12 +126,19 @@ impl State {
         self.rename = None;
         self.thumbs.clear();
         self.review = Default::default();
+        self.linked = super::linked::State::new(self.linked.lit_off);
+        self.explore = Default::default();
+        self.shared = Default::default();
+        self.asks = Default::default();
+        self.maxed = None;
     }
 }
 
 impl App {
     /// Open a population in its own tab (an existing tab is focused instead of duplicated).
     pub fn open_tab(&mut self, sample: usize, node: NodeId) -> Result<u64, String> {
+        // one graph on every sample is left first: the new graph belongs with the user's own
+        self.leave_across();
         let id = self.session.open_population(sample, node)?;
         self.ws.tab = Tab::Graph(id);
         Ok(id)
@@ -200,7 +224,9 @@ impl App {
                 self.ws.tab = self.session.windows.last().map_or(Tab::Overview, |w| Tab::Graph(w.id));
             }
         }
-        let live: HashSet<u64> = self.session.windows.iter().map(|w| w.id).collect();
+        let live: HashSet<u64> = self.session.windows.iter().map(|w| w.id).chain(self.graphs_kept()).collect();
+        self.ws.explore.seen.clear();
+        self.ws.explore.row = None;
         self.ws.graphs.retain(|k, _| live.contains(k));
         if self.ws.tree_sample >= self.session.samples().len() {
             self.ws.tree_sample = 0;
@@ -209,13 +235,15 @@ impl App {
         self.dock(ui, super::docks::Side::Left, 300.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| app.populations_panel(ui));
         });
+        self.linked_light(ctx);
         self.dock(ui, super::docks::Side::Right, 300.0, |app, ui| app.inspector(ui));
         self.dock(ui, super::docks::Side::Bottom, 200.0, |app, ui| app.stats_dock(ui));
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show_inside(ui, |ui| self.graph_area(ui, ctx));
         self.detached_graphs(ctx);
+        self.trying_list(ctx);
     }
 
-    /// Every detached graph in a floating window of its own, as in the old app.
+    /// Every detached graph in a floating window of its own: the tile's header, the toolbar's icons, the same plot.
     fn detached_graphs(&mut self, ctx: &egui::Context) {
         let ids: Vec<u64> = self.ws.detached.iter().copied().collect();
         for id in ids {
@@ -223,94 +251,111 @@ impl App {
                 self.ws.detached.remove(&id);
                 continue;
             };
-            let pop = self.session.breadcrumb(w.sample, w.node).last().map(|b| b.0.clone()).unwrap_or_default();
-            let title = format!("{} — {}", self.session.samples()[w.sample].name.trim_end_matches(".fcs"), pop);
-            let mut open = true;
-            egui::Window::new(title).id(egui::Id::new(("g_detached", id))).open(&mut open).resizable(true).collapsible(false).default_size([780.0, 640.0]).default_pos([200.0, 80.0]).show(ctx, |ui| self.graph_view(ui, ctx, id, true));
-            if !open {
-                self.ws.detached.remove(&id);
+            let frame = egui::Frame::window(&ctx.style()).fill(theme::panel_2()).inner_margin(egui::Margin::same(1.0));
+            let step = 26.0 * (id % 6) as f32;
+            let shown = egui::Window::new("graph").id(egui::Id::new(("g_detached", id))).title_bar(false).frame(frame).resizable(true).min_size([420.0, 360.0]).default_size([920.0, 680.0]).default_pos([(ctx.screen_rect().right() - 944.0 - step).max(60.0), 84.0 + step]).show(ctx, |ui| {
+                // the header moves the window: nothing in it but its buttons takes a drag
+                let bar = |ui: &mut egui::Ui, h: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(egui::vec2(8.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt((id, h as i32)));
+                    row.set_clip_rect(r.intersect(ui.clip_rect()));
+                    add(&mut row);
+                };
+                ui.spacing_mut().item_spacing.y = 0.0;
+                bar(ui, 30.0, &mut |ui| self.tile_header(ui, id, &w));
+                theme::rule(ui);
+                bar(ui, 36.0, &mut |ui| self.graph_tools(ui, id, true));
+                theme::rule(ui);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                // the plot takes the rest of the window, and the window knows it: its frame, its edges to drag and the
+                // clicks that belong to it all follow from the space claimed here
+                let (body, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                let mut plot = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)).id_salt(("detached_body", id)));
+                self.graph_view(&mut plot, ctx, id, true);
+            });
+            // a press anywhere in it makes it the active graph, as for a tile: the keys and the Inspector follow
+            if let Some(s) = shown {
+                let on = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
+                if on.is_some_and(|p| s.response.rect.contains(p) && ctx.layer_id_at(p) == Some(s.response.layer_id)) && self.session.window(id).is_some() {
+                    self.ws.tab = Tab::Graph(id);
+                }
             }
         }
     }
 
     // ---- populations panel ------------------------------------------------------------------------
 
+    /// The panel's own buttons, in its title row (laid out from the right).
+    pub(super) fn population_tools(&mut self, ui: &mut egui::Ui) {
+        if super::icons::button(ui, super::icons::Icon::Plus, 22.0, false, "Load FCS files (Ctrl+O)").clicked() {
+            self.open_fcs();
+        }
+        if super::icons::button(ui, super::icons::Icon::Markers, 22.0, false, "Channel markers: name the marker on each channel (BV711-A :: CD45), shown on axes, in menus and on exports").clicked() {
+            self.ws.markers_open = true;
+        }
+        if super::icons::button(ui, super::icons::Icon::Groups, 22.0, false, "Groups: make and edit sample groups; gates applied to a group are the same gate in every member").clicked() {
+            let name = self.ws.cur_group.clone().unwrap_or_else(|| crate::session::ALL_SAMPLES.to_string());
+            self.open_group_manager(&name);
+        }
+    }
+
     fn populations_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if super::icons::button(ui, super::icons::Icon::Groups, 26.0, false, "Groups: make and edit sample groups; gates applied to a group are the same gate in every member").clicked() {
-                let name = self.ws.cur_group.clone().unwrap_or_else(|| crate::session::ALL_SAMPLES.to_string());
-                self.open_group_manager(&name);
-            }
-            if super::icons::button(ui, super::icons::Icon::Markers, 26.0, false, "Channel markers: name the marker on each channel (BV711-A :: CD45), shown on axes, in menus and on exports").clicked() {
-                self.ws.markers_open = true;
-            }
-            if super::icons::button(ui, super::icons::Icon::Plus, 26.0, false, "Load FCS files (Ctrl+O)").clicked() {
-                self.open_fcs();
-            }
-        });
         let n = self.session.samples().len();
         if n == 0 {
             ui.add_space(20.0);
             theme::caption(ui, "No samples yet. Use File ▸ Load FCS… or Import FlowJo workspace….");
             return;
         }
-        ui.horizontal(|ui| {
-            if ui.add_enabled(self.ws.tree_sample > 0, egui::Button::new("◀")).clicked() {
-                self.ws.tree_sample -= 1;
-            }
-            let name = self.session.samples()[self.ws.tree_sample].name.clone();
-            // the part of the name that tells the samples apart, cut to the panel's width: it must never widen the
-            // panel; the whole name is in the tooltip and in the list
-            let distinct = theme::distinct_names(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
-            let w = (ui.available_width() - 44.0).max(60.0);
-            let shown = theme::elide_middle(ui, &distinct[self.ws.tree_sample], &egui::TextStyle::Button.resolve(ui.style()), w - 40.0);
-            super::theme::combo("tree_sample").width(w).selected_text(shown).show_ui(ui, |ui| {
-                for i in 0..n {
-                    let nm = self.session.samples()[i].name.clone();
-                    ui.selectable_value(&mut self.ws.tree_sample, i, nm);
-                }
-            }).response.on_hover_text(&name);
-            if ui.add_enabled(self.ws.tree_sample + 1 < n, egui::Button::new("▶")).clicked() {
-                self.ws.tree_sample += 1;
-            }
-        });
-        ui.add(egui::TextEdit::singleline(&mut self.ws.filter).hint_text("Filter populations…").desired_width(f32::INFINITY));
+        self.samples_list(ui);
+        ui.add_space(4.0);
+        theme::rule(ui);
+        self.cell_box(ui);
         ui.add_space(4.0);
         theme::rule(ui);
         let si = self.ws.tree_sample;
-        let nodes = self.session.tree(si).self_and_descendants(GateTree::ROOT).unwrap_or_default();
-        let visible = self.visible_nodes(si, &nodes);
+        let rows = self.tree_rows(si);
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            // iterative pre-order walk: tree depth must never matter (no recursion anywhere)
-            let mut hidden_below: Option<usize> = None;
-            for node in nodes {
-                if !visible.contains(&node) {
-                    continue;
-                }
-                let depth = self.session.tree(si).depth(node).unwrap_or(0);
-                if let Some(d) = hidden_below {
-                    if depth > d && self.ws.filter.is_empty() {
-                        continue;
-                    }
-                    hidden_below = None;
-                }
-                if self.ws.collapsed.contains(&(si, node)) && self.ws.filter.is_empty() {
-                    hidden_below = Some(depth);
-                }
+            for (node, depth) in rows {
                 self.tree_row(ui, si, node, depth);
             }
         });
     }
 
+    /// The rows the tree shows, with their depth: what is folded away or filtered out is not among them.
+    pub(super) fn tree_rows(&self, si: usize) -> Vec<(NodeId, usize)> {
+        let nodes = self.session.tree(si).self_and_descendants(GateTree::ROOT).unwrap_or_default();
+        let filter = self.tree_filter();
+        let visible = self.visible_nodes(si, &nodes, &filter);
+        // iterative pre-order walk: tree depth must never matter (no recursion anywhere)
+        let mut hidden_below: Option<usize> = None;
+        let mut out = Vec::new();
+        for node in nodes {
+            if !visible.contains(&node) {
+                continue;
+            }
+            let depth = self.session.tree(si).depth(node).unwrap_or(0);
+            if let Some(d) = hidden_below {
+                if depth > d && filter.is_empty() {
+                    continue;
+                }
+                hidden_below = None;
+            }
+            if self.ws.collapsed.contains(&(si, node)) && filter.is_empty() {
+                hidden_below = Some(depth);
+            }
+            out.push((node, depth));
+        }
+        out
+    }
+
     /// Nodes to show: everything, or (with a filter) the matches plus their ancestors.
-    fn visible_nodes(&self, si: usize, nodes: &[NodeId]) -> HashSet<NodeId> {
-        let f = self.ws.filter.trim().to_lowercase();
+    fn visible_nodes(&self, si: usize, nodes: &[NodeId], f: &str) -> HashSet<NodeId> {
         if f.is_empty() {
             return nodes.iter().copied().collect();
         }
         let mut keep = HashSet::new();
         for &n in nodes {
-            let hit = n != GateTree::ROOT && self.session.tree(si).name(n).map_or(false, |s| s.to_lowercase().contains(&f));
+            let hit = n != GateTree::ROOT && self.session.tree(si).name(n).map_or(false, |s| s.to_lowercase().contains(f));
             if hit {
                 let mut cur = Some(n);
                 while let Some(c) = cur {
@@ -339,6 +384,13 @@ impl App {
             ui.painter().rect_filled(rect, 6.0, theme::accent_dim());
         } else if resp.hovered() {
             ui.painter().rect_filled(rect, 6.0, theme::raised());
+        }
+        if resp.hovered() {
+            self.ws.linked.under = Some((si, node));
+            self.ws.explore.row = Some((si, node));
+        }
+        if selected && std::mem::take(&mut self.ws.explore.reveal_row) {
+            ui.scroll_to_rect(rect, None);
         }
         let x0 = rect.left() + 6.0 + depth.min(40) as f32 * 14.0;
         // expand / collapse caret (its own click target)
@@ -373,7 +425,7 @@ impl App {
                     if !escape && !new.is_empty() && new != name {
                         match self.session.rename(s, n, &new) {
                             Ok(()) => self.status = format!("Renamed '{name}' to '{new}'."),
-                            Err(e) => self.status = e,
+                            Err(e) => self.fail(e),
                         }
                     }
                 } else if r.has_focus() {
@@ -384,14 +436,14 @@ impl App {
                 return;
             }
         }
-        let marker = match self.session.gate_owner(si, node) {
-            Some(o) if o.edited => " ✎",
-            Some(_) => " ◈",
-            None => "",
-        };
+        // a gate is the same in every sample: only what departs from that is marked
+        let shared = if node == GateTree::ROOT { None } else { self.shared_by(si, node) };
+        let own: Vec<usize> = shared.as_ref().map(|h| h.own.clone()).unwrap_or_default();
+        let group = shared.as_ref().map(|h| h.group.clone()).filter(|g| g != crate::session::ALL_SAMPLES);
+        let marker = if !own.is_empty() { " ●" } else if group.is_some() { " ◈" } else { "" };
         // Numbers first, at the right; the name then gets what is left (cut with "…", whole name in the tooltip) and
         // its group mark follows it, so a long name never runs into the mark or the count.
-        let right = format!("{count}   {:.1}%", 100.0 * count as f64 / parent_count as f64);
+        let right = format!("{}   {:.1}%", super::shell::thousands(count), 100.0 * count as f64 / parent_count as f64);
         let num = ui.painter().text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, right, egui::FontId::monospace(11.5), theme::muted());
         let font = egui::FontId::proportional(13.0);
         let mark_w = if marker.is_empty() { 0.0 } else { ui.fonts(|f| f.layout_no_wrap(marker.to_string(), font.clone(), name_color).size().x) };
@@ -400,9 +452,26 @@ impl App {
         let cut = shown != name;
         let galley = ui.painter().text(egui::pos2(x0 + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, &shown, font.clone(), name_color);
         if !marker.is_empty() {
-            ui.painter().text(egui::pos2(galley.right(), rect.center().y), egui::Align2::LEFT_CENTER, marker, font, name_color);
+            ui.painter().text(egui::pos2(galley.right(), rect.center().y), egui::Align2::LEFT_CENTER, marker, font, if own.is_empty() { name_color } else { theme::warn() });
         }
-        let owner = self.session.gate_owner(si, node).filter(|_| !marker.is_empty()).map(|o| if o.edited { format!("◈ owned by {}; this sample's copy has been edited since (✎)", o.group) } else { format!("◈ owned by {}: the same gate in each member sample", o.group) });
+        // a population made without drawing says by what
+        let made = self.session.node_made(si, node).and_then(|m| match super::qc_rule::short_rule(m) {
+            Some(r) => Some((r.to_string(), format!("Made by the QC rule {r}"))),
+            None => m.ends_with("map events").then(|| ("map".to_string(), "Holds only the events drawn on the map, so its % is too small".to_string())),
+        });
+        if let Some((t, tip)) = made {
+            let g = ui.painter().layout_no_wrap(t, egui::FontId::proportional(11.0), theme::faint());
+            let x = galley.right() + mark_w + 8.0;
+            if x + g.size().x < num.left() - 8.0 {
+                ui.painter().galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, theme::faint());
+            }
+            resp.clone().on_hover_text(tip);
+        }
+        let owner = if !own.is_empty() {
+            Some(format!("{}{}: own position of this gate", own.iter().take(6).map(|&s| self.short_sample(s)).collect::<Vec<_>>().join(", "), if own.len() > 6 { format!(" and {} more", own.len() - 6) } else { String::new() }))
+        } else {
+            group.map(|g| format!("The same gate in each sample of {g}"))
+        };
         match (cut, owner) {
             (true, Some(o)) => {
                 resp.clone().on_hover_text(format!("{name}\n{o}"));
@@ -420,14 +489,14 @@ impl App {
         }
         if resp.double_clicked() {
             if let Err(e) = self.open_tab(si, node) {
-                self.status = e;
+                self.fail(e);
             }
         }
         resp.context_menu(|ui| {
             if ui.button("Open in a tab").clicked() {
                 ui.close_menu();
                 if let Err(e) = self.open_tab(si, node) {
-                    self.status = e;
+                    self.fail(e);
                 }
             }
             if node != GateTree::ROOT {
@@ -437,6 +506,8 @@ impl App {
                 }
                 ui.menu_button("Apply gate → group", |ui| self.apply_group_menu(ui, si, node));
             }
+            let asked = name.clone();
+            ui.menu_button(format!("Ask about {asked}"), |ui| self.ask_items(ui, si, node));
             self.tree_menu_items(ui, si, node);
             if node != GateTree::ROOT {
                 ui.separator();
@@ -538,7 +609,7 @@ impl App {
             let distinct = theme::distinct_names(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
             let mut open: Option<(usize, NodeId)> = None;
             let cols = ((ui.available_width() / 204.0).floor() as usize).max(1);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 for row in (0..n).collect::<Vec<usize>>().chunks(cols) {
                     ui.horizontal_top(|ui| {
                     for &si in row {
@@ -594,7 +665,7 @@ impl App {
             });
             if let Some((si, node)) = open {
                 if let Err(e) = self.open_tab(si, node) {
-                    self.status = e;
+                    self.fail(e);
                 }
             }
         });

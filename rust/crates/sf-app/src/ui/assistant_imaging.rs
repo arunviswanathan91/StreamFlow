@@ -14,6 +14,9 @@ use sf_gating::{GateTree, NodeId};
 
 type R<T> = Result<T, String>;
 
+/// Events whose image features `classify_images` computes at once (each chunk on all cores).
+const CLASSIFY_CHUNK: usize = 8192;
+
 fn text<'a>(input: &'a Json, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
@@ -382,6 +385,7 @@ impl App {
         let mut x: Vec<Vec<f64>> = Vec::new();
         let mut y: Vec<usize> = Vec::new();
         let mut left_out = 0usize;
+        let mut label_samples: Vec<(String, usize)> = Vec::new();
         for (k, c) in classes.iter().enumerate() {
             let label = c.get("label").and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("each class needs a 'label'")?.to_string();
             let si = self.sample_arg(c)?;
@@ -394,6 +398,9 @@ impl App {
             }
             let spec = self.im_spec(si, input, true)?;
             spec0.get_or_insert(spec.clone());
+            if !label_samples.contains(&(label.clone(), si)) {
+                label_samples.push((label.clone(), si));
+            }
             let (_, f, left) = self.im_class_rows(si, node, max, seed.wrapping_add(k as u64), &spec)?;
             left_out += left;
             let li = labels.iter().position(|l| *l == label).unwrap_or_else(|| {
@@ -432,7 +439,15 @@ impl App {
         let fnames = imgfeat::feature_names(&channels, &spec);
         let (n, p) = (y.len(), fnames.len());
         let flat: Vec<f64> = x.into_iter().flatten().collect();
-        let (z, means, sds) = imgfeat::standardize(&flat, n, p);
+        let (mut z, means, mut sds) = imgfeat::standardize(&flat, n, p);
+        // position in the frame is not a property of the cell: a constant 0 here and in classify_images (sd = inf)
+        let position: Vec<usize> = (0..p).filter(|&c| imgfeat::is_position_feature(&fnames[c])).collect();
+        for &c in &position {
+            sds[c] = f64::INFINITY;
+            for r in 0..n {
+                z[r * p + c] = 0.0;
+            }
+        }
         let forest = sf_core::classify::Forest::fit(&z, n, p, &y, labels.len(), trees, seed);
         let oob = forest.oob_predictions(&z, n);
         let mut conf = vec![vec![0usize; labels.len()]; labels.len()];
@@ -446,16 +461,22 @@ impl App {
         let mut order: Vec<usize> = (0..p).collect();
         order.sort_by(|&a, &b| imp[b].total_cmp(&imp[a]));
         let mut t = format!(
-            "Classifier \"{name}\": classical route (per-event image features, then a random forest of {trees} trees, seed {seed}): {} features per event from the channels {} (mask by {}{}).\nTraining events per class{}: {}.\n",
-            p,
+            "Classifier \"{name}\": classical route (per-event image features, then a random forest of {trees} trees, seed {seed}): {} features per event from the channels {} (mask by {}{}; where the object sits in the frame, CenterX and CenterY, is not used).\nTraining events per class{}: {}.\n",
+            p - position.len(),
             channels.join(", "),
             spec.rule.label(),
             if spec.texture { ", with Haralick texture and Zernike moments" } else { "" },
             if balance { " (balanced to the smallest class, seeded)" } else { "" },
             labels.iter().enumerate().map(|(l, nm)| format!("{nm} {}", y.iter().filter(|&&v| v == l).count())).collect::<Vec<_>>().join(", ")
         );
+        let multi_sample = labels.iter().any(|l| label_samples.iter().filter(|(m, _)| m == l).count() >= 2);
         match acc {
-            Some((a, k)) => t.push_str(&format!("Out-of-bag accuracy {:.1}% over {k} events (each event judged only by trees that never saw it).\n", 100.0 * a)),
+            Some((a, k)) => {
+                t.push_str(&format!("Out-of-bag accuracy {:.1}% over {k} events (each event judged only by trees that never saw it).\n", 100.0 * a));
+                if multi_sample {
+                    t.push_str("Caution: the trees that judge an event were trained on other cells of the same samples. Cells of one sample (donor, tube, run) resemble each other, so expect lower accuracy on new samples: leave a whole sample out of training and check it with classify_images (or train the deep route, whose validation holds out whole samples).\n");
+                }
+            }
             None => t.push_str("Out-of-bag accuracy: not available (every tree saw every event).\n"),
         }
         t.push_str("Out-of-bag confusion matrix (rows = true class, columns = predicted):\n");
@@ -504,9 +525,8 @@ impl App {
         let min_p = num(input, "min_probability").unwrap_or(0.0).clamp(0.0, 1.0);
         let all = self.session.population_rows(si, node)?;
         let rows = self.im_rows(si, node)?;
-        let link = self.im_link_of(si)?.clone();
+        let link = self.im_link_of(si)?;
         let nch = link.channel_names.len();
-        let (feats, _, _) = imaging::features_for(&link, self.session.sample(si), &rows, &model.spec);
         let k = model.classes.len();
         let mut groups: Vec<Vec<u32>> = vec![Vec::new(); k + 1];
         let mut prob_sum = vec![0.0; k];
@@ -519,26 +539,30 @@ impl App {
             why[0] += 1;
         }
         let needed = |obj: &[bool]| if model.required.iter().any(|&q| q) { model.required.iter().zip(obj).all(|(q, o)| !q || *o) } else { obj.iter().any(|&o| o) };
-        for (&r, f) in rows.iter().zip(&feats) {
-            if !f.iter().any(|v| v.is_finite()) {
-                groups[k].push(r as u32);
-                why[1] += 1;
-                continue;
-            }
-            if !needed(&imgfeat::objects(f, nch, &model.spec)) {
-                groups[k].push(r as u32);
-                why[2] += 1;
-                continue;
-            }
-            let z: Vec<f64> = f.iter().enumerate().map(|(c, v)| if v.is_finite() { (v - model.means[c]) / model.sds[c] } else { 0.0 }).collect();
-            let pr = model.forest.proba(&z);
-            let best = (0..k).max_by(|&a, &b| pr[a].total_cmp(&pr[b]).then(b.cmp(&a))).unwrap_or(0);
-            if pr[best] >= min_p {
-                groups[best].push(r as u32);
-                prob_sum[best] += pr[best];
-            } else {
-                groups[k].push(r as u32);
-                why[3] += 1;
+        // in chunks, so the features held at once do not grow with the population (about 1.4 KB an event)
+        for part in rows.chunks(CLASSIFY_CHUNK) {
+            let (feats, _, _) = imaging::features_for(link, self.session.sample(si), part, &model.spec);
+            for (&r, f) in part.iter().zip(&feats) {
+                if !f.iter().any(|v| v.is_finite()) {
+                    groups[k].push(r as u32);
+                    why[1] += 1;
+                    continue;
+                }
+                if !needed(&imgfeat::objects(f, nch, &model.spec)) {
+                    groups[k].push(r as u32);
+                    why[2] += 1;
+                    continue;
+                }
+                let z: Vec<f64> = f.iter().enumerate().map(|(c, v)| if v.is_finite() { (v - model.means[c]) / model.sds[c] } else { 0.0 }).collect();
+                let pr = model.forest.proba(&z);
+                let best = (0..k).max_by(|&a, &b| pr[a].total_cmp(&pr[b]).then(b.cmp(&a))).unwrap_or(0);
+                if pr[best] >= min_p {
+                    groups[best].push(r as u32);
+                    prob_sum[best] += pr[best];
+                } else {
+                    groups[k].push(r as u32);
+                    why[3] += 1;
+                }
             }
         }
         groups[k].sort_unstable();

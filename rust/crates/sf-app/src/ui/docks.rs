@@ -31,7 +31,7 @@ pub fn sides(m: Module) -> [(Side, Option<&'static str>); 3] {
         Module::Qc => (Some("Files"), Some("Instrument"), None),
         Module::Assays => (Some("Inputs"), None, None),
         Module::DimReduction => (Some("Setup"), Some("Clusters"), None),
-        Module::Clustering => (Some("Setup"), Some("Clusters"), Some("Cluster table")),
+        Module::Clustering => (Some("Setup"), Some("Method"), None),
         Module::Spectral => (Some("Setup"), Some("Unmixing check"), None),
         Module::PanelDesigner => (Some("Setup"), None, None),
         Module::Export | Module::Plugins | Module::AnalysisLog => (None, None, None),
@@ -58,8 +58,7 @@ impl Default for DockState {
 /// which is part of the screen's job.
 fn default_state(m: Module) -> DockState {
     // Compensation opens with its matrix check below and the applied matrix beside it, as in the demo
-    // Clustering opens with its cluster table (sizes, stability, MEM labels) under the heat map
-    DockState { bottom: matches!(m, Module::Compensation | Module::Clustering), right: m == Module::Compensation, ..DockState::default() }
+    DockState { bottom: m == Module::Compensation, right: m == Module::Compensation, ..DockState::default() }
 }
 
 impl App {
@@ -175,26 +174,26 @@ impl App {
                     app.set_dock(side, false);
                 }
                 if app.ws.review_tab {
-                    egui::ScrollArea::vertical().id_salt(id.with("review")).auto_shrink([false, false]).show(ui, |ui| app.gate_review(ui));
+                    super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt(id.with("review")).auto_shrink([false, false]), |ui| app.gate_review(ui));
                     return;
                 }
             } else if side == Side::Right && matches!(app.module, Module::DimReduction | Module::Clustering) {
-                // Dim. Reduction: Clusters and Quality; Clustering: Clusters and Stability
+                // Dim. Reduction: Clusters and Quality; Clustering: Method and Stability
                 if app.disc_right_tabs(ui) {
                     app.set_dock(side, false);
                 }
                 if app.disc_second_tab() {
-                    egui::ScrollArea::vertical().id_salt(id.with("second")).auto_shrink([false, false]).show(ui, |ui| app.disc_second_panel(ui));
+                    super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt(id.with("second")).auto_shrink([false, false]), |ui| app.disc_second_panel(ui));
                     return;
                 }
-            } else if dock_header(ui, title, side) {
+            } else if dock_header(ui, title, side, |ui| if side == Side::Left && app.module == Module::Workstation { app.population_tools(ui) }) {
                 app.set_dock(side, false);
             }
             // A dock scrolls when its content is larger than the dock, in BOTH directions. An egui panel otherwise
             // widens to its widest row (a long sample name) and snaps back there after every drag of its edge, so
             // the width the user drags to would never hold.
             if let Some(f) = f.take() {
-                egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| f(app, ui));
+                super::theme::keep_scroll(ui, egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]), |ui| f(app, ui));
             }
         };
         match side {
@@ -278,7 +277,7 @@ impl App {
                 if primary(ui, "Run QC") {
                     self.run_busy("Scoring every file…", |app| app.run_qc_screen());
                 }
-                ui.checkbox(&mut self.qc.make_gate, "QC pass gate").on_hover_text("Run QC also makes a 'QC pass' population of the events that pass, under All Events in every sample (one undo step each)");
+                self.qc_rule_button(ui);
                 ui.separator();
                 self.qc_view_tabs(ui);
             }
@@ -384,8 +383,9 @@ impl App {
 }
 
 /// Title row of an open dock with its fold button; true when folded.
-fn dock_header(ui: &mut egui::Ui, title: &str, side: Side) -> bool {
+fn dock_header(ui: &mut egui::Ui, title: &str, side: Side, tools: impl FnOnce(&mut egui::Ui)) -> bool {
     let mut fold = false;
+    let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
     egui::Frame::none().inner_margin(egui::Margin { left: 10.0, right: 4.0, top: 4.0, bottom: 4.0 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).strong().size(12.5));
@@ -396,10 +396,12 @@ fn dock_header(ui: &mut egui::Ui, title: &str, side: Side) -> bool {
                     Side::Bottom => Icon::ChevronDown,
                 };
                 fold = icons::button(ui, icon, 22.0, false, &format!("Fold this panel ({})", side.key())).clicked();
+                tools(ui);
             });
         });
     });
     theme::rule(ui);
+    ui.spacing_mut().item_spacing.y = gap;
     fold
 }
 

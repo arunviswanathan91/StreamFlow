@@ -294,7 +294,7 @@ impl App {
             if ui.button("Open in new window").clicked() {
                 ui.close_menu();
                 if let Err(e) = self.open_tab(si, node) {
-                    self.status = e;
+                    self.fail(e);
                 }
             }
             if ui.button("Rename…").clicked() {
@@ -343,6 +343,7 @@ impl App {
                 self.gate_clone_same_named(si, node);
             }
             ui.menu_button("Apply gate → group", |ui| self.apply_group_menu(ui, si, node));
+            ui.menu_button(format!("Ask about {name}"), |ui| self.ask_items(ui, si, node));
             if let Some(o) = self.session.gate_owner(si, node) {
                 ui.separator();
                 ui.label(RichText::new(format!("Owned by {}{}", o.group, if o.edited { " — edited here" } else { "" })).size(12.0).color(if o.edited { theme::warn() } else { theme::muted() }));
@@ -578,7 +579,7 @@ impl App {
     }
 
     /// A marker as it is written in a population name: its marker name if it has one, else the short channel name.
-    fn marker_word(&self, channel: &str) -> String {
+    pub(super) fn marker_word(&self, channel: &str) -> String {
         self.session.marker(channel).unwrap_or_else(|| crate::session::short_name(channel))
     }
 
@@ -1011,7 +1012,7 @@ impl App {
             let mut kws: Vec<(String, String)> = self.session.sample(si).keywords.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             kws.sort();
             egui::Window::new(format!("FCS keywords — {}", self.session.sample(si).name)).open(&mut open).default_size([520.0, 420.0]).show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                super::theme::panel_scroll(ui, |ui| {
                     egui::Grid::new("kw_grid").striped(true).num_columns(2).show(ui, |ui| {
                         for (k, v) in &kws {
                             ui.label(RichText::new(k).monospace().color(theme::muted()));
@@ -1188,20 +1189,7 @@ impl App {
     }
 
     /// Where a newly drawn gate goes: this sample only, All Samples, or a group.
-    pub(super) fn draw_target_combo(&mut self, ui: &mut egui::Ui) {
-        let cur = self.session.draw_target.clone();
-        let label = match &cur {
-            DrawTarget::ThisSample => "this sample only".to_string(),
-            DrawTarget::Group(g) => g.clone(),
-        };
-        super::theme::combo("draw_target").width(150.0).selected_text(format!("New gates: {label}")).show_ui(ui, |ui| {
-            self.draw_target_items(ui);
-        })
-        .response
-        .on_hover_text("Gates owned by a group are the same gate in every member sample. Editing one in a single sample marks it as edited; synchronized groups move together.");
-    }
-
-    /// The choices of the draw-target combo (also the toolbar's More ▸ New gates); true when one was picked.
+    /// Where a gate drawn next goes; true when a choice was made.
     pub(super) fn draw_target_items(&mut self, ui: &mut egui::Ui) -> bool {
         let cur = self.session.draw_target.clone();
         let mut picked = false;
@@ -1311,7 +1299,7 @@ impl App {
                         mgr.name = format!("Group {}", self.session.groups.len() + 1);
                         mgr.members = vec![false; n];
                         mgr.color = [0x1F, 0x6F, 0xEB];
-                        mgr.synced = false;
+                        mgr.synced = self.session.all_synced;
                     }
                     if ui.button("Export group…").clicked() {
                         self.gx.group = mgr.sel.clone().filter(|g| g != "" && !mgr.creating).unwrap_or_else(|| ALL_SAMPLES.to_string());

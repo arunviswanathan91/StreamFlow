@@ -2,7 +2,8 @@
 //!
 //! An FCS file from an imaging cytometer has one image per event kept beside it. This module links a sample to its
 //! images without loading them: linking only lists the files and reads the first one (its channels and size);
-//! each image is decoded when it is first shown and kept in a small least-recently-used cache.
+//! each image is decoded when it is first shown and kept in a small least-recently-used cache (bounded by bytes);
+//! passes over many images (training, classifying, features) read past the cache.
 //!
 //! Layouts read:
 //! * **BD FACSDiscover S8 extracted TIFFs**: folders named by 8 digits (`00000000\`, `00010000\`, ... 10,000 events
@@ -218,6 +219,10 @@ pub struct DeepJob {
     pub preface: String,
     /// The requested and the actual backend.
     pub requested: String,
+    /// The validation split asked for: auto, samples or cells.
+    pub validation: String,
+    /// True when some label's images come from two or more samples.
+    pub multi_sample: bool,
 }
 
 /// A trained classical image classifier (features + random forest).
@@ -252,6 +257,17 @@ impl Images {
         let img = Arc::new(link.load(s, row)?);
         self.cache.put(key, img.clone());
         Ok(img)
+    }
+
+    /// Event `row` of `s` for a pass over many events (training, classifying): taken from the cache when it is
+    /// there, otherwise read from the disk without being kept, so a pass over thousands of images does not fill the
+    /// cache with images it reads once (the cache is for what is on screen).
+    pub fn image_once(&self, s: &crate::sample::LoadedSample, row: usize) -> Result<Arc<EventImage>, String> {
+        let link = self.links.get(&s.name).ok_or_else(|| format!("No image data: no images are linked to {} (link_images)", s.name))?;
+        if let Some(img) = self.cache.peek(&(s.name.clone(), row)) {
+            return Ok(img);
+        }
+        Ok(Arc::new(link.load(s, row)?))
     }
 
     pub fn forget(&mut self, sample_name: &str) {
@@ -311,14 +327,30 @@ impl Images {
     }
 }
 
-/// A small least-recently-used cache of decoded images.
-#[derive(Default)]
+/// A small least-recently-used cache of decoded images, bounded by the bytes of its pixels (an image's size depends
+/// on its pixels and channels, so a count alone does not bound it) and by a count.
 struct Lru {
     map: HashMap<(String, usize), (u64, Arc<EventImage>)>,
     tick: u64,
+    /// Bytes of pixels held.
+    bytes: usize,
+    budget: usize,
 }
 
+/// At most this many images...
 const CACHE_IMAGES: usize = 800;
+/// ...and this many bytes of pixels (a page or two of the Image Wall and the images looked at around it).
+const CACHE_BYTES: usize = 96 << 20;
+
+impl Default for Lru {
+    fn default() -> Lru {
+        Lru { map: HashMap::new(), tick: 0, bytes: 0, budget: CACHE_BYTES }
+    }
+}
+
+fn image_bytes(img: &EventImage) -> usize {
+    img.planes.iter().map(|p| p.px.len() * std::mem::size_of::<f32>()).sum()
+}
 
 impl Lru {
     fn get(&mut self, k: &(String, usize)) -> Option<Arc<EventImage>> {
@@ -330,18 +362,32 @@ impl Lru {
         })
     }
 
+    /// Like `get`, without marking the image as recently used.
+    fn peek(&self, k: &(String, usize)) -> Option<Arc<EventImage>> {
+        self.map.get(k).map(|e| e.1.clone())
+    }
+
+    /// Keep `v`, first dropping the least recently used images until it fits (the newest image is always kept, even
+    /// one larger than the budget).
     fn put(&mut self, k: (String, usize), v: Arc<EventImage>) {
         self.tick += 1;
-        if self.map.len() >= CACHE_IMAGES {
-            if let Some(old) = self.map.iter().min_by_key(|e| e.1 .0).map(|e| e.0.clone()) {
-                self.map.remove(&old);
+        if let Some((_, old)) = self.map.remove(&k) {
+            self.bytes -= image_bytes(&old);
+        }
+        let add = image_bytes(&v);
+        while !self.map.is_empty() && (self.map.len() >= CACHE_IMAGES || self.bytes + add > self.budget) {
+            let Some(old) = self.map.iter().min_by_key(|e| e.1 .0).map(|e| e.0.clone()) else { break };
+            if let Some((_, img)) = self.map.remove(&old) {
+                self.bytes -= image_bytes(&img);
             }
         }
+        self.bytes += add;
         self.map.insert(k, (self.tick, v));
     }
 
     fn clear(&mut self) {
         self.map.clear();
+        self.bytes = 0;
     }
 
     #[cfg(test)]
@@ -416,8 +462,8 @@ fn is_s8_folder(p: &Path) -> bool {
 pub fn link_images(path: &Path, s: &crate::sample::LoadedSample, key: Option<Key>, names: &[String]) -> Result<ImageLink, String> {
     let (layout, entries, unnamed) = if path.is_file() {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if ext != "cif" {
-            return Err(format!("{} is a file: link the folder that holds the image files (or an Amnis .cif file)", path.display()));
+        if ext != "cif" && ext != "rif" {
+            return Err(format!("{} is a file: link the folder that holds the image files (or an Amnis .cif / .rif file)", path.display()));
         }
         let cif = Arc::new(crate::cif::CifFile::open(path)?);
         let entries: HashMap<u64, Entry> = (0..cif.objects().len()).map(|k| (cif.objects()[k].number, Entry::Cif(CifEntry { file: cif.clone(), object: k }))).collect();
@@ -556,8 +602,8 @@ pub fn open_image_sample(path: &Path, names: &[String]) -> Result<ImageSample, S
     let layout;
     if path.is_file() {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if ext != "cif" {
-            return Err(format!("{} is a file: open a folder of image files or an Amnis .cif file", path.display()));
+        if ext != "cif" && ext != "rif" {
+            return Err(format!("{} is a file: open a folder of image files or an Amnis .cif / .rif file", path.display()));
         }
         let cif = Arc::new(crate::cif::CifFile::open(path)?);
         for (k, obj) in cif.objects().iter().enumerate() {
@@ -805,24 +851,48 @@ impl ChannelDisplay {
     }
 }
 
+/// A channel's display range, shared by every picture on the page so that they stay comparable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Range {
+    pub lo: f32,
+    pub hi: f32,
+    /// Full brightness above a picture's own background (its rim: the cell sits in the middle).
+    pub above: f32,
+}
+
+/// The background of one picture: the median of its rim.
+fn ground(p: &Plane) -> f32 {
+    let last = p.px.len().saturating_sub(p.w);
+    let mut rim: Vec<f32> = (0..p.px.len()).filter(|&i| i % p.w == 0 || i % p.w == p.w - 1 || i < p.w || i >= last).map(|i| p.px[i]).filter(|v| v.is_finite()).collect();
+    rim.sort_by(f32::total_cmp);
+    rim.get(rim.len() / 2).copied().unwrap_or(0.0)
+}
+
 /// The display range of each channel over a set of images: from the 0.5th to the 99.5th percentile of their
-/// pixels (one hot pixel cannot darken the rest).
-pub fn auto_ranges(imgs: &[&EventImage], n_channels: usize) -> Vec<(f32, f32)> {
+/// pixels (one hot pixel cannot darken the rest), and the same above each picture's own background, which can differ
+/// from picture to picture. A channel that holds only the camera's noise is not stretched to full brightness.
+pub fn auto_ranges(imgs: &[&EventImage], n_channels: usize) -> Vec<Range> {
     (0..n_channels)
         .map(|c| {
-            let mut v: Vec<f32> = imgs.iter().filter_map(|i| i.planes.get(c)).flat_map(|p| p.px.iter().copied().filter(|x| x.is_finite())).collect();
-            if v.is_empty() {
-                return (0.0, 1.0);
-            }
+            let planes: Vec<(&Plane, f32)> = imgs.iter().filter_map(|i| i.planes.get(c)).filter(|p| p.w > 0 && !p.px.is_empty()).map(|p| (p, ground(p))).collect();
             // a cap on the work for large pages: every k-th pixel
-            if v.len() > 400_000 {
-                let k = v.len() / 400_000 + 1;
-                v = v.into_iter().step_by(k).collect();
+            let step = planes.iter().map(|p| p.0.px.len()).sum::<usize>() / 400_000 + 1;
+            let sorted = |own: bool| {
+                let mut v: Vec<f32> = planes.iter().flat_map(|&(p, g)| p.px.iter().map(move |v| if own { v - g } else { *v })).filter(|x| x.is_finite()).step_by(step).collect();
+                v.sort_by(f32::total_cmp);
+                v
+            };
+            let q = |v: &[f32], p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+            let v = sorted(false);
+            if v.is_empty() {
+                return Range { lo: 0.0, hi: 1.0, above: 1.0 };
             }
-            v.sort_by(f32::total_cmp);
-            let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-            let (lo, hi) = (q(0.005), q(0.995));
-            (lo, if hi > lo { hi } else { lo + 1.0 })
+            let (lo, hi, bright) = (q(&v, 0.005), q(&v, 0.995), q(&sorted(true), 0.995));
+            let mut off: Vec<f32> = planes.iter().flat_map(|&(p, g)| (0..p.px.len()).filter(|&i| i % p.w == 0 || i % p.w == p.w - 1).map(move |i| (p.px[i] - g).abs())).filter(|x| x.is_finite()).collect();
+            off.sort_by(f32::total_cmp);
+            let noise = 1.4826 * off.get(off.len() / 2).copied().unwrap_or(0.0);
+            let above = bright.max(10.0 * noise);
+            Range { lo, hi: if hi > lo { hi } else { lo + 1.0 }, above: if above > 0.0 { above } else { 1.0 } }
         })
         .collect()
 }
@@ -847,16 +917,19 @@ fn smooth3(p: &Plane) -> Vec<f32> {
         .collect()
 }
 
-/// One channel's display level in 0..1 at every pixel.
-fn levels(p: &Plane, d: &ChannelDisplay, range: (f32, f32)) -> Vec<f32> {
+/// One channel's display level in 0..1 at every pixel. In an overlay a coloured channel is light from the cell, so
+/// black is this picture's own background; a white or grey one, and any channel shown alone, keeps its whole range
+/// (brightfield is darker than its background in places).
+fn levels(p: &Plane, d: &ChannelDisplay, range: Range, overlay: bool) -> Vec<f32> {
     let src = if d.smooth { smooth3(p) } else { p.px.clone() };
-    let (lo, hi) = range;
+    let [r, g, b] = d.colour;
+    let (lo, hi) = if overlay && !(r == g && g == b) { let z = ground(p); (z, z + range.above) } else { (range.lo, range.hi) };
     let g = if d.gamma > 0.0 { 1.0 / d.gamma } else { 1.0 };
     src.iter().map(|&v| (((v - lo) / (hi - lo)) * d.exposure).clamp(0.0, 1.0).powf(g)).collect()
 }
 
 /// One event as a picture: all channels overlaid, then each channel alone, in one row: `(w, h, rgba)`.
-pub fn event_strip(img: &EventImage, disp: &[ChannelDisplay], ranges: &[(f32, f32)], tile: usize) -> (usize, usize, Vec<u8>) {
+pub fn event_strip(img: &EventImage, disp: &[ChannelDisplay], ranges: &[Range], tile: usize) -> (usize, usize, Vec<u8>) {
     let n = img.planes.len();
     let gap = 2;
     let w = (n + 1) * tile + (n + 2) * gap;
@@ -881,7 +954,7 @@ pub fn event_strip(img: &EventImage, disp: &[ChannelDisplay], ranges: &[(f32, f3
 /// Draw `planes` (composite of the shown channels, or one channel when `only` is set) into an RGBA `size x size`
 /// square of `out` (`stride` pixels per row) at `(ox, oy)`, scaled to fit with its aspect kept, on black.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_image(out: &mut [u8], stride: usize, ox: usize, oy: usize, size: usize, img: &EventImage, disp: &[ChannelDisplay], ranges: &[(f32, f32)], only: Option<usize>) {
+pub fn draw_image(out: &mut [u8], stride: usize, ox: usize, oy: usize, size: usize, img: &EventImage, disp: &[ChannelDisplay], ranges: &[Range], only: Option<usize>) {
     let Some(p0) = img.planes.first() else { return };
     let (w, h) = (p0.w, p0.h);
     let scale = size as f32 / w.max(h) as f32;
@@ -895,7 +968,7 @@ pub fn draw_image(out: &mut [u8], stride: usize, ox: usize, oy: usize, size: usi
         .iter()
         .filter_map(|&c| {
             let d = disp.get(c).cloned().unwrap_or(ChannelDisplay { show: true, colour: PALETTE[c % 8], exposure: 1.0, gamma: 1.0, smooth: false });
-            Some((c, levels(img.planes.get(c)?, &d, ranges.get(c).copied().unwrap_or((0.0, 1.0)))))
+            Some((c, levels(img.planes.get(c)?, &d, ranges.get(c).copied().unwrap_or(Range { lo: 0.0, hi: 1.0, above: 1.0 }), only.is_none())))
         })
         .collect();
     for ty in 0..dh {
@@ -984,7 +1057,7 @@ pub enum WallMode {
 
 /// A page of the wall as an RGBA picture: `(width, height, pixels)`. `cells` are the page's events in order
 /// (`None` = an event with no image, drawn as an empty square); `labels` are burnt into each cell when given.
-pub fn render_page(cells: &[(usize, Option<Arc<EventImage>>)], cols: usize, tile: usize, mode: WallMode, disp: &[ChannelDisplay], ranges: &[(f32, f32)], labels: bool) -> (usize, usize, Vec<u8>) {
+pub fn render_page(cells: &[(usize, Option<Arc<EventImage>>)], cols: usize, tile: usize, mode: WallMode, disp: &[ChannelDisplay], ranges: &[Range], labels: bool) -> (usize, usize, Vec<u8>) {
     let gap = 2;
     let shown: Vec<usize> = (0..disp.len()).filter(|&c| disp[c].show).collect();
     let per = if mode == WallMode::Channels { shown.len().max(1) } else { 1 };
@@ -1271,6 +1344,8 @@ mod tests {
         d
     }
 
+    const TEN: Range = Range { lo: 0.0, hi: 10.0, above: 10.0 };
+
     #[test]
     fn file_names_give_the_image_number_and_the_channel() {
         assert_eq!(parse_name("00000123.tiff"), (Some(123), None));
@@ -1312,6 +1387,23 @@ mod tests {
         imgs.links.insert(s.name.clone(), link);
         assert!(Arc::ptr_eq(&imgs.image(&s, 3).unwrap(), &imgs.image(&s, 3).unwrap()));
         assert_eq!(imgs.cache.len(), 1);
+        // a pass over many images reads past the cache: a cached image is shared, an uncached one is not kept
+        assert!(Arc::ptr_eq(&imgs.image_once(&s, 3).unwrap(), &imgs.image(&s, 3).unwrap()));
+        assert_eq!(*imgs.image_once(&s, 4).unwrap(), by_pos.load(&s, 4).unwrap(), "image_once reads the same pixels");
+        assert_eq!(imgs.cache.len(), 1, "image_once keeps nothing");
+        // the cache is bounded by bytes: each image is 48 x 48 x 3 f32, so a budget of three holds three
+        let one = 48 * 48 * 3 * 4;
+        imgs.cache.budget = 3 * one;
+        for r in [1, 2, 3, 4, 5] {
+            imgs.image(&s, r).unwrap();
+        }
+        assert_eq!((imgs.cache.len(), imgs.cache.bytes), (3, 3 * one));
+        assert!(imgs.cache.peek(&(s.name.clone(), 5)).is_some() && imgs.cache.peek(&(s.name.clone(), 1)).is_none(), "the oldest went first");
+        imgs.cache.budget = one / 2;
+        imgs.image(&s, 6).unwrap();
+        assert_eq!((imgs.cache.len(), imgs.cache.bytes), (1, one), "an image larger than the budget is still kept, alone");
+        imgs.cache.clear();
+        assert_eq!(imgs.cache.bytes, 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1364,6 +1456,13 @@ mod tests {
         assert_eq!((is.sample.n_events, is.sample.channels.clone()), (4, vec!["Image Number".to_string()]));
         assert_eq!(is.sample.keywords.get(IMAGE_SOURCE_KEY).map(String::as_str), Some(p.display().to_string().as_str()));
         assert_eq!(is.link.load(&is.sample, 2).unwrap().planes[0].px[1], 201.0);
+        // the raw .rif opens and links the same way (2026-12-20: both were refused as "a file")
+        let r = d.join("run.rif");
+        std::fs::copy(&p, &r).unwrap();
+        assert_eq!(open_image_sample(&r, &[]).unwrap().sample.n_events, 4);
+        assert_eq!(link_images(&r, &s, None, &[]).unwrap().layout, Layout::AmnisCif);
+        std::fs::write(d.join("run.txt"), "x").unwrap();
+        assert!(open_image_sample(&d.join("run.txt"), &[]).err().unwrap().contains(".cif / .rif"));
         assert!(link_images(&d.join("nothing"), &s, None, &[]).unwrap_err().contains("does not exist"));
         assert!(link_images(&d, &s, None, &[]).unwrap_err().contains("no TIFF, PNG or JPEG"));
         let _ = std::fs::remove_dir_all(&d);
@@ -1430,22 +1529,23 @@ mod tests {
         sort_rows(&mut b, &WallSort::Random { seed: 9 }, &s);
         assert_eq!(a, b, "the same seed gives the same order");
         assert_ne!(a, (0..50).collect::<Vec<_>>());
-        // a 2-channel image: channel 0 bright everywhere, channel 1 dark: composite in channel 0's colour only
-        let img = Arc::new(EventImage { planes: vec![Plane::new(4, 4, vec![10.0; 16]).unwrap(), Plane::new(4, 4, vec![0.0; 16]).unwrap()] });
+        // a 2-channel image: channel 0 a bright cell on a dark background, channel 1 dark: composite in channel 0's colour only
+        let cell = (0..16).map(|i| if [5, 6, 9, 10].contains(&i) { 10.0 } else { 0.0 }).collect();
+        let img = Arc::new(EventImage { planes: vec![Plane::new(4, 4, cell).unwrap(), Plane::new(4, 4, vec![0.0; 16]).unwrap()] });
         let mut disp = ChannelDisplay::defaults(2);
         disp[0].colour = [255, 0, 0];
-        let (w, h, px) = render_page(&[(5, Some(img.clone())), (6, None)], 2, 8, WallMode::Composite, &disp, &[(0.0, 10.0), (0.0, 10.0)], false);
+        let (w, h, px) = render_page(&[(5, Some(img.clone())), (6, None)], 2, 8, WallMode::Composite, &disp, &[TEN; 2], false);
         assert_eq!((w, h), (2 * 8 + 3 * 2, 8 + 2 * 2));
         let at = |x: usize, y: usize| &px[(y * w + x) * 4..(y * w + x) * 4 + 4];
         assert_eq!(at(2 + 4, 2 + 4), &[255, 0, 0, 255], "red composite");
         assert_eq!(at(2 + 8 + 2 + 4, 2 + 4), &[0, 0, 0, 255], "no image: an empty square");
         // channel mode: two squares per event
-        let (w2, _, _) = render_page(&[(5, Some(img))], 1, 8, WallMode::Channels, &disp, &[(0.0, 10.0), (0.0, 10.0)], true);
+        let (w2, _, _) = render_page(&[(5, Some(img))], 1, 8, WallMode::Channels, &disp, &[TEN; 2], true);
         assert_eq!(w2, 2 * 8 + 2 + 2 * 2);
         // exposure and gamma act on the display only
         let p = Plane::new(1, 1, vec![2.5]).unwrap();
         let d = ChannelDisplay { show: true, colour: [255; 3], exposure: 2.0, gamma: 2.0, smooth: false };
-        assert!((levels(&p, &d, (0.0, 10.0))[0] - 0.5f32.powf(0.5)).abs() < 1e-6);
+        assert!((levels(&p, &d, TEN, false)[0] - 0.5f32.powf(0.5)).abs() < 1e-6);
     }
 
     #[test]
@@ -1473,6 +1573,36 @@ mod tests {
 
     /// Reads the Hennig example TIFFs if they are on this machine (local check only: they are not licensed for the
     /// repository and are never copied into it).
+    /// In an overlay each picture's own background is black for a coloured channel, noise alone stays dark, and a
+    /// white channel (brightfield) keeps its dark parts.
+    #[test]
+    fn a_background_or_noise_is_not_stretched_to_full_brightness() {
+        let mut rng = sf_core::rng::Rng::new(4);
+        let side = 40;
+        let mut plane = |ground: f32, cell: f32| Plane { w: side, h: side, px: (0..side * side).map(|i| {
+            let (x, y) = ((i % side) as f32 - 19.5, (i / side) as f32 - 19.5);
+            let noise = (0..12).map(|_| rng.next_f64()).sum::<f64>() as f32 - 6.0;
+            ground + 3.0 * noise + if x * x + y * y < 100.0 { cell } else { 0.0 }
+        }).collect() };
+        // the second picture's camera offset is half as high as the first one's cell
+        let a = EventImage { planes: vec![plane(100.0, 0.0), plane(100.0, 400.0), plane(100.0, -60.0)] };
+        let b = EventImage { planes: vec![plane(100.0, 0.0), plane(300.0, 400.0), plane(100.0, -60.0)] };
+        let r = auto_ranges(&[&a, &b], 3);
+        let look = |colour| ChannelDisplay { show: true, colour, exposure: 1.0, gamma: 1.0, smooth: false };
+        let level = |img: &EventImage, c: usize, colour| {
+            let l = levels(&img.planes[c], &look(colour), r[c], true);
+            (l[5 * side + 5], l[20 * side + 20])
+        };
+        let (green, white) = ([0, 255, 0], [255, 255, 255]);
+        assert!(levels(&a.planes[0], &look(green), r[0], true).iter().sum::<f32>() / 1600.0 < 0.1, "noise alone stays dark");
+        for img in [&a, &b] {
+            let (out, cell) = level(img, 1, green);
+            assert!(out < 0.05 && cell > 0.9, "{out} {cell}");
+            let (out, cell) = level(img, 2, white);
+            assert!(out > 0.6 && cell < 0.4, "the cell is darker than its background: {out} {cell}");
+        }
+    }
+
     #[test]
     #[ignore]
     fn the_local_hennig_example_tiffs_decode() {

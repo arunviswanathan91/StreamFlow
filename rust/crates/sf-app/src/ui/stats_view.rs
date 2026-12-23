@@ -65,7 +65,7 @@ impl App {
                 rows
             }
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 0
             }
         }
@@ -80,7 +80,7 @@ impl App {
         }
         self.dock(ui, super::docks::Side::Left, 270.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 ui.label(RichText::new("Statistics").strong().size(16.0));
                 theme::caption(ui, "One row per sample and population.");
                 theme::section(ui, "Samples");

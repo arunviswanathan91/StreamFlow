@@ -70,7 +70,7 @@ impl App {
                 match self.population_copy(i, &path) {
                     Ok(g) => g,
                     Err(e) => {
-                        self.status = format!("Cannot compute: {e}");
+                        self.fail(format!("Cannot compute: {e}"));
                         return false;
                     }
                 }
@@ -89,7 +89,7 @@ impl App {
                 true
             }
             Err(e) => {
-                self.status = format!("Cannot compute: {e}");
+                self.fail(format!("Cannot compute: {e}"));
                 false
             }
         }
@@ -124,7 +124,7 @@ impl App {
         let si = self.comp.sample;
         self.dock(ui, super::docks::Side::Left, 290.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 ui.label(RichText::new("Compensation").strong().size(16.0));
                 theme::caption(ui, "Spillover matrix: row i = how much of detector i's signal appears in each detector. Corrected = measured × inverse(matrix).");
                 theme::section(ui, "Sample");
@@ -286,7 +286,7 @@ impl App {
             let editor_h = (ui.available_height() * 0.5).max(160.0);
             self.comp_matrix_editor(ui, editor_h);
             ui.add_space(10.0);
-            egui::ScrollArea::vertical().id_salt("comp_panels").auto_shrink([false, false]).show(ui, |ui| self.comp_panels(ui));
+            super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt("comp_panels").auto_shrink([false, false]), |ui| self.comp_panels(ui));
         });
     }
 
@@ -373,7 +373,7 @@ impl App {
         let sname = self.session.samples()[si].name.clone();
         self.dock(ui, super::docks::Side::Bottom, 290.0, |app, ui| {
             // scrolls when the panel is shorter than the pictures and their caption
-            egui::ScrollArea::vertical().id_salt("comp_check").auto_shrink([false, false]).show(ui, |ui| egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+            super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt("comp_check").auto_shrink([false, false]), |ui| egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Check this matrix").strong());
                 theme::caption(ui, format!("as it is in the editor (applied or not), on {sname}"));

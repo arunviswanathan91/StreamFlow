@@ -325,7 +325,7 @@ impl App {
             .on_hover_text("What happens when an AI app sends a command and no StreamFLOW window is open: open one, work on a copy of the data with no window, or answer that StreamFLOW is closed.");
             ui.horizontal(|ui| self.ask_first_switch(ui));
             ui.separator();
-            egui::ScrollArea::vertical().id_salt("agents_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt("agents_scroll").auto_shrink([false, false]), |ui| {
                 self.ai_apps_section(ui);
                 ui.separator();
                 self.ai_folders_section(ui);
@@ -520,7 +520,7 @@ impl App {
         );
         if f != before {
             if let Err(e) = crate::assist::set_agent_folders(&f) {
-                self.status = format!("Could not save the folder setting: {e}");
+                self.fail(format!("Could not save the folder setting: {e}"));
             }
             self.ai.folders = Some(f);
         }

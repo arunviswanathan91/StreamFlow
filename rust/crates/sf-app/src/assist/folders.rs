@@ -346,7 +346,7 @@ pub struct FileArg {
 pub fn file_arg(tool: &str) -> Option<FileArg> {
     use Access::*;
     let (key, access, exts): (&'static str, Access, &'static [&'static str]) = match tool {
-        "open_files" => ("paths", Read, &["fcs", "lmd", "wsp"]),
+        "open_files" => ("paths", Read, &["fcs", "lmd", "wsp", "csv", "tsv"]),
         "create_sample_group" | "annotate_cells" => ("path", Read, &["csv", "tsv", "txt"]),
         "open_workspace" => ("path", Read, &["sfw", "wsp"]),
         "apply_gating_template" => ("path", Read, &["sfg", "xml"]),

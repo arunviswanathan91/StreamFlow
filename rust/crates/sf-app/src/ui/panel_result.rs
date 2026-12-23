@@ -50,14 +50,27 @@ pub(super) fn seg(ui: &mut egui::Ui, items: &[(&str, &str)], on: usize) -> Optio
     let w = seg_width(ui, &items.iter().map(|i| i.0).collect::<Vec<_>>());
     ui.allocate_ui_with_layout(Vec2::new(w, 22.0), Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
+        // one track under all of them, and the chosen one's outline last: no neighbour paints over another's edge
+        let v = ui.visuals_mut();
+        (v.widgets.inactive.expansion, v.widgets.hovered.expansion, v.widgets.active.expansion) = (0.0, 0.0, 0.0);
+        let track = ui.painter().add(egui::Shape::Noop);
+        let (mut all, mut chosen) = (egui::Rect::NOTHING, None);
         for (k, (t, tip)) in items.iter().enumerate() {
             let sel = k == on;
-            let b = egui::Button::new(RichText::new(*t).size(12.0).color(if sel { theme::text() } else { theme::muted() })).fill(if sel { theme::raised() } else { theme::input() }).stroke(Stroke::new(1.0_f32, if sel { theme::accent() } else { Color32::TRANSPARENT })).min_size(Vec2::new(44.0, 22.0));
+            let b = egui::Button::new(RichText::new(*t).size(12.0).color(if sel { theme::text() } else { theme::muted() })).fill(if sel { theme::raised() } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).rounding(4.0).min_size(Vec2::new(44.0, 22.0));
             let r = ui.add(b);
+            all = all.union(r.rect);
+            if sel {
+                chosen = Some(r.rect);
+            }
             let r = if tip.is_empty() { r } else { r.on_hover_text(*tip) };
             if r.clicked() && !sel {
                 out = Some(k);
             }
+        }
+        ui.painter().set(track, egui::Shape::rect_filled(all, 4.0, theme::input()));
+        if let Some(r) = chosen {
+            ui.painter().rect_stroke(r.shrink(0.5), 4.0, Stroke::new(1.0_f32, theme::accent()));
         }
     });
     out
@@ -141,7 +154,7 @@ impl App {
         v
     }
 
-    fn pb_det_text(&self, d: DetRef) -> String {
+    pub(super) fn pb_det_text(&self, d: DetRef) -> String {
         let x = self.pb.cyt.detector(d);
         format!("{} {}", x.name, x.filter.label())
     }
@@ -235,6 +248,9 @@ impl App {
             "On the instrument",
             |ui| pick = seg(ui, &[("Panel", "The row each detector reads, and its fluorochrome"), ("Spread", "Where the rest of the panel spreads into each detector")], view),
             |ui| {
+                // the row whose detector is pointed at (as of the last frame), else the selected one
+                let pointed: Option<usize> = ui.data_mut(|d| d.remove_temp(egui::Id::new("pb_pointed")));
+                let focus = pointed.or(self.pb.sel).filter(|&i| !self.pb.show_spread && self.pb.drag.is_none() && self.pb_current().is_some_and(|r| r.assign.get(i).is_some_and(Option::is_some)));
                 let w = ui.available_width();
                 let lasers = &self.pb.cyt.lasers;
                 let cols = (((w + GAP) / (COL_MIN + GAP)) as usize).clamp(1, lasers.len().max(1));
@@ -256,7 +272,7 @@ impl App {
                                 p.galley(Pos2::new(r.left() + 17.0, r.center().y - name.size().y / 2.0), name, theme::text());
                                 p.galley(Pos2::new(r.right() - nm.size().x - 2.0, r.center().y - nm.size().y / 2.0), nm, theme::faint());
                                 for di in 0..l.detectors.len() {
-                                    self.pb_cell(ui, lib, (li, di), cw, acts);
+                                    self.pb_cell(ui, lib, (li, di), cw, focus, acts);
                                 }
                             });
                         }
@@ -273,6 +289,13 @@ impl App {
                         }
                         theme::caption(ui, "Select a detector for where it comes from.");
                     });
+                }
+                if !self.pb.show_spread && self.pb.spread.is_some() {
+                    let t = match focus.and_then(|i| self.pb_current().and_then(|r| r.why[i].as_ref()).map(|w| (i, w.detector))) {
+                        Some((i, d)) => format!("Light that the others put into {}, where {} is read, as % of their own signal (5% and over).", self.pb.cyt.detector(d).name, self.pb.markers[i].name),
+                        None => "Point at a detector to see which others shine into it.".to_string(),
+                    };
+                    ui.add(egui::Label::new(RichText::new(t).size(11.5).color(theme::muted())).truncate());
                 }
                 // a drag ends wherever the pointer is let go
                 if let Some(row) = self.pb.drag {
@@ -295,7 +318,7 @@ impl App {
     }
 
     /// One detector: its name and filter, who reads there, and (in the spread view) the spread it receives.
-    fn pb_cell(&self, ui: &mut egui::Ui, lib: &DyeLibrary, det: DetRef, w: f32, acts: &mut Vec<Act>) {
+    fn pb_cell(&self, ui: &mut egui::Ui, lib: &DyeLibrary, det: DetRef, w: f32, focus: Option<usize>, acts: &mut Vec<Act>) {
         let d = self.pb.cyt.detector(det);
         let who = self.pb_occupants(det);
         let kept = self.pb.markers.iter().position(|m| m.kind == Kind::Reserved(Some(det)));
@@ -348,7 +371,21 @@ impl App {
         p.galley(Pos2::new(x, rect.center().y + 1.0), g, theme::text());
         // who reads here
         let x = x + dw + 8.0;
-        let sp = if step > 0 { format!("{rec:.2}") } else { String::new() };
+        if resp.hovered() {
+            if let Some(&i) = who.first() {
+                ui.data_mut(|d| d.insert_temp(egui::Id::new("pb_pointed"), i));
+                ui.ctx().request_repaint();
+            }
+        }
+        // the most any row read here shines into the detector pointed at
+        let gives = focus.filter(|f| !who.contains(f)).and_then(|f| self.pb.spread.as_ref().map(|s| who.iter().map(|&k| s.spill[k][f]).fold(0.0, f64::max))).filter(|v| *v >= 0.05);
+        let sp = if step > 0 {
+            format!("{rec:.2}")
+        } else if let Some(v) = gives {
+            pct(v)
+        } else {
+            String::new()
+        };
         let spw = if sp.is_empty() { 0.0 } else { text_w(ui, &sp, 11.0) + 6.0 };
         let room = rect.right() - 8.0 - x;
         let mut lines: Vec<(String, String, Color32)> = Vec::new();
@@ -366,7 +403,9 @@ impl App {
             let g = fit(ui, name, 12.0, strong(ui), room - if k == 0 { spw } else { 0.0 });
             p.galley(Pos2::new(x, y), g, theme::text());
             p.circle_filled(Pos2::new(x + 4.0, y + 22.0), 4.0, *c);
-            let g = fit(ui, dye, 11.0, if sel { theme::text() } else { theme::muted() }, room - 13.0);
+            let whole = text_w(ui, dye, 11.0) <= room - 13.0;
+            let dye = if whole { dye.clone() } else { super::panel_builder::short_dye(dye) };
+            let g = fit(ui, &dye, 11.0, if sel { theme::text() } else { theme::muted() }, room - 13.0);
             p.galley(Pos2::new(x + 13.0, y + 15.0), g, theme::text());
             y += 30.0;
         }
@@ -434,6 +473,14 @@ impl App {
             |ui| close = icons::close_button(ui, "Clear the selection").clicked(),
             |ui| {
                 self.pb_row_settings(ui, i, acts);
+                if m.kind == Kind::Antigen {
+                    ui.horizontal(|ui| {
+                        let r = ui.label(RichText::new("Same cells as").size(12.0).color(theme::muted()));
+                        r.on_hover_text("Antigens found on the same cells: spread between those costs most, so they are kept apart");
+                        let w = ui.available_width();
+                        self.pb_same_cell(ui, i, w, acts);
+                    });
+                }
                 if let Kind::Reserved(at) = m.kind {
                     theme::caption(
                         ui,
@@ -564,7 +611,7 @@ impl App {
         }
         let shown = if self.pb.all_alts { alts.len() } else { alts.len().min(6) };
         let antibody = matches!(self.pb.markers[i].kind, Kind::Antigen | Kind::Dump(_));
-        egui::ScrollArea::vertical().id_salt(("pb_sel_alts", i)).max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("pb_sel_alts", i)).max_height(300.0).min_scrolled_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
             let full = ui.available_width() - if shown > 10 { 10.0 } else { 0.0 };
             let w = full - if antibody { 28.0 } else { 0.0 };
@@ -594,11 +641,18 @@ impl App {
                     let y = |g: &egui::Galley| rect.center().y - g.size().y / 2.0;
                     let g3 = fit(ui, &why, 11.5, if now { strong(ui) } else { theme::muted() }, w * 0.34);
                     let g2 = fit(ui, &self.pb.cyt.detector(a.detector).name, 11.5, theme::muted(), 44.0);
-                    let g1 = fit(ui, &a.dye, 12.0, ink, w - 16.0 - 48.0 - g3.size().x - 10.0);
+                    let em = 46.0;
+                    let last = 82.0_f32.max(g3.size().x);
+                    let room = w - 16.0 - 48.0 - last - 10.0 - em - 6.0;
+                    let name = if text_w(ui, &a.dye, 12.0) <= room { a.dye.clone() } else { super::panel_builder::short_dye(&a.dye) };
+                    let g1 = fit(ui, &name, 12.0, ink, room);
                     p.circle_filled(Pos2::new(rect.left() + 6.0, rect.center().y), 4.0, self.pb.colour(lib, &a.dye));
                     p.galley(Pos2::new(rect.left() + 15.0, y(&g1)), g1, ink);
                     let xr = rect.right() - 2.0 - g3.size().x;
-                    p.galley(Pos2::new(xr - 50.0, y(&g2)), g2, ink);
+                    let xd = rect.right() - 2.0 - last;
+                    let er = Rect::from_min_size(Pos2::new(xd - 50.0 - em - 6.0, rect.top() + 4.0), Vec2::new(em, 17.0));
+                    self.pb.draw_emission(p, er, lib, &a.dye, a.detector);
+                    p.galley(Pos2::new(xd - 50.0, y(&g2)), g2, ink);
                     p.galley(Pos2::new(xr, y(&g3)), g3, ink);
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{}, {why}", a.dye)));
                     let tip = format!(

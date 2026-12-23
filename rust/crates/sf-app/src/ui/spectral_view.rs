@@ -182,7 +182,7 @@ impl App {
         self.spec.unmix_sel.resize(n, true);
         self.dock(ui, super::docks::Side::Left, 330.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 ui.label(RichText::new("Spectral unmixing").strong().size(16.0));
                 theme::caption(ui, "Each single-stain control gives one fluorochrome's spectrum across the detectors. Unmixing then solves every event for the abundance of each fluorochrome.");
                 theme::section(ui, "Controls");
@@ -295,10 +295,15 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(16.0))).show_inside(ui, |ui| {
             let mut show_plot: Option<usize> = None;
             let Some(m) = &self.spec.model else {
-                ui.centered_and_justified(|ui| ui.label(RichText::new("Assign the controls, then press “Build signatures”.").color(theme::muted()).size(15.0)));
+                let single = self.spec.roles.iter().filter(|r| matches!(r, Assign::Single(_))).count();
+                let blank = self.spec.roles.iter().any(|r| matches!(r, Assign::Unstained));
+                super::glance::ready(ui, "Each dye's light over all detectors, measured from its control", &[
+                    (single >= 2, format!("{} assigned{}", super::glance::count_of(single, "single-stain control", "single-stain controls"), if single >= 2 { "" } else { ": at least two are needed" })),
+                    (true, if blank { "An unstained control, for autofluorescence".into() } else { "No unstained control: autofluorescence is not modelled".into() }),
+                ], "Build signatures");
                 return;
             };
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 ui.label(RichText::new(format!("{} signatures · {} detectors", m.f(), m.d())).strong().size(15.0));
                 // ---- spectra
                 let (w, h) = (ui.available_width().min(760.0), 230.0);
@@ -420,7 +425,7 @@ impl App {
             });
             if let Some(si) = show_plot {
                 if let Err(e) = self.open_unmixed_plot(si, true) {
-                    self.status = e;
+                    self.fail(e);
                 }
             }
         });
@@ -459,7 +464,7 @@ impl App {
                 ui.selectable_value(&mut self.spec.panel_tab, true, "Panel diagnostics");
             });
             ui.add_space(8.0);
-            egui::ScrollArea::vertical().id_salt("spec_doctor").auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt("spec_doctor").auto_shrink([false, false]), |ui| {
                 if self.spec.panel_tab {
                     self.spectral_panel_tab(ui);
                 } else {

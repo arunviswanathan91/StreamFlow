@@ -24,7 +24,13 @@ impl App {
             "run_cell_cycle" => self.a_cycle(input),
             "run_proliferation" => self.a_prolif(input),
             "run_apoptosis" => self.a_apop(input),
-            "compare_groups" => self.a_compare(input),
+            "compare_groups" => self.a_compare(input).map(|mut o| {
+                let used: Vec<usize> = input.get("groups").and_then(Json::as_arr).into_iter().flatten().filter_map(Json::as_str).flat_map(|g| self.session.member_indices(g)).collect();
+                if let Some(w) = self.qc_mixed(&used) {
+                    o.push_str(&format!("\nWarning: these files were not cleaned alike: {w}"));
+                }
+                o
+            }),
             "screen_populations" => self.a_screen(input),
             "summary_plot" => return Some(self.a_summary(input).unwrap_or_else(ToolOutput::err)),
             "create_sample_group" => self.a_group(input),

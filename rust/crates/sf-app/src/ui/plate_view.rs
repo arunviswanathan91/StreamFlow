@@ -134,7 +134,7 @@ impl App {
                 self.ws.tree_sample = si;
                 self.set_module(Module::Workstation);
             }
-            Some(Err(e)) => self.status = e,
+            Some(Err(e)) => self.fail(e),
             None => self.status = format!("{} has no population {}.", self.session.sample(si).name, pop_label(&self.lay.plate.population)),
         }
     }
@@ -167,7 +167,7 @@ impl App {
     pub(super) fn plate_screen(&mut self, ui: &mut egui::Ui) {
         self.dock(ui, super::docks::Side::Left, 330.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.plate_panel(ui));
+                super::theme::panel_scroll(ui, |ui| app.plate_panel(ui));
             });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| self.plate_canvas(ui));
