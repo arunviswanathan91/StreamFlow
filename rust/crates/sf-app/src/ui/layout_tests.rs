@@ -90,7 +90,9 @@ fn a_graph_tile_close_button_closes_the_graph() {
     settle(&mut app, &ctx);
     let canvas = app.ws.graphs[&id].canvas_rect.expect("graph drawn");
     // the tile: header 28 high above the body; the body's panel has an 8-point margin and the body a 1-point inset
-    let (right, head_y) = (canvas.right() + 9.0, canvas.top() - 8.0 - 14.0);
+    // (the channels' curves may stand right of the plot, so the tile's edge is read from its header)
+    let head = ctx.read_response(egui::Id::new(("tile_drag", id))).expect("header drawn").rect;
+    let (right, head_y) = (head.right(), canvas.top() - 8.0 - 14.0);
     let mut x = right - 8.0;
     while x > right - 40.0 && app.session.window(id).is_some() {
         let at = Pos2::new(x, head_y);
@@ -162,7 +164,7 @@ fn a_toolbar_part_that_grew_gets_the_row_laid_out_again() {
     let mut app = app_named(LONG);
     app.open_tab(0, GateTree::ROOT).unwrap();
     settle(&mut app, &ctx);
-    let key = egui::Id::new("ws_tool_widths");
+    let key = egui::Id::new(("ws_tool_widths", false));
     let real: [f32; 5] = ctx.data(|d| d.get_temp(key)).expect("toolbar drawn");
     // stale widths, as if every part had been narrower on the last frame
     ctx.data_mut(|d| d.insert_temp(key, real.map(|w| w * 0.5)));
@@ -185,8 +187,177 @@ fn a_long_sample_name_never_widens_the_graph_toolbar() {
         let mut app = app_named(name);
         app.open_tab(0, GateTree::ROOT).unwrap();
         settle(&mut app, &ctx);
-        ctx.data(|d| d.get_temp::<[f32; 5]>(egui::Id::new("ws_tool_widths"))).expect("toolbar drawn")[0]
+        ctx.data(|d| d.get_temp::<[f32; 5]>(egui::Id::new(("ws_tool_widths", false)))).expect("toolbar drawn")[0]
     };
     let (short, long) = (head("a.fcs"), head(LONG));
     assert!((long - short).abs() < 2.0, "toolbar head {long} with a long name, {short} with a short one");
+}
+
+/// The place of a panel's text on screen; `None` when it is scrolled out of view or not there.
+fn text_y(out: &egui::FullOutput, text: &str, inside: Rect) -> Option<f32> {
+    fn find(s: &egui::Shape, text: &str) -> Option<Pos2> {
+        match s {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+            _ => None,
+        }
+    }
+    out.shapes.iter().filter_map(|s| find(&s.shape, text)).find(|p| inside.contains(*p)).map(|p| p.y)
+}
+
+#[test]
+fn a_panel_returns_to_its_place_when_its_content_comes_back() {
+    let ctx = egui::Context::default();
+    let offset = std::cell::Cell::new(0.0_f32);
+    let frame = |rows: usize, wheel: f32| {
+        let at = Pos2::new(100.0, 100.0);
+        let mut events = vec![egui::Event::PointerMoved(at)];
+        if wheel != 0.0 {
+            events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, wheel), modifiers: Default::default() });
+        }
+        let t = CLOCK.with(|c| {
+            c.set(c.get() + 0.05);
+            c.get()
+        });
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 300.0))), time: Some(t), events, ..Default::default() }, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                let out = super::theme::panel_scroll(ui, |ui| {
+                    for k in 0..rows {
+                        ui.label(format!("row {k}"));
+                    }
+                });
+                offset.set(egui::scroll_area::State::load(ui.ctx(), out.id).unwrap().offset.y);
+            });
+        });
+    };
+    let many = |rows: usize, wheel: f32| {
+        frame(rows, wheel);
+        for _ in 0..12 {
+            frame(rows, 0.0);
+        }
+    };
+    many(100, 0.0);
+    many(100, -400.0);
+    let left = offset.get();
+    assert!(left > 300.0, "scrolled to {left}");
+    // the content is gone for a while, then comes back
+    many(3, 0.0);
+    assert_eq!(offset.get(), 0.0);
+    many(100, 0.0);
+    assert!((offset.get() - left).abs() < 1.0, "left at {left}, came back to {}", offset.get());
+    // a little shorter, then the user scrolls up there: the new place counts
+    many(20, 0.0);
+    many(20, 40.0);
+    let moved = offset.get();
+    many(100, 0.0);
+    assert!((offset.get() - moved).abs() < 1.0, "the user moved it to {moved}, it went to {}", offset.get());
+}
+
+/// Clicking a cluster on the map selects it, colours by cluster, and approving makes exactly it a population; the
+/// setup panel stays where it was scrolled to while the clusters are made again.
+#[test]
+fn a_cluster_is_selected_by_clicking_it_on_the_map() {
+    let ctx = egui::Context::default();
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    // two groups far apart
+    let events = (0..1200).flat_map(|i| (0..4).map(|_| (if i % 3 == 0 { 20_000.0 } else { 100.0 } * (0.8 + 0.4 * rng.next_f64())) as f32).collect::<Vec<_>>()).collect();
+    app.session.add_sample(LoadedSample::synthetic("a.fcs", &["CD3-A", "CD4-A", "CD8-A", "CD19-A"], vec![262_144.0; 4], events));
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 1200;
+    let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+        let t = std::time::Instant::now();
+        while !done(app) {
+            assert!(t.elapsed().as_secs() < 90, "timed out: {}", app.status);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            run(app, &ctx, vec![]);
+        }
+    };
+    app.disc_run_embedding();
+    wait(&mut app, &|a| a.disc.emb.is_some());
+    app.disc.k = 2;
+    app.disc_run_clustering();
+    wait(&mut app, &|a| a.disc.clus.is_some());
+    settle(&mut app, &ctx);
+    let emb = app.disc.emb.clone().unwrap();
+    let click = |app: &mut App, at: Pos2, ctrl: bool| {
+        let modifiers = if ctrl { egui::Modifiers { ctrl: true, command: true, ..Default::default() } } else { Default::default() };
+        for events in [vec![egui::Event::PointerMoved(at)], vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers }], vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers }]] {
+            let t = CLOCK.with(|c| {
+                c.set(c.get() + 0.2);
+                c.get()
+            });
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(laptop()), time: Some(t), events, modifiers, ..Default::default() }, |c| app.show(c));
+        }
+    };
+    let place = |app: &App, i: usize| Mapper { rect: app.disc.plot_rect.unwrap(), range: app.disc.range.unwrap() }.to_screen((emb.xy[2 * i], emb.xy[2 * i + 1]));
+    let labels = app.disc.clus.as_ref().unwrap().labels.clone();
+    for i in [0usize, 1] {
+        let (want, at) = (labels[i].unwrap(), place(&app, i));
+        click(&mut app, at, false);
+        assert_eq!(app.disc.picked, (0..2).map(|c| c == want).collect::<Vec<_>>(), "event {i}: {}", app.status);
+        assert_eq!(app.disc.color, super::discover_view::ColorBy::Cluster);
+    }
+    let at = place(&app, 0);
+    click(&mut app, at, true);
+    assert_eq!(app.disc.picked, vec![true, true]);
+    // empty ground clears
+    let corner = app.disc.plot_rect.unwrap().right_bottom() - egui::vec2(3.0, 3.0);
+    click(&mut app, corner, false);
+    assert_eq!(app.disc.picked, vec![false, false], "{}", app.status);
+    let at = place(&app, 0);
+    click(&mut app, at, false);
+    let n = app.disc.clus.as_ref().unwrap().counts[labels[0].unwrap()];
+    app.disc_approve_clusters(crate::embed::Scope::Embedded);
+    let kids = app.session.tree(0).children(GateTree::ROOT).unwrap().to_vec();
+    assert_eq!(kids.len(), 1, "{}", app.status);
+    assert_eq!(app.session.count(0, kids[0]), n);
+}
+
+/// The sidebar the user is working in must not jump when an option is chosen: scrolled down, the clusters of the
+/// Discovery dock vanish (a new map) and come back, and the text under the pointer is where it was.
+#[test]
+fn the_discovery_sidebar_keeps_its_place_when_the_clusters_come_back() {
+    let ctx = egui::Context::default();
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    let events = (0..600 * 4).map(|_| (rng.next_f64() * 9_000.0) as f32).collect();
+    app.session.add_sample(LoadedSample::synthetic("a.fcs", &["CD3-A", "CD4-A", "CD8-A", "CD19-A"], vec![262_144.0; 4], events));
+    app.set_module(Module::Clustering);
+    app.set_dock(Side::Right, true);
+    settle(&mut app, &ctx);
+    app.disc.k = 12;
+    app.disc_run_clustering();
+    let t = std::time::Instant::now();
+    while app.disc.clus.is_none() {
+        assert!(t.elapsed().as_secs() < 90, "timed out: {}", app.status);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        run(&mut app, &ctx, vec![]);
+    }
+    settle(&mut app, &ctx);
+    let dock = dock_rect(&ctx, Module::Clustering, Side::Right);
+    let at = Pos2::new(dock.center().x, dock.bottom() - 30.0);
+    run(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    for _ in 0..6 {
+        run(&mut app, &ctx, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -120.0), modifiers: Default::default() }]);
+    }
+    let mut out = run(&mut app, &ctx, vec![]);
+    for _ in 0..12 {
+        out = run(&mut app, &ctx, vec![]);
+    }
+    let mark = "MARKER RULES";
+    let before = text_y(&out, mark, dock);
+    let kept = app.disc.clus.take();
+    for _ in 0..4 {
+        out = run(&mut app, &ctx, vec![]);
+    }
+    let without = text_y(&out, mark, dock);
+    app.disc.clus = kept;
+    for _ in 0..4 {
+        out = run(&mut app, &ctx, vec![]);
+    }
+    assert!(before.is_some(), "the section is not on screen after scrolling");
+    assert_ne!(before, without, "the panel did not get shorter, so this tests nothing");
+    assert_eq!(text_y(&out, mark, dock), before, "the sidebar jumped");
 }

@@ -617,10 +617,8 @@ impl App {
     fn ag_put_gate(&mut self, t: usize, path: &[String], gate: sf_gating::Gate) -> R<()> {
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
         match self.session.tree(t).find(&refs) {
-            Some(tn) => match self.session.synced_group(t, tn) {
-                Some(g) => Err(format!("not applied: this gate moves together in every sample of '{g}' (synced)")),
-                None => self.session.edit_gate(t, tn, gate).map(|_| ()),
-            },
+            // its own position: the samples that share the gate keep theirs
+            Some(tn) => self.session.only_here(|s| s.edit_gate(t, tn, gate)).map(|_| ()),
             None => {
                 let pr: Vec<&str> = refs[..refs.len() - 1].to_vec();
                 let p = if pr.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(t).find(&pr) };

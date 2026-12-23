@@ -61,8 +61,7 @@ pub fn auc(a: &[f64], b: &[f64]) -> f64 {
     (rank_sum - na * (na + 1.0) / 2.0) / (na * nb)
 }
 
-/// Compare a population with the rest of its parent on `channels`. At most 4000 events of each side are used
-/// (an even stride), which is plenty for medians and ranks and keeps it instant on large files.
+/// Compare a population with the rest of its parent on `channels`, from every event of both.
 pub fn describe(session: &mut Session, sample: usize, node: NodeId, channels: &[String], cofactor: f64) -> Result<Description, String> {
     let parent = session.tree(sample).parent(node).map_err(|e| e.to_string())?.ok_or("All Events has nothing to be compared with: choose a population")?;
     let n_events = session.sample(sample).n_events;
@@ -79,26 +78,27 @@ pub fn describe(session: &mut Session, sample: usize, node: NodeId, channels: &[
     if inside.len() < 20 || outside.len() < 20 {
         return Err(format!("too few events to compare ({} inside, {} in the rest of the parent)", inside.len(), outside.len()));
     }
-    let thin = |v: &[usize]| -> Vec<usize> {
-        let step = (v.len() / 4000).max(1);
-        v.iter().copied().step_by(step).collect()
-    };
-    let (ri, ro) = (thin(&inside), thin(&outside));
     let s = session.sample(sample);
     let d = s.channels.len();
     let tf = |v: f64| if cofactor > 0.0 { (v / cofactor).asinh() } else { v };
-    let mut markers = Vec::new();
-    for ch in channels {
-        let Some(c) = s.channel_index(ch) else { continue };
+    let one = |ch: &String| -> Option<MarkerDiff> {
+        let c = s.channel_index(ch)?;
         let take = |r: &[usize]| -> Vec<f64> { r.iter().map(|&r| s.events[r * d + c] as f64).filter(|v| v.is_finite()).collect() };
-        let (a, b) = (take(&ri), take(&ro));
+        let (a, b) = (take(&inside), take(&outside));
         if a.len() < 20 || b.len() < 20 {
-            continue;
+            return None;
         }
         let (ta, tb): (Vec<f64>, Vec<f64>) = (a.iter().map(|&v| tf(v)).collect(), b.iter().map(|&v| tf(v)).collect());
         let spread = (1.4826 * stats::mad(&tb)).max(1e-9);
-        markers.push(MarkerDiff { channel: ch.clone(), inside: stats::median(&a), outside: stats::median(&b), auc: auc(&ta, &tb), effect: (stats::median(&ta) - stats::median(&tb)) / spread });
-    }
+        Some(MarkerDiff { channel: ch.clone(), inside: stats::median(&a), outside: stats::median(&b), auc: auc(&ta, &tb), effect: (stats::median(&ta) - stats::median(&tb)) / spread })
+    };
+    // sorting every event of every marker takes a while on one core
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let each = channels.len().div_ceil(cores).max(1);
+    let mut markers: Vec<MarkerDiff> = std::thread::scope(|sc| {
+        let parts: Vec<_> = channels.chunks(each).map(|part| sc.spawn(|| part.iter().filter_map(&one).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect()
+    });
     markers.sort_by(|x, y| (y.auc - 0.5).abs().total_cmp(&(x.auc - 0.5).abs()));
     Ok(Description { n_in: inside.len(), n_out: outside.len(), markers })
 }

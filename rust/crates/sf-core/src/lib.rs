@@ -5,6 +5,7 @@ pub mod analysis;
 pub mod antibodies;
 pub mod antigens;
 pub mod batchnorm;
+pub mod beadarray;
 pub mod bgmm;
 pub mod changepoint;
 pub mod flowai;

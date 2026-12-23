@@ -434,6 +434,9 @@ pub struct Quadrants {
 pub enum ThresholdBasis {
     /// A percentile of a negative control (unstained or untreated tube) on the same axis.
     Control,
+    /// The same percentile of the control's NEGATIVE events only: the control itself held a clearly separate positive
+    /// population (dying cells in an untreated tube), which would otherwise push the threshold into the positives.
+    ControlNegatives,
     /// Automatic: a clear dip (to half the lower peak or less) between two populations of this sample.
     Valley,
     /// Automatic: two bumps were found but the curve barely dips between them. Often one population.
@@ -449,6 +452,7 @@ impl ThresholdBasis {
     pub fn label(self) -> &'static str {
         match self {
             ThresholdBasis::Control => "negative control",
+            ThresholdBasis::ControlNegatives => "negative events of the control (it holds positive cells too)",
             ThresholdBasis::Valley => "automatic: valley between two populations",
             ThresholdBasis::WeakValley => "automatic: weak valley (the populations overlap, or there is only one)",
             ThresholdBasis::Percentile => "automatic: 95th percentile (one population)",
@@ -529,6 +533,21 @@ pub fn control_threshold(control: &[f64], percentile: f64) -> Result<f64, String
     Ok(stats::percentile(&finite, percentile))
 }
 
+/// [`control_threshold`] for a tube that may hold positive cells of its own: when the control shows a clear second
+/// population (a valley to half the lower peak or less) with more events than the percentile allows for, those events
+/// are left out and the percentile is taken of the rest. The basis says which of the two was done.
+pub fn control_threshold_checked(control: &[f64], percentile: f64) -> Result<(f64, ThresholdBasis), String> {
+    let plain = control_threshold(control, percentile)?;
+    let scaled: Vec<f64> = control.iter().copied().filter(|v| v.is_finite()).map(|v| (v / 150.0).asinh()).collect();
+    let (valley, basis) = valley_with_basis(&scaled, 256);
+    let negatives: Vec<f64> = scaled.iter().copied().filter(|&v| v < valley).map(|v| 150.0 * v.sinh()).collect();
+    let positive = 100.0 * (scaled.len() - negatives.len()) as f64 / scaled.len() as f64;
+    if basis != ThresholdBasis::Valley || positive <= 2.0 * (100.0 - percentile) || negatives.len() < 100 {
+        return Ok((plain, ThresholdBasis::Control));
+    }
+    Ok((control_threshold(&negatives, percentile)?, ThresholdBasis::ControlNegatives))
+}
+
 fn finite_pairs(annexin: &[f64], pi: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
     if annexin.len() != pi.len() {
         return Err("annexin and PI must have the same events".into());
@@ -575,10 +594,11 @@ pub fn apoptosis(annexin: &[f64], pi: &[f64], cofactor: f64) -> Result<Apoptosis
 }
 
 /// Quadrant analysis with thresholds from a negative control (the same two channels of an unstained or
-/// untreated tube): the `percentile`-th percentile of the control on each axis.
+/// untreated tube): the `percentile`-th percentile of the control on each axis, leaving out the control's own positive
+/// cells when it has a clear population of them.
 pub fn apoptosis_with_control(annexin: &[f64], pi: &[f64], control_annexin: &[f64], control_pi: &[f64], percentile: f64) -> Result<ApoptosisResult, String> {
-    let thresholds = (control_threshold(control_annexin, percentile)?, control_threshold(control_pi, percentile)?);
-    apoptosis_at(annexin, pi, thresholds, (ThresholdBasis::Control, ThresholdBasis::Control))
+    let ((ann_t, ann_b), (pi_t, pi_b)) = (control_threshold_checked(control_annexin, percentile)?, control_threshold_checked(control_pi, percentile)?);
+    apoptosis_at(annexin, pi, (ann_t, pi_t), (ann_b, pi_b))
 }
 
 #[cfg(test)]
@@ -702,6 +722,28 @@ mod tests {
         let (ua, up): (Vec<f64>, Vec<f64>) = (0..6000).map(|_| (300.0 * (0.3 * normal(&mut rng)).exp(), 250.0 * (0.3 * normal(&mut rng)).exp())).unzip();
         assert!(apoptosis_with_control(&ha, &hp, &ua, &up, 99.0).unwrap().quadrants.live > 97.0);
         assert!(apoptosis_with_control(&a, &p, &ca[..50], &cp[..50], 99.0).is_err() && control_threshold(&ca, 100.0).is_err());
+    }
+
+    #[test]
+    fn dying_cells_in_the_control_do_not_push_the_thresholds_into_the_positives() {
+        let mut rng = Rng::new(77);
+        let mut tube = |n: usize, dead: f64| -> (Vec<f64>, Vec<f64>) {
+            (0..n)
+                .map(|_| {
+                    let (u, w) = (rng.next_f64() < dead, rng.next_f64() < 0.6);
+                    let mut v = |pos: bool| if pos { 8000.0 * (0.4 * normal(&mut rng)).exp() } else { 40.0 * normal(&mut rng) };
+                    (v(u), v(u && w))
+                })
+                .unzip()
+        };
+        let (a, p) = tube(20_000, 0.48);
+        let (ca, cp) = tube(10_000, 0.14);
+        let truth = 100.0 * a.iter().filter(|&&x| x < 500.0).count() as f64 / a.len() as f64;
+        let r = apoptosis_with_control(&a, &p, &ca, &cp, 99.0).unwrap();
+        assert_eq!((r.annexin_basis, r.pi_basis), (ThresholdBasis::ControlNegatives, ThresholdBasis::ControlNegatives));
+        assert!((r.quadrants.live - truth).abs() < 2.5, "live {:.1} %, truth {truth:.1} %", r.quadrants.live);
+        // the plain percentile of the same control is far off: that is what the check is for
+        assert!(control_threshold(&ca, 99.0).unwrap() > 5000.0 && r.annexin_threshold < 500.0);
     }
 
     #[test]

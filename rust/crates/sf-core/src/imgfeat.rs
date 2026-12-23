@@ -405,6 +405,14 @@ impl Default for FeatureSpec {
 
 const SHAPE: [&str; 8] = ["Area", "Intensity", "Mean", "CenterX", "CenterY", "Radial", "Eccentricity", "Diffusivity"];
 
+/// True for a feature that says where the object sits in the image frame (`<ch>-CenterX`, `<ch>-CenterY`), not
+/// what it looks like. Useful to gate on (an object cut by the frame edge); a classifier must not learn from it: it
+/// follows how the instrument framed each run, so it can tell donors or batches apart rather than cell types
+/// (2026-12-20, VCU epithelial cells: Ch4-CenterY was among the eight most useful features).
+pub fn is_position_feature(name: &str) -> bool {
+    name.ends_with("-CenterX") || name.ends_with("-CenterY")
+}
+
 /// Feature names for images with these channel names (without any prefix): `<ch>-Area`, ... then `Corr-<a>-<b>` and
 /// `dCOM-<a>-<b>` for every pair of channels.
 pub fn feature_names(channels: &[String], spec: &FeatureSpec) -> Vec<String> {
@@ -596,6 +604,8 @@ mod tests {
         let at = |n: &str| f[names.iter().position(|x| x == n).unwrap()];
         assert!((at("dCOM-A-B") - 5.0).abs() < 1e-9, "{}", at("dCOM-A-B"));
         assert!((at("A-CenterX") - 20.0).abs() < 1e-9 && (at("B-CenterY") - 24.0).abs() < 1e-9);
+        assert!(is_position_feature("A-CenterX") && is_position_feature("Ch4-CenterY"));
+        assert!(!is_position_feature("A-Area") && !is_position_feature("dCOM-A-B") && !is_position_feature("Corr-A-B"));
     }
 
     #[test]

@@ -127,6 +127,51 @@ impl App {
         Ok(out.trim_end().to_string())
     }
 
+    /// Make one population from a Boolean expression of others ([`sf_gating::expr`]) on each of `samples`. It is read
+    /// on `si` first, so a mistake in it is an error; other samples lacking a population are skipped and listed.
+    pub fn make_expression(&mut self, si: usize, samples: &[usize], parent: Option<Vec<String>>, text: &str, name: Option<&str>) -> Result<String, String> {
+        use sf_gating::expr;
+        let t = self.session.tree(si);
+        let e = expr::parse(text, &|n| expr::find_population(t, n)).map_err(|e| format!("the expression cannot be read: {e}"))?;
+        // by path from here on: a bare name may stand for another population on another sample
+        let words = expr::to_text(&e, &|n| t.path(n).map(|p| p.join("/")).unwrap_or_default());
+        let exact = expr::to_text(&e, &|n| format!("\"{}\"", t.path(n).map(|p| p.join("/")).unwrap_or_default().replace('"', "\"\"")));
+        let refs: Vec<Vec<String>> = expr::populations(&e).into_iter().filter_map(|n| t.path(n).ok()).collect();
+        let parent = parent.unwrap_or_else(|| default_parent(&refs));
+        let name = name.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| expr::to_text(&e, &|n| t.name(n).unwrap_or("?").to_string()));
+        let place = if parent.is_empty() { "All Events".to_string() } else { parent.join(" > ") };
+        let (mut out, mut skipped, mut done) = (format!("\"{name}\" = {words}\n"), Vec::new(), Vec::new());
+        for &s in samples {
+            let t = self.session.tree(s);
+            let names: Vec<&str> = parent.iter().map(String::as_str).collect();
+            let par = if parent.is_empty() { Some(GateTree::ROOT) } else { t.find(&names) };
+            let Some((par, e)) = par.zip(expr::parse(&exact, &|n| expr::find_population(t, n)).ok()) else {
+                if s == si {
+                    return Err(format!("sample {si} has no population {place}"));
+                }
+                skipped.push(self.session.sample(s).name.clone());
+                continue;
+            };
+            let n = match self.session.add_expression(s, par, &name, e) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.session.roll_back(&done);
+                    return Err(format!("sample {s} ({}): {e}. Nothing was made on any sample.", self.session.sample(s).name));
+                }
+            };
+            done.push(s);
+            let (c, of) = (self.session.count(s, n), self.session.count(s, par));
+            // a share of an empty parent is undefined: said so, never 0 %
+            let pct = if of > 0 { format!("{:.2}%", 100.0 * c as f64 / of as f64) } else { "no events in".to_string() };
+            out.push_str(&format!("Sample {s} ({}): {c} events ({pct} of {place})\n", self.session.sample(s).name));
+        }
+        if !skipped.is_empty() {
+            out.push_str(&format!("Skipped (populations missing): {}\n", skipped.join(", ")));
+        }
+        self.status = format!("Made \"{name}\" on {} sample(s). Ctrl+Z undoes it per sample.", done.len());
+        Ok(out.trim_end().to_string())
+    }
+
     pub(crate) fn boolean_window(&mut self, ctx: &egui::Context) {
         if !self.bool_dlg.open || self.session.samples().is_empty() {
             return;

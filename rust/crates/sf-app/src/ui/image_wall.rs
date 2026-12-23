@@ -238,14 +238,14 @@ impl App {
         match self.im_open_images(&Json::obj().with("path", Json::Str(p.display().to_string()))) {
             Ok(t) => self.status = t.lines().next().unwrap_or("").to_string(),
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 return;
             }
         }
         let si = self.session.samples().len() - 1;
         let _ = self.open_tab(si, GateTree::ROOT);
         if let Err(e) = self.open_image_wall(si, GateTree::ROOT) {
-            self.status = e;
+            self.fail(e);
         }
     }
 
@@ -255,20 +255,20 @@ impl App {
         match self.im_link(&Json::obj().with("sample", Json::num(si as f64)).with("path", Json::Str(dir.to_string()))) {
             Ok(t) => self.status = t.lines().next().unwrap_or("").to_string(),
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 return;
             }
         }
         if features {
             if let Err(e) = self.im_features(&Json::obj().with("samples", Json::Arr(vec![Json::num(si as f64)])).with("texture", Json::Bool(true))) {
-                self.status = e;
+                self.fail(e);
             }
         }
         if !self.session.windows.iter().any(|w| w.sample == si && w.node == GateTree::ROOT) {
             let _ = self.open_tab(si, GateTree::ROOT);
         }
         if let Err(e) = self.open_image_wall(si, GateTree::ROOT) {
-            self.status = e;
+            self.fail(e);
         }
     }
 

@@ -72,10 +72,8 @@ impl App {
         let refs: Vec<&str> = rep.path.iter().map(String::as_str).collect();
         let parent_path = &rep.path[..rep.path.len() - 1];
         match self.session.tree(t).find(&refs) {
-            Some(tn) => match self.session.synced_group(t, tn) {
-                Some(g) => Err(format!("not applied: this gate moves together in every sample of '{g}' (synced), so an adapted shape would be copied to all of them")),
-                None => self.session.edit_gate(t, tn, moved).map(|_| ()),
-            },
+            // its own position: the samples that share the gate keep theirs
+            Some(tn) => self.session.only_here(|s| s.edit_gate(t, tn, moved)).map(|_| ()),
             None => {
                 let pr: Vec<&str> = parent_path.iter().map(String::as_str).collect();
                 let p = if pr.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(t).find(&pr) };

@@ -99,7 +99,9 @@ impl App {
         let fit = fit_dose_response(&xs, &ys, model, 0.95)?;
         let p = &fit.params;
         let mut out = format!("Dose-response of {what}: {} sample(s), {} fit (Ritz et al. 2015 parameterisation), least squares.\n", xs.len(), model.label());
-        let names = ["b (slope)", "c (plateau at high dose)", "d (plateau at zero dose)", "e (inflection dose)", "g (asymmetry)"];
+        // the curve runs from d to c with rising dose when b > 0, from c to d when b < 0
+        let (c_name, d_name) = if p[0] < 0.0 { ("c (plateau at zero dose)", "d (plateau at high dose)") } else { ("c (plateau at high dose)", "d (plateau at zero dose)") };
+        let names = ["b (slope)", c_name, d_name, "e (inflection dose)", "g (asymmetry)"];
         for j in 0..p.len() {
             out.push_str(&format!("  {:<26} {:>12}  SE {}\n", names[j], g(p[j]), g(fit.se[j])));
         }

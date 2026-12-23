@@ -91,6 +91,8 @@ pub struct Trained {
     pub secs: f64,
     /// True when stopped early by the cancel flag (the best weights so far are kept).
     pub cancelled: bool,
+    /// The classes whose validation images are whole held-out groups (samples); the others were split by image.
+    pub val_by_group: Vec<usize>,
 }
 
 fn device() -> Device {
@@ -125,6 +127,49 @@ pub fn split(y: &[usize], k: usize, share: f64, seed: u64) -> (Vec<usize>, Vec<u
     (tr, va)
 }
 
+/// A seeded split that holds out whole groups (samples, donors): `(train, validation, classes split by group)`.
+/// For each class with images from two or more groups, whole groups are held out, in a seeded order, until at
+/// least `share` of the class's images are; at least one group is held out and at least one kept. A class whose
+/// images all come from one group cannot be split this way: it is split by image as [`split`] does, and its index
+/// is left out of the third value. Cells of one sample or donor resemble each other more than cells of another, so a
+/// validation set drawn from the training samples overstates accuracy on new ones (2026-12-20, VCU epithelial
+/// cells: 88% by image, 67% on donors never trained on).
+pub fn split_groups(y: &[usize], groups: &[usize], k: usize, share: f64, seed: u64) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut rng = Rng::new(seed ^ 0x6B0F);
+    let (mut tr, mut va, mut by_group) = (Vec::new(), Vec::new(), Vec::new());
+    for c in 0..k {
+        let idx: Vec<usize> = (0..y.len()).filter(|&i| y[i] == c).collect();
+        let mut gs: Vec<usize> = idx.iter().map(|&i| groups[i]).collect();
+        gs.sort_unstable();
+        gs.dedup();
+        if share <= 0.0 || gs.len() < 2 {
+            let one: Vec<usize> = idx.iter().map(|_| 0).collect();
+            let (t, v) = split(&one, 1, share, seed.wrapping_add(c as u64));
+            tr.extend(t.into_iter().map(|q| idx[q]));
+            va.extend(v.into_iter().map(|q| idx[q]));
+            continue;
+        }
+        shuffle(&mut gs, &mut rng);
+        let want = (idx.len() as f64 * share).round().max(1.0) as usize;
+        let mut held = Vec::new();
+        let mut n = 0;
+        for &g in &gs[..gs.len() - 1] {
+            if n >= want {
+                break;
+            }
+            held.push(g);
+            n += idx.iter().filter(|&&i| groups[i] == g).count();
+        }
+        for &i in &idx {
+            if held.contains(&groups[i]) { va.push(i) } else { tr.push(i) }
+        }
+        by_group.push(c);
+    }
+    tr.sort_unstable();
+    va.sort_unstable();
+    (tr, va, by_group)
+}
+
 fn shuffle(v: &mut [usize], rng: &mut Rng) {
     for i in (1..v.len()).rev() {
         let j = rng.below(i + 1);
@@ -155,6 +200,12 @@ fn argmax(row: &[f32]) -> usize {
 /// Train a network on `data` with labels `y` (0..classes.len()). `progress` is called after every epoch; set
 /// `cancel` to stop after the current batch (the best weights so far are kept).
 pub fn train(data: &Prepared, y: &[usize], classes: &[String], spec: &TrainSpec, progress: &dyn Fn(&Epoch), cancel: &AtomicBool) -> Result<Trained, String> {
+    train_grouped(data, y, None, classes, spec, progress, cancel)
+}
+
+/// [`train`] with each image's group (sample, donor): with `groups`, validation holds out whole groups
+/// ([`split_groups`]); [`Trained::val_by_group`] lists the classes split that way.
+pub fn train_grouped(data: &Prepared, y: &[usize], groups: Option<&[usize]>, classes: &[String], spec: &TrainSpec, progress: &dyn Fn(&Epoch), cancel: &AtomicBool) -> Result<Trained, String> {
     let k = classes.len();
     if k < 2 {
         return Err("two classes at least are needed".into());
@@ -169,7 +220,16 @@ pub fn train(data: &Prepared, y: &[usize], classes: &[String], spec: &TrainSpec,
         return Err(format!("class {} has fewer than 2 images", classes[c]));
     }
     let t0 = std::time::Instant::now();
-    let (tr, va) = split(y, k, spec.val_share, spec.seed);
+    if let Some(g) = groups.filter(|g| g.len() != y.len()) {
+        return Err(format!("{} groups for {} images", g.len(), y.len()));
+    }
+    let (tr, va, val_by_group) = match groups {
+        Some(g) => split_groups(y, g, k, spec.val_share, spec.seed),
+        None => {
+            let (t, v) = split(y, k, spec.val_share, spec.seed);
+            (t, v, Vec::new())
+        }
+    };
     if tr.len() < 2 {
         return Err("too few training images".into());
     }
@@ -261,7 +321,7 @@ pub fn train(data: &Prepared, y: &[usize], classes: &[String], spec: &TrainSpec,
             conf[y[i]][argmax(p)] += 1;
         }
     }
-    Ok(Trained { model, curve, best_epoch, val_confusion: conf, n_train: tr.len(), n_val: va.len(), val_index: va, backend: BACKEND.into(), secs: t0.elapsed().as_secs_f64(), cancelled })
+    Ok(Trained { model, curve, best_epoch, val_confusion: conf, n_train: tr.len(), n_val: va.len(), val_index: va, backend: BACKEND.into(), secs: t0.elapsed().as_secs_f64(), cancelled, val_by_group })
 }
 
 fn record(net: Net) -> Result<Vec<u8>, String> {
@@ -398,6 +458,26 @@ mod tests {
         assert_eq!(tr.len() + va.len(), 50);
         assert_eq!(split(&y, 2, 0.2, 3), (tr.clone(), va.clone()));
         assert_ne!(split(&y, 2, 0.2, 4).1, va);
+    }
+
+    #[test]
+    fn a_group_split_holds_out_whole_groups_and_falls_back_for_a_class_of_one_group() {
+        // class 0: groups 0..5 of 10 images each; class 1: all 30 images in group 9
+        let mut y = vec![0usize; 50];
+        let mut g: Vec<usize> = (0..50).map(|i| i / 10).collect();
+        y.extend(vec![1usize; 30]);
+        g.extend(vec![9usize; 30]);
+        let (tr, va, by) = split_groups(&y, &g, 2, 0.2, 3);
+        assert_eq!(by, vec![0]);
+        assert_eq!(tr.len() + va.len(), 80);
+        let held: std::collections::BTreeSet<usize> = va.iter().filter(|&&i| y[i] == 0).map(|&i| g[i]).collect();
+        assert_eq!(held.len(), 1, "20% of 50 = 10 images = one whole group");
+        assert!(tr.iter().all(|&i| y[i] == 1 || !held.contains(&g[i])), "no held-out group is trained on");
+        assert_eq!(va.iter().filter(|&&i| y[i] == 1).count(), 6, "the one-group class is split by image");
+        assert_eq!(split_groups(&y, &g, 2, 0.2, 3), (tr, va, by));
+        // never every group: two groups and a share of 0.9 still keep one
+        let (tr2, va2, _) = split_groups(&[0, 0, 0, 0, 1, 1], &[0, 0, 1, 1, 2, 2], 2, 0.9, 1);
+        assert!(tr2.iter().any(|&i| i < 4) && va2.iter().any(|&i| i < 4));
     }
 
     #[test]

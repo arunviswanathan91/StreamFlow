@@ -1340,12 +1340,12 @@ fn ctrl_arrows_nudge_the_selected_gate_by_a_fraction_of_the_axis_and_each_nudge_
     let before = gate_of(&app, g);
     // nothing selected: says so and changes nothing
     app.session.selected = None;
-    app.nudge_gate(w, 0.02, 0.0);
+    app.nudge_gate(w, 0.02, 0.0, 0.0);
     assert!(app.status.contains("Select a gate"), "{}", app.status);
     assert_eq!(gate_of(&app, g), before);
     app.session.selected = Some((0, g));
     let r = app.ws.graphs[&w].range.unwrap();
-    app.nudge_gate(w, 0.02, -0.004);
+    app.nudge_gate(w, 0.02, -0.004, 1.0);
     let after = gate_of(&app, g);
     for (a, b) in after.xs.iter().zip(&before.xs) {
         assert!((a - b - 0.02 * (r.x1 - r.x0)).abs() < 1e-9);
@@ -2269,7 +2269,7 @@ fn every_plot_kind_draws_on_screen_and_exports_and_the_histogram_unit_follows_th
         assert_eq!(crate::figure::validate_pdf(&crate::figure::to_pdf(&[fig], "k")), Ok(1), "{kind:?}");
     }
     // the histogram's Y unit is what the option says, on screen and in the export
-    app.session.window_mut(w).unwrap().kind = PlotKind::Histogram;
+    app.session.window_mut(w).unwrap().kind = crate::density::PlotKind::Histogram;
     for y in HistY::ALL {
         app.ws.graphs.get_mut(&w).unwrap().plot.hist_y = y;
         settle(&mut app, &ctx);
@@ -2325,7 +2325,7 @@ fn a_layout_tile_carries_its_plot_kind_and_style_into_the_batch_pdf() {
     // switch the same tile to a histogram with a count axis
     {
         let t = app.lay.ed.doc.tile_mut(id).unwrap();
-        t.kind = PlotKind::Histogram;
+        t.kind = crate::density::PlotKind::Histogram;
         t.style.hist_y = HistY::Count;
     }
     app.editor_run_batch(None).unwrap();
@@ -2654,7 +2654,7 @@ fn a_gate_drawn_in_one_sample_appears_in_all_and_editing_it_shows_an_edited_sign
     let n2 = app.session.tree(2).find(&["Lymph"]).unwrap();
     let mut moved = gate_of_sample(&app, 2, n2);
     moved.xs.iter_mut().for_each(|v| *v += 10_000.0);
-    app.session.edit_gate(2, n2, moved).unwrap();
+    app.session.only_here(|s| s.edit_gate(2, n2, moved)).unwrap();
     assert!(app.session.gate_owner(2, n2).unwrap().edited);
     assert!(!app.session.gate_owner(0, g).unwrap().edited);
     // hop to sample 2 and draw: the plot labels the gate as edited (a frame with the label must render)
@@ -4496,6 +4496,7 @@ fn snapshots() {
             "-selected" => app.pb.sel = app.pb.markers.iter().position(|m| m.name == "CD25"),
             "-spread" => app.pb.show_spread = true,
             "-edit" => app.pb.edit_cyt = true,
+            "-rows" => app.pb.result = None, // before any suggestion
             "-alts" => {
                 let i = app.pb.markers.iter().position(|m| m.name == "CD25").unwrap_or(0);
                 ctx.memory_mut(|m| m.open_popup(egui::Id::new(("pb_alts", i))));
@@ -5739,7 +5740,10 @@ fn fresh_run_fixes_gate_copies_panels_stacked_n_spillover_signs_and_control_tube
     // applied to all samples, the gate belongs to them: an edit reaches every copy unless asked otherwise (ALTRA-22)
     let one = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":120000,"x_max":200000,"only_this_sample":true}"#);
     assert!(one.text.contains("Only sample 0 changed"), "{}", one.text);
-    let all = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":130000,"x_max":200000}"#);
+    // sample 0 has its own position now, so a plain edit there stays there and says how to reach the rest
+    let own = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":125000,"x_max":200000}"#);
+    assert!(own.text.contains("Only sample 0 changed") && own.text.contains("all_samples true"), "{}", own.text);
+    let all = run(&mut app, "edit_gate", r#"{"sample":0,"population":["Big"],"x_min":130000,"x_max":200000,"all_samples":true}"#);
     assert!(all.text.contains("on its 2 other member(s)"), "{}", all.text);
     let g0 = app.session.gate_of(0, app.session.tree(0).find(&["Big"]).unwrap()).unwrap();
     assert!((1..3).all(|s| app.session.gate_of(s, app.session.tree(s).find(&["Big"]).unwrap()).as_ref() == Some(&g0)), "the copies moved with it");
@@ -8162,6 +8166,10 @@ fn ask_before_each_change_holds_an_agents_changes_until_the_user_decides() {
     assert!(!look.is_error && look.data.is_some(), "a look goes ahead, with its numbers: {}", look.text);
     assert!(app.session.tree(0).find(&["Cells"]).is_none(), "nothing changed before the user decided");
     assert_eq!(app.pending_proposals(), 1);
+    // the window waits behind the badge until it is opened
+    assert!(!app.proposals.shown && drawn_text(&frame(&mut app, &ctx)).iter().any(|t| t == "1 waiting"));
+    app.proposals.shown = true;
+    frame(&mut app, &ctx); // a new window is measured in its first frame and drawn in the next
     let text = drawn_text(&frame(&mut app, &ctx));
     assert!(text.iter().any(|t| t == "An AI agent asks to make a change") && text.iter().any(|t| t == "Accept") && text.iter().any(|t| t.contains("test-agent 1.0")), "{text:?}");
     // the agent's server asks; the user accepts; the next ask returns the command's own answer
@@ -8234,21 +8242,21 @@ fn the_range_gate_dialog_shows_the_count_before_the_gate_is_made_refuses_bad_set
 }
 
 #[test]
-fn a_waiting_change_can_go_to_the_activity_panel_and_its_window_can_be_closed_until_the_next_one() {
+fn a_waiting_change_stays_behind_its_badge_and_can_go_to_the_activity_panel() {
     let ctx = egui::Context::default();
     let mut app = app_with_sample();
     app.set_ask_first(true);
     app.maybe_hold("create_gate", &j(CELLS), None, Some("test-agent 1.0".into())).expect("held");
     let two = |app: &mut App| { frame(app, &ctx); drawn_text(&frame(app, &ctx)) };
     let title = |t: &Vec<String>| t.iter().any(|t| t == "An AI agent asks to make a change");
-    let text = two(&mut app);
-    assert!(title(&text) && text.iter().any(|t| t == "Review in the Activity panel") && text.iter().any(|t| t == "1 waiting"), "{text:?}");
-    // closed with its x: the window goes, the change still waits (badge), until a newer change arrives
-    app.proposals.closed_at = Some(1);
+    // it never opens over the graphs by itself: the badge says a change waits
     let text = two(&mut app);
     assert!(!title(&text) && text.iter().any(|t| t == "1 waiting"), "{text:?}");
+    app.proposals.shown = true;
+    let text = two(&mut app);
+    assert!(title(&text) && text.iter().any(|t| t == "Review in the Activity panel") && text.iter().any(|t| t == "1 waiting"), "{text:?}");
     app.maybe_hold("rename_population", &j(r#"{"population":["Cells"],"new_name":"X"}"#), None, None).unwrap();
-    assert!(title(&two(&mut app)), "a newer change shows the window again");
+    assert!(title(&two(&mut app)), "an open window stays open for the next change");
     // "Review in the Activity panel": no window; the cards, with Accept, are in the Activity panel
     app.proposals.docked = true;
     app.open_activity(None);
@@ -8923,7 +8931,7 @@ fn the_dose_response_tab_shows_fit_dose_response_numbers() {
     // nothing to fit yet: the button says why
     assert_eq!(app.assays_reason(), Some("Give the doses first"));
     let text = drawn_text(&assays_settle(&mut app, &ctx));
-    assert!(text.iter().any(|t| t == "Give a dose per sample (or an FCS keyword) and press Fit."), "{text:?}");
+    assert!(text.iter().any(|t| t == "Give the doses first"), "{text:?}");
     assert_eq!(app.numeric_keywords(), vec!["DOSE".to_string()]);
     app.assays.tab = ATab::Dose;
     app.assays.dose_kw = Some("DOSE".into());
@@ -10123,6 +10131,8 @@ fn the_panel_builder_suggests_names_adds_every_kind_of_row_and_keeps_panels() {
     let d = r.assign[0].clone().unwrap();
     assert_eq!(crate::web_search::query(&["CD3"], &d, &app.pb.species), format!("anti-human CD3 {d} antibody"));
     // typing suggests from the antigen table, with what each marks
+    // the bar with icons only: with names the rows wrap and the suggestions lie below this window, a scroll away
+    app.nav_expanded = false;
     let ctx = egui::Context::default();
     let _ = assays_settle(&mut app, &ctx);
     ctx.data_mut(|m| m.insert_temp(egui::Id::new("pb_add_text"), "treg".to_string()));
@@ -10283,4 +10293,1041 @@ fn the_panel_builder_switches_species() {
     assert!(r.unplaced.iter().any(|(u, why)| *u == k && why == "no selected vendor sells it conjugated"));
     crate::dye_library::set_override(None);
     crate::antibody_products::set_override(None);
+}
+
+/// A reply to a gating change carries Undo, which takes back every sample the action touched; a problem is marked
+/// as one and is gone once another action reports.
+#[test]
+fn the_status_line_offers_undo_for_a_gating_change_and_marks_problems() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    frame(&mut app, &ctx);
+    app.run_tool("create_gate", &j(CELLS));
+    app.status = "Gate added.".into();
+    frame(&mut app, &ctx);
+    let seq = app.status_undo().expect("the reply offers Undo");
+    assert!(drawn_text(&frame(&mut app, &ctx)).iter().any(|t| t == "Undo"));
+    assert_eq!(app.session.undo_since(seq), 1);
+    assert!(app.session.tree(0).find(&["Cells"]).is_none() && app.status_undo().is_none(), "nothing left to take back");
+    app.fail("Could not do it");
+    let text = drawn_text(&frame(&mut app, &ctx));
+    assert!(app.status_is_problem() && text.iter().any(|t| t == "Close") && !text.iter().any(|t| t == "Undo"), "{text:?}");
+    app.status = "Saved.".into();
+    frame(&mut app, &ctx);
+    assert!(!app.status_is_problem() && app.status_undo().is_none(), "a reply that is no gating change has no Undo");
+}
+
+/// Approving clusters again gives the population its new events and keeps the gates drawn below it.
+#[test]
+fn approving_a_population_again_keeps_the_gates_below_it() {
+    let mut app = app_with_sample();
+    let root = GateTree::ROOT;
+    let a = app.session.add_index_populations(0, root, vec![("Tregs".into(), (0..500).collect())]).unwrap()[0];
+    let below = app.session.add_index_populations(0, a, vec![("Bright".into(), (0..100).collect())]).unwrap()[0];
+    let b = app.session.add_index_populations(0, root, vec![("Tregs".into(), (0..300).collect())]).unwrap()[0];
+    assert_eq!(a, b);
+    assert!(app.session.tree(0).is_alive(below) && app.session.count(0, b) == 300 && app.session.count(0, below) == 100);
+    assert!(app.session.undo(0) && app.session.count(0, a) == 500, "one step takes it back");
+}
+
+#[test]
+fn the_inspector_says_how_far_a_gate_can_be_trusted() {
+    let mut app = app_with_sample();
+    app.run_tool("create_gate", &j(CELLS));
+    let r = app.review_report(0, &["Cells".to_string()]).unwrap();
+    let lines = super::graph_area::trust_lines(&r, &|s| format!("s{s}"));
+    assert!(lines[0].1.starts_with("Moving the edge by 1 %") && lines[1].1.contains("Too few samples"), "{lines:?}");
+    let mut odd = r.clone();
+    odd.freqs = vec![(0, 50.0, 0.1), (1, 51.0, 0.6), (2, 20.0, -9.0), (3, 50.5, 0.3)];
+    assert_eq!(super::graph_area::trust_lines(&odd, &|s| format!("s{s}"))[1], (false, "Differs strongly from the other samples: s2.".to_string()));
+}
+
+// ---- the Workstation's linked parts (linked.rs) ------------------------------------------------------------
+
+/// Three samples with "Cells" (a rectangle on FSC / SSC) and "Low" (an interval on CD3) below it, All Events and Cells open on sample 1.
+fn app_linked(ctx: &egui::Context) -> (App, u64, u64) {
+    let mut app = app_with_sample();
+    for (k, name) in ["u.fcs", "v.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(20 + k as u64);
+        let events = (0..2500).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (rng.next_f64() * 20_000.0) as f32, (rng.next_f64() * 20_000.0) as f32]).collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    }
+    for s in 0..3 {
+        let r = app.run_tool("create_gate", &j(&format!(r#"{{"sample":{s},"parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":40000,"x_max":160000,"y_min":20000,"y_max":80000}}"#)));
+        assert!(!r.is_error, "{}", r.text);
+        let r = app.run_tool("create_gate", &j(&format!(r#"{{"sample":{s},"parent":["Cells"],"name":"Low","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":90000}}"#)));
+        assert!(!r.is_error, "{}", r.text);
+    }
+    app.session.windows.clear();
+    app.ws.tree_sample = 0;
+    let cells = app.session.tree(0).find(&["Cells"]).unwrap();
+    let b = app.open_tab(0, cells).unwrap();
+    let a = app.open_tab(0, GateTree::ROOT).unwrap();
+    app.set_dock(super::docks::Side::Left, true);
+    settle(&mut app, ctx);
+    (app, a, b)
+}
+
+/// Where a text is drawn in the left panel.
+fn left_text(app: &mut App, ctx: &egui::Context, text: &str) -> Pos2 {
+    fn walk(s: &egui::Shape, text: &str, out: &mut Vec<Pos2>) {
+        match s {
+            egui::Shape::Text(t) if t.galley.text() == text => out.push(t.pos + t.galley.size() * 0.5),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, text, out)),
+            _ => {}
+        }
+    }
+    let o = frame(app, ctx);
+    let mut at = Vec::new();
+    o.shapes.iter().for_each(|s| walk(&s.shape, text, &mut at));
+    at.into_iter().filter(|p| p.x < 340.0).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or_else(|| panic!("'{text}' is not in the left panel"))
+}
+
+fn at_rest(app: &mut App, ctx: &egui::Context, frames: usize) {
+    for _ in 0..frames {
+        pointer(app, ctx, vec![]);
+    }
+}
+
+#[test]
+fn a_click_in_the_samples_list_moves_its_graphs_and_leaves_graphs_of_other_samples() {
+    let ctx = egui::Context::default();
+    let (mut app, a, b) = app_linked(&ctx);
+    let other = app.open_tab(2, GateTree::ROOT).unwrap();
+    app.session.selected = app.session.tree(0).find(&["Cells"]).map(|n| (0, n));
+    let p = left_text(&mut app, &ctx, "u");
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
+    pointer(&mut app, &ctx, vec![button(p, true)]);
+    pointer(&mut app, &ctx, vec![button(p, false)]);
+    let of = |app: &App, id| app.session.window(id).unwrap().sample;
+    assert_eq!((of(&app, a), of(&app, b), of(&app, other), app.ws.tree_sample), (1, 1, 2, 1));
+    assert_eq!(app.session.selected, app.session.tree(1).find(&["Cells"]).map(|n| (1, n)), "the same population stays selected");
+}
+
+#[test]
+fn holding_a_sample_shows_it_until_release_and_leaves_no_trace() {
+    let ctx = egui::Context::default();
+    let (mut app, a, b) = app_linked(&ctx);
+    let (sel, range, journal, seq) = (app.session.selected, app.ws.graphs[&a].range, app.journal.len(), app.session.undo_seq());
+    let p = left_text(&mut app, &ctx, "u");
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
+    pointer(&mut app, &ctx, vec![button(p, true)]);
+    assert!(!app.peeking(), "a press is not yet a hold");
+    at_rest(&mut app, &ctx, 12);
+    assert!(app.peeking());
+    assert_eq!((app.session.window(a).unwrap().sample, app.session.window(b).unwrap().sample, app.ws.tree_sample), (1, 1, 1));
+    assert_eq!(app.ws.graphs[&a].range, range, "the same view, to compare by eye");
+    assert!(drawn_text(&frame(&mut app, &ctx)).iter().any(|t| t == "Showing u while you hold. Release to return to t."));
+    pointer(&mut app, &ctx, vec![button(p, false)]);
+    settle(&mut app, &ctx);
+    assert!(!app.peeking());
+    assert_eq!((app.session.window(a).unwrap().sample, app.session.window(b).unwrap().sample, app.ws.tree_sample), (0, 0, 0));
+    assert_eq!((app.session.selected, app.ws.graphs[&a].range, app.journal.len(), app.session.undo_seq()), (sel, range, journal, seq));
+}
+
+#[test]
+fn resting_on_a_population_lights_it_on_the_graphs_above_it_only() {
+    let ctx = egui::Context::default();
+    let (mut app, a, b) = app_linked(&ctx);
+    app.ws.linked.lit_off = false;
+    let low = app.session.tree(0).find(&["Cells", "Low"]).unwrap();
+    let c = app.open_tab(0, low).unwrap();
+    settle(&mut app, &ctx);
+    let journal = app.journal.len();
+    let p = left_text(&mut app, &ctx, "Low");
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
+    at_rest(&mut app, &ctx, 2);
+    assert_eq!(app.ws.linked.lit, None, "passing over lights nothing");
+    at_rest(&mut app, &ctx, 10);
+    assert_eq!(app.ws.linked.lit, Some((0, low)));
+    let lit = |app: &App, id| app.lit_on(app.session.window(id).unwrap());
+    assert_eq!((lit(&app, a), lit(&app, b), lit(&app, c)), (Some(low), Some(low), None));
+    assert!(app.ws.graphs[&a].lit.is_some() && app.ws.graphs[&c].lit.is_none(), "and it was drawn");
+    app.session.window_mut(b).unwrap().kind = crate::density::PlotKind::Histogram;
+    at_rest(&mut app, &ctx, 3);
+    let g = &app.ws.graphs[&b];
+    let Some((_, super::graph::Lit::Curve(part))) = &g.lit else { panic!("a histogram shows the share as a curve") };
+    let whole = g.curve.as_ref().unwrap();
+    assert!(part.heights.iter().zip(&whole.heights).all(|(p, w)| *p <= w + 1e-9) && part.heights.iter().any(|h| *h > 0.1));
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(900.0, 500.0))]);
+    at_rest(&mut app, &ctx, 1);
+    assert_eq!(app.ws.linked.lit, None);
+    assert_eq!(app.journal.len(), journal, "pointing is not a step of the analysis");
+    app.ws.linked.lit_off = true;
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
+    at_rest(&mut app, &ctx, 12);
+    assert_eq!(app.ws.linked.lit, None, "switched off in the View menu");
+}
+
+#[test]
+fn the_percentages_beside_a_dragged_gate_are_those_the_tree_shows_after_release() {
+    let ctx = egui::Context::default();
+    let (mut app, a, _) = app_linked(&ctx);
+    let (cells, low) = (app.session.tree(0).find(&["Cells"]).unwrap(), app.session.tree(0).find(&["Cells", "Low"]).unwrap());
+    app.session.selected = Some((0, cells));
+    settle(&mut app, &ctx);
+    let pct = |app: &mut App, n, up| 100.0 * app.session.count(0, n) as f64 / app.session.count(0, up) as f64;
+    let was = (pct(&mut app, cells, GateTree::ROOT), pct(&mut app, low, cells));
+    let r = app.ws.graphs[&a].plot_rect.unwrap();
+    let map = super::graph::Mapper { rect: r, range: app.ws.graphs[&a].range.unwrap() };
+    let g = gate_of(&app, cells);
+    let (x, y) = (g.xs.iter().cloned().fold(f64::INFINITY, f64::min), (g.ys[0] + g.ys[1]) / 2.0);
+    let (from, to) = (map.to_screen((x, y)), map.to_screen((x, y)) + egui::vec2(r.width() * 0.12, 0.0));
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+    pointer(&mut app, &ctx, vec![button(from, true)]);
+    for k in 1..=4 {
+        pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
+    }
+    let w = app.session.window(a).unwrap().clone();
+    let (rows, part) = app.moving_rows(a, &w).expect("a gate is being dragged");
+    assert!(!part, "every event is counted on a small file");
+    let shown = drawn_text(&frame(&mut app, &ctx));
+    assert!(shown.contains(&format!("{:.1}", rows[0].2)), "the samples list follows: {shown:?}");
+    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["Cells", "Low"]);
+    assert!((rows[0].1 - was.0).abs() < 1e-9 && (rows[1].1 - was.1).abs() < 1e-9);
+    pointer(&mut app, &ctx, vec![button(to, false)]);
+    settle(&mut app, &ctx);
+    let now = (pct(&mut app, cells, GateTree::ROOT), pct(&mut app, low, cells));
+    assert!((now.0 - was.0).abs() > 1.0, "the gate changed: {was:?} {now:?}");
+    assert!((rows[0].2 - now.0).abs() < 1e-9 && (rows[1].2 - now.1).abs() < 1e-9, "{rows:?} {now:?}");
+    let w = app.session.window(a).unwrap().clone();
+    assert!(app.moving_rows(a, &w).is_none());
+}
+
+#[test]
+fn quick_nudges_are_one_undo_step_that_names_itself_and_an_open_end_stays() {
+    let ctx = egui::Context::default();
+    let (mut app, _, b) = app_linked(&ctx);
+    let low = app.session.tree(0).find(&["Cells", "Low"]).unwrap();
+    app.session.window_mut(b).unwrap().kind = crate::density::PlotKind::Histogram;
+    app.ws.graphs.get_mut(&b).unwrap().refit = true;
+    app.ws.tab = Tab::Graph(b);
+    settle(&mut app, &ctx);
+    app.session.selected = Some((0, low));
+    let before = gate_of(&app, low);
+    let steps = app.session.undo_steps_after(0, 0);
+    for k in 0..4 {
+        app.nudge_gate(b, 0.02, 0.0, 10.0 + 0.2 * k as f64);
+    }
+    let after = gate_of(&app, low);
+    assert_eq!(after.xs[0], before.xs[0], "the end below every event stays");
+    assert!(after.xs[1] > before.xs[1]);
+    assert_eq!(app.session.undo_steps_after(0, 0), steps + 1);
+    settle(&mut app, &ctx);
+    assert_eq!(app.undo_name(0, false).as_deref(), Some("Moved 'Low'"));
+    app.nudge_gate(b, 0.02, 0.0, 20.0);
+    assert_eq!(app.session.undo_steps_after(0, 0), steps + 2, "after a pause it is a new step");
+    settle(&mut app, &ctx);
+    app.do_undo(0);
+    assert_eq!(app.status, "Undone: Moved 'Low'.");
+    assert_eq!(gate_of(&app, low), after);
+    settle(&mut app, &ctx);
+    app.do_undo(0);
+    assert_eq!(gate_of(&app, low), before);
+    assert_eq!(app.undo_name(0, true).as_deref(), Some("Moved 'Low'"));
+    settle(&mut app, &ctx);
+    app.do_redo(0);
+    assert_eq!((app.status.as_str(), gate_of(&app, low)), ("Redone: Moved 'Low'.", after));
+    settle(&mut app, &ctx);
+    assert_eq!(app.undo_name(0, false).as_deref(), Some("Moved 'Low'"), "a step done again keeps its name");
+}
+
+/// Pictures of the linked parts on real files: `SF_SNAPSHOT_DIR=<folder> cargo test ... linked_pictures -- --ignored`
+#[test]
+#[ignore]
+fn linked_pictures() {
+    let dir = sf_fcs::test_assets().join("Treg-exp01");
+    if !dir.join("TREG_G1-1_014.fcs").exists() {
+        eprintln!("SKIPPED: Treg-exp01 missing");
+        return;
+    }
+    let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
+    std::fs::create_dir_all(&out).unwrap();
+    for dark in [false, true] {
+        let ctx = egui::Context::default();
+        let mut snap = super::snapshot::Snapshotter::default();
+        let mut app = App::new();
+        app.ws.linked.lit_off = false;
+        app.theme_choice = if dark { theme::Choice::Dark } else { theme::Choice::Light };
+        app.load_files(&["TREG_G1-1_014.fcs", "TREG_G1-2_015.fcs", "TREG_G2-1_018.fcs"].iter().map(|f| dir.join(f)).collect::<Vec<_>>());
+        for s in 0..3 {
+            for g in [
+                r#""parent":[],"name":"Cells","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":50000,"x_max":240000,"y_min":10000,"y_max":200000"#,
+                r#""parent":["Cells"],"name":"Singlets","type":"rectangle","x_channel":"FSC-A","y_channel":"FSC-W","x_min":60000,"x_max":200000,"y_min":70000,"y_max":130000"#,
+                r#""parent":["Cells","Singlets"],"name":"Small","type":"interval","x_channel":"SSC-A","x_min":0,"x_max":60000"#,
+            ] {
+                let r = app.run_tool("create_gate", &j(&format!("{{\"sample\":{s},{g}}}")));
+                assert!(!r.is_error, "{}", r.text);
+            }
+        }
+        app.session.windows.clear();
+        let cells = app.session.tree(0).find(&["Cells"]).unwrap();
+        let singlets = app.session.tree(0).find(&["Cells", "Singlets"]).unwrap();
+        let small = app.session.tree(0).find(&["Cells", "Singlets", "Small"]).unwrap();
+        for (n, x, y) in [(cells, "FSC-A", "FSC-W"), (singlets, "SSC-A", "FSC-A")] {
+            let id = app.open_tab(0, n).unwrap();
+            let (xs, ys) = (app.session.default_scale_of(0, x), app.session.default_scale_of(0, y));
+            let w = app.session.window_mut(id).unwrap();
+            (w.x_chan, w.y_chan, w.x_scale, w.y_scale) = (x.into(), y.into(), xs, ys);
+            if n == singlets {
+                w.kind = crate::density::PlotKind::Histogram;
+            }
+        }
+        let root = app.open_tab(0, GateTree::ROOT).unwrap();
+        app.set_dock(super::docks::Side::Left, true);
+        app.session.selected = Some((0, small));
+        let mut t = 1.0;
+        let mut run = |app: &mut App, events: Vec<egui::Event>, name: Option<&str>| {
+            t += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0))), time: Some(t), events, ..Default::default() };
+            let o = ctx.run(input, |c| app.show(c));
+            snap.update(&o.textures_delta);
+            if let Some(n) = name {
+                let file = out.join(format!("linked-{n}-{}.png", if dark { "dark" } else { "light" }));
+                super::snapshot::write_png(&file, 1440, 900, &snap.render(&ctx, &o, 1440, 900)).unwrap();
+            }
+            o
+        };
+        let find = |o: &egui::FullOutput, text: &str| {
+            o.shapes.iter().filter_map(|s| match &s.shape { egui::Shape::Text(t) if t.galley.text() == text && t.pos.x < 340.0 => Some(t.pos + t.galley.size() * 0.5), _ => None }).next().unwrap_or_else(|| panic!("no {text}"))
+        };
+        for _ in 0..5 {
+            run(&mut app, vec![], None);
+        }
+        let o = run(&mut app, vec![], None);
+        let p = find(&o, "Small");
+        run(&mut app, vec![egui::Event::PointerMoved(p)], None);
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            run(&mut app, vec![], None);
+        }
+        eprintln!("lighting three graphs, 8 frames: {:?}", started.elapsed());
+        run(&mut app, vec![], Some("lit"));
+        app.session.selected = Some((0, cells));
+        let g = gate_of(&app, cells);
+        let map = super::graph::Mapper { rect: app.ws.graphs[&root].plot_rect.unwrap(), range: app.ws.graphs[&root].range.unwrap() };
+        let a = map.to_screen((g.xs[0].min(g.xs[1]), (g.ys[0] + g.ys[1]) / 2.0));
+        run(&mut app, vec![egui::Event::PointerMoved(a)], None);
+        run(&mut app, vec![button(a, true)], None);
+        let started = std::time::Instant::now();
+        for k in 1..=5 {
+            run(&mut app, vec![egui::Event::PointerMoved(a + egui::vec2(12.0 * k as f32, 0.0))], None);
+        }
+        eprintln!("dragging, 5 frames: {:?}", started.elapsed());
+        run(&mut app, vec![], Some("moving"));
+        run(&mut app, vec![button(a + egui::vec2(60.0, 0.0), false)], None);
+        run(&mut app, vec![], None);
+    }
+}
+
+// ---- finding the way, one shared gate, questions to the cells (explore.rs, shared.rs, asks.rs) ------------------
+
+/// Three samples sharing "Cells" (a rectangle) and "Low" (a range of FSC in it), both drawn on sample t; All Events (a)
+/// and Cells (b) are open on it.
+fn app_shared(ctx: &egui::Context) -> (App, u64, u64) {
+    let mut app = app_with_sample();
+    for (k, name) in ["u.fcs", "v.fcs"].iter().enumerate() {
+        let mut rng = Rng::new(20 + k as u64);
+        let events = (0..2500).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (rng.next_f64() * 20_000.0) as f32, (rng.next_f64() * 20_000.0) as f32]).collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    }
+    let a = app.open_tab(0, GateTree::ROOT).unwrap();
+    let cells = app.session.commit_shape(a, &Shape::Rect { x0: 40_000.0, x1: 160_000.0, y0: 20_000.0, y1: 80_000.0 }, "Cells").unwrap();
+    let b = app.open_tab(0, cells).unwrap();
+    app.session.commit_shape(b, &Shape::Interval { x0: 0.0, x1: 90_000.0 }, "Low").unwrap();
+    app.session.selected = Some((0, cells));
+    app.ws.tab = Tab::Graph(a);
+    app.set_dock(super::docks::Side::Left, true);
+    settle(&mut app, ctx);
+    (app, a, b)
+}
+
+fn mods(app: &mut App, ctx: &egui::Context, m: egui::Modifiers, events: Vec<egui::Event>) -> egui::FullOutput {
+    let now = ctx.input(|i| i.time);
+    let t = CLOCK.with(|c| {
+        c.set((c.get() + 0.04).max(now + 0.01));
+        c.get()
+    });
+    ctx.run(egui::RawInput { screen_rect: Some(screen()), time: Some(t), modifiers: m, events, ..Default::default() }, |c| app.show(c))
+}
+
+fn press(app: &mut App, ctx: &egui::Context, k: egui::Key, down: bool) {
+    pointer(app, ctx, vec![egui::Event::Key { key: k, physical_key: Some(k), pressed: down, repeat: false, modifiers: Default::default() }]);
+}
+
+fn tap(app: &mut App, ctx: &egui::Context, k: egui::Key) {
+    press(app, ctx, k, true);
+    press(app, ctx, k, false);
+}
+
+fn screen_map(app: &App, id: u64) -> super::graph::Mapper {
+    let g = &app.ws.graphs[&id];
+    super::graph::Mapper { rect: g.plot_rect.unwrap(), range: g.range.unwrap() }
+}
+
+fn lefts(app: &App, path: &[&str]) -> Vec<f64> {
+    (0..app.session.samples().len()).map(|s| gate_of_sample(app, s, app.session.tree(s).find(path).unwrap()).xs.iter().copied().fold(f64::INFINITY, f64::min)).collect()
+}
+
+fn drag_with(app: &mut App, ctx: &egui::Context, m: egui::Modifiers, a: Pos2, b: Pos2) {
+    mods(app, ctx, m, vec![egui::Event::PointerMoved(a)]);
+    mods(app, ctx, m, vec![button(a, true)]);
+    for k in 1..=4 {
+        mods(app, ctx, m, vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 4.0))]);
+    }
+    mods(app, ctx, m, vec![button(b, false)]);
+    settle(app, ctx);
+}
+
+#[test]
+fn a_drag_moves_the_gate_in_every_sample_and_alt_drag_in_one_with_the_other_choice_offered() {
+    let ctx = egui::Context::default();
+    let (mut app, a, _) = app_shared(&ctx);
+    let edge = |app: &App| screen_map(app, a).to_screen((lefts(app, &["Cells"])[0], 50_000.0));
+    let was = lefts(&app, &["Cells"])[0];
+    let p = edge(&app);
+    drag_with(&mut app, &ctx, Default::default(), p, p + egui::vec2(30.0, 0.0));
+    let l = lefts(&app, &["Cells"]);
+    assert!(l[0] > was + 1000.0 && l[1] == l[0] && l[2] == l[0], "{l:?}");
+    assert!(app.status.starts_with("Changed 'Cells' in all 3 samples: "), "{}", app.status);
+    // kept in this sample alone after all
+    let text = drawn_text(&frame(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Undo") && text.iter().any(|t| t == "Only in t"), "{text:?}");
+    app.take_share_offer();
+    settle(&mut app, &ctx);
+    assert_eq!(lefts(&app, &["Cells"]), [l[0], was, was]);
+    assert!(app.status.starts_with("Changed 'Cells' only in t: ") && drawn_text(&frame(&mut app, &ctx)).iter().any(|t| t == "Use in all 3 samples"), "{}", app.status);
+    app.take_share_offer();
+    settle(&mut app, &ctx);
+    assert_eq!(lefts(&app, &["Cells"]), [l[0]; 3]);
+    // Undo reaches every sample
+    app.do_undo(0);
+    settle(&mut app, &ctx);
+    assert_eq!(lefts(&app, &["Cells"]), [l[0], was, was]);
+    app.do_undo(0);
+    settle(&mut app, &ctx);
+    assert_eq!(lefts(&app, &["Cells"]), [was; 3]);
+    let p = edge(&app);
+    drag_with(&mut app, &ctx, egui::Modifiers::ALT, p, p + egui::vec2(30.0, 0.0));
+    let l = lefts(&app, &["Cells"]);
+    assert!(l[0] > was + 1000.0 && l[1] == was && l[2] == was, "{l:?}");
+    let cells = app.session.tree(0).find(&["Cells"]).unwrap();
+    assert_eq!(app.share_words(0, cells), ("own position here".into(), true));
+    assert_eq!(app.share_words(1, app.session.tree(1).find(&["Cells"]).unwrap()), ("1 sample differs".into(), true));
+    app.share_back(0, cells, None);
+    assert_eq!((lefts(&app, &["Cells"]), app.share_words(0, cells).0), (vec![was; 3], "same in all 3".into()));
+}
+
+#[test]
+fn a_shows_the_gate_on_every_sample_live_and_goes_back_to_the_same_graphs() {
+    let ctx = egui::Context::default();
+    let (mut app, a, b) = app_shared(&ctx);
+    let (journal, range) = (app.journal.len(), app.ws.graphs[&a].range);
+    tap(&mut app, &ctx, egui::Key::A);
+    settle(&mut app, &ctx);
+    assert_eq!(app.session.windows.iter().map(|w| w.sample).collect::<Vec<_>>(), [0, 1, 2]);
+    let text = drawn_text(&frame(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Cells on 3 samples") && text.iter().any(|t| t == "Back to your graphs"), "{text:?}");
+    assert!(["t", "u", "v"].iter().all(|n| text.iter().filter(|t| t == n).count() >= 2), "each graph says whose it is, as the list does: {text:?}");
+    // the gate is live on each
+    let c = app.session.windows[2].id;
+    let was = lefts(&app, &["Cells"])[0];
+    let p = screen_map(&app, c).to_screen((was, 50_000.0));
+    drag_with(&mut app, &ctx, Default::default(), p, p + egui::vec2(20.0, 0.0));
+    let l = lefts(&app, &["Cells"]);
+    assert!(l[0] > was + 1000.0 && l == [l[0]; 3], "{l:?}");
+    // the workspace remembers the user's graphs meanwhile
+    app.workspace_content();
+    assert_eq!(app.session.windows.len(), 3);
+    // 1 to 9: that sample large, and back
+    tap(&mut app, &ctx, egui::Key::Num2);
+    assert_eq!(app.ws.maxed, Some(app.session.windows[1].id));
+    tap(&mut app, &ctx, egui::Key::Num2);
+    assert_eq!(app.ws.maxed, None);
+    tap(&mut app, &ctx, egui::Key::Escape);
+    settle(&mut app, &ctx);
+    assert_eq!(app.session.windows.iter().map(|w| w.id).collect::<Vec<_>>(), [a, b]);
+    assert_eq!((app.ws.tab, app.ws.graphs[&a].range), (Tab::Graph(a), range));
+    assert_eq!(app.journal.len(), journal + 1, "looking is not logged, the move is: {:?}", app.journal);
+}
+
+/// The golden rule holds from the side-by-side view and in a deep tree: a double-click opens the population.
+#[test]
+fn a_double_click_still_opens_a_population_but_on_a_range_edge_it_finds_the_dip() {
+    let ctx = egui::Context::default();
+    let mut app = App::new();
+    // two groups on CD4 with a gap between 3000 and 7000
+    let mut rng = Rng::new(5);
+    let ev = (0..4000).flat_map(|i| [(rng.next_f64() * 1000.0) as f32, if i % 2 == 0 { (rng.next_f64() * 3000.0) as f32 } else { (7000.0 + rng.next_f64() * 3000.0) as f32 }]).collect();
+    app.session.add_sample(LoadedSample::synthetic("t.fcs", &["FSC-A", "Time"], vec![1000.0, 10_000.0], ev));
+    let w = app.open_tab(0, GateTree::ROOT).unwrap();
+    {
+        let win = app.session.window_mut(w).unwrap();
+        (win.x_chan, win.y_chan, win.x_scale, win.y_scale) = ("Time".into(), "FSC-A".into(), sf_core::scale::ScaleSpec::Identity, sf_core::scale::ScaleSpec::Identity);
+    }
+    let g = app.session.commit_shape(w, &Shape::Interval { x0: 3400.0, x1: 20_000.0 }, "High").unwrap();
+    app.refit_window(w);
+    settle(&mut app, &ctx);
+    let dbl = |app: &mut App, p: Pos2| {
+        pointer(app, &ctx, vec![egui::Event::PointerMoved(p)]);
+        for down in [true, false, true, false] {
+            pointer(app, &ctx, vec![button(p, down)]);
+        }
+        settle(app, &ctx);
+    };
+    let at = screen_map(&app, w).to_screen((3400.0, 200.0));
+    dbl(&mut app, at);
+    let x = gate_of(&app, g).xs[0];
+    assert!((4500.0..5500.0).contains(&x), "{x}, {}", app.status);
+    assert_eq!(app.session.windows.len(), 1, "an edge does not open");
+    at_rest(&mut app, &ctx, 20);
+    let at = screen_map(&app, w).to_screen((8500.0, 200.0));
+    dbl(&mut app, at);
+    assert_eq!(app.session.windows.len(), 2, "inside the gate it opens");
+}
+
+#[test]
+fn backspace_goes_back_through_the_places_and_the_arrows_walk_the_tree() {
+    let ctx = egui::Context::default();
+    let (mut app, _, b) = app_shared(&ctx);
+    let (cells, low) = (app.session.tree(0).find(&["Cells"]).unwrap(), app.session.tree(0).find(&["Cells", "Low"]).unwrap());
+    let journal = app.journal.len();
+    tap(&mut app, &ctx, egui::Key::ArrowDown);
+    assert_eq!(app.session.selected, Some((0, low)));
+    assert!(app.look_text().unwrap().starts_with("Low: "));
+    tap(&mut app, &ctx, egui::Key::ArrowUp);
+    assert_eq!((app.session.selected, app.ws.tab), (Some((0, cells)), Tab::Graph(b)), "its graph becomes the active one");
+    app.show_sample(1);
+    settle(&mut app, &ctx);
+    app.set_module(Module::Statistics);
+    settle(&mut app, &ctx);
+    tap(&mut app, &ctx, egui::Key::Backspace);
+    assert_eq!((app.module(), app.ws.tree_sample), (Module::Workstation, 1));
+    tap(&mut app, &ctx, egui::Key::Backspace);
+    assert_eq!((app.ws.tree_sample, app.session.window(b).unwrap().sample, app.session.selected), (0, 0, Some((0, cells))));
+    assert_eq!(app.look_text().as_deref(), Some("Back to Cells in t."));
+    tap(&mut app, &ctx, egui::Key::Backspace);
+    assert_eq!(app.session.selected, Some((0, low)));
+    for _ in 0..6 {
+        tap(&mut app, &ctx, egui::Key::Backspace);
+    }
+    assert_eq!(app.look_text().as_deref(), Some("This is where you started."));
+    for _ in 0..9 {
+        app.go_back(true);
+        settle(&mut app, &ctx);
+    }
+    assert_eq!((app.module(), app.look_text().as_deref()), (Module::Statistics, Some("This is the newest place.")));
+    assert_eq!(app.journal.len(), journal, "finding the way is not a step of the analysis");
+}
+
+#[test]
+fn space_looks_inside_a_gate_and_shift_names_the_cells_under_the_pointer() {
+    let ctx = egui::Context::default();
+    let (mut app, a, b) = app_shared(&ctx);
+    let cells = app.session.tree(0).find(&["Cells"]).unwrap();
+    let (range, journal) = (app.ws.graphs[&a].range, app.journal.len());
+    let p = screen_map(&app, a).to_screen((100_000.0, 50_000.0));
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
+    press(&mut app, &ctx, egui::Key::Space, true);
+    at_rest(&mut app, &ctx, 2);
+    assert_eq!((app.session.window(a).unwrap().node, app.session.window(b).unwrap().node), (cells, cells));
+    assert!(app.look_text().unwrap().starts_with("Inside Cells: "));
+    press(&mut app, &ctx, egui::Key::Space, false);
+    at_rest(&mut app, &ctx, 2);
+    assert_eq!((app.session.window(a).unwrap().node, app.ws.graphs[&a].range), (GateTree::ROOT, range));
+    // an agent's command ends the look before it reads anything
+    press(&mut app, &ctx, egui::Key::Space, true);
+    app.run_tool("get_overview", &j("{}"));
+    assert_eq!(app.session.window(a).unwrap().node, GateTree::ROOT);
+    press(&mut app, &ctx, egui::Key::Space, false);
+    let journal = journal + 1; // the agent's command
+
+    let o = mods(&mut app, &ctx, egui::Modifiers::SHIFT, vec![egui::Event::PointerMoved(p)]);
+    drop(o);
+    mods(&mut app, &ctx, egui::Modifiers::SHIFT, vec![]);
+    let text = drawn_text(&mods(&mut app, &ctx, egui::Modifiers::SHIFT, vec![]));
+    let map = screen_map(&app, a);
+    let near = app.session.window_points(a).unwrap().iter().filter(|d| map.to_screen(**d).distance(p) <= 9.0).count();
+    assert!(near > 0 && text.contains(&format!("{near} events here")), "{near} {text:?}");
+    assert!(text.iter().any(|t| t == "100 %"), "all of them are Cells: {text:?}");
+    assert!(app.ws.graphs[&b].lit.is_some(), "they are lit on the other graph");
+    mods(&mut app, &ctx, Default::default(), vec![]);
+    assert!(!drawn_text(&frame(&mut app, &ctx)).iter().any(|t| t.ends_with("events here")));
+    assert_eq!(app.journal.len(), journal);
+}
+
+#[test]
+fn holding_undo_shows_how_it_was_and_undoes_nothing() {
+    let ctx = egui::Context::default();
+    let (mut app, a, _) = app_shared(&ctx);
+    let was = lefts(&app, &["Cells"])[0];
+    let p = screen_map(&app, a).to_screen((was, 50_000.0));
+    drag_with(&mut app, &ctx, Default::default(), p, p + egui::vec2(30.0, 0.0));
+    let now = lefts(&app, &["Cells"]);
+    let (journal, seq) = (app.journal.len(), app.session.undo_seq());
+    // the Undo button, found by its place: hold every spot of the toolbar row until the look begins
+    let y = 50.0;
+    let mut found = false;
+    for x in (300..900).step_by(12) {
+        let q = Pos2::new(x as f32, y);
+        pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(q)]);
+        at_rest(&mut app, &ctx, 1);
+        if ctx.input(|i| i.pointer.hover_pos()).is_some() && drawn_text(&{ let mut o = None; for _ in 0..20 { o = Some(mods(&mut app, &ctx, Default::default(), vec![])); } o.unwrap() }).iter().any(|t| t.contains("Hold to see how it was")) {
+            pointer(&mut app, &ctx, vec![button(q, true)]);
+            at_rest(&mut app, &ctx, 12);
+            assert_eq!(lefts(&app, &["Cells"]), [was; 3], "every sample as it was");
+            assert_eq!(app.look_text().as_deref(), Some("Before “Changed 'Cells' in all 3 samples”. Let go to come back to now."));
+            pointer(&mut app, &ctx, vec![button(q, false)]);
+            settle(&mut app, &ctx);
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "the Undo button says it can be held");
+    assert_eq!(lefts(&app, &["Cells"]), now, "nothing was undone");
+    assert_eq!((app.journal.len(), app.session.undo_seq(), app.look_text().as_deref()), (journal, seq, Some("Back to now. Nothing was undone.")));
+}
+
+#[test]
+fn keys_held_ask_the_cells_and_the_answers_light_them() {
+    let ctx = egui::Context::default();
+    let (mut app, a, b) = app_shared(&ctx);
+    let cells = app.session.tree(0).find(&["Cells"]).unwrap();
+    press(&mut app, &ctx, egui::Key::U, true);
+    at_rest(&mut app, &ctx, 2);
+    let l = app.session.cells_on_line(0, cells).unwrap();
+    let head = format!("On the line  {:.1} % of All Events", l.share());
+    assert!(drawn_text(&frame(&mut app, &ctx)).contains(&head), "{head}");
+    assert!(app.ws.graphs[&a].lit.is_some());
+    press(&mut app, &ctx, egui::Key::U, false);
+    at_rest(&mut app, &ctx, 1);
+    assert!(app.answer().is_none());
+    press(&mut app, &ctx, egui::Key::X, true);
+    assert!(app.answer().unwrap().lines[0].starts_with("The only gate here, Low, leaves"));
+    press(&mut app, &ctx, egui::Key::X, false);
+    // one cell: outside Cells, so its mark on Cells is dashed and the card says by how much
+    let map = screen_map(&app, a);
+    let pts = app.session.window_points(a).unwrap();
+    let k = pts.iter().position(|p| p.0 < 30_000.0 && (30_000.0..70_000.0).contains(&p.1)).unwrap();
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(map.to_screen(pts[k]))]);
+    press(&mut app, &ctx, egui::Key::C, true);
+    let text = drawn_text(&mods(&mut app, &ctx, Default::default(), vec![]));
+    assert!(text.iter().any(|t| t == "This one cell") && text.iter().any(|t| t.starts_with("out by ")), "{text:?}");
+    press(&mut app, &ctx, egui::Key::C, false);
+    assert!(app.ws.asks.cell.is_none());
+    let _ = b;
+}
+
+#[test]
+fn a_description_finds_cells_and_a_range_is_checked_in_every_sample() {
+    let ctx = egui::Context::default();
+    let (mut app, a, _) = app_shared(&ctx);
+    app.session.set_marker("CD4-A", Some("CD4"));
+    let cells = app.session.tree(0).find(&["Cells"]).unwrap();
+    // F puts the keyboard in the box
+    tap(&mut app, &ctx, egui::Key::F);
+    settle(&mut app, &ctx);
+    assert!(ctx.wants_keyboard_input());
+    pointer(&mut app, &ctx, vec![egui::Event::Text("CDX+".into())]);
+    settle(&mut app, &ctx);
+    assert_eq!(app.ws.filter, "CDX+");
+    let ans = app.answer().unwrap();
+    assert!(ans.bad && ans.lines[0] == "CDX is not in this panel.", "{:?}", ans.lines);
+    assert_eq!(app.tree_rows(0).len(), 3, "a description chooses no rows");
+    // the user's own gate says where + begins
+    let scale = app.session.default_scale_of(0, "CD4-A");
+    let t = scale.build().unwrap();
+    let mut g = Gate::new(GateKind::Interval, "CD4-A", None, vec![t.forward(10_000.0), t.forward(1.0e6)], vec![]).unwrap();
+    g.x_scale = scale;
+    app.session.add_gate_set(0, GateTree::ROOT, vec![("Helper".into(), g)]).unwrap();
+    app.session.selected = Some((0, cells));
+    app.ws.filter = "CD4+".into();
+    settle(&mut app, &ctx);
+    let ans = app.answer().unwrap();
+    assert!(!ans.bad && ans.head.ends_with("% of Cells") && ans.lines[0].ends_with("CD4 from your Helper gate."), "{} {:?}", ans.head, ans.lines);
+    assert!(app.ws.graphs[&a].lit.is_some());
+    // what is expected of a population
+    app.ws.filter = "Cells 0-1 %".into();
+    assert!(app.answer().unwrap().lines[0].contains("0 of 3 samples are"));
+    app.keep_expected();
+    assert!(app.status.starts_with("'Cells' expected 0 to 1 %: t, u, v are outside."), "{}", app.status);
+    settle(&mut app, &ctx);
+    let text = drawn_text(&frame(&mut app, &ctx));
+    assert_eq!(text.iter().filter(|t| *t == "high").count(), 3, "{text:?}");
+    assert!(text.iter().any(|t| t == "% Cells, 0–1"));
+    app.do_undo(0);
+    assert_eq!(app.session.expected(&["Cells".to_string()]), None);
+}
+
+#[test]
+fn pointing_at_a_channel_tries_it_and_a_click_or_esc_decides() {
+    let ctx = egui::Context::default();
+    let (mut app, a, _) = app_shared(&ctx);
+    let title = |app: &mut App, t: &str| -> Pos2 {
+        let plot = app.ws.graphs[&a].plot_rect.unwrap();
+        fn walk(s: &egui::Shape, t: &str, out: &mut Vec<Pos2>) {
+            match s {
+                egui::Shape::Text(x) if x.galley.text() == t => out.push(x.pos + x.galley.size() * 0.5),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, t, out)),
+                _ => {}
+            }
+        }
+        let mut at = Vec::new();
+        frame(app, &ctx).shapes.iter().for_each(|s| walk(&s.shape, t, &mut at));
+        at.into_iter().filter(|p| plot.expand(60.0).contains(*p)).last().unwrap_or_else(|| panic!("no {t}"))
+    };
+    let click = |app: &mut App, p: Pos2| {
+        for e in [egui::Event::PointerMoved(p), button(p, true), button(p, false)] {
+            pointer(app, &ctx, vec![e]);
+        }
+        at_rest(app, &ctx, 2);
+    };
+    let p = title(&mut app, "FSC-A");
+    click(&mut app, p);
+    assert!(drawn_text(&frame(&mut app, &ctx)).iter().any(|t| t == "Point to try, click to keep"));
+    let list = |app: &mut App, t: &str| -> Pos2 {
+        let mut at = Vec::new();
+        for s in frame(app, &ctx).shapes {
+            if let egui::Shape::Text(x) = &s.shape {
+                if x.galley.text() == t {
+                    at.push(x.pos + x.galley.size() * 0.5);
+                }
+            }
+        }
+        *at.last().unwrap()
+    };
+    let q = list(&mut app, "CD3-A");
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(q)]);
+    at_rest(&mut app, &ctx, 2);
+    assert_eq!(app.session.window(a).unwrap().x_chan, "CD3-A", "pointing shows it");
+    tap(&mut app, &ctx, egui::Key::Escape);
+    at_rest(&mut app, &ctx, 1);
+    assert_eq!(app.session.window(a).unwrap().x_chan, "FSC-A", "Esc puts it back");
+    let p = title(&mut app, "FSC-A");
+    click(&mut app, p);
+    let q = list(&mut app, "CD3-A");
+    click(&mut app, q);
+    assert_eq!((app.session.window(a).unwrap().x_chan.as_str(), app.status.as_str()), ("CD3-A", "X axis: CD3-A"));
+}
+
+/// Pictures of these on real files, light and dark, as for the linked parts.
+#[test]
+#[ignore]
+fn way_pictures() {
+    let dir = sf_fcs::test_assets().join("Treg-exp01");
+    if !dir.join("TREG_G1-1_014.fcs").exists() {
+        eprintln!("SKIPPED: Treg-exp01 missing");
+        return;
+    }
+    let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
+    std::fs::create_dir_all(&out).unwrap();
+    for dark in [false, true] {
+        let ctx = egui::Context::default();
+        let mut snap = super::snapshot::Snapshotter::default();
+        let mut app = App::new();
+        app.theme_choice = if dark { theme::Choice::Dark } else { theme::Choice::Light };
+        app.load_files(&["TREG_G1-1_014.fcs", "TREG_G1-2_015.fcs", "TREG_G2-1_018.fcs"].iter().map(|f| dir.join(f)).collect::<Vec<_>>());
+        let root = app.open_tab(0, GateTree::ROOT).unwrap();
+        let cells = app.session.commit_shape(root, &Shape::Rect { x0: 50_000.0, x1: 240_000.0, y0: 10_000.0, y1: 200_000.0 }, "Cells").unwrap();
+        let wc = app.open_tab(0, cells).unwrap();
+        app.session.commit_shape(wc, &Shape::Interval { x0: 60_000.0, x1: 130_000.0 }, "Small").unwrap();
+        app.set_dock(super::docks::Side::Left, true);
+        app.set_dock(super::docks::Side::Right, true);
+        app.session.selected = Some((0, cells));
+        app.ws.tab = Tab::Graph(root);
+        let mut t = 1.0;
+        let mut run = |app: &mut App, m: egui::Modifiers, events: Vec<egui::Event>, name: Option<&str>| {
+            t += 0.05;
+            let started = std::time::Instant::now();
+            let o = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0))), time: Some(t), modifiers: m, events, ..Default::default() }, |c| app.show(c));
+            let took = started.elapsed();
+            snap.update(&o.textures_delta);
+            if let Some(n) = name {
+                eprintln!("{n}: {took:?}");
+                super::snapshot::write_png(&out.join(format!("way-{n}-{}.png", if dark { "dark" } else { "light" })), 1440, 900, &snap.render(&ctx, &o, 1440, 900)).unwrap();
+            }
+        };
+        let none = egui::Modifiers::default();
+        let k = |k: egui::Key, down: bool| vec![egui::Event::Key { key: k, physical_key: Some(k), pressed: down, repeat: false, modifiers: Default::default() }];
+        for _ in 0..5 {
+            run(&mut app, none, vec![], None);
+        }
+        let mut hold = |app: &mut App, key: egui::Key, name: &str| {
+            let started = std::time::Instant::now();
+            run(app, none, k(key, true), None);
+            run(app, none, vec![], None);
+            eprintln!("{name}, first two frames: {:?}", started.elapsed());
+            run(app, none, vec![], Some(name));
+            run(app, none, k(key, false), None);
+            run(app, none, vec![], None);
+        };
+        hold(&mut app, egui::Key::U, "line");
+        hold(&mut app, egui::Key::X, "nogate");
+        app.toggle_apart();
+        hold(&mut app, egui::Key::F9, "apart");
+        app.toggle_apart();
+        app.toggle_across();
+        hold(&mut app, egui::Key::F9, "across");
+        app.toggle_across();
+        let map = screen_map(&app, wc);
+        let p = map.to_screen((90_000.0, 60_000.0));
+        run(&mut app, none, vec![egui::Event::PointerMoved(p)], None);
+        run(&mut app, egui::Modifiers::SHIFT, vec![], None);
+        run(&mut app, egui::Modifiers::SHIFT, vec![], None);
+        run(&mut app, egui::Modifiers::SHIFT, vec![], Some("near"));
+        run(&mut app, none, k(egui::Key::C, true), None);
+        run(&mut app, none, vec![], Some("cell"));
+        run(&mut app, none, k(egui::Key::C, false), None);
+        // the channel chooser with each channel's curve, then the marker sheets
+        let at = app.ws.graphs[&wc].canvas_rect.unwrap();
+        let w = app.session.window(wc).unwrap().clone();
+        app.ws.shared.trying = Some(super::shared::Trying { id: wc, x_axis: true, was: (w.x_chan, w.y_chan, w.x_scale, w.y_scale), at, fresh: true });
+        for _ in 0..40 {
+            run(&mut app, none, vec![], None);
+        }
+        run(&mut app, none, vec![], Some("choose"));
+        app.stop_trying();
+        app.set_module(Module::DimReduction);
+        for _ in 0..60 {
+            run(&mut app, none, vec![], None);
+        }
+        run(&mut app, none, vec![], Some("markers"));
+    }
+}
+
+/// Work saved while a move changed one sample keeps doing so when it is opened, says so, and can be switched.
+#[test]
+fn an_older_workspace_keeps_a_move_in_one_sample_until_the_user_says_otherwise() {
+    let ctx = egui::Context::default();
+    let (mut app, a, _) = app_shared(&ctx);
+    assert!(app.session.moves_together("All Samples"), "new work moves everywhere");
+    app.session.all_synced = false;
+    let was = lefts(&app, &["Cells"])[0];
+    let p = screen_map(&app, a).to_screen((was, 50_000.0));
+    drag_with(&mut app, &ctx, Default::default(), p, p + egui::vec2(30.0, 0.0));
+    let l = lefts(&app, &["Cells"]);
+    assert!(l[0] > was + 1000.0 && l[1] == was && l[2] == was, "{l:?}");
+    assert!(app.status.starts_with("Changed 'Cells' only in t: "), "{}", app.status);
+    app.take_share_offer();
+    assert_eq!(lefts(&app, &["Cells"]), [l[0]; 3]);
+}
+
+/// Beside a graph every gate has a line with its % in each sample; a click on a dot goes to that sample.
+#[test]
+fn each_gate_shows_its_share_in_every_sample_and_a_dot_goes_there() {
+    let ctx = egui::Context::default();
+    let mut app = three_sample_app();
+    let (w, plot) = ready_tab(&mut app, &ctx);
+    // no gate yet: the channels' curves stand there instead, and no lines
+    let said = drawn_text(&frame(&mut app, &ctx));
+    assert!(said.iter().any(|t| t == "All Events in each channel") && !said.iter().any(|t| t.starts_with("% of ")), "{said:?}");
+    assert!(app.ws.graphs[&w].canvas_rect.unwrap().right() < plot.right() + 40.0, "a copied picture is the graph alone");
+    app.session.commit_shape(w, &Shape::Rect { x0: 0.0, x1: 100_000.0, y0: 0.0, y1: 150_000.0 }, "A").unwrap();
+    // three samples that differ clearly: each gets its own position
+    app.session.all_synced = false;
+    for (s, x1) in [(1, 40_000.0), (2, 180_000.0)] {
+        let k = app.session.tree(s).find(&["A"]).unwrap();
+        let mut g = app.session.gate_of(s, k).unwrap();
+        g.xs.iter_mut().for_each(|x| if *x > 50_000.0 { *x = x1 });
+        app.session.edit_gate(s, k, g).unwrap();
+    }
+    settle(&mut app, &ctx);
+    let out = frame(&mut app, &ctx);
+    let said = drawn_text(&out);
+    assert!(said.iter().any(|t| t == "% of All Events in 3 samples"), "{said:?}");
+    let share = |app: &mut App, s: usize| {
+        let k = app.session.tree(s).find(&["A"]).unwrap();
+        100.0 * app.session.count(s, k) as f64 / app.session.count(s, GateTree::ROOT) as f64
+    };
+    let v: Vec<f64> = (0..3).map(|s| share(&mut app, s)).collect();
+    assert!(v[1] < v[0] && v[0] < v[2], "{v:?}");
+    assert!(said.contains(&format!("{:.1} %", v[0])), "the number beside the name is this sample's");
+    let line = ctx.read_response(egui::Id::new(("gate_line", w, 0usize))).expect("a line for the gate").rect;
+    let end = super::glance::axis_end(v.iter().copied().fold(0.0, f64::max));
+    let at = |v: f64| Pos2::new(line.left() + 6.0 + (v / end) as f32 * (line.width() - 12.0), line.center().y);
+    assert!(!app.ws.graphs[&w].canvas_rect.unwrap().contains(at(v[2])), "a copied picture is the graph alone");
+    let steps = app.journal.len();
+    for ev in [vec![egui::Event::PointerMoved(at(v[2]))], vec![button(at(v[2]), true)], vec![button(at(v[2]), false)]] {
+        pointer(&mut app, &ctx, ev);
+    }
+    assert_eq!((app.ws.tree_sample, app.session.window(w).unwrap().sample), (2, 2));
+    assert_eq!(app.journal.len(), steps, "looking at a sample is not a step of the analysis");
+    let said = drawn_text(&frame(&mut app, &ctx));
+    assert!(said.contains(&format!("{:.1} %", v[2])));
+}
+
+/// Before a run, Dim. Reduction shows the markers themselves and what is still missing.
+#[test]
+fn the_markers_are_chosen_by_their_curves_and_a_blank_screen_says_what_is_missing() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.module = Module::DimReduction;
+    settle(&mut app, &ctx);
+    let said = drawn_text(&frame(&mut app, &ctx));
+    assert!(said.iter().any(|t| t == "2 of 4 markers") && said.iter().any(|t| t == "Ready: press Run embedding."), "{said:?}");
+    assert_eq!(app.shapes(&ctx, &[0], &[], "CD3-A").len(), 1);
+    assert!(app.shapes(&ctx, &[0], &["gone".into()], "CD3-A").is_empty(), "no population, no curve");
+    app.disc.features[0].1 = false;
+    let said = drawn_text(&frame(&mut app, &ctx));
+    assert!(said.iter().any(|t| t == "Tick at least two markers") && !said.iter().any(|t| t.starts_with("Ready")), "{said:?}");
+    app.module = Module::StatsComparison;
+    settle(&mut app, &ctx);
+    let said = drawn_text(&frame(&mut app, &ctx));
+    assert!(said.iter().any(|t| t == "Population: All Events") && said.iter().any(|t| t.starts_with("No sample has a group yet")), "{said:?}");
+}
+
+/// The bar names every module without scrolling, and its last row folds the names away and back.
+#[test]
+fn every_module_in_the_left_bar_has_its_name_and_the_names_fold_away() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    app.nav_expanded = true;
+    for _ in 0..12 {
+        pointer(&mut app, &ctx, vec![]);
+    }
+    let named = |out: &egui::FullOutput| -> Vec<Rect> {
+        out.shapes.iter().filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) if Module::GROUPS.iter().any(|(_, m)| m.iter().any(|m| m.label() == t.galley.text())) && t.pos.x < 160.0 => Some(Rect::from_min_size(t.pos, t.galley.size())),
+            _ => None,
+        }).collect()
+    };
+    let n = named(&frame(&mut app, &ctx));
+    assert_eq!(n.len(), Module::GROUPS.iter().map(|g| g.1.len()).sum::<usize>());
+    assert!(n.iter().all(|r| r.right() <= 155.0 && r.bottom() < 850.0), "cut or below the window: {n:?}");
+    app.nav_expanded = false;
+    for _ in 0..12 {
+        pointer(&mut app, &ctx, vec![]);
+    }
+    assert!(named(&frame(&mut app, &ctx)).is_empty());
+}
+
+/// Pictures of a population opened below its parent and of a graph in a window of its own (SF_SNAPSHOT_DIR).
+#[test]
+#[ignore]
+fn window_pictures() {
+    let dir = sf_fcs::test_assets().join("Treg-exp01");
+    if !dir.join("TREG_G1-1_014.fcs").exists() {
+        eprintln!("SKIPPED: Treg-exp01 missing");
+        return;
+    }
+    let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
+    std::fs::create_dir_all(&out).unwrap();
+    for dark in [false, true] {
+        let ctx = egui::Context::default();
+        let mut snap = super::snapshot::Snapshotter::default();
+        let mut app = App::new();
+        app.theme_choice = if dark { theme::Choice::Dark } else { theme::Choice::Light };
+        app.nav_expanded = true;
+        app.load_files(&["TREG_G1-1_014.fcs", "TREG_G1-2_015.fcs", "TREG_G2-1_018.fcs"].iter().map(|f| dir.join(f)).collect::<Vec<_>>());
+        let root = app.open_tab(0, GateTree::ROOT).unwrap();
+        let cells = app.session.commit_shape(root, &Shape::Rect { x0: 50_000.0, x1: 240_000.0, y0: 10_000.0, y1: 200_000.0 }, "Cells").unwrap();
+        let mut t = 1.0;
+        let mut run = |app: &mut App, n: usize, name: Option<&str>| {
+            for i in 0..n {
+                t += 0.05;
+                let o = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0))), time: Some(t), ..Default::default() }, |c| app.show(c));
+                snap.update(&o.textures_delta);
+                if let Some(name) = name.filter(|_| i + 1 == n) {
+                    super::snapshot::write_png(&out.join(format!("win-{name}-{}.png", if dark { "dark" } else { "light" })), 1440, 900, &snap.render(&ctx, &o, 1440, 900)).unwrap();
+                }
+            }
+        };
+        run(&mut app, 6, Some("before"));
+        let sub = app.open_tab(0, cells).unwrap();
+        run(&mut app, 20, Some("opened"));
+        app.ws.detached.insert(sub);
+        run(&mut app, 20, Some("detached"));
+    }
+}
+
+/// A population opens on the axes its own gates are drawn on, with their scale, beside the graph of its parent.
+#[test]
+fn a_population_opens_where_its_gates_are_and_beside_its_parent() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (root, _) = ready_tab(&mut app, &ctx);
+    let a = app.session.commit_shape(root, &Shape::Rect { x0: 0.0, x1: 150_000.0, y0: 0.0, y1: 80_000.0 }, "A").unwrap();
+    let b = app.session.commit_shape(root, &Shape::Rect { x0: 10_000.0, x1: 90_000.0, y0: 0.0, y1: 50_000.0 }, "B").unwrap();
+    let wa = app.open_tab(0, a).unwrap();
+    let scale = ScaleSpec::Arcsinh { cofactor: 777.0 };
+    {
+        let w = app.session.window_mut(wa).unwrap();
+        (w.x_chan, w.y_chan, w.x_scale, w.y_scale) = ("CD3-A".into(), "CD4-A".into(), scale.clone(), scale.clone());
+    }
+    app.session.commit_shape(wa, &Shape::Rect { x0: 0.5, x1: 2.0, y0: 0.5, y1: 2.0 }, "T").unwrap();
+    // closed without its view being remembered: the gate alone says where to look
+    app.session.close_window(wa);
+    let again = app.open_tab(0, a).unwrap();
+    let w = app.session.window(again).unwrap().clone();
+    assert_eq!((w.x_chan.as_str(), w.y_chan.as_str(), &w.x_scale), ("CD3-A", "CD4-A", &scale));
+    let g = app.session.gate_of(0, app.session.tree(0).find(&["A", "T"]).unwrap()).unwrap();
+    assert!(super::graph::gate_on_axes(&g, &w), "the gate is in sight");
+    // a remembered view comes back with its own scale
+    {
+        let w = app.session.window_mut(again).unwrap();
+        (w.x_chan, w.x_scale) = ("SSC-A".into(), ScaleSpec::Arcsinh { cofactor: 12.0 });
+    }
+    app.session.remember_view(again);
+    app.session.close_window(again);
+    let third = app.open_tab(0, a).unwrap();
+    let w = app.session.window(third).unwrap();
+    assert_eq!((w.x_chan.as_str(), &w.x_scale), ("SSC-A", &ScaleSpec::Arcsinh { cofactor: 12.0 }));
+    // the order of the graphs follows the gating: T goes between A and B
+    let t = app.session.tree(0).find(&["A", "T"]).unwrap();
+    let wb = app.open_tab(0, b).unwrap();
+    let wt = app.open_tab(0, t).unwrap();
+    assert_eq!(app.session.windows.iter().map(|w| w.id).collect::<Vec<_>>(), [root, third, wt, wb]);
+}
+
+/// A detached graph has the tile's header and the toolbar's icons, goes back with one button, and its channels can
+/// be chosen by their curves.
+#[test]
+fn a_detached_graph_has_the_same_tools_and_goes_back() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    app.ws.detached.insert(w);
+    for _ in 0..6 {
+        pointer(&mut app, &ctx, vec![]);
+    }
+    let said = drawn_text(&frame(&mut app, &ctx));
+    for old in ["↶ Undo", "⧉ Detach", "⚙ Options", "↖", "⬠", "Y axis"] {
+        assert!(!said.iter().any(|t| t == old), "{old} is from the old window");
+    }
+    assert!(said.iter().any(|t| t == "All Events in each channel"), "{said:?}");
+    // CD4 on Y, then CD3 on X
+    let at = |ctx: &egui::Context, what: &'static str, k: usize| ctx.read_response(egui::Id::new((what, w, k))).expect("a channel").rect.center();
+    let click = |app: &mut App, p: Pos2| {
+        for ev in [vec![egui::Event::PointerMoved(p)], vec![button(p, true)], vec![button(p, false)]] {
+            pointer(app, &ctx, ev);
+        }
+    };
+    let p = at(&ctx, "sheet_y", 1);
+    click(&mut app, p);
+    let p = at(&ctx, "sheet_chan", 0);
+    click(&mut app, p);
+    let g = app.session.window(w).unwrap();
+    assert_eq!((g.x_chan.as_str(), g.y_chan.as_str()), ("CD3-A", "CD4-A"));
+    // X asked for the channel that is on Y: they change places
+    let p = at(&ctx, "sheet_chan", 1);
+    click(&mut app, p);
+    let g = app.session.window(w).unwrap();
+    assert_eq!((g.x_chan.as_str(), g.y_chan.as_str()), ("CD4-A", "CD3-A"));
+    assert_eq!(app.ws.tab, Tab::Graph(w));
+    // the button that puts it back sits just left of the close button
+    let c = app.ws.graphs[&w].canvas_rect.unwrap();
+    let area = ctx.memory(|m| m.area_rect(egui::Id::new(("g_detached", w)))).unwrap();
+    assert!(area.contains_rect(c.shrink(2.0)), "the plot stays inside its window: {c:?} in {area:?}");
+    let mut x = area.right() - 12.0;
+    while app.ws.detached.contains(&w) && app.session.window(w).is_some() && x > area.right() - 80.0 {
+        x -= 22.0 + 8.0;
+        click(&mut app, Pos2::new(x, area.top() + 16.0));
+    }
+    assert!(app.session.window(w).is_some() && !app.ws.detached.contains(&w), "back among the graphs");
+}
+
+#[test]
+fn a_dye_name_is_shortened_without_losing_its_number() {
+    use super::panel_builder::short_dye;
+    assert_eq!(["Brilliant Violet 421", "Brilliant Ultraviolet 395", "Alexa Fluor 700", "PE-Cy7"].map(short_dye), ["BV421", "BUV395", "AF700", "PE-Cy7"]);
 }

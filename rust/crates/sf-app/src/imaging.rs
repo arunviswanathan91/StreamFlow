@@ -2,7 +2,8 @@
 //!
 //! An FCS file from an imaging cytometer has one image per event kept beside it. This module links a sample to its
 //! images without loading them: linking only lists the files and reads the first one (its channels and size);
-//! each image is decoded when it is first shown and kept in a small least-recently-used cache.
+//! each image is decoded when it is first shown and kept in a small least-recently-used cache (bounded by bytes);
+//! passes over many images (training, classifying, features) read past the cache.
 //!
 //! Layouts read:
 //! * **BD FACSDiscover S8 extracted TIFFs**: folders named by 8 digits (`00000000\`, `00010000\`, ... 10,000 events
@@ -218,6 +219,10 @@ pub struct DeepJob {
     pub preface: String,
     /// The requested and the actual backend.
     pub requested: String,
+    /// The validation split asked for: auto, samples or cells.
+    pub validation: String,
+    /// True when some label's images come from two or more samples.
+    pub multi_sample: bool,
 }
 
 /// A trained classical image classifier (features + random forest).
@@ -252,6 +257,17 @@ impl Images {
         let img = Arc::new(link.load(s, row)?);
         self.cache.put(key, img.clone());
         Ok(img)
+    }
+
+    /// Event `row` of `s` for a pass over many events (training, classifying): taken from the cache when it is
+    /// there, otherwise read from the disk without being kept, so a pass over thousands of images does not fill the
+    /// cache with images it reads once (the cache is for what is on screen).
+    pub fn image_once(&self, s: &crate::sample::LoadedSample, row: usize) -> Result<Arc<EventImage>, String> {
+        let link = self.links.get(&s.name).ok_or_else(|| format!("No image data: no images are linked to {} (link_images)", s.name))?;
+        if let Some(img) = self.cache.peek(&(s.name.clone(), row)) {
+            return Ok(img);
+        }
+        Ok(Arc::new(link.load(s, row)?))
     }
 
     pub fn forget(&mut self, sample_name: &str) {
@@ -311,14 +327,30 @@ impl Images {
     }
 }
 
-/// A small least-recently-used cache of decoded images.
-#[derive(Default)]
+/// A small least-recently-used cache of decoded images, bounded by the bytes of its pixels (an image's size depends
+/// on its pixels and channels, so a count alone does not bound it) and by a count.
 struct Lru {
     map: HashMap<(String, usize), (u64, Arc<EventImage>)>,
     tick: u64,
+    /// Bytes of pixels held.
+    bytes: usize,
+    budget: usize,
 }
 
+/// At most this many images...
 const CACHE_IMAGES: usize = 800;
+/// ...and this many bytes of pixels (a page or two of the Image Wall and the images looked at around it).
+const CACHE_BYTES: usize = 96 << 20;
+
+impl Default for Lru {
+    fn default() -> Lru {
+        Lru { map: HashMap::new(), tick: 0, bytes: 0, budget: CACHE_BYTES }
+    }
+}
+
+fn image_bytes(img: &EventImage) -> usize {
+    img.planes.iter().map(|p| p.px.len() * std::mem::size_of::<f32>()).sum()
+}
 
 impl Lru {
     fn get(&mut self, k: &(String, usize)) -> Option<Arc<EventImage>> {
@@ -330,18 +362,32 @@ impl Lru {
         })
     }
 
+    /// Like `get`, without marking the image as recently used.
+    fn peek(&self, k: &(String, usize)) -> Option<Arc<EventImage>> {
+        self.map.get(k).map(|e| e.1.clone())
+    }
+
+    /// Keep `v`, first dropping the least recently used images until it fits (the newest image is always kept, even
+    /// one larger than the budget).
     fn put(&mut self, k: (String, usize), v: Arc<EventImage>) {
         self.tick += 1;
-        if self.map.len() >= CACHE_IMAGES {
-            if let Some(old) = self.map.iter().min_by_key(|e| e.1 .0).map(|e| e.0.clone()) {
-                self.map.remove(&old);
+        if let Some((_, old)) = self.map.remove(&k) {
+            self.bytes -= image_bytes(&old);
+        }
+        let add = image_bytes(&v);
+        while !self.map.is_empty() && (self.map.len() >= CACHE_IMAGES || self.bytes + add > self.budget) {
+            let Some(old) = self.map.iter().min_by_key(|e| e.1 .0).map(|e| e.0.clone()) else { break };
+            if let Some((_, img)) = self.map.remove(&old) {
+                self.bytes -= image_bytes(&img);
             }
         }
+        self.bytes += add;
         self.map.insert(k, (self.tick, v));
     }
 
     fn clear(&mut self) {
         self.map.clear();
+        self.bytes = 0;
     }
 
     #[cfg(test)]
@@ -416,8 +462,8 @@ fn is_s8_folder(p: &Path) -> bool {
 pub fn link_images(path: &Path, s: &crate::sample::LoadedSample, key: Option<Key>, names: &[String]) -> Result<ImageLink, String> {
     let (layout, entries, unnamed) = if path.is_file() {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if ext != "cif" {
-            return Err(format!("{} is a file: link the folder that holds the image files (or an Amnis .cif file)", path.display()));
+        if ext != "cif" && ext != "rif" {
+            return Err(format!("{} is a file: link the folder that holds the image files (or an Amnis .cif / .rif file)", path.display()));
         }
         let cif = Arc::new(crate::cif::CifFile::open(path)?);
         let entries: HashMap<u64, Entry> = (0..cif.objects().len()).map(|k| (cif.objects()[k].number, Entry::Cif(CifEntry { file: cif.clone(), object: k }))).collect();
@@ -556,8 +602,8 @@ pub fn open_image_sample(path: &Path, names: &[String]) -> Result<ImageSample, S
     let layout;
     if path.is_file() {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if ext != "cif" {
-            return Err(format!("{} is a file: open a folder of image files or an Amnis .cif file", path.display()));
+        if ext != "cif" && ext != "rif" {
+            return Err(format!("{} is a file: open a folder of image files or an Amnis .cif / .rif file", path.display()));
         }
         let cif = Arc::new(crate::cif::CifFile::open(path)?);
         for (k, obj) in cif.objects().iter().enumerate() {
@@ -1312,6 +1358,23 @@ mod tests {
         imgs.links.insert(s.name.clone(), link);
         assert!(Arc::ptr_eq(&imgs.image(&s, 3).unwrap(), &imgs.image(&s, 3).unwrap()));
         assert_eq!(imgs.cache.len(), 1);
+        // a pass over many images reads past the cache: a cached image is shared, an uncached one is not kept
+        assert!(Arc::ptr_eq(&imgs.image_once(&s, 3).unwrap(), &imgs.image(&s, 3).unwrap()));
+        assert_eq!(*imgs.image_once(&s, 4).unwrap(), by_pos.load(&s, 4).unwrap(), "image_once reads the same pixels");
+        assert_eq!(imgs.cache.len(), 1, "image_once keeps nothing");
+        // the cache is bounded by bytes: each image is 48 x 48 x 3 f32, so a budget of three holds three
+        let one = 48 * 48 * 3 * 4;
+        imgs.cache.budget = 3 * one;
+        for r in [1, 2, 3, 4, 5] {
+            imgs.image(&s, r).unwrap();
+        }
+        assert_eq!((imgs.cache.len(), imgs.cache.bytes), (3, 3 * one));
+        assert!(imgs.cache.peek(&(s.name.clone(), 5)).is_some() && imgs.cache.peek(&(s.name.clone(), 1)).is_none(), "the oldest went first");
+        imgs.cache.budget = one / 2;
+        imgs.image(&s, 6).unwrap();
+        assert_eq!((imgs.cache.len(), imgs.cache.bytes), (1, one), "an image larger than the budget is still kept, alone");
+        imgs.cache.clear();
+        assert_eq!(imgs.cache.bytes, 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1364,6 +1427,13 @@ mod tests {
         assert_eq!((is.sample.n_events, is.sample.channels.clone()), (4, vec!["Image Number".to_string()]));
         assert_eq!(is.sample.keywords.get(IMAGE_SOURCE_KEY).map(String::as_str), Some(p.display().to_string().as_str()));
         assert_eq!(is.link.load(&is.sample, 2).unwrap().planes[0].px[1], 201.0);
+        // the raw .rif opens and links the same way (2026-12-20: both were refused as "a file")
+        let r = d.join("run.rif");
+        std::fs::copy(&p, &r).unwrap();
+        assert_eq!(open_image_sample(&r, &[]).unwrap().sample.n_events, 4);
+        assert_eq!(link_images(&r, &s, None, &[]).unwrap().layout, Layout::AmnisCif);
+        std::fs::write(d.join("run.txt"), "x").unwrap();
+        assert!(open_image_sample(&d.join("run.txt"), &[]).err().unwrap().contains(".cif / .rif"));
         assert!(link_images(&d.join("nothing"), &s, None, &[]).unwrap_err().contains("does not exist"));
         assert!(link_images(&d, &s, None, &[]).unwrap_err().contains("no TIFF, PNG or JPEG"));
         let _ = std::fs::remove_dir_all(&d);

@@ -76,6 +76,6 @@ pub fn get_with_generation() -> (Arc<Loaded>, u64) {
 pub fn where_text() -> String {
     match folder() {
         Some(f) => format!("{} (JSON product lists; or set STREAMFLOW_ANTIBODY_PRODUCTS to another folder)", f.display()),
-        None => "no product folder (set STREAMFLOW_ANTIBODY_PRODUCTS to a folder of product lists)".into(),
+        None => "put product lists (JSON) in Documents\\StreamFLOW\\antibody products, or name another folder in STREAMFLOW_ANTIBODY_PRODUCTS".into(),
     }
 }

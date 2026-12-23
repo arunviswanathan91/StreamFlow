@@ -68,8 +68,9 @@ pub struct State {
     pub ask_first: Option<bool>,
     /// The user moved the proposals into the Activity panel ("Review in the Activity panel"): no floating window.
     pub docked: bool,
-    /// The floating window was closed with its x: it stays closed until a newer proposal than this one arrives.
-    pub closed_at: Option<usize>,
+    /// The floating window is open. It never opens by itself (it would cover the graphs): the badge at the top says how
+    /// many changes wait, and a click on it opens and closes the window.
+    pub shown: bool,
 }
 
 /// The user's switch as saved in the agent settings (off unless switched on).
@@ -115,7 +116,7 @@ impl App {
         self.proposals.next += 1;
         let id = self.proposals.next;
         self.proposals.list.push(Proposal { id, tool: tool.to_string(), input: input.clone(), client: client.clone(), mode, time: super::agent_dock::clock(), decision: Decision::Pending, reason: String::new() });
-        self.status = format!("An AI agent asks to {} (proposal {id}): accept or reject it.", crate::assist::modes::title(tool).to_lowercase());
+        self.status = format!("An AI agent asks to {} (proposal {id}): click the badge at the top to accept or reject it.", crate::assist::modes::title(tool).to_lowercase());
         Some(
             ToolOutput::ok(format!(
                 "Held for the user: proposal {id} ({tool}) waits in the StreamFLOW window for the user to accept or reject it. Nothing has changed yet."
@@ -198,10 +199,10 @@ impl App {
 
     /// The window that asks the user, over every screen, while any proposal waits.
     pub(crate) fn proposals_window(&mut self, ctx: &egui::Context) {
-        let Some(newest) = self.proposals.list.iter().filter(|p| p.decision == Decision::Pending).map(|p| p.id).max() else {
-            return;
-        };
-        if self.proposals.docked || self.proposals.closed_at.is_some_and(|c| c >= newest) {
+        if self.pending_proposals() == 0 {
+            self.proposals.shown = false;
+        }
+        if self.proposals.docked || !self.proposals.shown {
             return;
         }
         let mut open = true;
@@ -218,8 +219,8 @@ impl App {
             .open(&mut open)
             .show(ctx, |ui| self.proposal_cards(ui, true));
         if !open {
-            self.proposals.closed_at = Some(newest);
-            self.status = "The agent's change still waits: it is in the Activity panel (the badge shows how many).".into();
+            self.proposals.shown = false;
+            self.status = "The agent's change still waits: click the badge at the top to see it again.".into();
         }
     }
 
@@ -288,7 +289,7 @@ impl App {
             }
             Some(false) => {
                 self.proposals.docked = false;
-                self.proposals.closed_at = None;
+                self.proposals.shown = true;
             }
             None => {}
         }

@@ -157,7 +157,7 @@ impl App {
     }
 
     /// A population's events as data files: FCS (the original channels and keywords, ready for FlowJo or another tool)
-    /// or CSV (scale or channel values), one per sample or concatenated, from a group of samples.
+    /// or CSV (plot positions or measured values), one per sample or concatenated, from a group of samples.
     fn x_events(&mut self, input: &Json) -> R<String> {
         self.need_samples()?;
         let folder = std::path::PathBuf::from(text(input, "folder").ok_or("'folder' is required")?);
@@ -170,11 +170,12 @@ impl App {
             "fcs" => DataFormat::Fcs,
             "csv" | "csv_scale" => DataFormat::CsvScale,
             "csv_channel" => DataFormat::CsvChannel,
-            f => return Err(format!("format must be fcs, csv (scale values) or csv_channel, not '{f}'")),
+            f => return Err(format!("format must be fcs, csv_channel (measured values) or csv (plot positions), not '{f}'")),
         };
         let concat = input.get("concatenate").and_then(Json::as_bool).unwrap_or(false);
         let pop = pop_path(input);
-        let (files, notes) = self.group_data_files(&group, &pop, fmt, concat)?;
+        let anonymous = input.get("deidentify").and_then(Json::as_bool).unwrap_or(false);
+        let (files, notes) = self.group_data_files_as(&group, &pop, fmt, concat, anonymous)?;
         if files.is_empty() {
             return Err(format!("nothing to write. {}", notes.join(" ")));
         }
@@ -261,6 +262,71 @@ mod tests {
         // save_workspace without a path is checked too (here: never saved)
         assert!(app.run_tool("save_workspace", &j("{}")).text.contains("never been saved"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_deidentified_export_holds_no_name_date_or_file_name() {
+        let mut app = App::new();
+        let mut s = LoadedSample::synthetic("Jane Doe 7.fcs", &["FSC-A", "CD3-A"], vec![262_144.0; 2], (0..200).map(|i| i as f32).collect());
+        for (k, v) in [("$CYT", "Aurora"), ("$OP", "Smith"), ("$DATE", "01-JAN-2026"), ("PATIENT ID", "Jane Doe"), ("$FIL", "Jane Doe 7.fcs")] {
+            s.keywords.insert(k.into(), v.into());
+        }
+        app.session.add_sample(s);
+        app.set_headless();
+        let base = std::env::temp_dir().join(format!("sf-deid-{}", crate::assist::bridge::new_token()));
+        for (sub, extra) in [("each", ""), ("one", r#","concatenate":true"#)] {
+            let dir = base.join(sub);
+            let r = app.run_tool("export_events", &j(&format!(r#"{{"folder":{},"deidentify":true{extra}}}"#, q(&dir))));
+            assert!(!r.is_error && r.text.contains("PATIENT ID") && r.text.contains("Jane Doe 7.fcs"), "{}", r.text);
+            let f = std::fs::read_dir(&dir).unwrap().flatten().next().unwrap().path();
+            assert!(!f.display().to_string().contains("Jane"), "{}", f.display());
+            let bytes = std::fs::read(&f).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("Jane") && !text.contains("Smith") && !text.contains("JAN-2026"));
+            let back = sf_fcs::Fcs::parse(&bytes).unwrap();
+            assert_eq!((back.n_events, back.text["$CYT"].as_str()), (100, "Aurora"));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exported_events_open_again_from_csv_with_the_same_counts() {
+        let mut a = app();
+        let base = std::env::temp_dir().join(format!("sf-csvback-{}", crate::assist::bridge::new_token()));
+        let r = a.run_tool("export_events", &j(&format!(r#"{{"folder":{},"format":"csv_channel"}}"#, q(&base))));
+        assert!(!r.is_error, "{}", r.text);
+        let f = std::fs::read_dir(&base).unwrap().flatten().next().unwrap().path();
+        let mut b = App::new();
+        b.set_headless();
+        let r = b.run_tool("open_files", &j(&format!(r#"{{"paths":[{}]}}"#, q(&f))));
+        assert!(!r.is_error && r.text.contains("no keywords"), "{}", r.text);
+        assert_eq!(b.session.sample(0).events, a.session.sample(0).events);
+        assert_eq!(b.session.sample(0).channels, a.session.sample(0).channels);
+        // a workspace finds its table again
+        let doc = b.workspace_document();
+        let mut c = App::new();
+        assert!(c.load_workspace_samples(&doc, None).is_empty());
+        assert_eq!(c.session.samples().len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_boolean_expression_makes_one_population_undone_in_one_step() {
+        let mut a = app();
+        for (n, c, lo, hi) in [("CD3+", "CD3-A", 500, 9000), ("CD4+", "CD4-A", 1500, 9000), ("Big", "FSC-A", 100000, 300000)] {
+            let g = a.run_tool("create_gate", &j(&format!(r#"{{"parent":[],"name":"{n}","type":"interval","x_channel":"{c}","x_min":{lo},"x_max":{hi}}}"#)));
+            assert!(!g.is_error, "{}", g.text);
+        }
+        let want = a.session.sample(0).events.chunks(4).filter(|e| (500.0..9000.0).contains(&e[2]) && !((1500.0..9000.0).contains(&e[3]) || (100_000.0..300_000.0).contains(&e[0]))).count();
+        assert!(want > 0);
+        let r = a.run_tool("create_boolean", &j(r#"{"expression":"CD3+ and not (CD4+ or Big)","name":"T other"}"#));
+        assert!(!r.is_error && r.text.contains(&format!(": {want} events")), "{want}: {}", r.text);
+        assert!(a.methods_text().contains("CD3+ AND NOT (CD4+ OR Big)"));
+        a.run_tool("undo", &j("{}"));
+        assert!(a.session.tree(0).find(&["T other"]).is_none());
+        for bad in [r#"{"expression":"CD3+ and"}"#, r#"{"expression":"CD3+ or Nope"}"#, r#"{"expression":"CD3+","op":"and"}"#, "{}"] {
+            assert!(a.run_tool("create_boolean", &j(bad)).is_error, "{bad}");
+        }
     }
 
     #[test]

@@ -54,9 +54,16 @@ impl App {
         if self.ws.maxed.is_some_and(|m| !ids.contains(&m)) {
             self.ws.maxed = None;
         }
-        // ---- the bar above the graphs: overview, count, layout
+        // ---- the bar above the graphs: overview, count, layout; or what is shown on every sample
+        let across = self.ws.shared.across.is_some();
+        let mut leave = false;
         egui::Frame::none().fill(theme::panel_2()).inner_margin(egui::Margin::symmetric(8.0, 3.0)).show(ui, |ui| {
             ui.horizontal(|ui| {
+                if across {
+                    ui.set_min_height(24.0);
+                    leave = self.across_bar(ui);
+                    return;
+                }
                 if ui.selectable_label(self.ws.tab == Tab::Overview, RichText::new("Overview").size(12.5)).on_hover_text("Every sample at a glance").clicked() {
                     self.ws.tab = Tab::Overview;
                 }
@@ -82,6 +89,15 @@ impl App {
             });
         });
         theme::rule(ui);
+        if leave || across && ids.is_empty() {
+            self.toggle_across();
+            ui.ctx().request_repaint();
+            return;
+        }
+        if across && self.ws.maxed.is_none() {
+            self.across_grid(ui, ctx);
+            return;
+        }
         if self.ws.tab == Tab::Overview || ids.is_empty() {
             self.overview(ui, ctx);
             return;
@@ -111,12 +127,16 @@ impl App {
         // Both directions: when the graphs cannot shrink to the width left between the docks they scroll sideways
         // instead of running under the Inspector.
         let content_w = cols as f32 * cell_w + (cols as f32 - 1.0) * gap;
-        egui::ScrollArea::both().id_salt("graph_grid").auto_shrink([false, false]).show(ui, |ui| {
+        super::theme::keep_scroll(ui, egui::ScrollArea::both().id_salt("graph_grid").auto_shrink([false, false]), |ui| {
             let origin = ui.cursor().min + Vec2::splat(pad);
             ui.allocate_space(Vec2::new(content_w.max(inner.width()), content_h + pad));
             for (k, id) in shown.iter().enumerate() {
                 let (c, r) = (k % cols, k / cols);
                 let rect = Rect::from_min_size(origin + Vec2::new(c as f32 * (cell_w + gap), r as f32 * (cell_h + gap)), Vec2::new(cell_w, cell_h));
+                if self.ws.explore.reveal_graph == Some(*id) {
+                    self.ws.explore.reveal_graph = None;
+                    ui.scroll_to_rect(rect, None);
+                }
                 self.graph_tile(ui, ctx, *id, rect);
             }
         });
@@ -130,11 +150,13 @@ impl App {
         }
     }
 
-    fn graph_tile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, rect: Rect) {
+    pub(super) fn graph_tile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, rect: Rect) {
         let Some(w) = self.session.window(id).cloned() else { return };
         let active = self.ws.tab == Tab::Graph(id);
         // a press anywhere in the tile makes it the active graph (before its contents see the click)
-        if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) && !active {
+        // the layer is asked after the input is let go: inside `ui.input` it would wait for its own lock for ever
+        let pressed = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }).filter(|p| rect.contains(*p));
+        if pressed.is_some_and(|p| ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())) && !active {
             self.ws.tab = Tab::Graph(id);
         }
         let p = ui.painter();
@@ -178,7 +200,7 @@ impl App {
         ui.painter().rect_stroke(rect, 5.0, border);
     }
 
-    fn tile_header(&mut self, ui: &mut egui::Ui, id: u64, w: &crate::session::GraphWindow) {
+    pub(super) fn tile_header(&mut self, ui: &mut egui::Ui, id: u64, w: &crate::session::GraphWindow) {
         let crumbs = self.session.breadcrumb(w.sample, w.node);
         let name = crumbs.last().map(|c| c.0.clone()).unwrap_or_else(|| "All Events".into());
         let count = self.session.count(w.sample, w.node);
@@ -196,7 +218,11 @@ impl App {
                 close = true;
             }
             let maxed = self.ws.maxed == Some(id);
-            if icons::button(ui, if maxed { Icon::Restore } else { Icon::Maximize }, 22.0, false, if maxed { "Restore the layout (Esc)" } else { "Maximise (double-click the header)" }).clicked() {
+            if self.ws.detached.contains(&id) {
+                if icons::button(ui, Icon::Restore, 22.0, false, "Put it back among the graphs").clicked() {
+                    self.ws.detached.remove(&id);
+                }
+            } else if icons::button(ui, if maxed { Icon::Restore } else { Icon::Maximize }, 22.0, false, if maxed { "Restore the layout (Esc)" } else { "Maximise (double-click the header)" }).clicked() {
                 self.ws.maxed = if maxed { None } else { Some(id) };
             }
             // Narrow tiles drop "of parent"; every text is cut with "…" at the space left, never drawn over its
@@ -223,7 +249,7 @@ impl App {
                 if let Some(p) = parent {
                     if r.on_hover_text("Open the parent population").clicked() {
                         if let Err(e) = self.open_tab(w.sample, p) {
-                            self.status = e;
+                            self.fail(e);
                         }
                     }
                 }
@@ -241,11 +267,16 @@ impl App {
             ui.label(RichText::new(if self.session.samples().is_empty() { "Load FCS files to begin (File ▸ Load FCS files…, Ctrl+O)." } else { "Double-click a population to open it in a graph." }).color(theme::muted()));
             return;
         };
+        self.graph_tools(ui, id, false);
+    }
+
+    /// One graph's tools: the toolbar row's for the active tile, and the same icons in a detached window (`own`).
+    pub(super) fn graph_tools(&mut self, ui: &mut egui::Ui, id: u64, own: bool) {
         let Some(w) = self.session.window(id).cloned() else { return };
         // What fits: the row never runs under the dock buttons on the right. Parts fold into a More menu from the
         // right end (Axes and Export, then the view tools, the plot type, where new gates go) and the sample
         // picker narrows last. Part widths are measured whenever a part is drawn in the row.
-        let key = egui::Id::new("ws_tool_widths");
+        let key = egui::Id::new(("ws_tool_widths", own));
         // head (sample picker at full width, gate tools, undo), target, kind, view icons, menus
         let mut wd: [f32; 5] = ui.ctx().data(|d| d.get_temp(key)).unwrap_or([700.0, 172.0, 126.0, 144.0, 150.0]);
         let measured = wd;
@@ -279,7 +310,7 @@ impl App {
         // pushed the row's end (Export) under the edge and made the measured width creep up every frame (S08-1)
         let font = egui::TextStyle::Button.resolve(ui.style());
         let shown = super::theme::elide_middle(ui, &self.session.samples()[w.sample].name, &font, sample_w - 40.0);
-        super::theme::combo("tb_sample").width(sample_w).truncate().selected_text(shown).show_ui(ui, |ui| {
+        super::theme::combo(("tb_sample", own.then_some(id))).width(sample_w).truncate().selected_text(shown).show_ui(ui, |ui| {
             for i in 0..n {
                 let nm = self.session.samples()[i].name.clone();
                 ui.selectable_value(&mut pick, i, nm);
@@ -304,10 +335,11 @@ impl App {
             }
         }
         ui.separator();
-        if ui.add_enabled_ui(self.session.can_undo(w.sample), |ui| icons::button(ui, Icon::Undo, 28.0, false, "Undo (Ctrl+Z)")).inner.clicked() {
+        let undo = ui.add_enabled_ui(self.session.can_undo(w.sample) || self.ws.explore.held_undo(), |ui| icons::button(ui, Icon::Undo, 28.0, false, &format!("{} (Ctrl+Z)\nHold to see how it was.", self.undo_label(w.sample, false)))).inner;
+        if self.undo_pressed(&undo, w.sample) {
             self.do_undo(w.sample);
         }
-        if ui.add_enabled_ui(self.session.can_redo(w.sample), |ui| icons::button(ui, Icon::Redo, 28.0, false, "Redo (Ctrl+Y)")).inner.clicked() {
+        if ui.add_enabled_ui(self.session.can_redo(w.sample), |ui| icons::button(ui, Icon::Redo, 28.0, false, &format!("{} (Ctrl+Y)", self.undo_label(w.sample, true)))).inner.clicked() {
             self.do_redo(w.sample);
         }
         wd[0] = x(ui) - x0 + (SAMPLE_W - sample_w);
@@ -316,7 +348,7 @@ impl App {
         if show_target {
             let x1 = x(ui);
             ui.separator();
-            self.draw_target_combo(ui);
+            self.share_button(ui);
             wd[1] = x(ui) - x1;
         }
         if show_kind {
@@ -327,7 +359,7 @@ impl App {
             let wall = self.is_image_wall(id);
             let has_images = self.session.images.link(&self.session.sample(w.sample).name).is_some();
             let mut to_wall = None;
-            super::theme::combo("tb_kind").width(104.0).selected_text(if wall { "Image Wall" } else { w.kind.label() }).show_ui(ui, |ui| {
+            super::theme::combo(("tb_kind", own.then_some(id))).width(104.0).selected_text(if wall { "Image Wall" } else { w.kind.label() }).show_ui(ui, |ui| {
                 for k in PlotKind::ALL {
                     if ui.selectable_label(!wall && kind == k, k.label()).clicked() {
                         kind = k;
@@ -340,7 +372,7 @@ impl App {
             });
             if let Some(on) = to_wall {
                 if let Err(e) = self.set_image_wall(id, on) {
-                    self.status = e;
+                    self.fail(e);
                 }
             }
             if kind != w.kind {
@@ -359,7 +391,12 @@ impl App {
             if icons::button(ui, Icon::Compare, 28.0, strip, "Compare: this population across every sample").clicked() {
                 self.set_strip_open(id, !strip);
             }
-            if icons::button(ui, Icon::Detach, 28.0, false, "Detach into its own window").clicked() {
+            if own {
+                let on = self.ws.own_options.contains(&id);
+                if icons::button(ui, Icon::Options, 28.0, on, "Axes and plot options").clicked() {
+                    self.toggle_own_options(id);
+                }
+            } else if icons::button(ui, Icon::Detach, 28.0, false, "Detach into its own window").clicked() {
                 self.ws.detached.insert(id);
             }
             wd[3] = x(ui) - x1;
@@ -375,11 +412,7 @@ impl App {
             }
             ui.menu_button("More", |ui| {
                 if !show_target {
-                    ui.menu_button("New gates", |ui| {
-                        if self.draw_target_items(ui) {
-                            ui.close_menu();
-                        }
-                    });
+                    ui.menu_button("Where the gate is shared", |ui| self.share_items(ui));
                 }
                 if !show_kind {
                     ui.menu_button("Plot type", |ui| {
@@ -409,7 +442,12 @@ impl App {
                         ui.close_menu();
                         self.set_strip_open(id, !strip);
                     }
-                    if ui.button("Detach into its own window").clicked() {
+                    if own {
+                        if ui.selectable_label(self.ws.own_options.contains(&id), "Axes and plot options").clicked() {
+                            ui.close_menu();
+                            self.toggle_own_options(id);
+                        }
+                    } else if ui.button("Detach into its own window").clicked() {
                         ui.close_menu();
                         self.ws.detached.insert(id);
                     }
@@ -430,12 +468,22 @@ impl App {
         }
     }
 
+    fn toggle_own_options(&mut self, id: u64) {
+        if !self.ws.own_options.remove(&id) {
+            self.ws.own_options.insert(id);
+        }
+    }
+
     /// The toolbar's Axes menu: transpose and step through the parameters (also Alt+T and Alt+arrows).
     fn axes_menu(&mut self, ui: &mut egui::Ui, id: u64, w: &crate::session::GraphWindow) {
         let hist = w.kind == PlotKind::Histogram;
         if ui.add_enabled(!hist, egui::Button::new("Transpose axes").shortcut_text("Alt+T")).clicked() {
             ui.close_menu();
             self.axis_action(id, true, 0);
+        }
+        if self.session.sample(w.sample).unmixed && ui.button("Unmixed markers, next pair").on_hover_text("This sample's unmixed markers (Unmix-…): the first two, then the next pair each time").clicked() {
+            ui.close_menu();
+            self.unmixed_axes(id);
         }
         for (label, key, x, d) in [("Next X parameter", "Alt+→", true, 1), ("Previous X parameter", "Alt+←", true, -1), ("Next Y parameter", "Alt+↓", false, 1), ("Previous Y parameter", "Alt+↑", false, -1)] {
             if ui.add_enabled(x || !hist, egui::Button::new(label).shortcut_text(key)).clicked() {
@@ -452,7 +500,7 @@ impl App {
             return;
         };
         let Some(w) = self.session.window(id).cloned() else { return };
-        egui::ScrollArea::vertical().id_salt("inspector").auto_shrink([false, false]).show(ui, |ui| {
+        super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt("inspector").auto_shrink([false, false]), |ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
                 if self.is_image_wall(id) {
                     self.wall_inspector(ui, id, &w);
@@ -482,14 +530,16 @@ impl App {
                     // for the share of the parent)
                     let (events, of_parent) = population_precision(&mut self.session, w.sample, w.node);
                     ui.label(RichText::new("Events").color(theme::muted()));
-                    ui.label(events).on_hover_text("95% interval of the count if the tube were run again (exact Poisson, Garwood 1936), and its counting CV.");
+                    ui.add(egui::Label::new(events).wrap()).on_hover_text("95% interval of the count if the tube were run again (exact Poisson, Garwood 1936), and its counting CV.");
                     ui.end_row();
                     if let Some(p) = of_parent {
                         ui.label(RichText::new("% of parent").color(theme::muted()));
-                        ui.label(p).on_hover_text("Exact 95% binomial interval (Clopper-Pearson 1934): how precisely this share is known from this many events.");
+                        ui.add(egui::Label::new(p).wrap()).on_hover_text("Exact 95% binomial interval (Clopper-Pearson 1934): how precisely this share is known from this many events.");
                         ui.end_row();
                     }
                 });
+                self.trust_section(ui, w.sample, w.node);
+                self.share_section(ui, &w);
                 ui.add_space(6.0);
                 theme::section(ui, "Axes");
                 self.axes_editor(ui, id);
@@ -551,7 +601,8 @@ impl App {
             ui.ctx().copy_text(t);
             self.status = "Statistics table copied (tab-separated).".into();
         }
-        egui::ScrollArea::both().id_salt("stats_dock").auto_shrink([false, false]).show(ui, |ui| {
+        let mut open = None;
+        super::theme::keep_scroll(ui, egui::ScrollArea::both().id_salt("stats_dock").auto_shrink([false, false]), |ui| {
             egui::Grid::new("stats_dock_grid").striped(true).spacing([16.0, 3.0]).show(ui, |ui| {
                 ui.label(RichText::new("Population").size(11.5).color(theme::muted()));
                 for s in self.session.samples() {
@@ -559,13 +610,16 @@ impl App {
                     ui.label("");
                 }
                 ui.end_row();
-                for (name, depth, cells) in &rows {
+                for (r, (name, depth, cells)) in rows.iter().enumerate() {
                     ui.label(format!("{}{name}", "    ".repeat(*depth)));
-                    for c in cells {
+                    for (s, c) in cells.iter().enumerate() {
                         match c {
                             Some((c, pc)) => {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(super::shell::thousands(*c)).monospace()));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(format!("{pc:.1}%")).monospace().color(theme::muted())));
+                                let cell = |ui: &mut egui::Ui, t: RichText| ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(egui::Label::new(t.monospace()).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()).inner;
+                                let (a, b) = (cell(ui, RichText::new(super::shell::thousands(*c))), cell(ui, RichText::new(format!("{pc:.1}%")).color(theme::muted())));
+                                if a || b {
+                                    open = Some((r, s));
+                                }
                             }
                             None => {
                                 ui.label("—");
@@ -577,13 +631,70 @@ impl App {
                 }
             });
         });
+        // a number leads to its graph
+        if let Some((r, s)) = open {
+            let refs: Vec<&str> = paths[r].iter().map(String::as_str).collect();
+            if let Some(n) = if refs.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(s).find(&refs) } {
+                self.go_to(s, n);
+                let text = format!("{} in {}.", self.pop_name(s, n), self.short_sample(s));
+                self.say(text);
+            }
+        }
     }
 }
 
+/// "Can I trust it?" for one gate, and the state of the samples it was worked out for.
+pub(super) struct TrustCache {
+    key: (usize, Vec<String>, Vec<u64>),
+    lines: Vec<(bool, String)>,
+}
+
+/// The two questions about a gate's count, answered from `review_gate`'s numbers: (fine, sentence).
+pub(crate) fn trust_lines(r: &super::assistant_tools::GateReview, name: &dyn Fn(usize) -> String) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    if r.n_in > 0 {
+        let change = r.moved.iter().filter(|m| (m.0.abs() - 0.01).abs() < 1e-9).map(|m| 100.0 * (m.1 - r.pct).abs() / r.pct).fold(0.0, f64::max);
+        out.push((change <= 3.0, format!("Moving the edge by 1 % changes the count by {change:.1} %.")));
+    }
+    let odd: Vec<String> = super::linked::odd_samples(&r.freqs.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>()).into_iter().map(name).collect();
+    out.push(match (r.freqs.len(), odd.len()) {
+        (0..=2, _) => (true, "Too few samples to compare (3 are needed).".into()),
+        (_, 0) => (true, "No sample stands out.".into()),
+        (_, 1..=3) => (false, format!("Differs strongly from the other samples: {}.", odd.join(", "))),
+        (_, k) => (false, format!("{k} samples differ strongly from the others: {}, ...", odd[..3].join(", "))),
+    });
+    out
+}
+
 impl App {
+    fn trust_section(&mut self, ui: &mut egui::Ui, si: usize, node: sf_gating::NodeId) {
+        if !matches!(self.session.tree(si).kind(node), Ok(sf_gating::NodeKind::Gate(_))) {
+            return;
+        }
+        let path = self.session.tree(si).path(node).unwrap_or_default();
+        let key = (si, path, (0..self.session.samples().len()).map(|s| self.session.version(s)).collect::<Vec<_>>());
+        if self.trust.as_ref().map_or(true, |t| t.key != key) {
+            let names: Vec<String> = self.session.samples().iter().map(|s| s.name.trim_end_matches(".fcs").to_string()).collect();
+            let lines = self.review_report(si, &key.1).map(|r| trust_lines(&r, &|s| names[s].clone())).unwrap_or_default();
+            self.trust = Some(TrustCache { key, lines });
+        }
+        let lines = self.trust.as_ref().map(|t| t.lines.clone()).unwrap_or_default();
+        if lines.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        theme::section(ui, "Can I trust it?");
+        for (fine, text) in lines {
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(if fine { ui.visuals().text_color() } else { theme::warn() })).wrap());
+        }
+        if ui.link(RichText::new("Open Gate review").size(12.0)).clicked() {
+            self.ws.review_tab = true;
+        }
+    }
+
     /// The active graph's axes, edited from the Inspector (a tile has no axis selectors of its own). Changes are
     /// applied exactly as the graph's own selectors apply them.
-    fn axes_editor(&mut self, ui: &mut egui::Ui, id: u64) {
+    pub(super) fn axes_editor(&mut self, ui: &mut egui::Ui, id: u64) {
         let Some(w) = self.session.window(id).cloned() else { return };
         let menu = self.param_menu(w.sample);
         let hist = w.kind == PlotKind::Histogram;
@@ -629,7 +740,8 @@ pub(super) fn population_precision(session: &mut crate::session::Session, sample
     let n = session.count(sample, node) as u64;
     let (lo, hi) = sf_core::ptest::garwood(n, 0.95);
     let cv = if n > 0 { format!(", CV {:.1}%", sf_core::ptest::poisson_cv_pct(n)) } else { String::new() };
-    let events = format!("{n} (95% {:.0}-{:.0}{cv})", lo, hi);
+    let t = |v: f64| super::shell::thousands(v.round() as usize);
+    let events = format!("{} (95% {}-{}{cv})", super::shell::thousands(n as usize), t(lo), t(hi));
     let parent = session.tree(sample).parent(node).ok().flatten();
     let of_parent = parent.map(|p| {
         let np = session.count(sample, p) as u64;

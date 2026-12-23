@@ -25,11 +25,15 @@ pub use crate::sample::LoadedSample;
 mod gate_tools;
 mod groups;
 mod naming;
+mod shared;
 pub mod legacy_log;
 pub mod template;
 pub mod wsp_export;
 pub use gate_tools::CurlyMade;
 pub use groups::{Applied, DrawTarget, GateOwner, Group, GroupDelete, ALL_SAMPLES};
+pub use shared::{Reached, Sharing};
+mod cells;
+pub use cells::{read_cells, read_expected, Before, Fits, Hope, InNoGate, OnLine, Passed, Want, EDGE_PCT};
 
 /// A short display name for a channel: `Comp-BV421-A` -> `BV421`, `FITC-A` -> `FITC`.
 /// A Boolean expression with its population references moved through `map` (`None` when one was not carried over).
@@ -70,6 +74,8 @@ struct Snap {
     /// When the step was made, counted across every sample: the newest step of the whole session is the one with the
     /// largest number (what an agent's undo without a sample takes back).
     seq: u64,
+    /// The actions it belongs to: steps of one action on other samples carry the same number (see `shared`).
+    acts: Vec<u64>,
 }
 
 const HISTORY: usize = 60;
@@ -150,6 +156,9 @@ pub struct Session {
     pub draw_target: DrawTarget,
     /// Whether gates owned by All Samples move together in every sample.
     pub all_synced: bool,
+    /// The share of its parent the user expects of a population (path, from %, to %), checked in every sample.
+    expected: BTreeMap<Vec<String>, (f64, f64)>,
+    spans: cells::Spans,
     /// Asked before any file a workspace (`.sfw` / `.wsp`) refers to is touched; set while an AI agent opens a
     /// workspace so the files it names stay inside the folders the user allows agents to read.
     pub load_guard: Option<LoadGuard>,
@@ -162,6 +171,7 @@ pub struct Session {
     pub spread: Option<Spread>,
     /// The number of the last undo step made on any sample (see `Snap::seq`).
     undo_seq: u64,
+    actions: shared::Actions,
     /// Per-event images linked to the samples, image sets and trained image classifiers (plan I1, I7, I8).
     pub images: crate::imaging::Images,
     /// Default scales the scaling rules gave channels of this workspace (plan I4), by channel name; saved with the
@@ -220,7 +230,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: true }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, expected: BTreeMap::new(), spans: Default::default(), load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, actions: Default::default(), images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: true }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -328,6 +338,13 @@ impl Session {
     pub fn event_image(&mut self, i: usize, row: usize) -> Result<std::sync::Arc<crate::imaging::EventImage>, String> {
         let s = self.samples.get(i).ok_or("no such sample")?;
         self.images.image(s, row)
+    }
+
+    /// Event `row`'s image of sample `i` for a pass over many events: from the cache when it is there, otherwise read
+    /// without being kept (see [`crate::imaging::Images::image_once`]).
+    pub fn event_image_once(&self, i: usize, row: usize) -> Result<std::sync::Arc<crate::imaging::EventImage>, String> {
+        let s = self.samples.get(i).ok_or("no such sample")?;
+        self.images.image_once(s, row)
     }
 
     /// A second window on the same population and axes as `from` (an Image Wall beside its plot).
@@ -469,7 +486,7 @@ impl Session {
         self.evaluation(sample).ok().and_then(|e| e.counts.get(node).copied()).unwrap_or(0)
     }
 
-    fn default_axes(&self, sample: usize) -> (String, String) {
+    pub fn default_axes(&self, sample: usize) -> (String, String) {
         let s = &self.samples[sample];
         let pick = |want: &str, fallback: usize| {
             s.channels.iter().find(|c| c.eq_ignore_ascii_case(want)).cloned().or_else(|| s.channels.get(fallback).cloned()).unwrap_or_default()
@@ -495,12 +512,58 @@ impl Session {
             Some(m) => (m.view_x.clone().filter(|c| self.samples[sample].channel_index(c).is_some()).unwrap_or(dx), m.view_y.clone().filter(|c| self.samples[sample].channel_index(c).is_some()).unwrap_or(dy)),
             None => (dx, dy),
         };
-        let (x_scale, y_scale) = (self.default_scale_of(sample, &x_chan), self.default_scale_of(sample, &y_chan));
+        let (mut x_chan, mut y_chan) = (x_chan, y_chan);
+        let kept = |t: &Option<String>| t.as_ref().and_then(|t| ScaleSpec::parse(t).ok()).map(|s| s.0);
+        let (mut x_scale, mut y_scale) = (None, None);
+        if let Some(m) = &remembered {
+            // the scale belongs to the channel it was saved with
+            x_scale = kept(&m.view_x_scale).filter(|_| m.view_x.as_ref() == Some(&x_chan));
+            y_scale = kept(&m.view_y_scale).filter(|_| m.view_y.as_ref() == Some(&y_chan));
+        }
+        if remembered.as_ref().is_none_or(|m| m.view_x.is_none()) {
+            // never shown before: on the axes most of its own gates are drawn on, else they would be out of sight
+            if let Some((x, y, xs, ys)) = self.gated_axes(sample, node) {
+                (x_chan, x_scale) = (x, Some(xs));
+                if let (Some(y), Some(ys)) = (y, ys) {
+                    (y_chan, y_scale) = (y, Some(ys));
+                }
+            }
+        }
+        let x_scale = x_scale.unwrap_or_else(|| self.default_scale_of(sample, &x_chan));
+        let y_scale = y_scale.unwrap_or_else(|| self.default_scale_of(sample, &y_chan));
         let id = self.next_window;
         self.next_window += 1;
-        self.windows.push(GraphWindow { id, sample, node, x_chan, y_chan, x_scale, y_scale, tool: Tool::Pointer, drawing: Drawing::default(), status: String::new(), kind: PlotKind::Pseudocolor });
+        let new = GraphWindow { id, sample, node, x_chan, y_chan, x_scale, y_scale, tool: Tool::Pointer, drawing: Drawing::default(), status: String::new(), kind: PlotKind::Pseudocolor };
+        // beside the graph of its parent, after the graphs already opened from there
+        let up = self.states[sample].tree.parent(node).ok().flatten();
+        let from = |w: &GraphWindow| w.sample == sample && (Some(w.node) == up || (up.is_some() && self.states[sample].tree.parent(w.node).ok().flatten() == up));
+        let at = match self.windows.iter().position(|w| w.sample == sample && Some(w.node) == up) {
+            Some(p) => p + self.windows[p..].iter().take_while(|w| from(w)).count(),
+            None => self.windows.len(),
+        };
+        self.windows.insert(at, new);
         self.selected = Some((sample, node));
         Ok(id)
+    }
+
+    /// The channels and scales that most gates directly below a population are drawn on (the first drawn wins a tie).
+    #[allow(clippy::type_complexity)]
+    fn gated_axes(&self, sample: usize, node: NodeId) -> Option<(String, Option<String>, ScaleSpec, Option<ScaleSpec>)> {
+        let mut seen: Vec<((String, Option<String>, ScaleSpec, Option<ScaleSpec>), usize)> = Vec::new();
+        for &k in self.states[sample].tree.children(node).ok()? {
+            let Some(g) = self.gate_of(sample, k) else { continue };
+            let here = |c: &String| self.samples[sample].channel_index(c).is_some();
+            if matches!(g.kind, sf_gating::GateKind::Indexed(_)) || !here(&g.x_chan) || g.y_chan.as_ref().is_some_and(|c| !here(c)) {
+                continue;
+            }
+            let a = (g.x_chan.clone(), g.y_chan.clone(), g.x_scale.clone(), g.y_chan.as_ref().map(|_| g.y_scale.clone()));
+            match seen.iter_mut().find(|s| s.0 == a) {
+                Some(s) => s.1 += 1,
+                None => seen.push((a, 1)),
+            }
+        }
+        let most = seen.iter().map(|s| s.1).max()?;
+        seen.into_iter().find(|s| s.1 == most).map(|s| s.0)
     }
 
     pub fn close_window(&mut self, id: u64) {
@@ -624,6 +687,10 @@ impl Session {
 
     /// Add a gate drawn in a window as a child of that window's population.
     pub fn commit_shape(&mut self, id: u64, shape: &Shape, name: &str) -> Result<NodeId, String> {
+        self.as_one_step(|s| s.commit_shape_step(id, shape, name))
+    }
+
+    fn commit_shape_step(&mut self, id: u64, shape: &Shape, name: &str) -> Result<NodeId, String> {
         let w = self.window(id).ok_or("no such window")?.clone();
         let gate = to_gate(shape, &w.x_chan, &w.y_chan, &w.x_scale, &w.y_scale)?;
         self.snapshot(w.sample);
@@ -643,6 +710,10 @@ impl Session {
     /// Move or resize a gate: replace its geometry as ONE undoable step. The gate keeps its name and everything
     /// gated below it. Returns the population's new event count.
     pub fn edit_gate(&mut self, sample: usize, node: NodeId, gate: sf_gating::Gate) -> Result<usize, String> {
+        self.as_one_step(|s| s.edit_gate_step(sample, node, gate))
+    }
+
+    fn edit_gate_step(&mut self, sample: usize, node: NodeId, gate: sf_gating::Gate) -> Result<usize, String> {
         self.snapshot(sample);
         if let Err(e) = self.states[sample].tree.set_gate(node, gate) {
             self.discard_snapshot(sample);
@@ -660,6 +731,15 @@ impl Session {
     }
 
     pub fn rename(&mut self, sample: usize, node: NodeId, new_name: &str) -> Result<(), String> {
+        let old = self.states[sample].tree.path(node).unwrap_or_default();
+        self.as_one_step(|s| {
+            s.rename_step(sample, node, new_name)?;
+            s.expected_renamed(&old, new_name);
+            Ok(())
+        })
+    }
+
+    fn rename_step(&mut self, sample: usize, node: NodeId, new_name: &str) -> Result<(), String> {
         if self.gate_owner(sample, node).is_some() {
             return self.rename_group_owned(sample, node, new_name);
         }
@@ -688,6 +768,10 @@ impl Session {
 
     /// Delete without the group-ownership check (used when deleting from the group itself).
     pub(crate) fn delete_unchecked(&mut self, sample: usize, node: NodeId) -> Result<usize, String> {
+        self.as_one_step(|s| s.delete_unchecked_step(sample, node))
+    }
+
+    fn delete_unchecked_step(&mut self, sample: usize, node: NodeId) -> Result<usize, String> {
         let doomed = self.states[sample].tree.self_and_descendants(node).map_err(|e| e.to_string())?;
         self.snapshot(sample);
         let n = match self.states[sample].tree.remove(node) {
@@ -720,8 +804,9 @@ impl Session {
     fn snapshot(&mut self, sample: usize) {
         self.undo_seq += 1;
         let seq = self.undo_seq;
+        let acts = vec![self.actions.step()];
         let st = &mut self.states[sample];
-        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp: None, seq });
+        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp: None, seq, acts });
         st.snaps += 1;
         if st.undo.len() > HISTORY {
             st.undo.remove(0);
@@ -766,8 +851,11 @@ impl Session {
         if steps > 1 && st.undo.len() >= steps {
             // the folded step is as new as the newest step folded into it
             let newest = st.undo[st.undo.len() - steps..].iter().map(|s| s.seq).max().unwrap_or(0);
+            let mut acts: Vec<u64> = st.undo[st.undo.len() - steps..].iter().flat_map(|s| s.acts.iter().copied()).collect();
+            acts.dedup();
             st.undo.truncate(st.undo.len() - (steps - 1));
             if let Some(last) = st.undo.last_mut() {
+                last.acts = acts;
                 last.seq = newest;
             }
             st.snaps = st.snaps.saturating_sub(steps as u64 - 1);
@@ -787,6 +875,23 @@ impl Session {
         self.states.get(sample).map_or(false, |s| !s.redo.is_empty())
     }
 
+    /// Take back every undo step newer than number `seq`, on every sample: one action of the user, however many samples
+    /// it touched. Returns how many steps were taken back.
+    pub fn undo_since(&mut self, seq: u64) -> usize {
+        let mut n = 0;
+        for s in 0..self.states.len() {
+            while self.states[s].undo.last().is_some_and(|u| u.seq > seq) && self.undo(s) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Whether some sample has an undo step newer than number `seq`.
+    pub fn changed_since(&self, seq: u64) -> bool {
+        self.states.iter().any(|s| s.undo.last().is_some_and(|u| u.seq > seq))
+    }
+
     /// The number of the newest undo step made on any sample (it only grows; undo never lowers it).
     pub fn undo_seq(&self) -> u64 {
         self.undo_seq
@@ -795,6 +900,11 @@ impl Session {
     /// How many of a sample's undo steps were made after undo step number `seq`.
     pub fn undo_steps_after(&self, sample: usize, seq: u64) -> usize {
         self.states.get(sample).map_or(0, |s| s.undo.iter().filter(|u| u.seq > seq).count())
+    }
+
+    /// The number of the step Undo (or Redo) would take next on a sample.
+    pub fn next_step(&self, sample: usize, redo: bool) -> Option<u64> {
+        self.states.get(sample).and_then(|s| if redo { s.redo.last() } else { s.undo.last() }).map(|u| u.seq)
     }
 
     /// How many steps a sample has to redo.
@@ -851,6 +961,10 @@ impl Session {
     /// Turn a rectangle or an ellipse into the polygon with the same outline (an ellipse becomes a 48-sided one),
     /// so its corners can then be moved one by one. One undo step; the population and what is gated below it stay.
     pub fn convert_to_polygon(&mut self, sample: usize, node: NodeId) -> Result<usize, String> {
+        self.as_one_step(|s| s.convert_to_polygon_step(sample, node))
+    }
+
+    fn convert_to_polygon_step(&mut self, sample: usize, node: NodeId) -> Result<usize, String> {
         let g = self.gate_of(sample, node).ok_or("That population is not a gate")?;
         let (xs, ys) = match g.kind {
             GateKind::Rectangle => {
@@ -937,6 +1051,21 @@ impl Session {
             BoolOp::Not => self.states[sample].tree.add_not(parent, name, ids[0]),
         };
         match r {
+            Ok(n) => {
+                self.touch(sample);
+                Ok(n)
+            }
+            Err(e) => {
+                self.discard_snapshot(sample);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// A population defined by a Boolean expression of others, under `parent`. One undo step. Its name must be new.
+    pub fn add_expression(&mut self, sample: usize, parent: NodeId, name: &str, expr: sf_gating::BoolExpr) -> Result<NodeId, String> {
+        self.snapshot(sample);
+        match self.states[sample].tree.add_boolean(parent, name, expr) {
             Ok(n) => {
                 self.touch(sample);
                 Ok(n)
@@ -1097,8 +1226,10 @@ impl Session {
         let comp = prev.comp.as_ref().map(|_| self.comp_state(sample));
         let st = &mut self.states[sample];
         st.snaps = st.snaps.saturating_sub(1);
-        st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp, seq: prev.seq });
+        st.redo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp, seq: prev.seq, acts: prev.acts.clone() });
+        let acts = prev.acts.clone();
         self.restore(sample, prev);
+        self.shared_undone(&acts);
         true
     }
 
@@ -1109,8 +1240,10 @@ impl Session {
         let seq = self.undo_seq;
         let st = &mut self.states[sample];
         st.snaps += 1;
-        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp, seq });
+        st.undo.push(Snap { tree: st.tree.clone(), meta: st.meta.clone(), comp, seq, acts: next.acts.clone() });
+        let acts = next.acts.clone();
         self.restore(sample, next);
+        self.shared_redone(&acts);
         true
     }
 
@@ -1140,8 +1273,8 @@ impl Session {
         }
     }
 
-    /// Add several index-set populations under `parent` as ONE undoable step; same-named siblings are replaced
-    /// (never stacked).
+    /// Add several index-set populations under `parent` as ONE undoable step; same-named siblings get the new events
+    /// IN PLACE (never stacked), so the gates drawn below them stay.
     pub fn add_index_populations(&mut self, sample: usize, parent: NodeId, groups: Vec<(String, Vec<u32>)>) -> Result<Vec<NodeId>, String> {
         if !self.states[sample].tree.is_alive(parent) {
             return Err("that population no longer exists".into());
@@ -1149,7 +1282,14 @@ impl Session {
         self.snapshot(sample);
         let mut ids = Vec::new();
         for (name, rows) in groups {
-            match self.states[sample].tree.replace_gate(parent, &name, sf_gating::Gate::indexed(rows)) {
+            let gate = sf_gating::Gate::indexed(rows);
+            let t = &self.states[sample].tree;
+            let old = t.children(parent).ok().and_then(|c| c.iter().copied().find(|&k| t.name(k).ok() == Some(&name) && matches!(t.kind(k), Ok(NodeKind::Gate(_)))));
+            let made = match old {
+                Some(k) => self.states[sample].tree.reset_gate(k, gate).map(|_| k),
+                None => self.states[sample].tree.replace_gate(parent, &name, gate),
+            };
+            match made {
                 Ok(n) => ids.push(n),
                 Err(e) => {
                     // the populations placed before this one are taken back too: all or none
@@ -1174,6 +1314,10 @@ impl Session {
     /// FlowJo's bisector: a "-" and a "+" population under `parent`, split on `chan` at `cx` (display space of
     /// `scale`). Together they hold every event of the parent. One undo step.
     pub fn add_bisector(&mut self, sample: usize, parent: NodeId, chan: &str, scale: &ScaleSpec, cx: f64) -> Result<Vec<NodeId>, String> {
+        self.as_one_step(|s| s.add_bisector_step(sample, parent, chan, scale, cx))
+    }
+
+    fn add_bisector_step(&mut self, sample: usize, parent: NodeId, chan: &str, scale: &ScaleSpec, cx: f64) -> Result<Vec<NodeId>, String> {
         if sample >= self.states.len() || !self.states[sample].tree.is_alive(parent) {
             return Err("that population no longer exists".into());
         }
@@ -1206,6 +1350,10 @@ impl Session {
 
     /// Four quadrant populations under `parent`, crossing at `(cx, cy)` in the axes' display space. One undo step.
     pub fn add_quadrants(&mut self, sample: usize, parent: NodeId, xa: (&str, &ScaleSpec), ya: (&str, &ScaleSpec), cx: f64, cy: f64) -> Result<Vec<NodeId>, String> {
+        self.as_one_step(|s| s.add_quadrants_step(sample, parent, xa, ya, cx, cy))
+    }
+
+    fn add_quadrants_step(&mut self, sample: usize, parent: NodeId, xa: (&str, &ScaleSpec), ya: (&str, &ScaleSpec), cx: f64, cy: f64) -> Result<Vec<NodeId>, String> {
         if sample >= self.states.len() || !self.states[sample].tree.is_alive(parent) {
             return Err("that population no longer exists".into());
         }
@@ -1253,6 +1401,10 @@ impl Session {
     /// Move a quadrant gate's crosshair to `(cx, cy)` (display space). The four populations it made move together,
     /// as ONE undoable step, and keep their names and everything gated below them. Returns how many moved.
     pub fn move_quadrants(&mut self, sample: usize, node: NodeId, cx: f64, cy: f64) -> Result<usize, String> {
+        self.as_one_step(|s| s.move_quadrants_step(sample, node, cx, cy))
+    }
+
+    fn move_quadrants_step(&mut self, sample: usize, node: NodeId, cx: f64, cy: f64) -> Result<usize, String> {
         if !(cx.is_finite() && cy.is_finite()) {
             return Err("The crosshair must stay on the plot".into());
         }
@@ -1576,6 +1728,7 @@ impl Session {
         );
         Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json())).with("formulas", Json::Arr(self.formulas.iter().map(|f| Json::obj().with("name", Json::Str(f.name.clone())).with("expression", Json::Str(f.expression.clone()))).collect())).with("images", self.images_json())
             .with("scale_defaults", Json::Obj(self.scale_defaults.iter().map(|(c, s)| (c.clone(), Json::Str(s.to_text()))).collect()))
+            .with("expected", self.expected_json(|_| true))
             .with("auto_range", Json::Str(if self.robust_range { "robust" } else { "all" }.into()))
     }
 
@@ -1692,6 +1845,8 @@ impl Session {
             }
         }
         self.read_gate_stats(doc);
+        self.expected.clear();
+        self.add_expected(doc);
         self.scale_defaults.clear();
         if let Some(Json::Obj(sd)) = doc.get("scale_defaults") {
             for (ch, t) in sd {

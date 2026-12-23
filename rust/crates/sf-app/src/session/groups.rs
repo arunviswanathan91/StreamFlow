@@ -29,6 +29,8 @@ pub struct Applied {
     pub path: Vec<String>,
     pub group: String,
     pub gate: Gate,
+    /// Samples (by name, as in a group) given their own position while it was still the shared one.
+    pub own: Vec<String>,
 }
 
 /// Where a newly drawn gate goes.
@@ -119,7 +121,7 @@ impl Session {
         }
         let mut names: Vec<String> = members.iter().filter_map(|&i| self.samples.get(i).map(|s| s.name.clone())).collect();
         names.dedup();
-        self.groups.push(Group { name: name.trim().to_string(), members: names, color: [0x1F, 0x6F, 0xEB], synced: false });
+        self.groups.push(Group { name: name.trim().to_string(), members: names, color: [0x1F, 0x6F, 0xEB], synced: self.all_synced });
         Ok(())
     }
 
@@ -147,7 +149,7 @@ impl Session {
             }
             match self.groups.iter_mut().find(|g| g.name == value) {
                 Some(g) => g.members = members,
-                None => self.groups.push(Group { name: value.clone(), members, color: [0x1F, 0x6F, 0xEB], synced: false }),
+                None => self.groups.push(Group { name: value.clone(), members, color: [0x1F, 0x6F, 0xEB], synced: self.all_synced }),
             }
             made.push(value);
         }
@@ -172,6 +174,11 @@ impl Session {
                 a.group = new_name.clone();
             }
         }
+        for (was, is) in self.actions.shared.values_mut().flat_map(|s| s.changes.iter_mut()) {
+            for a in [was, is].into_iter().flatten().filter(|a| a.group == old) {
+                a.group = new_name.clone();
+            }
+        }
         if let DrawTarget::Group(n) = &mut self.draw_target {
             if n == old {
                 *n = new_name;
@@ -182,6 +189,10 @@ impl Session {
 
     /// Delete a group. Gates it owns are dealt with as `mode` says. Returns the number of gate copies removed.
     pub fn delete_group(&mut self, name: &str, mode: GroupDelete) -> Result<usize, String> {
+        self.as_one_step(|s| s.delete_group_step(name, mode))
+    }
+
+    fn delete_group_step(&mut self, name: &str, mode: GroupDelete) -> Result<usize, String> {
         if name == ALL_SAMPLES {
             return Err(format!("The '{ALL_SAMPLES}' group cannot be deleted"));
         }
@@ -203,7 +214,7 @@ impl Session {
 
     // ---- ownership -------------------------------------------------------------------------------
 
-    fn applied_index(&self, sample: usize, path: &[String]) -> Option<usize> {
+    pub(super) fn applied_index(&self, sample: usize, path: &[String]) -> Option<usize> {
         self.applied.iter().position(|a| a.path == path && self.member_indices(&a.group).contains(&sample))
     }
 
@@ -214,12 +225,12 @@ impl Session {
             return None;
         }
         let a = &self.applied[self.applied_index(sample, &path)?];
-        let edited = self.gate_of(sample, node).map_or(true, |g| g != a.gate);
+        let edited = self.is_own(a, sample, node);
         let color = if a.group == ALL_SAMPLES { None } else { self.group(&a.group).map(|g| g.color) };
         Some(GateOwner { group: a.group.clone(), edited, color })
     }
 
-    fn find_path(&self, sample: usize, path: &[String]) -> Option<NodeId> {
+    pub(super) fn find_path(&self, sample: usize, path: &[String]) -> Option<NodeId> {
         let p: Vec<&str> = path.iter().map(String::as_str).collect();
         self.states[sample].tree.find(&p)
     }
@@ -230,6 +241,10 @@ impl Session {
     /// A quadrant population goes with the other three parts of its quadrant (ALTRA-21: copying one part moved only
     /// that part, and the four no longer added up to the parent); so does a curly quad population.
     pub fn apply_to_group(&mut self, sample: usize, node: NodeId, group: &str) -> Result<usize, String> {
+        self.as_one_step(|s| s.apply_to_group_step(sample, node, group))
+    }
+
+    fn apply_to_group_step(&mut self, sample: usize, node: NodeId, group: &str) -> Result<usize, String> {
         let mut set = self.quadrant_set(sample, node);
         if set.len() <= 1 {
             set = self.curly_set(sample, node);
@@ -297,7 +312,7 @@ impl Session {
         });
         // a group of one sample shares nothing, so there is nothing to own
         if self.member_indices(group).len() > 1 {
-            self.applied.push(Applied { path, group: group.to_string(), gate });
+            self.applied.push(Applied { path, group: group.to_string(), gate, own: vec![] });
         }
         Ok(done)
     }
@@ -306,6 +321,10 @@ impl Session {
     /// Populations that hold one file's events (subsample, plugin, map index sets) cannot be copied and are named in
     /// the returned notes, with everything below them. Returns (gates applied, notes).
     pub fn apply_subtree_to_group(&mut self, sample: usize, node: NodeId, group: &str) -> Result<(usize, Vec<String>), String> {
+        self.as_one_step(|s| s.apply_subtree_to_group_step(sample, node, group))
+    }
+
+    fn apply_subtree_to_group_step(&mut self, sample: usize, node: NodeId, group: &str) -> Result<(usize, Vec<String>), String> {
         let tree = self.states[sample].tree.clone();
         let nodes = tree.self_and_descendants(node).map_err(|e| e.to_string())?;
         let (mut applied, mut notes) = (0usize, Vec::new());
@@ -331,6 +350,10 @@ impl Session {
 
     /// Give the sample's whole gating tree to a group (see [`Session::apply_subtree_to_group`]).
     pub fn apply_tree_to_group(&mut self, sample: usize, group: &str) -> Result<(usize, Vec<String>), String> {
+        self.as_one_step(|s| s.apply_tree_to_group_step(sample, group))
+    }
+
+    fn apply_tree_to_group_step(&mut self, sample: usize, group: &str) -> Result<(usize, Vec<String>), String> {
         let tops: Vec<NodeId> = self.states[sample].tree.children(GateTree::ROOT).map_err(|e| e.to_string())?.to_vec();
         if tops.is_empty() {
             return Err("This sample has no gates to apply".into());
@@ -348,6 +371,10 @@ impl Session {
     /// can be compared at equal N. A sample with fewer events than asked, or without the population, is named in the
     /// notes and gets no subsample. Returns (samples subsampled, notes).
     pub fn subsample_group(&mut self, sample: usize, node: NodeId, group: &str, n: usize, seed: u64, name: &str) -> Result<(usize, Vec<String>), String> {
+        self.as_one_step(|s| s.subsample_group_step(sample, node, group, n, seed, name))
+    }
+
+    fn subsample_group_step(&mut self, sample: usize, node: NodeId, group: &str, n: usize, seed: u64, name: &str) -> Result<(usize, Vec<String>), String> {
         let path = self.states[sample].tree.path(node).map_err(|e| e.to_string())?;
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
         let (mut done, mut notes) = (0, Vec::new());
@@ -386,10 +413,16 @@ impl Session {
 
     /// Put the group's version back in this sample (discarding the sample's changes to it).
     pub fn revert_to_group(&mut self, sample: usize, node: NodeId) -> Result<usize, String> {
+        self.as_one_step(|s| s.revert_to_group_step(sample, node))
+    }
+
+    fn revert_to_group_step(&mut self, sample: usize, node: NodeId) -> Result<usize, String> {
         let path = self.states[sample].tree.path(node).map_err(|e| e.to_string())?;
         let i = self.applied_index(sample, &path).ok_or("This gate is not owned by a group")?;
         let g = self.applied[i].gate.clone();
         self.snapshot(sample);
+        let name = &self.samples[sample].name;
+        self.applied[i].own.retain(|o| o != name);
         if let Err(e) = self.states[sample].tree.reset_gate(node, g) {
             self.discard_snapshot(sample);
             return Err(e.to_string());
@@ -400,6 +433,10 @@ impl Session {
 
     /// Make this sample's version the group's and give it to every member.
     pub fn update_group_from(&mut self, sample: usize, node: NodeId) -> Result<usize, String> {
+        self.as_one_step(|s| s.update_group_from_step(sample, node))
+    }
+
+    fn update_group_from_step(&mut self, sample: usize, node: NodeId) -> Result<usize, String> {
         let o = self.gate_owner(sample, node).ok_or("This gate is not owned by a group")?;
         self.apply_to_group(sample, node, &o.group)
     }
@@ -421,7 +458,7 @@ impl Session {
         let mut removed = 0;
         for s in members {
             let Some(n) = self.find_path(s, &a.path) else { continue };
-            let overridden = self.gate_of(s, n).map_or(false, |g| g != a.gate);
+            let overridden = self.is_own(a, s, n);
             let keep = match mode {
                 GroupDelete::Entirely => overridden,
                 GroupDelete::KeepInFirstSample => Some(s) == first,
@@ -436,6 +473,10 @@ impl Session {
 
     /// Delete a group-owned gate from its group (FlowJo's "Delete Group Analysis?"). Returns the copies removed.
     pub fn delete_from_group(&mut self, sample: usize, node: NodeId, mode: GroupDelete) -> Result<usize, String> {
+        self.as_one_step(|s| s.delete_from_group_step(sample, node, mode))
+    }
+
+    fn delete_from_group_step(&mut self, sample: usize, node: NodeId, mode: GroupDelete) -> Result<usize, String> {
         let path = self.states[sample].tree.path(node).map_err(|e| e.to_string())?;
         let i = self.applied_index(sample, &path).ok_or("This gate is not owned by a group")?;
         let a = self.applied.remove(i);
@@ -454,20 +495,30 @@ impl Session {
         synced.then_some(group)
     }
 
+    /// After an edit in `sample` (its last undo step holds the gate as it was): the samples that share the gate
+    /// follow. One with its own position keeps it, and an edit made there stays there.
     pub(super) fn propagate_if_synced(&mut self, sample: usize, node: NodeId) {
+        use super::shared::{same_gate, Reach};
         let Some(path) = self.states[sample].tree.path(node).ok() else { return };
         let Some(i) = self.applied_index(sample, &path) else { return };
         let group = self.applied[i].group.clone();
         let synced = if group == ALL_SAMPLES { self.all_synced } else { self.group(&group).map_or(false, |g| g.synced) };
         let Some(gate) = self.gate_of(sample, node) else { return };
-        if !synced {
+        let was_own = self.applied[i].own.contains(&self.samples[sample].name)
+            || !matches!(self.states[sample].undo.last().map(|u| u.tree.kind(node)), Some(Ok(NodeKind::Gate(g))) if same_gate(g, &self.applied[i].gate));
+        let follow = match self.actions.reach {
+            Reach::Here => false,
+            Reach::Shared => true,
+            Reach::AsSet => synced,
+        };
+        if !follow || was_own {
             return;
         }
         for other in self.member_indices(&group) {
             if other == sample {
                 continue;
             }
-            if let Some(n) = self.find_path(other, &path) {
+            if let Some(n) = self.find_path(other, &path).filter(|&n| !self.is_own(&self.applied[i], other, n)) {
                 self.snapshot(other);
                 if self.states[other].tree.reset_gate(n, gate.clone()).is_ok() {
                     self.touch(other);
@@ -574,7 +625,7 @@ impl Session {
         let applied = self
             .applied
             .iter()
-            .map(|a| Json::obj().with("path", Json::Arr(a.path.iter().map(|p| Json::Str(p.clone())).collect())).with("group", Json::Str(a.group.clone())).with("gate", Self::gate_to_json(&a.gate)))
+            .map(|a| Json::obj().with("path", Json::Arr(a.path.iter().map(|p| Json::Str(p.clone())).collect())).with("group", Json::Str(a.group.clone())).with("gate", Self::gate_to_json(&a.gate)).with("own", Json::Arr(a.own.iter().map(|o| Json::Str(o.clone())).collect())))
             .collect();
         let target = match &self.draw_target {
             DrawTarget::ThisSample => Json::Null,
@@ -612,7 +663,7 @@ impl Session {
                 let group = x.get("group").and_then(Json::as_str).unwrap_or("").to_string();
                 let gate = x.get("gate").and_then(Self::gate_from_json);
                 match gate {
-                    Some(gate) if !path.is_empty() && (group == ALL_SAMPLES || self.group(&group).is_some()) => self.applied.push(Applied { path, group, gate }),
+                    Some(gate) if !path.is_empty() && (group == ALL_SAMPLES || self.group(&group).is_some()) => self.applied.push(Applied { path, group, gate, own: x.get("own").map(strs).unwrap_or_default() }),
                     _ => notes.push("a saved group gate could not be read and is no longer shared".into()),
                 }
             }
@@ -760,7 +811,10 @@ mod tests {
         assert_eq!(s.gate_of(0, h0).unwrap(), rect(5.0, 9.0));
         s.all_synced = true;
         s.edit_gate(2, h, rect(7.0, 9.0)).unwrap();
-        assert_eq!(s.gate_of(0, h0).unwrap(), rect(7.0, 9.0));
+        assert_eq!(s.gate_of(0, h0).unwrap(), rect(5.0, 9.0), "sample 2 has its own position since: it moves alone");
+        s.edit_gate(0, h0, rect(8.0, 9.0)).unwrap();
+        let h1 = s.find_path(1, &["H".into()]).unwrap();
+        assert_eq!((s.gate_of(1, h1).unwrap(), s.gate_of(2, h).unwrap()), (rect(8.0, 9.0), rect(7.0, 9.0)), "the shared ones move, the own one stays");
     }
 
     #[test]

@@ -323,7 +323,7 @@ impl App {
         self.assays_sync();
         self.dock(ui, Side::Left, 290.0, |app, ui| app.assays_inputs(ui));
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 if let Some(n) = &self.assays.note {
                     ui.label(RichText::new(n.lines().next().unwrap_or_default()).color(theme::warn())).on_hover_text(n.as_str());
                     ui.add_space(6.0);
@@ -341,7 +341,7 @@ impl App {
 
     fn assays_inputs(&mut self, ui: &mut egui::Ui) {
         egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 match self.assays.tab {
                     Tab::Dose => self.assays_dose_inputs(ui),
                     Tab::Titration => self.assays_titr_inputs(ui),
@@ -532,14 +532,15 @@ impl App {
 
     // ---------------------------------------------------------------- results
 
-    fn empty_state(ui: &mut egui::Ui, text: &str) {
-        ui.add_space(60.0);
-        ui.vertical_centered(|ui| ui.label(RichText::new(text).color(theme::muted())));
+    fn empty_state(&self, ui: &mut egui::Ui, makes: &str) {
+        let why = self.assays_reason();
+        let press = if self.assays.tab == Tab::Counts { "Count" } else { "Fit" };
+        super::glance::ready(ui, makes, &[(why.is_none(), why.unwrap_or("Everything needed is given").to_string())], press);
     }
 
     fn assays_dose_view(&mut self, ui: &mut egui::Ui) {
         let Some(r) = self.assays.dose.clone() else {
-            return Self::empty_state(ui, "Give a dose per sample (or an FCS keyword) and press Fit.");
+            return self.empty_state(ui, "The dose that gives half the effect, from one dose per sample");
         };
         let f = &r.fit;
         Self::qc_panel(ui, &format!("Dose-response of {}", r.what), "fit_dose_response", |ui| {
@@ -619,7 +620,7 @@ impl App {
 
     fn assays_titr_view(&mut self, ui: &mut egui::Ui) {
         let Some(r) = self.assays.titr.clone() else {
-            return Self::empty_state(ui, "Give one concentration per sample and press Fit.");
+            return self.empty_state(ui, "The antibody concentration that separates best");
         };
         Self::qc_panel(ui, &format!("Titration of {} in {}", r.channel, r.population), "analyze_titration", |ui| {
             let rec = &r.rows[r.rec];
@@ -671,12 +672,7 @@ impl App {
 
     fn assays_counts_view(&mut self, ui: &mut egui::Ui) {
         let Some(r) = self.assays.counts.clone() else {
-            let text = if self.assays.beads.is_none() && !self.has_vol() {
-                "No counting beads and no $VOL keyword in these files: choose the bead population, or open files that carry $VOL."
-            } else {
-                "Tick the populations to count and press Count."
-            };
-            return Self::empty_state(ui, text);
+            return self.empty_state(ui, "Cells per µL, from counting beads or the measured volume ($VOL)");
         };
         let title = match &r.beads {
             Some(b) => format!("Cells per µL by counting beads ({b})"),

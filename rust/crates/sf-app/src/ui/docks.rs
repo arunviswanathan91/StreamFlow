@@ -175,7 +175,7 @@ impl App {
                     app.set_dock(side, false);
                 }
                 if app.ws.review_tab {
-                    egui::ScrollArea::vertical().id_salt(id.with("review")).auto_shrink([false, false]).show(ui, |ui| app.gate_review(ui));
+                    super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt(id.with("review")).auto_shrink([false, false]), |ui| app.gate_review(ui));
                     return;
                 }
             } else if side == Side::Right && matches!(app.module, Module::DimReduction | Module::Clustering) {
@@ -184,17 +184,17 @@ impl App {
                     app.set_dock(side, false);
                 }
                 if app.disc_second_tab() {
-                    egui::ScrollArea::vertical().id_salt(id.with("second")).auto_shrink([false, false]).show(ui, |ui| app.disc_second_panel(ui));
+                    super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt(id.with("second")).auto_shrink([false, false]), |ui| app.disc_second_panel(ui));
                     return;
                 }
-            } else if dock_header(ui, title, side) {
+            } else if dock_header(ui, title, side, |ui| if side == Side::Left && app.module == Module::Workstation { app.population_tools(ui) }) {
                 app.set_dock(side, false);
             }
             // A dock scrolls when its content is larger than the dock, in BOTH directions. An egui panel otherwise
             // widens to its widest row (a long sample name) and snaps back there after every drag of its edge, so
             // the width the user drags to would never hold.
             if let Some(f) = f.take() {
-                egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| f(app, ui));
+                super::theme::keep_scroll(ui, egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]), |ui| f(app, ui));
             }
         };
         match side {
@@ -384,8 +384,9 @@ impl App {
 }
 
 /// Title row of an open dock with its fold button; true when folded.
-fn dock_header(ui: &mut egui::Ui, title: &str, side: Side) -> bool {
+fn dock_header(ui: &mut egui::Ui, title: &str, side: Side, tools: impl FnOnce(&mut egui::Ui)) -> bool {
     let mut fold = false;
+    let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
     egui::Frame::none().inner_margin(egui::Margin { left: 10.0, right: 4.0, top: 4.0, bottom: 4.0 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).strong().size(12.5));
@@ -396,10 +397,12 @@ fn dock_header(ui: &mut egui::Ui, title: &str, side: Side) -> bool {
                     Side::Bottom => Icon::ChevronDown,
                 };
                 fold = icons::button(ui, icon, 22.0, false, &format!("Fold this panel ({})", side.key())).clicked();
+                tools(ui);
             });
         });
     });
     theme::rule(ui);
+    ui.spacing_mut().item_spacing.y = gap;
     fold
 }
 

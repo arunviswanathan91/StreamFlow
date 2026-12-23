@@ -112,6 +112,14 @@ pub struct GraphUi {
     /// The backgate overlay as last drawn (key, texture) and how many of its events were inside the view.
     bg_tex: Option<(u64, TextureHandle)>,
     pub bg_shown: usize,
+    /// The lit cells as last drawn.
+    pub(super) lit: Option<(u64, Lit)>,
+}
+
+/// The cells of a population pointed at in the tree, ready to draw over a plot.
+pub enum Lit {
+    Dots(TextureHandle),
+    Curve(HistCurve),
 }
 
 /// One sample's picture in the compare strip.
@@ -144,7 +152,17 @@ pub struct EditDrag {
 
 impl GraphUi {
     pub fn new() -> GraphUi {
-        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, intercept: None, intercept_drag: None, label_drag: None, quality: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0 }
+        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, intercept: None, intercept_drag: None, label_drag: None, quality: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0, lit: None }
+    }
+
+    /// The population's points as last worked out, in the order of its events.
+    pub(super) fn points(&self) -> Option<&Vec<(f64, f64)>> {
+        self.pts.as_ref().map(|p| &p.1)
+    }
+
+    /// Let go of what a graph out of view holds; it is worked out again when it comes into view.
+    pub(super) fn forget_points(&mut self) {
+        (self.pts, self.tex, self.lit, self.quality, self.bg_tex, self.key) = (None, None, None, None, None, 0);
     }
 }
 
@@ -154,7 +172,7 @@ impl Default for GraphUi {
     }
 }
 
-fn hash_of<T: std::hash::Hash>(t: T) -> u64 {
+pub(super) fn hash_of<T: std::hash::Hash>(t: T) -> u64 {
     use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     t.hash(&mut h);
@@ -352,9 +370,8 @@ pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), menu: &ParamMenu
 }
 
 impl App {
-    /// One graph: with `chrome` (a detached window) its own toolbar, path and key hints; without (a tile of the graph
-    /// area) only the plot, its axes and its compare strip — the toolbar row, the tile header and the Inspector
-    /// carry the rest.
+    /// One graph: the plot, its axes and its compare strip. `chrome` (a window of its own, which may cover the
+    /// Inspector) can also show the plot options over its right edge.
     pub(super) fn graph_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, chrome: bool) {
         let Some(w) = self.session.window(id).cloned() else { return };
         self.graph_shortcuts(ctx, id, &w);
@@ -364,28 +381,26 @@ impl App {
         // Every panel below starts by putting the outer clip back.
         let outer = ui.clip_rect();
 
-        if chrome {
-        egui::TopBottomPanel::top(egui::Id::new(("g_tools", id))).resizable(false).exact_height(78.0).frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_inside(ui, |ui| { clip_fill(ui, outer, theme::panel(), egui::vec2(10.0, 6.0)); self.graph_toolbar(ui, id, &w) });
-        egui::TopBottomPanel::top(egui::Id::new(("g_crumb", id))).frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 4.0))).show_inside(ui, |ui| { clip_fill(ui, outer, theme::bg(), egui::vec2(12.0, 4.0)); self.breadcrumb(ui, id, &w) });
-        egui::TopBottomPanel::bottom(egui::Id::new(("g_hint", id))).frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 3.0))).show_inside(ui, |ui| { clip_fill(ui, outer, theme::panel(), egui::vec2(10.0, 3.0)); {
-            ui.add(egui::Label::new(RichText::new("P polygon · R rectangle · E ellipse · I interval · Q quadrant · N pointer · Del remove gate · Ctrl+C / Ctrl+V copy / paste gate · Ctrl+Z / Ctrl+Y undo / redo · ← → sample · wheel zoom · drag a gate or its handles to move or resize it · drag empty space to pan").size(11.0).color(theme::muted())).truncate());
-        }});
-        }
         let strip_open = self.ws.graphs.get(&id).map_or(false, |g| g.strip_open);
         egui::TopBottomPanel::bottom(egui::Id::new(("g_strip", id))).resizable(false).exact_height(236.0).frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 6.0))).show_animated_inside(ui, strip_open, |ui| { clip_fill(ui, outer, theme::bg(), egui::vec2(10.0, 6.0)); self.compare_strip(ui, ctx, id, &w) });
-        let open = self.ws.options_open && chrome;
+        let open = chrome && self.ws.own_options.contains(&id);
         if open {
             // floats over the right edge instead of taking width from the plot, so showing it never reshapes the graph
             let r = ui.available_rect_before_wrap();
             let width = 250.0;
             egui::Area::new(egui::Id::new(("g_opts", id))).order(egui::Order::Middle).fixed_pos(Pos2::new((r.right() - width - 24.0).max(r.left()), r.top() + 6.0)).show(ui.ctx(), |ui| {
-                egui::Frame::none().fill(theme::panel_2()).rounding(8.0).stroke(Stroke::new(1.0_f32, Color32::from_gray(70))).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+                egui::Frame::none().fill(theme::panel_2()).rounding(8.0).stroke(Stroke::new(1.0_f32, theme::line())).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
                     ui.set_width(width);
-                    egui::ScrollArea::vertical().id_salt(("g_opts_scroll", id)).max_height((r.height() - 36.0).max(160.0)).show(ui, |ui| self.graph_options(ui, id, &w));
+                    egui::ScrollArea::vertical().id_salt(("g_opts_scroll", id)).max_height((r.height() - 36.0).max(160.0)).show(ui, |ui| {
+                        theme::section(ui, "Axes");
+                        self.axes_editor(ui, id);
+                        ui.add_space(6.0);
+                        self.graph_options(ui, id, &w)
+                    });
                 });
             });
         }
-        egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(8.0))).show_inside(ui, |ui| { clip_fill(ui, outer, theme::bg(), egui::vec2(8.0, 8.0)); self.graph_canvas(ui, ctx, id, chrome) });
+        egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(8.0))).show_inside(ui, |ui| { clip_fill(ui, outer, theme::bg(), egui::vec2(8.0, 8.0)); self.graph_canvas(ui, ctx, id) });
     }
 
     fn graph_shortcuts(&mut self, ctx: &egui::Context, id: u64, w: &GraphWindow) {
@@ -444,7 +459,7 @@ impl App {
             out
         });
         if let Some(((dx, dy), frac)) = nudge {
-            self.nudge_gate(id, dx * frac, dy * frac);
+            self.nudge_gate(id, dx * frac, dy * frac, ctx.input(|i| i.time));
         }
         let (left, right, del) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Delete)));
         if left {
@@ -469,12 +484,16 @@ impl App {
         if copy {
             let node = selected_child.unwrap_or(w.node);
             if node == GateTree::ROOT {
-                self.status = "Select a gate on this plot to copy it (click its outline or name).".into();
+                let line = self.result_line(w.sample, node);
+                ctx.copy_text(line.clone());
+                self.status = format!("Copied: {line}. To copy a gate, select one on this plot first.");
             } else {
                 self.gate_copy(w.sample, node);
-                if let Some((_, name)) = &self.ws.gate_clip {
-                    // winit only sends Ctrl+V on when the clipboard holds text, so leave a line there
-                    ctx.copy_text(format!("StreamFLOW gate: {name}"));
+                // the clipboard gets the result as a sentence; winit only sends Ctrl+V on when it holds text at all
+                let line = self.result_line(w.sample, node);
+                ctx.copy_text(line.clone());
+                if self.ws.gate_clip.is_some() {
+                    self.status = format!("Copied: {line}. Ctrl+V pastes the gate.");
                 }
             }
         }
@@ -484,7 +503,8 @@ impl App {
     }
 
     /// Move the gate selected on this graph by a fraction of the visible axis span (`fx`, `fy`), as one undoable step.
-    pub fn nudge_gate(&mut self, id: u64, fx: f64, fy: f64) {
+    /// Nudges in quick succession (`now`, in seconds) are one step together.
+    pub fn nudge_gate(&mut self, id: u64, fx: f64, fy: f64, now: f64) {
         let Some(w) = self.session.window(id).cloned() else { return };
         let Some(node) = self.session.selected.filter(|&(s, n)| s == w.sample && self.session.tree(s).parent(n).ok().flatten() == Some(w.node)).map(|(_, n)| n) else {
             self.status = "Select a gate on this plot first (click its outline or name), then Ctrl+arrows move it.".into();
@@ -500,12 +520,36 @@ impl App {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
-        let Some(new) = gate_edit::apply(&g, gate_edit::Handle::Body, (0.0, 0.0), (dx, dy)) else { return };
+        let Some(mut new) = gate_edit::apply(&g, gate_edit::Handle::Body, (0.0, 0.0), (dx, dy)) else { return };
+        // an edge of a range that lies at or past the outermost event is an open end: it stays, so moving the other
+        // edge never cuts events off there
+        if g.kind == GateKind::Interval {
+            if let Some((_, pts)) = self.ws.graphs.get(&id).and_then(|gu| gu.pts.as_ref()) {
+                let (lo, hi) = pts.iter().map(|p| p.0).filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+                for (to, &was) in new.xs.iter_mut().zip(&g.xs) {
+                    if was <= lo || was >= hi {
+                        *to = was;
+                    }
+                }
+            }
+            if !(new.xs[0] < new.xs[1]) {
+                return;
+            }
+        }
+        self.nudge_begins((w.sample, node), now);
         let name = self.session.tree(w.sample).name(node).unwrap_or("gate").to_string();
-        self.status = match self.session.edit_gate(w.sample, node, new) {
-            Ok(after) => format!("Moved '{name}' ({after} events). Ctrl+arrows nudge 0.4%, Ctrl+Shift+arrows 2%; Ctrl+Z undoes each step."),
-            Err(e) => format!("Could not move the gate: {e}"),
-        };
+        let done = self.session.edit_gate(w.sample, node, new);
+        self.nudge_ends();
+        match done {
+            Ok(after) => {
+                let place = self.where_changed(w.sample, node);
+                self.status = format!("Moved '{name}'{} ({after} events). Ctrl+arrows nudge 0.4%, Ctrl+Shift+arrows 2%; Ctrl+Z takes the whole move back.", place.as_ref().map_or(String::new(), |p| format!(" {}", p.0)));
+                if let (Some((_, only)), Some(seq)) = (place, self.nudge_since()) {
+                    self.offer_other(w.sample, node, seq, only);
+                }
+            }
+            Err(e) => self.status = format!("Could not move the gate: {e}"),
+        }
         if let Some(gu) = self.ws.graphs.get_mut(&id) {
             gu.key = 0;
         }
@@ -517,11 +561,25 @@ impl App {
     }
 
     pub(crate) fn do_undo(&mut self, sample: usize) {
-        self.status = if self.session.undo(sample) { "Undone.".into() } else { "Nothing to undo.".into() };
+        let what = self.undo_name(sample, false).map_or("Undone.".into(), |n| format!("Undone: {n}."));
+        self.status = match self.session.undo_linked(sample) {
+            // a sample gated again since keeps its later work, so it also keeps this
+            Some(r) if !r.kept.is_empty() => format!("{what} {} changed since and {} it.", r.kept.iter().take(4).map(|&s| self.short_sample(s)).collect::<Vec<_>>().join(", ") + if r.kept.len() > 4 { " and others" } else { "" }, if r.kept.len() == 1 { "keeps" } else { "keep" }),
+            Some(_) => what,
+            None => "Nothing to undo.".into(),
+        };
     }
 
     pub(crate) fn do_redo(&mut self, sample: usize) {
-        self.status = if self.session.redo(sample) { "Redone.".into() } else { "Nothing to redo.".into() };
+        let name = self.undo_name(sample, true);
+        let what = name.as_ref().map_or("Redone.".into(), |n| format!("Redone: {n}."));
+        let seen = self.session.undo_seq();
+        self.status = if self.session.redo_linked(sample).is_some() {
+            self.keep_step_names(seen, name);
+            what
+        } else {
+            "Nothing to redo.".into()
+        };
     }
 
     /// Transpose (`dir == 0`) or step an axis to its next/previous channel, then refit the view.
@@ -534,12 +592,12 @@ impl App {
                     g.refit = true;
                 }
             }
-            Err(e) => self.status = e,
+            Err(e) => self.fail(e),
         }
     }
 
     /// Put this window on unmixed markers: the first two, then each press steps to the next pair.
-    fn unmixed_axes(&mut self, id: u64) {
+    pub(super) fn unmixed_axes(&mut self, id: u64) {
         let Some(w) = self.session.window(id).cloned() else { return };
         let chans: Vec<String> = self.session.sample(w.sample).channels.iter().filter(|c| c.starts_with(crate::sample::UNMIX_PREFIX) && !c.ends_with("Residual") && !c.ends_with("-AF")).cloned().collect();
         if chans.len() < 2 {
@@ -564,6 +622,10 @@ impl App {
     }
 
     pub(super) fn hop_sample(&mut self, id: u64, sample: usize) {
+        if self.ws.shared.across.is_some() {
+            self.across_go(sample);
+            return;
+        }
         match self.session.retarget_window(id, sample) {
             Ok(()) => {
                 if let Some(g) = self.ws.graphs.get_mut(&id) {
@@ -571,148 +633,7 @@ impl App {
                 }
                 self.ws.tree_sample = sample;
             }
-            Err(e) => self.status = e,
-        }
-    }
-
-    fn graph_toolbar(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
-        ui.horizontal(|ui| {
-            let n = self.session.samples().len();
-            let (prev, next) = (self.step_sample(w.sample, -1), self.step_sample(w.sample, 1));
-            if ui.add_enabled(prev.is_some(), egui::Button::new("◀")).on_hover_text("Previous sample (←)").clicked() {
-                if let Some(p) = prev {
-                    self.hop_sample(id, p);
-                }
-            }
-            let name = self.session.samples()[w.sample].name.clone();
-            let mut pick = w.sample;
-            super::theme::combo(("g_sample", id)).width(190.0).selected_text(name).show_ui(ui, |ui| {
-                for i in 0..n {
-                    let nm = self.session.samples()[i].name.clone();
-                    ui.selectable_value(&mut pick, i, nm);
-                }
-            });
-            if pick != w.sample {
-                self.hop_sample(id, pick);
-            }
-            if ui.add_enabled(next.is_some(), egui::Button::new("▶")).on_hover_text("Next sample (→)").clicked() {
-                if let Some(p) = next {
-                    self.hop_sample(id, p);
-                }
-            }
-            ui.separator();
-            let mut kind = w.kind;
-            super::theme::combo(("g_kind", id)).width(110.0).selected_text(w.kind.label()).show_ui(ui, |ui| {
-                for k in PlotKind::ALL {
-                    ui.selectable_value(&mut kind, k, k.label());
-                }
-            });
-            if kind != w.kind {
-                if let Some(win) = self.session.window_mut(id) {
-                    win.kind = kind;
-                    if kind == PlotKind::Histogram && !matches!(win.tool, Tool::Interval | Tool::Pointer) {
-                        win.tool = Tool::Interval; // a histogram has no second axis
-                    }
-                }
-                if let Some(g) = self.ws.graphs.get_mut(&id) {
-                    g.refit = true;
-                }
-            }
-            ui.separator();
-            for (tool, icon) in [(Tool::Pointer, "↖"), (Tool::Polygon, "⬠"), (Tool::Rectangle, "▭"), (Tool::Ellipse, "◯"), (Tool::Interval, "↔"), (Tool::Quadrant, "✚"), (Tool::Wand, "✳"), (Tool::Lasso, "➰")] {
-                let disabled = w.kind == PlotKind::Histogram && !matches!(tool, Tool::Interval | Tool::Pointer | Tool::Wand);
-                let r = ui.add_enabled(!disabled, egui::SelectableLabel::new(w.tool == tool, RichText::new(icon).size(15.0))).on_hover_text(tool.label());
-                if r.clicked() {
-                    if let Some(win) = self.session.window_mut(id) {
-                        win.tool = tool;
-                        win.drawing.cancel();
-                    }
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            if ui.add_enabled(self.session.can_undo(w.sample), egui::Button::new("↶ Undo")).on_hover_text("Ctrl+Z").clicked() {
-                self.do_undo(w.sample);
-            }
-            if ui.add_enabled(self.session.can_redo(w.sample), egui::Button::new("↷ Redo")).on_hover_text("Ctrl+Y").clicked() {
-                self.do_redo(w.sample);
-            }
-            ui.separator();
-            if ui.button("⤢ Fit").on_hover_text("Fit the view to the population").clicked() {
-                if let Some(g) = self.ws.graphs.get_mut(&id) {
-                    g.refit = true;
-                }
-            }
-            self.draw_target_combo(ui);
-            ui.menu_button("⇄ Axes", |ui| {
-                let mut act: Option<(bool, i32)> = None;
-                let hist = w.kind == PlotKind::Histogram;
-                if ui.add_enabled(!hist, egui::Button::new("Transpose axes")).on_hover_text("Swap X and Y (Alt+T)").clicked() {
-                    act = Some((true, 0));
-                }
-                ui.separator();
-                for (label, x, d, tip) in [("Next X", true, 1, "Alt+→"), ("Previous X", true, -1, "Alt+←"), ("Next Y", false, 1, "Alt+↓"), ("Previous Y", false, -1, "Alt+↑")] {
-                    if ui.add_enabled(x || !hist, egui::Button::new(label).shortcut_text(tip)).clicked() {
-                        act = Some((x, d));
-                    }
-                }
-                if let Some((x, d)) = act {
-                    self.axis_action(id, x, d);
-                    ui.close_menu();
-                }
-            });
-            if self.session.sample(w.sample).unmixed && ui.button("◈ Unmixed").on_hover_text("Plot this sample's unmixed markers (Unmix-…): the first two, then press again for the next pair").clicked() {
-                self.unmixed_axes(id);
-            }
-            let fmo_set = self.session.fmo(&w.x_chan).is_some() || (w.kind != PlotKind::Histogram && self.session.fmo(&w.y_chan).is_some());
-            if ui.button(if fmo_set { "⌖ Clear FMO" } else { "⌖ Set FMO" }).on_hover_text("Use this population as the FMO control: its 95th percentile becomes a dashed reference line on every plot of the channel").clicked() {
-                self.toggle_fmo(id, w);
-            }
-            let strip_open = self.ws.graphs.get(&id).map_or(false, |g| g.strip_open);
-            if theme::toggle(ui, strip_open, "⇔ Compare").on_hover_text("This population on the same axes and view across every sample").clicked() {
-                if let Some(g) = self.ws.graphs.get_mut(&id) {
-                    g.strip_open = !g.strip_open;
-                }
-            }
-            ui.menu_button("⤓ Export", |ui| self.export_menu(ui, id, w));
-            if theme::toggle(ui, self.ws.options_open, "⚙ Options").clicked() {
-                self.ws.options_open = !self.ws.options_open;
-            }
-            let det = self.ws.detached.contains(&id);
-            if theme::toggle(ui, det, "⧉ Detach").on_hover_text("Open this graph in its own window; click again to bring it back").clicked() {
-                if det {
-                    self.ws.detached.remove(&id);
-                } else {
-                    self.ws.detached.insert(id);
-                }
-            }
-        });
-    }
-
-    fn breadcrumb(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
-        let crumbs = self.session.breadcrumb(w.sample, w.node);
-        let mut go: Option<NodeId> = None;
-        ui.horizontal_wrapped(|ui| {
-            for (i, (name, node)) in crumbs.iter().enumerate() {
-                if i > 0 {
-                    ui.label(RichText::new("›").color(theme::muted()));
-                }
-                let last = i + 1 == crumbs.len();
-                let r = ui.add(egui::Label::new(RichText::new(name).size(12.5).color(if last { theme::accent() } else { theme::text() })).sense(Sense::click()));
-                if !last && r.on_hover_text("Open this population").clicked() {
-                    go = Some(*node);
-                }
-            }
-            let total = self.session.samples()[w.sample].n_events.max(1);
-            let c = self.session.count(w.sample, w.node);
-            ui.add_space(10.0);
-            theme::caption(ui, format!("{c} events · {:.1}% of sample", 100.0 * c as f64 / total as f64));
-        });
-        if let Some(node) = go {
-            let _ = id;
-            if let Err(e) = self.open_tab(w.sample, node) {
-                self.status = e;
-            }
+            Err(e) => self.fail(e),
         }
     }
 
@@ -928,84 +849,12 @@ impl App {
         }
     }
 
-    fn graph_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, axis_selectors: bool) {
+    fn graph_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64) {
         let Some(w) = self.session.window(id).cloned() else { return };
-        let menu = self.param_menu(w.sample);
-        let (channels, ranges, labels) = (&menu.channels, &menu.ranges, &menu.labels);
         let hist = w.kind == PlotKind::Histogram;
         if !hist {
             if let Some(g) = self.ws.graphs.get_mut(&id) {
                 g.last_2d = Some(w.kind);
-            }
-        }
-        // ---- Y axis column. Always there, so the plot does not jump sideways between plot types: on a histogram it
-        // says "Histogram", and picking a channel goes back to a two-parameter plot.
-        let mut changed = false;
-        let (mut to_hist, mut to_2d) = (false, false);
-        let (mut nx, mut ny, mut xs, mut ys) = (w.x_chan.clone(), w.y_chan.clone(), w.x_scale.clone(), w.y_scale.clone());
-        if axis_selectors {
-        egui::SidePanel::left(egui::Id::new(("g_y", id))).exact_width(124.0).resizable(false).frame(egui::Frame::none()).show_inside(ui, |ui| {
-            ui.add_space(6.0);
-            ui.label(RichText::new("Y axis").size(11.0).strong().color(theme::muted()));
-            if hist {
-                let mut pick = String::new();
-                super::theme::combo(("y", id, "chan_hist")).width(116.0).selected_text("Histogram").show_ui(ui, |ui| {
-                    let _ = ui.selectable_label(true, "Histogram");
-                    ui.separator();
-                    channel_list(ui, &mut pick, channels, labels);
-                });
-                if !pick.is_empty() {
-                    ys = menu.default_scale(&pick);
-                    ny = pick;
-                    to_2d = true;
-                    changed = true;
-                }
-            } else {
-                changed |= axis_controls(ui, ("y", id), &menu, &mut ny, &mut ys, 116.0, Some(&mut to_hist));
-            }
-        });
-        // ---- X axis row
-        egui::TopBottomPanel::bottom(egui::Id::new(("g_x", id))).frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(4.0, 6.0))).show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("X axis").size(11.0).strong().color(theme::muted()));
-                let x_shown = channels.iter().position(|c| *c == nx).map_or_else(|| nx.clone(), |i| labels[i].clone());
-                super::theme::combo(("x", id, "chan")).width(190.0).truncate().selected_text(x_shown).show_ui(ui, |ui| {
-                    channel_list(ui, &mut nx, channels, labels);
-                });
-                if nx != w.x_chan {
-                    xs = menu.default_scale(&nx);
-                    changed = true;
-                }
-                // reuse the compact scale picker for X (its channel combo above is the primary one)
-                let mut dummy = nx.clone();
-                let c2 = axis_controls_scale_only(ui, ("x", id), &mut dummy, &mut xs, ranges, channels);
-                changed |= c2;
-            });
-        });
-        }
-        if changed {
-            if let Some(win) = self.session.window_mut(id) {
-                win.x_chan = nx;
-                win.y_chan = ny;
-                win.x_scale = xs;
-                win.y_scale = ys;
-                win.drawing.cancel();
-            }
-            if let Some(g) = self.ws.graphs.get_mut(&id) {
-                g.refit = true;
-            }
-        }
-        if to_hist || to_2d {
-            let back = self.ws.graphs.get(&id).and_then(|g| g.last_2d).unwrap_or(PlotKind::Pseudocolor);
-            if let Some(win) = self.session.window_mut(id) {
-                win.kind = if to_hist { PlotKind::Histogram } else { back };
-                if to_hist && !matches!(win.tool, Tool::Interval | Tool::Pointer) {
-                    win.tool = Tool::Interval; // a histogram has no second axis
-                }
-                win.drawing.cancel();
-            }
-            if let Some(g) = self.ws.graphs.get_mut(&id) {
-                g.refit = true;
             }
         }
         let w = self.session.window(id).cloned().unwrap_or(w);
@@ -1048,7 +897,7 @@ impl App {
         self.paint_population(ctx, id, &w, &map, &painter);
         let curve = self.ws.graphs.get(&id).and_then(|g| g.curve.clone());
         let st = self.ws.graphs.get(&id).map(|g| g.plot.clone()).unwrap_or_default();
-        draw_axes(&painter, &map, &w, hist, curve.as_ref(), &st, &self.session.channel_label(&w.x_chan), &self.session.channel_label(&w.y_chan));
+        let titles = draw_axes(&painter, &map, &w, hist, curve.as_ref(), &st, &self.session.channel_label(&w.x_chan), &self.session.channel_label(&w.y_chan));
         let style = self.ws.graphs[&id].style.clone();
         if style.snap || style.confidence {
             self.ensure_quality(id, &map);
@@ -1069,7 +918,17 @@ impl App {
             }
         }
         self.gate_edit_input(ctx, id, &w, &resp, &map, hist);
-        self.draw_child_gates(&painter, &map, &w, &style, id);
+        self.draw_moving(ctx, id, &w);
+        self.draw_child_gates(&painter, &map, &w, &style, id, &std::iter::once(titles.0).chain(titles.1).collect::<Vec<_>>());
+        if let Some(room) = Self::beside_plot(plot, avail) {
+            if self.gate_lines(ui, id, &w, room) || self.channel_sheet(ui, id, &w, room) {
+                // a picture of the graph is the graph, without the lines beside it
+                let own = if room.top() > plot.bottom() { Rect::from_min_max(avail.min, Pos2::new(avail.right(), room.top() - 4.0)) } else { Rect::from_min_max(avail.min, Pos2::new(room.left() - 10.0, avail.bottom())) };
+                if let Some(g) = self.ws.graphs.get_mut(&id) {
+                    g.canvas_rect = Some(own);
+                }
+            }
+        }
         if style.fmo {
             self.draw_fmo(&painter, &map, &w, true);
         }
@@ -1163,7 +1022,7 @@ impl App {
                 self.session.selected = Some((w.sample, k));
                 if resp.double_clicked() {
                     if let Err(e) = self.open_tab(w.sample, k) {
-                        self.status = e;
+                        self.fail(e);
                     }
                 }
             }
@@ -1239,7 +1098,11 @@ impl App {
         if let Some((_, dbl)) = clicked_gate {
             // a click on a gate's name was handled above (it means that gate, though it lies outside the outline)
             if let Some(pos) = resp.interact_pointer_pos().filter(|p| self.gate_label_at(id, *p).is_none()) {
-                self.pick_gate(&w, map.to_data(pos), dbl);
+                let at = map.to_data(pos);
+                // a double-click on the edge of a range sends it to the nearest dip; anywhere else it opens the gate
+                if !(dbl && self.settle_edge_at(&w, at.0, 6.0 / plot.width() as f64 * (map.range.x1 - map.range.x0))) {
+                    self.pick_gate(&w, at, dbl);
+                }
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1304,6 +1167,20 @@ impl App {
                     }
                 }
                 Err(e) => self.status = format!("Could not add the gate: {e}"),
+            }
+        }
+        // ---- what is being looked at, over everything else
+        let seen = super::explore::Seen { id, map, clip: ui.clip_rect(), layer: ui.layer_id() };
+        self.ws.explore.seen.push(seen);
+        if let Some(rows) = self.ws.explore.near.as_ref().filter(|n| n.sample == w.sample).map(|n| n.rows.clone()) {
+            let marks = if hist { self.session.points_of_rows(w.sample, w.node, &rows, (&w.x_chan, &w.x_scale), (&w.y_chan, &w.y_scale)).unwrap_or_default() } else { Vec::new() };
+            self.draw_near(&painter, &seen, &w, &marks);
+        }
+        self.draw_cell(&painter, &seen, &w);
+        if w.tool == Tool::Pointer {
+            self.axis_name(ui, id, true, titles.0, &w);
+            if let Some(r) = titles.1 {
+                self.axis_name(ui, id, false, r, &w);
             }
         }
         // the in-progress hint under the cursor
@@ -1712,7 +1589,7 @@ impl App {
                             g.key = 0;
                         }
                     }
-                    Err(e) => self.status = e,
+                    Err(e) => self.fail(e),
                 }
             }
         }
@@ -1886,10 +1763,18 @@ impl App {
             if resp.drag_stopped() {
                 self.ws.graphs.get_mut(&id).unwrap().quad_drag = None;
                 if q.now != q.orig {
-                    self.status = match self.session.move_quadrants(w.sample, q.node, q.now.0, q.now.1) {
-                        Ok(n) => format!("Moved the quadrant gate ({n} populations). Ctrl+Z to undo."),
-                        Err(e) => format!("Could not move the quadrant: {e}"),
-                    };
+                    let (seq, alone) = (self.session.undo_seq(), ctx.input(|i| i.modifiers.alt));
+                    let go = |s: &mut crate::session::Session| s.move_quadrants(w.sample, q.node, q.now.0, q.now.1);
+                    match if alone { self.session.only_here(go) } else { go(&mut self.session) } {
+                        Ok(n) => {
+                            let place = self.where_changed(w.sample, q.node);
+                            self.status = format!("Moved the quadrant gate{} ({n} populations). Ctrl+Z to undo.", place.as_ref().map_or(String::new(), |p| format!(" {}", p.0)));
+                            if let Some((_, only)) = place {
+                                self.offer_other(w.sample, q.node, seq, only);
+                            }
+                        }
+                        Err(e) => self.status = format!("Could not move the quadrant: {e}"),
+                    }
                     if let Some(g) = self.ws.graphs.get_mut(&id) {
                         g.key = 0;
                         g.summary = None;
@@ -1961,12 +1846,13 @@ impl App {
             let Some(e) = self.ws.graphs.get_mut(&id).and_then(|g| g.edit.take()) else { return };
             match e.preview {
                 Some(new) if new != e.orig => {
-                    let name = self.session.tree(w.sample).name(e.node).unwrap_or("population").to_string();
-                    let before = self.session.count(w.sample, e.node);
-                    self.status = match self.session.edit_gate(w.sample, e.node, new) {
-                        Ok(after) => format!("Changed '{name}': {before} → {after} events. Ctrl+Z to undo."),
-                        Err(err) => format!("Could not change the gate: {err}"),
-                    };
+                    let (seq, before) = (self.session.undo_seq(), self.session.count(w.sample, e.node));
+                    let go = |s: &mut crate::session::Session| s.edit_gate(w.sample, e.node, new);
+                    // a gate is the same in every sample; with Alt only this sample's moves
+                    match if ctx.input(|i| i.modifiers.alt) { self.session.only_here(go) } else { go(&mut self.session) } {
+                        Ok(_) => self.tell_gate(w.sample, e.node, seq, before),
+                        Err(err) => self.status = format!("Could not change the gate: {err}"),
+                    }
                     if let Some(g) = self.ws.graphs.get_mut(&id) {
                         g.key = 0;
                     }
@@ -2034,7 +1920,7 @@ impl App {
                 self.session.selected = Some((w.sample, k));
                 if open {
                     if let Err(e) = self.open_tab(w.sample, k) {
-                        self.status = e;
+                        self.fail(e);
                     }
                 }
             }
@@ -2078,7 +1964,7 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    self.status = e;
+                    self.fail(e);
                     return;
                 }
             }
@@ -2116,6 +2002,68 @@ impl App {
             painter.image(tex.id(), map.rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
         self.paint_backgate(ctx, id, w, map, painter, gw, gh);
+        self.paint_lit(ctx, id, w, map, painter, gw, gh);
+    }
+
+    /// The cells of the population the pointer rests on in the tree, over the plot for as long as it rests there. The
+    /// plot underneath is not drawn again, and exports never hold this.
+    fn paint_lit(&mut self, ctx: &egui::Context, id: u64, w: &GraphWindow, map: &Mapper, painter: &egui::Painter, gw: usize, gh: usize) {
+        let pointed = self.lit_on(w);
+        let rows = self.lit_rows(w, pointed.is_some());
+        if rows.is_none() && pointed.is_none() {
+            return;
+        }
+        let r = map.range;
+        let hist = w.kind == PlotKind::Histogram;
+        let what = rows.as_ref().map_or(pointed.map_or(0, |n| n as u64), |x| x.0);
+        let key = hash_of(((self.session.version(w.sample), w.sample, w.node, what, rows.is_some(), &w.x_chan, &w.y_chan, w.x_scale.to_text(), w.y_scale.to_text()), (r.x0.to_bits(), r.x1.to_bits(), r.y0.to_bits(), r.y1.to_bits()), gw, gh, hist));
+        if self.ws.graphs.get(&id).and_then(|g| g.lit.as_ref()).map(|l| l.0) != Some(key) {
+            let pts = match (&rows, pointed) {
+                (Some((_, rows)), _) => self.session.points_of_rows(w.sample, w.node, rows, (&w.x_chan, &w.x_scale), (&w.y_chan, &w.y_scale)),
+                (None, Some(node)) => self.session.population_points(w.sample, node, &w.x_chan, &w.y_chan, &w.x_scale, &w.y_scale),
+                _ => return,
+            };
+            let Ok(pts) = pts else { return };
+            let Some(g) = self.ws.graphs.get_mut(&id) else { return };
+            let layer = if hist {
+                // the share of each bin's events that are these cells, on the curve as it is drawn
+                if g.plot.hist_y == crate::density::HistY::Cdf {
+                    return;
+                }
+                let style = PlotStyle { hist_y: crate::density::HistY::Count, hist_ymax: 0.0, ..g.plot.clone() };
+                let (Some(c), Some((_, all))) = (&g.curve, &g.pts) else { return };
+                let raw = |v: &[(f64, f64)]| {
+                    let c = histogram_curve(v.iter().map(|p| p.0), r.x0, r.x1, gw, &style);
+                    c.heights.iter().map(|h| h * c.axis_max).collect::<Vec<f64>>()
+                };
+                let (part, whole) = (raw(&pts), raw(all));
+                Lit::Curve(HistCurve { heights: c.heights.iter().zip(part.iter().zip(&whole)).map(|(h, (p, a))| if *a > 0.0 { h * (p / a).clamp(0.0, 1.0) } else { 0.0 }).collect(), ..c.clone() })
+            } else {
+                let mut pixels = vec![Color32::TRANSPARENT; gw * gh];
+                for (x, y) in pts {
+                    if x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1 {
+                        let cx = (((x - r.x0) / (r.x1 - r.x0) * gw as f64) as usize).min(gw - 1);
+                        let cy = gh - 1 - (((y - r.y0) / (r.y1 - r.y0) * gh as f64) as usize).min(gh - 1);
+                        pixels[cy * gw + cx] = super::linked::LIT;
+                    }
+                }
+                Lit::Dots(ctx.load_texture(format!("lit{id}"), egui::ColorImage { size: [gw, gh], pixels }, TextureOptions::NEAREST))
+            };
+            g.lit = Some((key, layer));
+        }
+        let Some(g) = self.ws.graphs.get(&id) else { return };
+        match g.lit.as_ref().map(|l| &l.1) {
+            Some(Lit::Dots(tex)) => {
+                painter.rect_filled(map.rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 158));
+                painter.image(tex.id(), map.rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            }
+            Some(Lit::Curve(c)) => {
+                let k = super::linked::LIT;
+                let style = PlotStyle { hist_fill: [k.r(), k.g(), k.b()], hist_line: [k.r(), k.g(), k.b()], hist_fill_alpha: 128, ..g.plot.clone() };
+                draw_histogram(painter, map, c, &style);
+            }
+            None => {}
+        }
     }
 
     /// The backgated population's events on top of the plot, one dot each, on the plot's own axes and scales. The
@@ -2164,7 +2112,7 @@ impl App {
         }
     }
 
-    fn draw_child_gates(&mut self, painter: &egui::Painter, map: &Mapper, w: &GraphWindow, style: &GateStyle, id: u64) {
+    fn draw_child_gates(&mut self, painter: &egui::Painter, map: &Mapper, w: &GraphWindow, style: &GateStyle, id: u64, titles: &[Rect]) {
         let kids: Vec<NodeId> = self.session.tree(w.sample).children(w.node).map(|c| c.to_vec()).unwrap_or_default();
         let parent_count = self.session.count(w.sample, w.node).max(1);
         let painter = painter.with_clip_rect(map.rect.expand(2.0));
@@ -2212,10 +2160,10 @@ impl App {
             }
             if let (Some(o), Some(a)) = (&owner, anchor) {
                 if o.edited {
-                    // the group's gate, changed in this sample since: say so on the plot
+                    // this sample has its own position of a shared gate: say so on the plot
                     let at = a + egui::vec2(3.0, -3.0 - 13.0 * (style.labels as u8 + style.freqs as u8 + 2 * style.medians as u8) as f32);
-                    let text = format!("✎ edited · {}", o.group);
-                    let r = painter.text(at, Align2::LEFT_BOTTOM, &text, FontId::proportional(10.5), Color32::TRANSPARENT);
+                    let text = "own position here";
+                    let r = painter.text(at, Align2::LEFT_BOTTOM, text, FontId::proportional(10.5), Color32::TRANSPARENT);
                     label_rects.push((k, r.expand(2.0)));
                     painter.rect_filled(r.expand(2.0), 3.0, Color32::from_rgba_unmultiplied(255, 244, 214, 235));
                     painter.text(at, Align2::LEFT_BOTTOM, text, FontId::proportional(10.5), Color32::from_rgb(160, 80, 0));
@@ -2252,7 +2200,16 @@ impl App {
                         text.push_str(&line);
                     }
                     let off = self.session.tree(w.sample).path(k).ok().and_then(|p| self.session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
-                    let r = painter.text(a + egui::vec2(3.0 + off.0 * map.rect.width(), -3.0 + off.1 * map.rect.height()), Align2::LEFT_BOTTOM, text, FontId::proportional(11.0), Color32::from_rgb(120, 15, 15));
+                    let mut at = a + egui::vec2(3.0 + off.0 * map.rect.width(), -3.0 + off.1 * map.rect.height());
+                    // never over an axis name; where the user put the label it stays
+                    if off == (0.0, 0.0) {
+                        let size = painter.layout_no_wrap(text.clone(), FontId::proportional(11.0), Color32::BLACK).size();
+                        let r = Align2::LEFT_BOTTOM.anchor_size(at, size);
+                        if let Some(t) = titles.iter().find(|t| t.intersects(r)) {
+                            at.y = if t.center().y < map.rect.center().y { t.bottom() + 2.0 + size.y } else { t.top() - 2.0 };
+                        }
+                    }
+                    let r = painter.text(at, Align2::LEFT_BOTTOM, text, FontId::proportional(11.0), Color32::from_rgb(120, 15, 15));
                     label_rects.push((k, r.expand(2.0)));
                 }
             }
@@ -2275,74 +2232,6 @@ pub(super) fn gate_on_axes(g: &Gate, w: &GraphWindow) -> bool {
         Some(y) => w.kind != PlotKind::Histogram && *y == w.y_chan && g.y_scale == w.y_scale,
         None => true,
     }
-}
-
-pub(super) fn axis_controls_scale_only(ui: &mut egui::Ui, id: (&str, u64), _chan: &mut String, scale: &mut ScaleSpec, ranges: &[f64], channels: &[String]) -> bool {
-    let before = scale.clone();
-    let range = channels.first().map_or(262_144.0, |_| ranges.iter().cloned().fold(0.0, f64::max).max(262_144.0));
-    super::theme::combo((id, "scale")).width(86.0).selected_text(scale_name(scale)).show_ui(ui, |ui| {
-        if ui.selectable_label(matches!(scale, ScaleSpec::Identity), "Linear").clicked() {
-            *scale = ScaleSpec::Identity;
-        }
-        if ui.selectable_label(matches!(scale, ScaleSpec::Arcsinh { .. }), "Arcsinh").clicked() {
-            *scale = ScaleSpec::Arcsinh { cofactor: 150.0 };
-        }
-        if ui.selectable_label(matches!(scale, ScaleSpec::Logicle { .. }), "Logicle").clicked() {
-            *scale = ScaleSpec::Logicle { t: range, w: 0.5, m: 4.5, a: 0.0 };
-            }
-            if ui.selectable_label(matches!(scale, ScaleSpec::Hyperlog { .. }), "Hyperlog").clicked() {
-                *scale = ScaleSpec::Hyperlog { t: range, w: 0.5, m: 4.5, a: 0.0 };
-        }
-        if ui.selectable_label(matches!(scale, ScaleSpec::Biex { .. }), "Biex").clicked() {
-            *scale = ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: range };
-        }
-        if ui.selectable_label(matches!(scale, ScaleSpec::Log { .. }), "Log").clicked() {
-            *scale = ScaleSpec::Log { offset: range / 10f64.powf(4.5), decades: 4.5 };
-        }
-    });
-    ui.menu_button("⚙", |ui| {
-        ui.set_min_width(190.0);
-        match scale {
-            ScaleSpec::Arcsinh { cofactor } => {
-                ui.label("Cofactor");
-                ui.add(egui::DragValue::new(cofactor).speed(1.0).range(0.1..=100_000.0));
-            }
-            ScaleSpec::Biex { neg, width, pos, max } => {
-                ui.label("Width basis");
-                ui.add(egui::DragValue::new(width).speed(1.0).range(-1000.0..=-1.0));
-                ui.label("Positive decades");
-                ui.add(egui::DragValue::new(pos).speed(0.05).range(2.0..=7.0));
-                ui.label("Extra negative decades");
-                ui.add(egui::DragValue::new(neg).speed(0.05).range(0.0..=1.0));
-                ui.label("Top of scale");
-                ui.add(egui::DragValue::new(max).speed(100.0).range(1.0..=1.0e9));
-            }
-            ScaleSpec::Log { offset, decades } => {
-                ui.label("Decades");
-                ui.add(egui::DragValue::new(decades).speed(0.05).range(1.0..=8.0));
-                ui.label("Lowest value shown");
-                ui.add(egui::DragValue::new(offset).speed(0.1).range(1e-6..=1.0e6));
-            }
-            ScaleSpec::Hyperlog { t, w, m, a } => hyperlog_params(ui, t, w, m, a),
-            ScaleSpec::Logicle { t, w, m, a } => {
-                ui.label("Top of scale (T)");
-                ui.add(egui::DragValue::new(t).speed(100.0).range(1.0..=1.0e9));
-                ui.label("Linear width (W)");
-                ui.add(egui::DragValue::new(w).speed(0.01).range(0.0..=2.0));
-                ui.label("Decades (M)");
-                ui.add(egui::DragValue::new(m).speed(0.05).range(1.0..=8.0));
-                ui.label("Extra negative (A)");
-                ui.add(egui::DragValue::new(a).speed(0.05).range(0.0..=3.0));
-                if 2.0 * *w > *m {
-                    *w = *m / 2.0;
-                }
-            }
-            _ => {
-                ui.label(RichText::new("Linear axes have no parameters.").color(theme::muted()));
-            }
-        }
-    });
-    *scale != before
 }
 
 /// The histogram curve: filled strips (or bars) under the path, then the outline, in the style's colours.
@@ -2394,7 +2283,7 @@ pub(super) fn declutter(p: &egui::Painter, items: &[(f32, String)], font: &FontI
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_axes(p: &egui::Painter, map: &Mapper, w: &GraphWindow, hist: bool, curve: Option<&HistCurve>, st: &PlotStyle, x_title: &str, y_title: &str) {
+fn draw_axes(p: &egui::Painter, map: &Mapper, w: &GraphWindow, hist: bool, curve: Option<&HistCurve>, st: &PlotStyle, x_title: &str, y_title: &str) -> (Rect, Option<Rect>) {
     let (show_grid, sci) = (st.grid, st.sci);
     let lab = |l: &str| if sci { crate::axis::sci_label(l) } else { l.to_string() };
     let axis = Stroke::new(1.0_f32, Color32::from_gray(150));
@@ -2445,10 +2334,9 @@ fn draw_axes(p: &egui::Painter, map: &Mapper, w: &GraphWindow, hist: bool, curve
         }
     }
     p.rect_stroke(r, 0.0, axis);
-    p.text(Pos2::new(r.center().x, r.bottom() + 20.0), Align2::CENTER_TOP, x_title, FontId::proportional(11.5), text);
-    if !hist {
-        p.text(Pos2::new(r.left() + 4.0, r.top() + 3.0), Align2::LEFT_TOP, y_title, FontId::proportional(11.5), Color32::from_gray(60));
-    }
+    let x = p.text(Pos2::new(r.center().x, r.bottom() + 20.0), Align2::CENTER_TOP, x_title, FontId::proportional(11.5), text);
+    let y = (!hist).then(|| p.text(Pos2::new(r.left() + 4.0, r.top() + 3.0), Align2::LEFT_TOP, y_title, FontId::proportional(11.5), Color32::from_gray(60)));
+    (x, y)
 }
 
 /// Draw a gate; returns a good anchor for its label.

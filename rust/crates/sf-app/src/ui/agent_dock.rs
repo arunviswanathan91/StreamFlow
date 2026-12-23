@@ -237,7 +237,7 @@ impl App {
         let id = egui::Id::new(("dock", self.module, Side::Bottom, "tab", self.bottom_tab() as u8));
         match (self.bottom_tab(), own) {
             (Tab::Own, Some(f)) => {
-                egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).show(ui, |ui| f(self, ui));
+                super::theme::keep_scroll(ui, egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]), |ui| f(self, ui));
             }
             (Tab::Jobs, _) => self.jobs_tab(ui),
             _ => self.activity_tab(ui),
@@ -323,7 +323,7 @@ impl App {
             });
             ui.separator();
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), h), Layout::top_down(Align::Min), |ui| {
-                egui::ScrollArea::vertical().id_salt("activity_detail").auto_shrink([false, false]).show(ui, |ui| self.activity_detail(ui));
+                super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt("activity_detail").auto_shrink([false, false]), |ui| self.activity_detail(ui));
             });
         });
     }
@@ -661,9 +661,12 @@ impl App {
         let waiting = self.pending_proposals();
         let w = (waiting > 0).then(|| {
             ui.add(egui::Button::new(RichText::new(format!("{waiting} waiting")).size(11.0).color(theme::warn())).fill(theme::warn_bg()).small())
-                .on_hover_text("An agent's change waits for you to accept or reject it. Show it in the Activity panel")
+                .on_hover_text("An agent's change waits for you to accept or reject it. Click to see it")
         });
-        if r.clicked() || w.is_some_and(|w| w.clicked()) {
+        let w_clicked = w.is_some_and(|w| w.clicked());
+        if w_clicked && !self.proposals.docked {
+            self.proposals.shown = !self.proposals.shown;
+        } else if r.clicked() || w_clicked {
             self.open_activity(None);
         }
     }

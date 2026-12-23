@@ -48,7 +48,7 @@ impl App {
         self.long.assigns.resize(n, Assign::default());
         self.dock(ui, super::docks::Side::Left, 330.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::theme::panel_scroll(ui, |ui| {
                 ui.label(RichText::new("Longitudinal").strong().size(16.0));
                 theme::caption(ui, "One population's statistic across timepoints, one line per subject (donor, patient, mouse): for treatment response and time series.");
                 theme::section(ui, "Population");
@@ -112,7 +112,9 @@ impl App {
         });
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             let Some((lines, notes, what)) = self.long.result.clone() else {
-                ui.label(RichText::new("Choose a population, give samples a subject and a timepoint, then press Plot.").color(theme::muted()));
+                let k = self.long.assigns.iter().filter(|a| !a.subject.trim().is_empty() && a.time_value().is_some()).count();
+                let has = [self.has_population(&self.long.path), (k >= 2, if k == 0 { "No sample has a subject and a timepoint yet".into() } else { format!("{} a subject and a timepoint{}", super::glance::count_of(k, "sample has", "samples have"), if k < 2 { ": give a second one" } else { "" }) })];
+                super::glance::ready(ui, "Each subject's population followed over its timepoints", &has, "Plot");
                 return;
             };
             ui.horizontal(|ui| {

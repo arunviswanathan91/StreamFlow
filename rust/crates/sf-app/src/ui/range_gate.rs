@@ -215,7 +215,7 @@ impl App {
                     self.status = format!("'{name}': {} events. Its edges follow each sample. Ctrl+Z to undo.", thousands(self.session.count(d.sample, n)));
                     return;
                 }
-                Err(e) => self.status = e,
+                Err(e) => self.fail(e),
             }
         }
         if cancel {

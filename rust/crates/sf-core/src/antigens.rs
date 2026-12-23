@@ -29,7 +29,9 @@ use Density::{Bright as B, Dim as D, Medium as M};
 use Priority::{Must as MUST, Optional as OPT, Wanted as WANT};
 
 /// The table. Human names first; markers used mainly in mouse say so.
-pub const ANTIGENS: &[Antigen] = &[
+// A static, not a const: `same` compares entries by address, and every use of a const may be its own copy (the
+// address test failed in one build and passed in another, 2026-12-20).
+pub static ANTIGENS: &[Antigen] = &[
     // leukocytes, T cells
     a("CD45", &["PTPRC", "LCA", "leukocyte common antigen"], "all leukocytes", B, MUST, false),
     a("CD3", &["CD3e", "CD3ε", "CD3 epsilon"], "T cells", B, MUST, false),

@@ -259,7 +259,7 @@ impl App {
         self.dock(ui, Side::Left, 280.0, |app, ui| app.qc_files(ui));
         self.dock(ui, Side::Right, 320.0, |app, ui| app.qc_instrument(ui));
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.qc.view {
+            super::theme::panel_scroll(ui, |ui| match self.qc.view {
                 QcView::Score => self.qc_score_view(ui),
                 QcView::Cleaning => self.qc_clean_view(ui),
                 QcView::LeveyJennings => self.qc_lj_view(ui),

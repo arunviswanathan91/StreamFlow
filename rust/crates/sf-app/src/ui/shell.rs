@@ -7,7 +7,7 @@ use super::workstation::Tab;
 use super::{theme, workspace_file, App, Module};
 use crate::density::PlotKind;
 use crate::drawing::Tool;
-use crate::session::{DrawTarget, ALL_SAMPLES};
+use crate::session::ALL_SAMPLES;
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
 use sf_gating::GateTree;
 
@@ -193,11 +193,11 @@ impl App {
                         }
                     } else {
                         let sample = w.as_ref().map(|w| w.sample);
-                        if item(ui, sample.is_some_and(|s| self.session.can_undo(s)), "Undo", "Ctrl+Z") {
+                        if item(ui, sample.is_some_and(|s| self.session.can_undo(s)), &sample.map_or("Undo".into(), |s| self.undo_label(s, false)), "Ctrl+Z") {
                             ui.close_menu();
                             self.do_undo(sample.unwrap());
                         }
-                        if item(ui, sample.is_some_and(|s| self.session.can_redo(s)), "Redo", "Ctrl+Y") {
+                        if item(ui, sample.is_some_and(|s| self.session.can_redo(s)), &sample.map_or("Redo".into(), |s| self.undo_label(s, true)), "Ctrl+Y") {
                             ui.close_menu();
                             self.do_redo(sample.unwrap());
                         }
@@ -229,7 +229,7 @@ impl App {
                     ui.separator();
                     if check(ui, self.nav_expanded, "Module names beside the icons", "") {
                         ui.close_menu();
-                        self.nav_expanded = !self.nav_expanded;
+                        self.show_names(!self.nav_expanded);
                     }
                     for side in [super::docks::Side::Left, super::docks::Side::Right, super::docks::Side::Bottom] {
                         if let Some(t) = self.has_dock(side) {
@@ -254,6 +254,19 @@ impl App {
                     if check(ui, self.ws.options_open, "Plot options", "") {
                         ui.close_menu();
                         self.ws.options_open = !self.ws.options_open;
+                    }
+                    if item(ui, true, "Back to what was shown", "Backspace") {
+                        ui.close_menu();
+                        self.go_back(false);
+                    }
+                    if item(ui, true, "Forward again", "Shift+Backspace") {
+                        ui.close_menu();
+                        self.go_back(true);
+                    }
+                    ui.separator();
+                    if check(ui, !self.ws.linked.lit_off, "Light cells when pointing at a population", "") {
+                        ui.close_menu();
+                        self.set_lit(self.ws.linked.lit_off);
                     }
                     ui.separator();
                     if item(ui, true, "Keyboard shortcuts", "F1") {
@@ -286,25 +299,10 @@ impl App {
                         }
                     }
                     ui.separator();
-                    ui.menu_button("New gates apply to", |ui| {
-                        let cur = self.session.draw_target.clone();
-                        if ui.radio(cur == DrawTarget::ThisSample, "This sample only").clicked() {
-                            ui.close_menu();
-                            self.session.draw_target = DrawTarget::ThisSample;
-                        }
-                        let all = DrawTarget::Group(ALL_SAMPLES.to_string());
-                        if ui.radio(cur == all, ALL_SAMPLES).clicked() {
-                            ui.close_menu();
-                            self.session.draw_target = all;
-                        }
-                        for g in self.session.groups.clone() {
-                            let t = DrawTarget::Group(g.name.clone());
-                            if ui.radio(cur == t, &g.name).clicked() {
-                                ui.close_menu();
-                                self.session.draw_target = t;
-                            }
-                        }
-                    });
+                    self.share_items(ui);
+                    ui.separator();
+                    let (s, n) = self.session.selected.filter(|s| s.0 == w.sample).unwrap_or((w.sample, w.node));
+                    ui.menu_button(format!("Ask about {}", self.pop_name(s, n)), |ui| self.ask_items(ui, s, n));
                     ui.separator();
                     let fmo = self.session.fmo(&w.x_chan).is_some() || (w.kind != PlotKind::Histogram && self.session.fmo(&w.y_chan).is_some());
                     if item(ui, true, if fmo { "Clear the FMO reference" } else { "Set FMO reference from this graph" }, "") {
@@ -448,12 +446,31 @@ impl App {
         });
     }
 
-    /// The column of module icons; names appear beside them when `nav_expanded` (Ctrl+B / View).
+    /// The column of module icons; their names stand beside them unless the user folds them away.
     pub(super) fn module_bar(&mut self, ctx: &egui::Context) {
-        let target = if self.nav_expanded { 196.0 } else { 46.0 };
-        let wdt = ctx.animate_value_with_time(egui::Id::new("nav_width"), target, 0.12);
+        // a narrow window needs the room for its panels: icons only there, each with its name on pointing
+        let room = ctx.screen_rect().width() >= NAMES_FROM;
+        // at once, not sliding: every graph and panel beside it would be laid out anew on each step
+        let wdt = if self.nav_expanded && room { NAMES_W } else { 46.0 };
         egui::SidePanel::left("nav").exact_width(wdt).resizable(false).frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(5.0, 6.0))).show(ctx, |ui| {
-            let names = self.nav_expanded && wdt > 120.0;
+            let names = self.nav_expanded && room;
+            if room {
+            egui::TopBottomPanel::bottom("nav_fold").exact_height(24.0).show_separator_line(false).frame(egui::Frame::none()).show_inside(ui, |ui| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), egui::Sense::click());
+                let color = if resp.hovered() { theme::text() } else { theme::muted() };
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, 5.0, theme::hover());
+                }
+                let at = egui::Rect::from_center_size(egui::pos2(r.left() + 18.0, r.center().y), Vec2::splat(14.0));
+                icons::paint(ui.painter(), at, if names { icons::Icon::ChevronLeft } else { icons::Icon::ChevronRight }, color);
+                if names {
+                    ui.painter().text(egui::pos2(r.left() + 36.0, r.center().y), egui::Align2::LEFT_CENTER, "Icons only", egui::FontId::proportional(12.0), color);
+                }
+                if resp.on_hover_text(if names { "Fold the names away" } else { "Show the names" }).clicked() {
+                    self.show_names(!self.nav_expanded);
+                }
+            });
+            }
             egui::ScrollArea::vertical().auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for (gi, (group, items)) in Module::GROUPS.iter().enumerate() {
@@ -487,7 +504,25 @@ impl App {
                     ("Pointer · Polygon · Rectangle", "N · P · R"),
                     ("Ellipse · Interval · Quadrant", "E · I · Q"),
                     ("Previous / next sample", "← / →"),
+                    ("Look at another sample", "hold it in the list"),
+                    ("Go through the populations", "↑ / ↓"),
+                    ("Back · forward to what was shown", "Backspace · Shift+Backspace"),
+                    ("Light a population's cells", "point at it in the tree"),
+                    ("Look inside a gate", "hold Space over it"),
+                    ("Name the cells under the pointer", "hold Shift over a graph"),
+                    ("Find cells by their markers", "F, then CD4+ FoxP3+"),
+                    ("Cells on the gate's line · in no gate", "hold U · hold X"),
+                    ("Follow one cell through the gates", "hold C on a dot"),
+                    ("What else tells a population apart", "D"),
+                    ("The gate on every sample · next odd sample", "A · O"),
+                    ("Move a gate in this sample only", "Alt+drag"),
+                    ("Send a range's edge to the nearest dip", "double-click the edge"),
+                    ("Try other channels on an axis", "click its name"),
+                    ("One graph large, and back", "1 … 9"),
+                    ("Move the selected gate · larger steps", "Ctrl+arrows · Ctrl+Shift+arrows"),
                     ("Undo / redo", "Ctrl+Z / Ctrl+Y"),
+                    ("See how it was before the last step", "hold the Undo button"),
+                    ("Copy a result as text (and its gate)", "Ctrl+C"),
                     ("Delete the selected gate", "Del"),
                     ("Transpose axes", "Alt+T"),
                     ("Next / previous X parameter", "Alt+→ / Alt+←"),
@@ -510,8 +545,33 @@ impl App {
     }
 }
 
+/// The bar with names: as wide as the longest one needs, no wider.
+const NAMES_W: f32 = 160.0;
+/// The window width from which the names fit beside the panels.
+const NAMES_FROM: f32 = 1200.0;
+
+fn names_path() -> Option<std::path::PathBuf> {
+    super::plot_export::prefs_path().map(|p| p.with_file_name("module-names.txt"))
+}
+
+/// The user's saved choice (names are shown when nothing is saved).
+pub(super) fn load_names_off() -> bool {
+    names_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|s| s.trim() == "off")
+}
+
+impl App {
+    fn show_names(&mut self, on: bool) {
+        self.nav_expanded = on;
+        if let Some(p) = names_path() {
+            let _ = p.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::write(p, if on { "on" } else { "off" });
+        }
+    }
+}
+
 fn module_button(ui: &mut egui::Ui, m: Module, selected: bool, names: bool) -> egui::Response {
-    let h = 34.0;
+    // with names the rows are closer, so that the group headings fit without scrolling
+    let h = if names { 27.0 } else { 31.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), egui::Sense::click());
     let p = ui.painter();
     if selected {

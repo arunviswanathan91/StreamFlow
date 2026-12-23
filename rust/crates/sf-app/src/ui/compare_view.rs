@@ -149,7 +149,7 @@ impl App {
                 self.cmp.result = Some((label, c));
             }
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 self.cmp.result = None;
             }
         }
@@ -213,7 +213,7 @@ impl App {
                 self.cmp.k_result = Some(KineticRun { channel: ch, series, skipped });
             }
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 self.cmp.k_result = None;
             }
         }
@@ -227,11 +227,11 @@ impl App {
         self.cmp_sync();
         self.dock(ui, super::docks::Side::Left, 320.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| panel(app, ui));
+            super::theme::panel_scroll(ui, |ui| panel(app, ui));
         });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| body(self, ui));
+            super::theme::panel_scroll(ui, |ui| body(self, ui));
         });
     }
 
@@ -324,7 +324,8 @@ impl App {
                     return app.diff_results(ui);
                 }
                 let Some((label, c)) = app.cmp.result.as_ref() else {
-                    ui.label(RichText::new("Assign samples to groups and press Compare.").color(theme::muted()));
+                    let has = [app.has_population(&app.cmp.restrict), app.needs_groups()];
+                    super::glance::ready(ui, "One number per sample, compared between groups with a test", &has, "Compare");
                     return;
                 };
                 ui.label(RichText::new(label).strong());
@@ -475,7 +476,12 @@ impl App {
             },
             |app, ui| {
                 let Some(run) = app.cmp.k_result.as_ref() else {
-                    ui.label(RichText::new("Choose the channel and press Plot kinetics.").color(theme::muted()));
+                    let on = app.cmp.k_sel.iter().filter(|x| **x).count();
+                    let chan = app.cmp.k_channel.clone();
+                    super::glance::ready(ui, "A channel followed over the time of the run", &[
+                        (on > 0, if on > 0 { super::glance::count_of(on, "sample ticked", "samples ticked") } else { "Tick at least one sample".into() }),
+                        (!chan.is_empty(), if chan.is_empty() { "Choose the channel".into() } else { format!("Channel: {}", app.session.channel_label(&chan)) }),
+                    ], "Plot kinetics");
                     return;
                 };
                 ui.label(RichText::new(format!("{} against time", run.channel)).strong());

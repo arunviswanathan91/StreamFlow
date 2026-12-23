@@ -179,6 +179,8 @@ impl App {
     /// Commands run on the UI thread: a command that panics is caught and reported to the agent as an error, so the
     /// window (or the headless session) stays usable.
     pub fn run_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
+        // what the user is only looking at goes back first, so the command sees (and changes) the real gates
+        self.end_looks();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_tool_checked(name, input))) {
             Ok(out) => out,
             Err(p) => {
@@ -254,7 +256,7 @@ impl App {
         if let Some(out) = self.run_investigate_tool(name, input) {
             return out;
         }
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_refcheck_tool(name, input)).or_else(|| self.run_indexsort_tool(name, input)).or_else(|| self.run_edges_tool(name, input)).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_deep_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_hyperfinder_tool(name, input)).or_else(|| self.run_scaling_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)).or_else(|| self.run_annotate_tool(name, input)).or_else(|| self.run_autogate_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_refcheck_tool(name, input)).or_else(|| self.run_indexsort_tool(name, input)).or_else(|| self.run_edges_tool(name, input)).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_deep_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_hyperfinder_tool(name, input)).or_else(|| self.run_scaling_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_beadarray_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)).or_else(|| self.run_annotate_tool(name, input)).or_else(|| self.run_autogate_tool(name, input)) {
             return out;
         }
         let r = match name {
@@ -1108,7 +1110,7 @@ impl App {
     }
 
     /// A curly quad moves by its centre (`x`, `y`, data values) and re-bends by `curliness_x` / `curliness_y`; its
-    /// four populations change together (one undo step). Other samples' copies are left as they are.
+    /// four populations change together (one undo step).
     fn edit_curly(&mut self, si: usize, node: NodeId, path: &[String], old: &Gate, input: &Json) -> R<String> {
         let (tx, ty) = (old.x_scale.build()?, old.y_scale.build()?);
         let (cx, cy) = (num(input, "x").map(|v| tx.forward(v)), num(input, "y").map(|v| ty.forward(v)));
@@ -1118,7 +1120,7 @@ impl App {
         }
         let set = self.session.curly_set(si, node);
         let before: Vec<usize> = set.iter().map(|&k| self.session.count(si, k)).collect();
-        self.session.edit_curly_quads(si, node, cx, cy, kx, ky)?;
+        self.agent_edit(si, node, input, |s| s.edit_curly_quads(si, node, cx, cy, kx, ky))?;
         let now = self.session.gate_of(si, node).ok_or("the curly quadrant is gone")?;
         let parent = path[..path.len().saturating_sub(1)].to_vec();
         let mut out = format!("Changed the curly quadrant under \"{}\" on sample {si}: centre {} = {}, {} = {}; curliness {} (upper arm), {} (right arm).\n", path_text(&parent), old.x_chan, fmt_val(tx.inverse(now.xs[0])), old.y_chan.clone().unwrap_or_default(), fmt_val(ty.inverse(now.ys[0])), fmt_val(now.xs[1]), fmt_val(now.ys[1]));
@@ -1128,6 +1130,7 @@ impl App {
             out.push_str(&format!("  \"{name}\": {} → {} events ({pct:.2}% of parent)\n", fmt_count(b), fmt_count(self.session.count(si, k))));
         }
         self.status = format!("AI agent changed a curly quadrant under '{}' on sample {si}. Ctrl+Z to undo.", path_text(&parent));
+        out.push_str(self.reach_note(si, node, input).unwrap_or_default().trim_start());
         Ok(out.trim_end().to_string())
     }
 
@@ -1143,13 +1146,13 @@ impl App {
             return Err("give the new 'low_percentile' / 'high_percentile' (percentile gate) or 'percentile' / 'factor' (tethered gate)".into());
         }
         let before = self.session.count(si, node);
-        let after = self.session.edit_gate(si, node, g)?;
+        let after = self.agent_edit(si, node, input, |s| s.edit_gate(si, node, g))?;
         let (_, pct) = self.pct_of_parent(si, node);
         let now = self.session.gate_of(si, node).ok_or("the gate is gone")?;
         let t = now.x_scale.build()?;
         let edge = |v: f64| if v.abs() >= 1e250 { "open".to_string() } else { fmt_val(t.inverse(v)) };
         self.status = format!("AI agent changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(path));
-        Ok(format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent); edges here {} to {} (data values).", path_text(path), fmt_count(before), fmt_count(after), edge(now.xs[0]), edge(now.xs[1])))
+        Ok(format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent); edges here {} to {} (data values).", path_text(path), fmt_count(before), fmt_count(after), edge(now.xs[0]), edge(now.xs[1])) + &self.reach_note(si, node, input).unwrap_or_default())
     }
 
     fn t_edit(&mut self, input: &Json) -> R<String> {
@@ -1196,11 +1199,11 @@ impl App {
         g.edges = old.edges;
         let copies = self.gate_copies(si, &path, &old);
         let before = self.session.count(si, node);
-        let after = self.session.edit_gate(si, node, g.clone())?;
+        let after = self.agent_edit(si, node, input, |s| s.edit_gate(si, node, g.clone()))?;
         let (_, pct) = self.pct_of_parent(si, node);
         self.status = format!("AI agent changed '{}' on sample {si}: {before} → {after} events. Ctrl+Z to undo.", path_text(&path));
         let mut out = format!("Changed \"{}\" on sample {si}: {} → {} events ({pct:.2}% of parent).{}", path_text(&path), fmt_count(before), fmt_count(after), self.outline_note(si, node));
-        if let Some(note) = self.edit_through_group(si, node, input)? {
+        if let Some(note) = self.reach_note(si, node, input) {
             out.push_str(&note);
             return Ok(out);
         }
@@ -1246,18 +1249,38 @@ impl App {
             .collect()
     }
 
-    /// A gate a group owns follows an edit through the group (every member gets it, ALTRA-22), unless the agent asked
-    /// for this sample only. Returns the line to add to the answer.
-    fn edit_through_group(&mut self, si: usize, node: NodeId, input: &Json) -> R<Option<String>> {
-        let Some(o) = self.session.gate_owner(si, node) else { return Ok(None) };
-        if input.get("only_this_sample").and_then(Json::as_bool).unwrap_or(false) {
-            return Ok(Some(format!("
-Only sample {si} changed (only_this_sample): its copy now differs from the group '{}' version; revert or update the group in the app, or edit again without only_this_sample.", o.group)));
+    /// An agent's edit of a gate: it reaches every sample that shares the gate (ALTRA-22; one with its own position
+    /// keeps it, as when a person drags), only this one with `only_this_sample`, and every copy with `all_samples`.
+    /// One undo step.
+    fn agent_edit<T>(&mut self, si: usize, node: NodeId, input: &Json, f: impl FnOnce(&mut crate::session::Session) -> R<T>) -> R<T> {
+        let on = |k: &str| input.get(k).and_then(Json::as_bool).unwrap_or(false);
+        if on("only_this_sample") {
+            return self.session.only_here(f);
         }
-        let n = self.session.update_group_from(si, node)?;
-        let name = if o.group == crate::session::ALL_SAMPLES { "all samples".to_string() } else { format!("group '{}'", o.group) };
-        Ok(Some(format!("
-The gate belongs to {name}: the same change was made on its {n} other member(s). Read their counts with population_stats.")))
+        let all = on("all_samples");
+        self.session.wherever_shared(|s| {
+            let out = f(s)?;
+            if all && s.gate_owner(si, node).is_some() {
+                s.update_group_from(si, node)?;
+            }
+            Ok(out)
+        })
+    }
+
+    /// What [`App::agent_edit`] reached, for a gate a group owns: the line to add to the answer.
+    fn reach_note(&self, si: usize, node: NodeId, input: &Json) -> Option<String> {
+        let h = self.session.sharing(si, node)?;
+        let name = if h.group == crate::session::ALL_SAMPLES { "all samples".to_string() } else { format!("group '{}'", h.group) };
+        let list = |v: &[usize]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
+        if input.get("only_this_sample").and_then(Json::as_bool).unwrap_or(false) {
+            return Some(format!("\nOnly sample {si} changed (only_this_sample): it now has its own position of this gate, shared by {name}. Pass all_samples true to use a position everywhere."));
+        }
+        if h.own.contains(&si) {
+            return Some(format!("\nOnly sample {si} changed: it has its own position of this gate, shared by {name}. Pass all_samples true to use this position on every member."));
+        }
+        let n = h.samples.len() - 1 - h.own.len();
+        let kept = if h.own.is_empty() { String::new() } else { format!(" Sample(s) {} have their own position and keep it (all_samples true changes them too).", list(&h.own)) };
+        Some(format!("\nThe gate belongs to {name}: the same change was made on its {n} other member(s).{kept} Read their counts with population_stats."))
     }
 
     /// "Only sample N changed": the copies on other samples that still differ from the edited gate.
@@ -1280,7 +1303,7 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
         let set = self.session.quadrant_set(si, node);
         let before: Vec<usize> = set.iter().map(|&k| self.session.count(si, k)).collect();
         let copies = self.gate_copies(si, path, old);
-        self.session.move_quadrants(si, node, cx, cy)?;
+        self.agent_edit(si, node, input, |s| s.move_quadrants(si, node, cx, cy))?;
         let parent = path[..path.len().saturating_sub(1)].to_vec();
         let mut out = format!("Moved the quadrant under \"{}\" on sample {si} to x = {x}, y = {y}:\n", path_text(&parent));
         for (&k, b) in set.iter().zip(before) {
@@ -1290,7 +1313,7 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
         }
         self.status = format!("AI agent moved a quadrant under '{}' on sample {si}. Ctrl+Z to undo.", path_text(&parent));
         let now = self.session.gate_of(si, node).ok_or("the quadrant is gone")?;
-        if let Some(note) = self.edit_through_group(si, node, input)? {
+        if let Some(note) = self.reach_note(si, node, input) {
             out.push_str(note.trim_start());
             return Ok(out.trim_end().to_string());
         }
@@ -1516,6 +1539,7 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
             return Err(format!("no such file: {}", missing.display()));
         }
         let before = self.session.samples().len();
+        let tables = paths.iter().filter(|p| crate::csv_events::is_table(p)).count();
         let (wsp, fcs): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("wsp")));
         let mut notes = Vec::new();
         if !fcs.is_empty() {
@@ -1532,6 +1556,12 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
         }
         let after = self.session.samples().len();
         let mut out = format!("{} Samples now: {after} (new: {}).", notes.join(" "), (before..after).map(|i| format!("{i} {}", self.session.sample(i).name)).collect::<Vec<_>>().join(", "));
+        if tables > 0 {
+            out.push_str(" A CSV or TSV table carries no keywords, compensation matrix or channel ranges: the ranges are assumed (2^18, or more where the data need it), and nothing in the file says whether its values were already compensated or transformed. Check with the user if it matters.");
+            for i in before..after {
+                self.session.sample(i).repairs.iter().filter(|r| r.starts_with("CSV: ")).for_each(|r| out.push_str(&format!("\n{}: {}.", self.session.sample(i).name, &r[5..])));
+            }
+        }
         // files of more than one panel in the first batch: say which samples carry which channels
         if before == 0 && after > 0 {
             if let Some(p) = self.panels_text() {
@@ -1962,7 +1992,15 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
 
     fn t_boolean(&mut self, input: &Json) -> R<String> {
         let si = self.sample_arg(input)?;
-        let op = text(input, "op").and_then(super::boolean_view::Op::parse).ok_or("'op' must be and, or, not or combinations")?;
+        let samples: Vec<usize> = if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) { (0..self.session.samples().len()).collect() } else { vec![si] };
+        if let Some(e) = text(input, "expression") {
+            if input.get("op").is_some() || input.get("populations").is_some() {
+                return Err("give either 'expression', or 'op' with 'populations', not both".into());
+            }
+            let parent = input.get("parent").map(|_| path_arg(input, "parent")).transpose()?;
+            return self.make_expression(si, &samples, parent, e, text(input, "name"));
+        }
+        let op = text(input, "op").and_then(super::boolean_view::Op::parse).ok_or("'op' must be and, or, not or combinations (or give an 'expression')")?;
         let pops: Vec<Vec<String>> = input.get("populations").and_then(Json::as_arr).ok_or("'populations' is required: a list of population paths")?.iter().map(|p| path_arg(&Json::obj().with("p", p.clone()), "p")).collect::<R<_>>()?;
         for p in &pops {
             self.node_at(si, p)?; // a clear error naming what is there instead
@@ -1972,7 +2010,6 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
             None => super::boolean_view::default_parent(&pops),
         };
         self.node_at(si, &parent)?;
-        let samples: Vec<usize> = if input.get("all_samples").and_then(Json::as_bool).unwrap_or(false) { (0..self.session.samples().len()).collect() } else { vec![si] };
         self.make_boolean(&samples, &parent, op, &pops, text(input, "name"), input.get("include_all_negative").and_then(Json::as_bool).unwrap_or(false))
     }
 
@@ -2007,7 +2044,7 @@ The gate belongs to {name}: the same change was made on its {n} other member(s).
             return Err(format!("nothing to undo on sample {si}"));
         }
         self.do_undo(si);
-        Ok(format!("Undid the last change on sample {si}. {}", self.status))
+        Ok(format!("Undid the last change on sample {si} (a change of several samples goes back in all of them). {}", self.status))
     }
 }
 

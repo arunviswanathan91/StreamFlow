@@ -7,7 +7,11 @@
 //! * an image IFD has compression 30817 and its object number in tag 33003; its channels sit side by side, each
 //!   `width / channels` pixels wide; a mask IFD has compression 30818 and belongs to the image before it;
 //! * the channel count is the number of `1`s in the XML's `ChannelInUseIndicators...` element (else the names in
-//!   tag 33007, else tag 33000); the channel numbers are the positions of those `1`s (Ch1, Ch2, ...);
+//!   tag 33007, else tag 33000); the channel numbers are the positions of those `1`s (Ch1, Ch2, ...). On a
+//!   two-camera ImageStream (12 channels, 6 per camera) the indicators can mark all 12 while the second camera was
+//!   off (`Camera2Stages...` all 0) and recorded nothing: its channels are dropped. Each image directory's tag 33052
+//!   (background mean) holds one value per recorded channel; when it disagrees with that count it wins, taking
+//!   the first channels in use (seen 2026-12-20 on the VCU epithelial-cell files, figshare 5847933);
 //! * 30817 (greyscale): a stream of 4-bit nibbles, low nibble of each byte first. A number is built 3 bits per
 //!   nibble, least significant first, while bit 3 is set; bit 2 of the last nibble is its sign (two's complement
 //!   over the bits read). The numbers are residuals in raster order over the whole width: pixel =
@@ -31,6 +35,7 @@ const OBJECT_NUMBER: u16 = 33003;
 const CHANNEL_COUNT: u16 = 33000;
 const CHANNEL_NAMES: u16 = 33007;
 const ACQ_XML: u16 = 33027;
+const BKGD_MEAN: u16 = 33052;
 const GREY: u16 = 30817;
 const MASK: u16 = 30818;
 
@@ -178,6 +183,17 @@ fn channels_in_use(xml: &str) -> Option<Vec<u32>> {
     (!v.is_empty()).then_some(v)
 }
 
+/// True when the XML says camera `n` (2 = channels 7 to 12) recorded nothing: its `Camera{n}Stages...` element
+/// exists and holds only zeros (no TDI stages, so no image).
+fn camera_off(xml: &str, n: u32) -> bool {
+    let key = format!("<Camera{n}Stages");
+    let Some(at) = xml.find(&key) else { return false };
+    let Some(open_end) = xml[at..].find('>').map(|k| at + k) else { return false };
+    let Some(close) = xml[open_end..].find('<').map(|k| open_end + k) else { return false };
+    let v: Vec<&str> = xml[open_end + 1..close].split_whitespace().collect();
+    !v.is_empty() && v.iter().all(|t| t.parse::<f64>().is_ok_and(|x| x == 0.0))
+}
+
 /// Decode a 30817 greyscale stream into `w x h` values (wrapping 16-bit), raster order.
 pub fn decode_grey(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>, String> {
     let mut out = vec![0u16; w * h];
@@ -251,9 +267,10 @@ impl CifFile {
         let xml = t.text(&first, ACQ_XML)?.ok_or_else(|| format!("{} has no Amnis acquisition record (TIFF tag 33027): not an ImageStream or FlowSight file", path.display()))?;
         let names_tag: Vec<String> = t.text(&first, CHANNEL_NAMES)?.map(|s| s.split('|').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
         let count_tag = t.int(&first, CHANNEL_COUNT)?;
-        let numbers = channels_in_use(&xml);
-        let n_channels = numbers.as_ref().map(Vec::len).or((!names_tag.is_empty()).then_some(names_tag.len())).or(count_tag.map(|c| c as usize)).filter(|&c| c > 0).unwrap_or(1);
-        let channel_numbers = numbers.unwrap_or_else(|| (1..=n_channels as u32).collect());
+        let numbers = channels_in_use(&xml).map(|v| if camera_off(&xml, 2) { v.into_iter().filter(|&c| c <= 6).collect::<Vec<_>>() } else { v }).filter(|v| !v.is_empty());
+        let mut n_channels = numbers.as_ref().map(Vec::len).or((!names_tag.is_empty()).then_some(names_tag.len())).or(count_tag.map(|c| c as usize)).filter(|&c| c > 0).unwrap_or(1);
+        let mut channel_numbers = numbers.unwrap_or_else(|| (1..=n_channels as u32).collect());
+        let mut per_object: Option<usize> = None;
         let mut objects: Vec<CifObject> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         seen.insert(off);
@@ -267,6 +284,9 @@ impl CifFile {
             let h = t.int(&ents, HEIGHT)?.unwrap_or(0) as usize;
             match comp {
                 GREY => {
+                    if per_object.is_none() {
+                        per_object = Some(ents.iter().find(|e| e.tag == BKGD_MEAN).map_or(0, |e| e.count as usize));
+                    }
                     let number = t.int(&ents, OBJECT_NUMBER)?.unwrap_or(objects.len() as u64);
                     objects.push(CifObject { number, width: w, height: h, image: t.strips(&ents)?, mask: None });
                 }
@@ -285,6 +305,10 @@ impl CifFile {
                 path.display(),
                 if unknown > 0 { format!("; {unknown} image directories use another compression, which StreamFLOW has not seen in an Amnis file") } else { String::new() }
             ));
+        }
+        if let Some(k) = per_object.filter(|&k| k > 0 && k < n_channels) {
+            n_channels = k;
+            channel_numbers.truncate(k);
         }
         let names = if names_tag.len() == n_channels { names_tag } else { channel_numbers.iter().map(|c| format!("Ch{c}")).collect() };
         let raw = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("rif"));
@@ -374,6 +398,11 @@ pub(crate) mod tests {
     /// A small little-endian `.cif`: IFD0 with the acquisition XML, then an image and a mask IFD per object.
     pub(crate) fn write_cif(path: &Path, channels: usize, objects: &[(u64, usize, usize, Vec<u16>)]) {
         let xml = format!("<rifAssayDB><Imaging><ChannelInUseIndicators_0_11>{}</ChannelInUseIndicators_0_11></Imaging></rifAssayDB>", (0..12).map(|k| if k < channels { "1" } else { "0" }).collect::<Vec<_>>().join(" "));
+        write_cif_xml(path, &xml, objects);
+    }
+
+    /// `write_cif` with the acquisition XML given.
+    pub(crate) fn write_cif_xml(path: &Path, xml: &str, objects: &[(u64, usize, usize, Vec<u16>)]) {
         let mut b: Vec<u8> = b"II".to_vec();
         b.extend(42u16.to_le_bytes());
         b.extend(0u32.to_le_bytes()); // first IFD offset, patched below
@@ -459,6 +488,29 @@ pub(crate) mod tests {
         assert!(decode_grey(&[0x03], 3, 1).unwrap_err().contains("ends after 2 of 3"));
         assert_eq!(decode_mask(&[0, 2, 1, 0], 2, 2).unwrap(), vec![0, 0, 0, 1]);
         assert!(decode_mask(&[0, 0], 2, 2).is_err());
+    }
+
+    #[test]
+    fn a_second_camera_that_was_off_adds_no_channels() {
+        // 2026-12-20, VCU epithelial cells (figshare 5847933): all 12 channels marked in use, camera 2 off, the images
+        // 6 channels wide; reading them as 12 failed with "does not split into 12 channels"
+        let d = std::env::temp_dir().join(format!("sf-cif-cam2-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("two-cameras.cif");
+        let xml = "<rifAssayDB><Imaging><CameraStages_0_5>3 3 3 3 3 3</CameraStages_0_5><Camera2Stages_0_5>0 0 0 0 0 0</Camera2Stages_0_5>\
+                   <ChannelInUseIndicators_0_11>1 1 1 1 1 1 1 1 1 1 1 1</ChannelInUseIndicators_0_11></Imaging></rifAssayDB>";
+        // 6 channels of 3 x 2: 18 wide (not a multiple of 12)
+        let objs: Vec<(u64, usize, usize, Vec<u16>)> = (0..2u64).map(|k| (k, 18, 2, (0..36).map(|i| (k * 100 + i) as u16).collect())).collect();
+        write_cif_xml(&p, xml, &objs);
+        let c = CifFile::open(&p).unwrap();
+        assert_eq!((c.n_channels, c.channel_numbers.clone()), (6, vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(c.read_object(1).unwrap().len(), 6);
+        assert_eq!(c.size_of(0), (3, 2));
+        // a camera 2 that recorded keeps its channels
+        assert!(!camera_off("<Camera2Stages_0_5>0 3 0 0 0 0</Camera2Stages_0_5>", 2));
+        assert!(camera_off("<Camera2Stages_0_5>0 0 0 0 0 0 </Camera2Stages_0_5>", 2));
+        assert!(!camera_off("<Imaging></Imaging>", 2), "no element: not known to be off");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

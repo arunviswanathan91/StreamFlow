@@ -207,7 +207,7 @@ impl App {
                 self.ana.cycle_src = Some(self.ana_source(&[&ch]));
             }
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 self.ana.cycle = None;
             }
         }
@@ -228,7 +228,7 @@ impl App {
                 self.ana.prolif = Some((self.ana_label(), r));
             }
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 self.ana.prolif = None;
             }
         }
@@ -280,7 +280,7 @@ impl App {
                 self.ana.apop_src = Some(self.ana_source(&[&a_ch, &p_ch]));
             }
             Err(e) => {
-                self.status = e;
+                self.fail(e);
                 self.ana.apop = None;
             }
         }
@@ -300,7 +300,7 @@ impl App {
                 self.status = format!("Apoptosis at thresholds set by hand ({a_ch} {annexin:.0}, {p_ch} {viability:.0}): live {:.1}%, early {:.1}%, late {:.1}%, necrotic {:.1}%.", q.live, q.early, q.late, q.necrotic);
                 self.ana.apop = Some((label, r, pts));
             }
-            Err(e) => self.status = e,
+            Err(e) => self.fail(e),
         }
     }
 
@@ -349,6 +349,14 @@ impl App {
     /// cycle). From then on they are gates like any other: dragged on the plot, compared across samples, counted
     /// in Statistics, exported. Running again moves the existing gates instead of adding new ones.
     pub fn ana_make_gates(&mut self, kind: Kind) -> Result<String, String> {
+        // all of its gates, in every sample, are one step to undo
+        self.session.begin_step();
+        let done = self.ana_gates_made(kind);
+        self.session.close_step();
+        done
+    }
+
+    fn ana_gates_made(&mut self, kind: Kind) -> Result<String, String> {
         use crate::density::PlotKind;
         use crate::drawing::{Shape as Drawn, Tool};
         use sf_core::scale::ScaleSpec;
@@ -471,7 +479,11 @@ impl App {
                     Err(e) => format!("Could not make the gates: {e}"),
                 };
             }
-            ui.checkbox(&mut self.session.all_synced, "Moving a gate moves it in every sample").on_hover_text("The All Samples group's synchronisation. Off: a gate you move changes in that sample only and is marked edited.");
+            if self.session.all_synced {
+                theme::caption(ui, "Moving a gate moves it in every sample; Alt+drag moves it in one.");
+            } else {
+                self.together_box(ui, crate::session::ALL_SAMPLES);
+            }
         });
         if !have {
             return;
@@ -786,11 +798,11 @@ impl App {
         self.ana_sync();
         self.dock(ui, super::docks::Side::Left, 300.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| app.ana_panel(ui, kind));
+            super::theme::panel_scroll(ui, |ui| app.ana_panel(ui, kind));
         });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| body(self, ui));
+            super::theme::panel_scroll(ui, |ui| body(self, ui));
         });
     }
 
@@ -814,8 +826,18 @@ impl App {
                 frame.line(ui, x, &r.debris, egui::Color32::GRAY, 1.2);
             }
             frame.line(ui, x, &r.total, FIT, 1.8);
-            for (b, name) in [(r.boundaries[1], "G0/G1 | S"), (r.boundaries[2], "S | G2/M")] {
-                frame.vline(ui, b, Color32::from_gray(150), name);
+            for b in [r.boundaries[1], r.boundaries[2]] {
+                frame.vline(ui, b, Color32::from_gray(150), "");
+            }
+            // each phase named inside its own part, so that a narrow S never runs into the next name
+            let (left, right) = (frame.x0, frame.x1);
+            for (a, b, name) in [(left, r.boundaries[1], "G0/G1"), (r.boundaries[1], r.boundaries[2], "S"), (r.boundaries[2], right, "G2/M")] {
+                let mid = frame.to_screen(((a.max(left) + b.min(right)) / 2.0).clamp(left, right), ymax);
+                let g = ui.painter().layout_no_wrap(name.to_string(), FontId::proportional(11.0), theme::plot_ink());
+                // the numbers under the plot name the phases too, so a part too narrow for its name goes without
+                if frame.to_screen(b.min(right), 0.0).x - frame.to_screen(a.max(left), 0.0).x > g.size().x + 6.0 {
+                    ui.painter().galley(mid + egui::vec2(-g.size().x / 2.0, 3.0), g, theme::plot_ink());
+                }
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1023,7 +1045,7 @@ fn phase_card(ui: &mut egui::Ui, name: &str, pct: f64, colour: Color32, cv: Opti
 }
 
 pub(super) fn plot_area(ui: &mut egui::Ui, height: f32) -> Rect {
-    let w = ui.available_width().min(900.0);
+    let w = ui.available_width().min(1400.0);
     // Copy / Save above the plot (outside it, so they are never part of the picture)
     let mut asked: Option<super::CaptureDest> = None;
     ui.allocate_ui_with_layout(egui::vec2(w, 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {

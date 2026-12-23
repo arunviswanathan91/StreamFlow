@@ -193,7 +193,7 @@ impl App {
         ui.add_space(6.0);
         let names: Vec<String> = self.session.samples().iter().map(|s| s.name.trim_end_matches(".fcs").to_string()).collect();
         let distinct = theme::distinct_names(&names);
-        egui::ScrollArea::vertical().id_salt("xs_batches").auto_shrink([false, false]).show(ui, |ui| {
+        super::theme::keep_scroll(ui, egui::ScrollArea::vertical().id_salt("xs_batches").auto_shrink([false, false]), |ui| {
             // ---- Batch check
             let batches = crate::fcs_diag::run_batches(self.session.samples(), &sel);
             let source = if batches.len() > 1 { "check_batches" } else { "fcs_diagnostics" };

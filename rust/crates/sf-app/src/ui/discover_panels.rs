@@ -41,7 +41,7 @@ pub(crate) fn stability_verdict(j: f64) -> &'static str {
 }
 
 impl App {
-    fn cluster_name(&self, k: usize) -> String {
+    pub(super) fn cluster_name(&self, k: usize) -> String {
         self.disc.names.get(k).cloned().unwrap_or_else(|| format!("Cluster {}", k + 1))
     }
 
@@ -316,6 +316,7 @@ impl App {
         let mem: Option<&Vec<String>> = self.disc.mem.as_ref().filter(|m| m.0 == key).and_then(|m| m.1.as_ref());
         let names: Vec<String> = (0..c.n_clusters).map(|k| self.cluster_name(k)).collect();
         let mut copy = false;
+        let mut row = None;
         egui::Frame::none().inner_margin(egui::Margin { left: 10.0, right: 10.0, top: 6.0, bottom: 6.0 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::caption(ui, format!("{} clusters · {} · medians in transformed units · MEM labels as describe_clusters prints them (|MEM| >= 2)", c.n_clusters, c.actual.label()));
@@ -343,7 +344,9 @@ impl App {
                     ui.horizontal(|ui| {
                         let (rr, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
                         ui.painter().rect_filled(rr, 2.0, PALETTE[k % PALETTE.len()]);
-                        ui.label(RichText::new(&names[k]).size(12.0));
+                        if ui.selectable_label(self.disc.picked.get(k).copied().unwrap_or(false), RichText::new(&names[k]).size(12.0)).clicked() {
+                            row = Some(k);
+                        }
                     });
                     ui.label(RichText::new(fmt_n(c.counts[k])).monospace().size(11.5));
                     ui.label(RichText::new(format!("{:.1}", 100.0 * c.counts[k] as f64 / total as f64)).monospace().size(11.5));
@@ -380,6 +383,9 @@ impl App {
             }
             ui.ctx().copy_text(t);
             self.status = "Cluster table copied.".into();
+        }
+        if let Some(k) = row {
+            self.disc_pick_cluster(Some(k), ui.input(|i| i.modifiers.command || i.modifiers.shift));
         }
     }
 }
