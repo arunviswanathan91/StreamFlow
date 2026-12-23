@@ -6,19 +6,43 @@
 
 use super::assistant_beadqc::{is_scatter_or_time, BeadChannel, LjReport};
 use super::assistant_ep17::{pct, LimitsReport};
-use super::assistant_qc::{clean_sample, qc_trace, QcTrace, CLEAN_METHODS};
+use super::assistant_qc::{QcTrace, CLEAN_METHODS};
+use super::qc_charts;
+use super::qc_rule::{rule_name, TIPS};
+use super::qc_run::{self, Lane, Work, SCORE};
 use super::assistant_speclib::LibraryReport;
 use super::assistant_tools::fmt_val;
 use super::docks::Side;
 use super::{theme, App};
-use crate::density::{PlotKind, PlotStyle};
 use crate::fcs_diag::QcScore;
-use crate::layout::{collect, BatchRequest, View};
-use crate::plot_figure::{plot_figure, PlotSpec};
-use eframe::egui::{self, Align, Color32, Layout, RichText, TextureHandle, TextureOptions};
+use eframe::egui::{self, Align, Color32, Layout, RichText};
 use sf_gating::GateTree;
+use std::hash::{Hash, Hasher};
 
 type R<T> = Result<T, String>;
+
+/// Results by the settings and data they were worked out from, newest last: going back to earlier settings finds
+/// their result again.
+pub(crate) type Kept<T> = Vec<(u64, T)>;
+
+fn keep<T>(list: &mut Kept<T>, key: u64, it: T) {
+    list.retain(|k| k.0 != key);
+    list.push((key, it));
+    if list.len() > 12 {
+        list.remove(0);
+    }
+}
+
+fn kept<T: Clone>(list: &Kept<T>, key: u64) -> Option<T> {
+    list.iter().find(|k| k.0 == key).map(|k| k.1.clone())
+}
+
+/// Shown when other settings have a result and these have none.
+fn not_yet<T>(ui: &mut egui::Ui, list: &Kept<T>, press: &str) {
+    if !list.is_empty() {
+        theme::caption(ui, format!("These settings have not been worked out: press {press}. The results of your earlier settings are kept and come back with them."));
+    }
+}
 
 /// The population `run_qc` makes from the passing events.
 pub const QC_PASS: &str = "QC pass";
@@ -57,45 +81,52 @@ pub struct State {
     pub scores: Vec<(usize, QcScore)>,
     /// The file shown in the centre and the Instrument dock.
     pub picked: Option<usize>,
-    /// Run QC also makes the QC pass population (`run_qc` with create_gate).
-    pub make_gate: bool,
-    pub note: Option<String>,
-    pic: Option<(usize, R<TextureHandle>)>,
-    diag: Option<(usize, String)>,
+    /// The rule of every file (an index into `CLEAN_METHODS`, or `SCORE`), and the files that have their own.
+    pub rule: usize,
+    pub own: Vec<Option<usize>>,
+    /// The last message, and the file it is about (None: every file).
+    pub note: Option<(Option<u64>, String)>,
+    /// The Instrument dock's text: the file, the state of all files it was written from, the text.
+    diag: Option<(usize, u64, String)>,
+    /// Every file's `run_id` as of the last frame, to keep choices with their files when files are added or removed.
+    pub(super) known: Vec<u64>,
+    /// What is worked out per file: runs, cleanings, figures.
+    pub(crate) runs_kept: qc_run::Runs,
     /// The population the bead, Levey-Jennings and detection-limit views read (empty: All Events).
     pub population: Vec<String>,
     /// Levey-Jennings: a tick per sample (the runs, in sample order), the metric, the baseline runs (0: all).
     pub runs: Vec<bool>,
     pub rcv: bool,
     pub baseline: usize,
-    pub(crate) lj: Option<(Vec<usize>, R<LjReport>)>,
+    pub(crate) lj: Kept<R<LjReport>>,
     /// Bead QC: the bead file and the expected number of peaks (0: found from the data).
     pub bead_sample: usize,
     pub bead_peaks: usize,
-    pub(crate) bead: Option<(usize, R<Vec<BeadChannel>>)>,
+    pub(crate) bead: Kept<R<Vec<BeadChannel>>>,
     /// Detection limits: each sample's role (0 not used, 1 blank, 2 low-level replicate) and the CV target in %.
     pub roles: Vec<u8>,
     pub cv: f64,
-    pub(crate) limits: Option<R<LimitsReport>>,
+    pub(crate) limits: Kept<R<LimitsReport>>,
     /// Spectral library: the .sfl file and the tolerance.
     pub lib_path: String,
     pub tol: f64,
-    pub(crate) lib: Option<R<LibraryReport>>,
-    /// Cleaning: the method (index into `CLEAN_METHODS`) and the last result as (sample, method, keep mask, what each
-    /// part removed, the run's trace).
+    pub(crate) lib: Kept<R<LibraryReport>>,
+    /// Cleaning: the rule looked at (as `rule`).
     pub clean_method: usize,
-    pub(crate) cleaned: Option<(usize, usize, R<(Vec<bool>, String, QcTrace)>)>,
-    /// Before and after cleaning: the two channels of the paired plots (empty: forward against side scatter) and the
-    /// last figure as (sample, method, axes, picture and the channels' changes).
+    /// The two channels of the cell plots and the before-and-after figure (None: forward against side scatter).
     pub ba_axes: Option<(String, String)>,
-    pub(crate) ba: Option<(usize, usize, Option<(String, String)>, R<(TextureHandle, crate::qc_compare::BeforeAfter)>)>,
 }
 
 impl State {
+    /// StreamFLOW QC is the rule until another is chosen.
+    pub fn new() -> State {
+        State { rule: 4, clean_method: 4, ..Default::default() }
+    }
+
     /// The Instrument dock's text and the sample it is for.
     #[cfg(test)]
     pub(crate) fn diag_text(&self) -> Option<(usize, &str)> {
-        self.diag.as_ref().map(|d| (d.0, d.1.as_str()))
+        self.diag.as_ref().map(|d| (d.0, d.2.as_str()))
     }
 }
 
@@ -114,18 +145,37 @@ fn score_colour(v: f64) -> Color32 {
     }
 }
 
+/// The width of the small flow-rate lines in the Files dock.
+const RATE_W: f32 = 58.0;
+
 const SCORE_TIP: &str = "100 - % margin/saturated events - % events in flow-rate slices flagged by the generalized ESD test - 5 per channel whose signal drifts 1.2-fold or more over the run (at most 20).";
 
 impl App {
     fn qc_sync(&mut self) {
-        let n = self.session.samples().len();
+        let ids: Vec<u64> = self.session.samples().iter().map(qc_run::run_id).collect();
+        let n = ids.len();
         let q = &mut self.qc;
-        if q.runs.len() != n {
-            q.runs = vec![true; n];
+        if q.known != ids {
+            // a file keeps its ticks, roles, score and place when others come or go; a file whose events changed
+            // keeps its choices but not its score
+            let was = std::mem::take(&mut q.known);
+            let was_new = was.is_empty();
+            let old = |i: usize| was.iter().position(|w| *w == ids[i]).or((was.len() == n).then_some(i));
+            q.runs = (0..n).map(|i| old(i).and_then(|k| q.runs.get(k).copied()).unwrap_or(true)).collect();
+            q.own = (0..n).map(|i| old(i).and_then(|k| q.own.get(k).copied()).flatten()).collect();
+            q.roles = (0..n).map(|i| old(i).and_then(|k| q.roles.get(k).copied()).unwrap_or(0)).collect();
+            q.picked = q.picked.and_then(|p| (0..n).find(|&i| old(i) == Some(p)));
+            q.bead_sample = (0..n).find(|&i| old(i) == Some(q.bead_sample)).unwrap_or(0);
+            if !was.is_empty() {
+                let scores = std::mem::take(&mut q.scores);
+                q.scores = scores.into_iter().filter_map(|(s, v)| Some((ids.iter().position(|i| Some(i) == was.get(s))?, v))).collect();
+            }
+            q.known = ids;
+            if was_new {
+                self.qc_rules_from_trees();
+            }
         }
-        if q.roles.len() != n {
-            q.roles = vec![0; n];
-        }
+        let q = &mut self.qc;
         if q.cv <= 0.0 {
             q.cv = 20.0;
         }
@@ -133,13 +183,6 @@ impl App {
             q.tol = 0.03;
         }
         q.bead_sample = q.bead_sample.min(n.saturating_sub(1));
-        if q.scores.iter().any(|(s, _)| *s >= n) {
-            q.scores.clear();
-            q.picked = None;
-        }
-        if q.picked.is_some_and(|p| p >= n) {
-            q.picked = None;
-        }
         if q.picked.is_none() && n > 0 {
             q.picked = Some(q.scores.first().map_or(0, |s| s.0));
         }
@@ -211,39 +254,23 @@ impl App {
         }
     }
 
-    /// Run QC: `qc_score` of every file (as `run_qc`), lowest first; with the QC pass gate ticked the passing events
-    /// become a 'QC pass' population under All Events on every sample, one undo step each.
+    /// Run QC: `qc_score` of every file (as `run_qc`), lowest first. The file picked stays picked.
     pub(crate) fn run_qc_screen(&mut self) {
+        self.qc_sync();
         let n = self.session.samples().len();
         let mut out = Vec::with_capacity(n);
-        let (mut made, mut errs) = (0, Vec::new());
         for si in 0..n {
             let mut q = crate::fcs_diag::qc_score(self.session.sample(si));
-            if self.qc.make_gate {
-                match self.put_qc_pass(si, &q.keep, QC_PASS) {
-                    Ok(()) => made += 1,
-                    Err(e) => errs.push(format!("sample {si}: {e}")),
-                }
-            }
             q.keep = Vec::new();
             out.push((si, q));
         }
         out.sort_by(|a, b| a.1.score.total_cmp(&b.1.score).then(a.0.cmp(&b.0)));
         let q = &mut self.qc;
-        q.picked = out.first().map(|s| s.0);
         q.scores = out;
-        q.pic = None;
-        q.diag = None;
         q.view = QcView::Score;
-        let mut msg = format!("Scored {n} file(s).");
-        if self.qc.make_gate {
-            msg.push_str(&format!(" '{QC_PASS}' made (or updated in place) in {made} sample(s), one undo step each."));
-        }
-        if !errs.is_empty() {
-            msg.push_str(&format!(" Not made: {}.", errs.join("; ")));
-        }
-        self.status = msg.clone();
-        self.qc.note = Some(msg);
+        q.note = None;
+        let low = q.scores.iter().filter(|s| s.1.score < 80.0).count();
+        self.status = format!("Scored {}.{}", super::glance::count_of(n, "file", "files"), if low > 0 { format!(" {low} below 80, at the top of the list.") } else { String::new() });
     }
 
     /// The QC screen.
@@ -253,20 +280,25 @@ impl App {
             return;
         }
         self.qc_sync();
+        self.qc_step(ui.ctx());
         if self.qc_view_reason(self.qc.view).is_some() {
             self.qc.view = QcView::Score;
         }
-        self.dock(ui, Side::Left, 280.0, |app, ui| app.qc_files(ui));
+        let wide = if ui.ctx().screen_rect().width() < 1200.0 { 280.0 } else { 330.0 };
+        self.dock(ui, Side::Left, wide, |app, ui| app.qc_files(ui));
         self.dock(ui, Side::Right, 320.0, |app, ui| app.qc_instrument(ui));
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
-            super::theme::panel_scroll(ui, |ui| match self.qc.view {
+            super::theme::panel_scroll(ui, |ui| {
+                // the scroll bar has its own strip, beside the panels
+                ui.set_max_width(ui.available_width() - 10.0);
+                match self.qc.view {
                 QcView::Score => self.qc_score_view(ui),
                 QcView::Cleaning => self.qc_clean_view(ui),
                 QcView::LeveyJennings => self.qc_lj_view(ui),
                 QcView::Bead => self.qc_bead_view(ui),
                 QcView::Limits => self.qc_limits_view(ui),
                 QcView::Library => self.qc_library_view(ui),
-            });
+            }});
         });
     }
 
@@ -275,11 +307,16 @@ impl App {
         egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
             let names: Vec<String> = self.session.samples().iter().map(|s| s.name.clone()).collect();
             let short = theme::distinct_names(&names);
-            let order: Vec<(usize, Option<f64>)> = if self.qc.scores.is_empty() { (0..names.len()).map(|i| (i, None)).collect() } else { self.qc.scores.iter().map(|(s, q)| (*s, Some(q.score))).collect() };
+            let order: Vec<(usize, Option<f64>)> = self.qc.scores.iter().map(|(s, q)| (*s, Some(q.score))).chain((0..names.len()).filter(|i| self.qc.scores.iter().all(|s| s.0 != *i)).map(|i| (i, None))).collect();
+            let ids = self.qc.known.clone();
             let mut pick = None;
-            egui::Grid::new("qc_files").num_columns(2).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let name_w = (ui.available_width() - 34.0 - 24.0 - RATE_W - 52.0 - 5.0 * 10.0 - 8.0).max(60.0);
+            egui::Grid::new("qc_files").num_columns(4).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
                 ui.label(RichText::new("Score").color(theme::muted()).size(11.5)).on_hover_text(SCORE_TIP);
+                ui.label(RichText::new("Flow rate").color(theme::muted()).size(11.5)).on_hover_text("Events per slice over each file's run, from start to end: a gap is a clog, a spike a burst.");
                 ui.label(RichText::new("File").color(theme::muted()).size(11.5));
+                ui.label(RichText::new("Removed").color(theme::muted()).size(11.5)).on_hover_text("% of events the file's rule removes, once it is worked out (Cleaning). A dot marks a file with a rule of its own.");
                 ui.end_row();
                 for (si, score) in order {
                     ui.horizontal(|ui| {
@@ -294,10 +331,17 @@ impl App {
                             ui.label(RichText::new("—").color(theme::muted()));
                         }
                     });
+                    let line = self.qc_rate_line(ui.ctx(), si, ids[si]);
+                    qc_charts::rate_line(ui, RATE_W, line.as_deref());
                     let on = self.qc.picked == Some(si);
-                    if ui.add(egui::SelectableLabel::new(on, short[si].trim_end_matches(".fcs"))).on_hover_text(&names[si]).clicked() {
+                    let shown = theme::elide_middle(ui, short[si].trim_end_matches(".fcs"), &font, name_w);
+                    if ui.add(egui::SelectableLabel::new(on, shown)).on_hover_text(&names[si]).clicked() {
                         pick = Some(si);
                     }
+                    let m = self.qc_rule_of(si);
+                    let own = self.qc.own.get(si).copied().flatten().is_some();
+                    let gone = self.qc_gone(si, m).map_or("–".to_string(), |v| format!("{v:.1}%"));
+                    ui.label(RichText::new(if own { format!("{gone} ●") } else { gone }).monospace().size(11.5).color(if own { theme::warn() } else { theme::muted() })).on_hover_text(if own { format!("Its own rule: {}", rule_name(m)) } else { rule_name(m).to_string() });
                     ui.end_row();
                 }
             });
@@ -305,17 +349,18 @@ impl App {
                 self.qc.picked = Some(si);
             }
             ui.add_space(6.0);
-            theme::caption(ui, if self.qc.scores.is_empty() { "Run QC to score every file." } else { "Lowest score first." });
+            theme::caption(ui, if self.qc.scores.is_empty() { "Run QC to score every file." } else if self.qc.scores.len() < names.len() { "Lowest score first; press Run QC to score the files marked —." } else { "Lowest score first." });
         });
     }
 
     /// The Instrument dock: `fcs_diagnostics` for the picked file.
     fn qc_instrument(&mut self, ui: &mut egui::Ui) {
         let Some(si) = self.qc.picked else { return };
-        if self.qc.diag.as_ref().map(|d| d.0) != Some(si) {
-            self.qc.diag = Some((si, crate::fcs_diag::report_among(self.session.samples(), si)));
+        let state = hash_of(&self.qc.known);
+        if self.qc.diag.as_ref().map(|d| (d.0, d.1)) != Some((si, state)) {
+            self.qc.diag = Some((si, state, crate::fcs_diag::report_among(self.session.samples(), si)));
         }
-        let text = self.qc.diag.as_ref().unwrap().1.clone();
+        let text = self.qc.diag.as_ref().unwrap().2.clone();
         egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(self.session.sample(si).name.trim_end_matches(".fcs")).strong());
@@ -334,7 +379,9 @@ impl App {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| theme::caption(ui, source));
+                if !source.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| theme::caption(ui, source));
+                }
             });
             ui.add_space(6.0);
             body(ui);
@@ -358,10 +405,13 @@ impl App {
     fn qc_score_view(&mut self, ui: &mut egui::Ui) {
         let Some(si) = self.qc.picked else { return };
         let name = self.session.sample(si).name.clone();
+        let id = self.qc.known[si];
         let Some(q) = self.qc.scores.iter().find(|s| s.0 == si).map(|s| s.1.clone()) else {
             ui.label(RichText::new(name.trim_end_matches(".fcs")).strong());
             ui.add_space(6.0);
             theme::caption(ui, "Run QC (toolbar) to score every file: margin and saturated events, flow-rate slices flagged by the generalized ESD test, and signal drift over the run.");
+            ui.add_space(8.0);
+            self.qc_run_panel(ui, si, id, &[]);
             return;
         };
         ui.horizontal_wrapped(|ui| {
@@ -369,6 +419,8 @@ impl App {
             ui.label(RichText::new(format!("score {:.0} · {}", q.score, q.cause)).color(theme::muted()));
         });
         ui.add_space(8.0);
+        let worst = self.qc_worst(si, id);
+        let mut show = None;
         Self::qc_panel(ui, "Score and cause", "run_qc", |ui| {
             let w = ((ui.available_width() - 2.0 * ui.spacing().item_spacing.x - 3.0 * 18.0) / 3.0).floor().max(110.0);
             ui.horizontal(|ui| {
@@ -389,78 +441,82 @@ impl App {
             ui.add_space(6.0);
             egui::Grid::new("qc_drift").num_columns(2).spacing([24.0, 3.0]).show(ui, |ui| {
                 ui.label(RichText::new("Signal drift").color(theme::muted()));
-                ui.label(if q.drifting.is_empty() { "no channel moves 1.2-fold or more over the run".to_string() } else { format!("{} move 1.2-fold or more over the run", q.drifting.join(", ")) });
+                if q.drifting.is_empty() {
+                    ui.label("no channel moves 1.2-fold or more over the run");
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for c in &q.drifting {
+                            if ui.link(c).on_hover_text("Show this channel over the run").clicked() {
+                                show = Some(c.clone());
+                            }
+                        }
+                        ui.label("move 1.2-fold or more over the run");
+                    });
+                }
                 ui.end_row();
+                if let Some((c, share)) = worst.filter(|w| w.1 >= 0.0005) {
+                    ui.label(RichText::new("Most at the top").color(theme::muted()));
+                    ui.horizontal(|ui| {
+                        if ui.link(&c).on_hover_text("Show this channel over the run").clicked() {
+                            show = Some(c.clone());
+                        }
+                        ui.label(format!("{:.2}% of its events", 100.0 * share));
+                    });
+                    ui.end_row();
+                }
             });
             if q.no_time {
                 theme::caption(ui, "No Time channel or too few events: the flow rate was not judged.");
             }
             theme::caption(ui, "The score is a summary, not a verdict: look at a low one in the Instrument panel and the Time plot before excluding a sample.");
         });
-        Self::qc_panel(ui, "Flow rate: events over time", "export_plot", |ui| {
-            if self.qc.pic.as_ref().map(|p| p.0) != Some(si) {
-                let tex = self.qc_time_picture(si).map(|r| ui.ctx().load_texture(format!("qc-time-{si}"), egui::ColorImage::from_rgba_unmultiplied([r.width as usize, r.height as usize], &r.rgba), TextureOptions::LINEAR));
-                self.qc.pic = Some((si, tex));
-            }
-            match &self.qc.pic.as_ref().unwrap().1 {
-                Ok(tex) => {
-                    let w = ui.available_width().min(760.0);
-                    let s = tex.size_vec2();
-                    ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(w, w * s.y / s.x.max(1.0))));
-                }
-                Err(e) => theme::caption(ui, e.clone()),
-            }
-        });
+        if show.is_some() {
+            self.qc.runs_kept.y_chan = show;
+        }
+        self.qc_run_panel(ui, si, id, &q.drifting);
     }
 
-    /// Time against forward scatter for all of one file's events: the same figure as `export_plot`.
-    fn qc_time_picture(&mut self, si: usize) -> R<crate::raster::Raster> {
-        let s = self.session.sample(si);
-        let time = s.channels.iter().find(|c| c.to_ascii_uppercase().contains("TIME")).cloned().ok_or("this file has no Time channel")?;
-        let y = s
-            .channels
-            .iter()
-            .find(|c| c.eq_ignore_ascii_case("FSC-A"))
-            .or_else(|| s.channels.iter().find(|c| c.to_ascii_uppercase().starts_with("FSC")))
-            .or_else(|| s.channels.iter().find(|c| **c != time))
-            .cloned()
-            .ok_or("this file has no channel to plot against Time")?;
-        let req = BatchRequest {
-            population: vec![],
-            x_chan: time.clone(),
-            y_chan: y.clone(),
-            x_scale: crate::session::default_scale(&time, 0.0),
-            y_scale: crate::session::default_scale(&y, 0.0),
-            kind: PlotKind::Pseudocolor,
-            style: PlotStyle::default(),
-            samples: vec![si],
-            view: View::FitAll,
-            show_gates: false,
-            show_fmo: false,
-        };
-        let (common, cells) = collect(&mut self.session, &req)?;
-        let cell = &cells[0];
-        let pts = cell.points.as_ref().ok_or_else(|| cell.note.clone().unwrap_or_else(|| "nothing to plot".into()))?;
-        let fig = plot_figure(&PlotSpec {
-            width: 640.0,
-            height: 400.0,
-            captions: vec![cell.sample.trim_end_matches(".fcs").to_string(), "All Events".into()],
-            points: pts,
-            layers: vec![],
-            legend: false,
-            style: common.style.clone(),
-            range: common.range,
-            kind: common.kind,
-            x_chan: common.x_title.clone(),
-            y_chan: common.y_title.clone(),
-            x_scale: common.x_scale.clone(),
-            y_scale: common.y_scale.clone(),
-            gates: vec![],
-            fmo: common.fmo.clone(),
-            footer: Some(format!("{} events", super::assistant_tools::fmt_count(cell.events))),
-            text_scale: 1.0,
+    /// The run as acquired: the flow rate, the drifting channels, and every event of one channel, all on one time
+    /// axis.
+    fn qc_run_panel(&mut self, ui: &mut egui::Ui, si: usize, id: u64, drifting: &[String]) {
+        Self::qc_panel(ui, "The run", "", |ui| {
+            let t = match self.qc_look(id) {
+                None => return theme::caption(ui, "Reading the run…"),
+                Some(Err(e)) => return theme::caption(ui, e),
+                Some(Ok(t)) => t,
+            };
+            let channels: Vec<String> = self.session.sample(si).channels.iter().filter(|c| !c.to_ascii_uppercase().contains("TIME")).cloned().collect();
+            let y = self.qc.runs_kept.y_chan.clone().filter(|y| channels.contains(y)).or_else(|| first_scatter(&channels));
+            let mut v = self.qc_take_view(id);
+            run_hint(ui, &t, &mut v);
+            if t.removed.iter().any(|r| *r > 0.0) {
+                theme::caption(ui, "Shaded: the slices the flow-rate test flags.");
+            }
+            qc_run::chart(ui, "Flow rate", if t.seconds { "events / s" } else { "events per stretch" }, &t, &t.rate, 110.0, false, &mut v);
+            for d in drifting {
+                let bare = |c: &str| c.trim_start_matches(crate::sample::COMP_PREFIX).to_string();
+                if let Some((name, med)) = t.channels.iter().find(|c| bare(&c.0) == bare(d)) {
+                    qc_run::chart(ui, name, "median", &t, med, 44.0, false, &mut v);
+                }
+            }
+            if let Some(mut y) = y {
+                self.qc_over_time(ui, si, id, &y, &t, &mut v);
+                ui.horizontal(|ui| {
+                    theme::caption(ui, "Every event, on");
+                    let old = y.clone();
+                    let label = self.session.channel_label(&y);
+                    theme::combo("qc_y").width((ui.available_width() - 12.0).clamp(60.0, 190.0)).selected_text(label).show_ui(ui, |ui| {
+                        for c in &channels {
+                            ui.selectable_value(&mut y, c.clone(), self.session.channel_label(c));
+                        }
+                    });
+                    if y != old {
+                        self.qc.runs_kept.y_chan = Some(y);
+                    }
+                });
+            }
+            self.qc_put_view(ui.ctx(), v);
         });
-        crate::raster::rasterize(&fig, 110.0, false)
     }
 
     /// Opens the QC screen's Cleaning view on the first file, cleaned by `method` (by name, as `run_qc` takes it).
@@ -469,186 +525,211 @@ impl App {
         self.qc_sync();
         self.qc.view = QcView::Cleaning;
         self.qc.picked = Some(0).filter(|_| !self.session.samples().is_empty());
-        self.qc.clean_method = CLEAN_METHODS.iter().position(|m| m.0 == method).unwrap_or(0);
+        self.qc.clean_method = CLEAN_METHODS.iter().position(|m| m.0 == method).unwrap_or(if method == "score" { SCORE } else { self.qc.rule });
         self.qc_clean_picked();
     }
 
-    /// Cleans the picked file with one method (the same function `run_qc` calls) and keeps the result for the charts.
+    /// Cleans the picked file with one method (the same function `run_qc` calls), here and now.
     pub(crate) fn qc_clean_picked(&mut self) {
         let Some(si) = self.qc.picked else { return };
-        let m = self.qc.clean_method.min(CLEAN_METHODS.len() - 1);
-        let s = self.session.sample(si);
-        let r = clean_sample(s, CLEAN_METHODS[m].0, false).map(|(keep, detail)| {
-            let trace = qc_trace(s, &keep, 300);
-            (keep, detail, trace)
-        });
-        self.qc.cleaned = Some((si, m, r));
+        self.qc_clean_now(si, self.qc.clean_method.min(SCORE));
     }
 
-    /// Cleaning: one file cleaned by a published method, and the run drawn with the stretches it removed.
+    /// Cleaning: the run, each method as a row under it showing what it removes and when, and the cells it removes.
     fn qc_clean_view(&mut self, ui: &mut egui::Ui) {
         let Some(si) = self.qc.picked else { return };
+        let id = self.qc.known[si];
+        let m = self.qc.clean_method.min(SCORE);
         Self::qc_heading(
             ui,
             "Cleaning",
             "run_qc",
-            "Removes the events acquired while the run was unstable, with StreamFLOW QC or one of four published methods (each written from its paper and checked against the authors' R package). The charts show the whole run; shaded stretches are where events were removed.",
+            "Finds the events acquired while the run was unstable, with StreamFLOW QC or one of four published methods (each written from its paper and checked against the authors' R package). Nothing changes until you make the QC pass population.",
         );
-        const TIPS: [&str; 5] = [
-            "PeacoQC (Emmaneel 2022): per channel, the density peaks of each stretch of events traced over the run; an isolation tree and a MAD test remove stretches that move.",
-            "flowAI (Monaco 2016): flow rate (clogs, bursts), signal (keeps the longest stretch with no shift in any channel) and dynamic range.",
-            "flowCut (Meskas 2023): short, sharp disturbances in segments of 500 events; cleans only when the file fails its tests.",
-            "flowClean (Fletez-Brant 2016): stretches where the mix of marker-high and marker-low cells shifts.",
-            "StreamFLOW QC (StreamFLOW's own): short faults (clogs, bubbles, bursts, laser dips) and lasting ones (a detector's gain changed, an unsteady start) from the rate, the cells' populations, the stream's steadiness and each channel's gain; slow drift is reported, not removed.",
-        ];
-        ui.horizontal(|ui| {
-            ui.label("Method");
-            for (i, (_, label)) in CLEAN_METHODS.iter().enumerate() {
-                ui.selectable_value(&mut self.qc.clean_method, i, *label).on_hover_text(TIPS[i]);
+        // the chosen method works by itself; the others when asked for
+        self.qc_only(id);
+        self.qc_want(id, Work::Clean(m), true);
+        self.qc_rules_panel(ui, si);
+        let base = self.qc_look(id);
+        let mut v = self.qc_take_view(id);
+        let done = self.qc_cleaned(si, m).cloned();
+        Self::qc_panel(ui, self.session.sample(si).name.trim_end_matches(".fcs").to_string().as_str(), "", |ui| {
+            let base = match (&done, base) {
+                (Some(Ok(c)), _) => std::rc::Rc::new(c.trace.clone()),
+                (_, Some(Ok(t))) => t,
+                (_, Some(Err(e))) => return theme::caption(ui, e),
+                (_, None) => return theme::caption(ui, "Reading the run…"),
+            };
+            run_hint(ui, &base, &mut v);
+            // before the method is done the chart shows no shading of another's
+            let mut shown = (*base).clone();
+            if !matches!(done, Some(Ok(_))) {
+                shown.removed.iter_mut().for_each(|r| *r = 0.0);
             }
-            ui.add_space(8.0);
-            if ui.add(egui::Button::new(RichText::new("Clean this file").strong()).fill(theme::accent_dim())).clicked() {
-                self.qc_clean_picked();
+            qc_run::chart(ui, "Flow rate", if base.seconds { "events / s" } else { "events per stretch" }, &shown, &shown.rate, 110.0, true, &mut v);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            for k in qc_run::ORDER {
+                let what = match self.qc_cleaned(si, k) {
+                    Some(r) => Lane::Done(r),
+                    None if self.qc_doing(id, &Work::Clean(k)) => Lane::Working,
+                    None if self.qc.runs_kept.waits(id, k) => Lane::Waiting,
+                    None => Lane::Not,
+                };
+                if qc_run::lane(ui, rule_name(k), TIPS[k], k == m, what, &base, &mut v) {
+                    self.qc.clean_method = k;
+                }
+            }
+            ui.add_space(6.0);
+            if let Some(Ok(c)) = &done {
+                removed_key(ui, &c.trace);
+            }
+            if qc_run::ORDER.iter().any(|&k| self.qc_cleaned(si, k).is_none() && !self.qc_doing(id, &Work::Clean(k)) && !self.qc.runs_kept.waits(id, k)) {
+                if ui.link(RichText::new("Run all six").size(12.0)).on_hover_text("Every rule on this file, one after another; each row fills in when its rule is done.").clicked() {
+                    qc_run::ORDER.iter().for_each(|&k| self.qc_want(id, Work::Clean(k), false));
+                }
             }
         });
-        ui.add_space(6.0);
-        let current = self.qc.cleaned.as_ref().filter(|c| c.0 == si && c.1 == self.qc.clean_method);
-        let Some((_, m, r)) = current else {
-            theme::caption(ui, "Pick a method and clean this file; nothing changes until you make the QC pass population from the result.");
-            return;
-        };
-        let (m, r) = (*m, r.clone());
-        let (keep, detail, trace) = match r {
-            Ok(v) => v,
-            Err(e) => {
-                theme::caption(ui, format!("{} could not clean this file: {e}", CLEAN_METHODS[m].1));
-                return;
-            }
-        };
-        let n = keep.len();
-        let gone = keep.iter().filter(|k| !**k).count();
-        Self::qc_panel(ui, &format!("{} result", CLEAN_METHODS[m].1), "run_qc", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("{:.2}% removed", 100.0 * gone as f64 / n.max(1) as f64)).strong());
-                ui.label(RichText::new(format!("{} of {} events · {detail}", super::assistant_tools::fmt_count(gone), super::assistant_tools::fmt_count(n))).color(theme::muted()));
+        self.qc_result(ui, si, id, m, done.as_ref());
+        if let Some(Ok(c)) = &done {
+            Self::qc_panel(ui, "Signal over the run", "", |ui| {
+                theme::caption(ui, "Median of each fluorescence channel per stretch (arcsinh(x/150), compensated when the sample is), before cleaning.");
+                ui.add_space(4.0);
+                let n = c.trace.channels.len();
+                for (i, (name, med)) in c.trace.channels.iter().enumerate() {
+                    qc_run::chart(ui, name, "", &c.trace, med, 44.0, i + 1 == n, &mut v);
+                }
             });
-            if gone as f64 > 0.2 * n as f64 {
-                ui.label(RichText::new("⚠  More than 20% removed: look at the run below before trusting this acquisition.").color(theme::warn()));
+            Self::qc_panel(ui, "Which cells", "qc_report", |ui| {
+                let Some((x, y)) = self.qc_axes(ui, si) else { return };
+                self.qc_cells(ui, si, id, m, c, &x, &y, &v);
+                ui.add_space(8.0);
+                self.qc_before_after(ui, si, id, m, (x, y));
+            });
+        }
+        self.qc_put_view(ui.ctx(), v);
+    }
+
+    /// What the chosen method removed, and the QC pass population from it: in this file or in every file.
+    fn qc_result(&mut self, ui: &mut egui::Ui, si: usize, id: u64, m: usize, done: Option<&R<std::rc::Rc<qc_run::Cleaned>>>) {
+        use super::assistant_tools::fmt_count;
+        let label = rule_name(m);
+        Self::qc_panel(ui, label, "run_qc", |ui| {
+            match done {
+                None => theme::caption(ui, "Working on this file…"),
+                Some(Err(e)) => theme::caption(ui, format!("{label} could not clean this file: {e}")),
+                Some(Ok(c)) => {
+                    let (n, gone) = (c.keep.len(), c.gone());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{:.2}% removed", 100.0 * gone as f64 / n.max(1) as f64)).strong());
+                        ui.label(RichText::new(format!("{} of {} events · {}", fmt_count(gone), fmt_count(n), c.detail)).color(theme::muted()));
+                    });
+                    if gone as f64 > 0.2 * n as f64 {
+                        ui.label(RichText::new("⚠  More than 20% removed: look at the run above before trusting this acquisition.").color(theme::warn()));
+                    }
+                }
             }
             ui.add_space(4.0);
-            if ui.button(format!("Make '{QC_PASS}' from this")).on_hover_text("The kept events become the QC pass population under All Events (updated in place if it exists; one undo step).").clicked() {
-                let msg = match self.put_qc_pass(si, &keep, QC_PASS) {
-                    Ok(()) => format!("'{QC_PASS}' holds the {} events {} kept.", super::assistant_tools::fmt_count(n - gone), CLEAN_METHODS[m].1),
-                    Err(e) => format!("'{QC_PASS}' not made: {e}"),
-                };
-                self.status = msg.clone();
-                self.qc.note = Some(msg);
-            }
-            if let Some(note) = &self.qc.note {
-                theme::caption(ui, note.clone());
-            }
-        });
-        let unit = if trace.seconds { "events / s" } else { "events per stretch" };
-        Self::qc_panel(ui, "Flow rate", "run_qc", |ui| {
-            removed_key(ui, &trace);
-            line_chart(ui, "qc_rate", unit, &trace, &trace.rate, 120.0, 2.0);
-        });
-        Self::qc_panel(ui, "Signal over the run", "run_qc", |ui| {
-            theme::caption(ui, "Median of each fluorescence channel per stretch (arcsinh(x/150), compensated when the sample is), before cleaning.");
-            removed_key(ui, &trace);
-            let cols = if ui.available_width() > 720.0 { 2 } else { 1 };
-            let gap = 16.0;
-            let cw = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-            for row in trace.channels.chunks(cols) {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (name, med) in row {
-                        ui.allocate_ui(egui::vec2(cw, 96.0), |ui| {
-                            ui.set_width(cw);
-                            ui.label(RichText::new(name.as_str()).size(11.5));
-                            line_chart(ui, &format!("qc_sig_{name}"), "", &trace, med, 64.0, 1.5);
-                        });
+            ui.horizontal_wrapped(|ui| {
+                if let Some(Ok(c)) = done {
+                    if ui.button(if self.qc.known.len() > 1 { format!("Make '{QC_PASS}' in this file only") } else { format!("Make '{QC_PASS}' from this") }).on_hover_text("The kept events become the QC pass population under All Events (updated in place if it exists; one undo step).").clicked() {
+                        let msg = match self.put_qc_pass(si, &c.keep, QC_PASS, label) {
+                            Ok(()) => format!("'{QC_PASS}' holds the {} events {label} kept.", fmt_count(c.keep.len() - c.gone())),
+                            Err(e) => format!("'{QC_PASS}' not made: {e}"),
+                        };
+                        self.status = msg.clone();
+                        self.qc.note = Some((Some(id), msg));
                     }
-                });
+                }
+            });
+            if let Some((of, note)) = &self.qc.note {
+                if of.map_or(true, |o| o == id) {
+                    theme::caption(ui, note.clone());
+                }
             }
-        });
-        Self::qc_panel(ui, "Before and after cleaning", "qc_report", |ui| {
-            self.qc_before_after(ui, si, m, &keep);
         });
     }
 
-    /// Before and after cleaning: all, kept and removed events on shared axes, the run with the removed events marked,
-    /// each fluorescence channel's histogram before and after, and how far each channel's median moved
-    /// (`crate::qc_compare`, the same figure `qc_report` saves).
-    fn qc_before_after(&mut self, ui: &mut egui::Ui, si: usize, m: usize, keep: &[bool]) {
+    /// The two channels of the cell plots, chosen here.
+    fn qc_axes(&mut self, ui: &mut egui::Ui, si: usize) -> Option<(String, String)> {
         let channels = self.session.sample(si).channels.clone();
-        let current = self.qc.ba_axes.clone().or_else(|| crate::qc_compare::default_axes(self.session.sample(si)));
-        let Some((mut cx, mut cy)) = current.clone() else { return };
+        let own = self.qc.ba_axes.clone().filter(|a| channels.contains(&a.0) && channels.contains(&a.1));
+        let current = own.or_else(|| crate::qc_compare::default_axes(self.session.sample(si)))?;
+        let (mut x, mut y) = current.clone();
         ui.horizontal(|ui| {
-            for (label, id, v) in [("X", "qc_ba_x", &mut cx), ("Y", "qc_ba_y", &mut cy)] {
+            for (label, id, v) in [("X", "qc_ba_x", &mut x), ("Y", "qc_ba_y", &mut y)] {
                 ui.label(label);
-                theme::combo(id).width(170.0).selected_text(v.clone()).show_ui(ui, |ui| {
+                theme::combo(id).width(170.0).selected_text(self.session.channel_label(v)).show_ui(ui, |ui| {
                     for c in &channels {
-                        ui.selectable_value(v, c.clone(), c.as_str());
+                        ui.selectable_value(v, c.clone(), self.session.channel_label(c));
                     }
                 });
             }
         });
-        if Some((cx.clone(), cy.clone())) != current {
-            self.qc.ba_axes = Some((cx.clone(), cy.clone()));
+        if (&x, &y) != (&current.0, &current.1) {
+            self.qc.ba_axes = Some((x.clone(), y.clone()));
         }
-        let want = self.qc.ba_axes.clone();
-        let stale = !matches!(&self.qc.ba, Some((a, b, ax, _)) if *a == si && *b == m && *ax == want);
-        if stale {
-            let s = self.session.sample(si);
-            let title = format!("{} · {} · before and after cleaning", s.name.trim_end_matches(".fcs"), CLEAN_METHODS[m].1);
-            let r = crate::qc_compare::before_after(s, keep, Some((cx.as_str(), cy.as_str())), &title, 12).and_then(|ba| {
-                let pic = crate::raster::rasterize(&ba.figure, 110.0, false)?;
-                let tex = ui.ctx().load_texture(format!("qc-ba-{si}"), egui::ColorImage::from_rgba_unmultiplied([pic.width as usize, pic.height as usize], &pic.rgba), TextureOptions::LINEAR);
-                Ok((tex, ba))
-            });
-            self.qc.ba = Some((si, m, want, r));
-        }
-        match &self.qc.ba.as_ref().unwrap().3 {
-            Ok((tex, ba)) => {
-                let w = ui.available_width().min(900.0);
-                let sz = tex.size_vec2();
-                ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(w, w * sz.y / sz.x.max(1.0))));
-                ui.add_space(4.0);
-                if !ba.changes.is_empty() {
-                    theme::caption(ui, "Each fluorescence channel on its axis scale, largest move first: median before -> after, in robust SDs of all events.");
-                    egui::Grid::new("qc_ba_changes").num_columns(5).striped(true).spacing([18.0, 2.0]).show(ui, |ui| {
-                        for h in ["Channel", "Median before", "Median after", "Move (SD)", "Removed events' median"] {
-                            ui.label(RichText::new(h).color(theme::muted()).size(11.5));
-                        }
-                        ui.end_row();
-                        let mut v: Vec<&crate::qc_compare::ChannelChange> = ba.changes.iter().collect();
-                        v.sort_by(|a, b| b.shift_sd().abs().total_cmp(&a.shift_sd().abs()));
-                        for c in v.into_iter().take(12) {
-                            ui.label(c.channel.as_str());
-                            ui.label(fmt_val(c.median_before));
-                            ui.label(fmt_val(c.median_after));
-                            let t = RichText::new(format!("{:+.2}", c.shift_sd()));
-                            ui.label(if c.shift_sd().abs() >= 0.2 { t.color(theme::warn()) } else { t });
-                            ui.label(if c.median_removed.is_finite() { fmt_val(c.median_removed) } else { "-".into() });
-                            ui.end_row();
-                        }
-                    });
+        Some((x, y))
+    }
+
+    /// How far each channel's median moved, and the figure for a report (`crate::qc_compare`, the same one `qc_report`
+    /// saves).
+    fn qc_before_after(&mut self, ui: &mut egui::Ui, si: usize, id: u64, m: usize, axes: (String, String)) {
+        let (tex, ba) = match self.qc_figure(id, Work::Figure(m, axes.0, axes.1)) {
+            None => return theme::caption(ui, "Comparing every channel before and after…"),
+            Some(Err(e)) => return theme::caption(ui, e),
+            Some(Ok(f)) => f,
+        };
+        if !ba.changes.is_empty() {
+            theme::caption(ui, "Each fluorescence channel on its axis scale, largest move first: median before -> after, in robust SDs of all events. Click a channel to put it on Y.");
+            let mut pick = None;
+            egui::Grid::new("qc_ba_changes").num_columns(5).striped(true).spacing([18.0, 2.0]).show(ui, |ui| {
+                for h in ["Channel", "Median before", "Median after", "Move (SD)", "Removed events' median"] {
+                    ui.label(RichText::new(h).color(theme::muted()).size(11.5));
                 }
-                ui.add_space(4.0);
-                if ui.button("Save as PDF…").on_hover_text("The figure above as a vector PDF (qc_report saves the same).").clicked() {
-                    let name = format!("{} QC before-after.pdf", self.session.sample(si).name.trim_end_matches(".fcs"));
-                    if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(name).save_file() {
-                        let bytes = crate::figure::to_pdf(std::slice::from_ref(&ba.figure), "QC before and after");
-                        self.status = match std::fs::write(&p, bytes) {
-                            Ok(()) => format!("Saved {}", p.display()),
-                            Err(e) => format!("Could not save {}: {e}", p.display()),
-                        };
+                ui.end_row();
+                let mut v: Vec<&crate::qc_compare::ChannelChange> = ba.changes.iter().collect();
+                v.sort_by(|a, b| b.shift_sd().abs().total_cmp(&a.shift_sd().abs()));
+                for c in v.into_iter().take(12) {
+                    if ui.link(c.channel.as_str()).clicked() {
+                        pick = Some(c.channel.clone());
                     }
+                    ui.label(fmt_val(c.median_before));
+                    ui.label(fmt_val(c.median_after));
+                    let t = RichText::new(format!("{:+.2}", c.shift_sd()));
+                    ui.label(if c.shift_sd().abs() >= 0.2 { t.color(theme::warn()) } else { t });
+                    ui.label(if c.median_removed.is_finite() { fmt_val(c.median_removed) } else { "-".into() });
+                    ui.end_row();
+                }
+            });
+            if let Some(c) = pick.filter(|c| self.session.sample(si).channels.contains(c)) {
+                if let Some(x) = self.qc.ba_axes.clone().or_else(|| crate::qc_compare::default_axes(self.session.sample(si))).map(|a| a.0) {
+                    self.qc.ba_axes = Some((x, c));
                 }
             }
-            Err(e) => theme::caption(ui, e.clone()),
         }
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Figure for a report").id_salt("qc_figure").default_open(false).show(ui, |ui| {
+            let w = ui.available_width().min(900.0);
+            let sz = tex.size_vec2();
+            ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w, w * sz.y / sz.x.max(1.0))));
+        });
+        if ui.button("Save figure as PDF…").on_hover_text("All, kept and removed events, the run and every channel before and after, as a vector PDF.").clicked() {
+            let name = format!("{} QC before-after.pdf", self.session.sample(si).name.trim_end_matches(".fcs"));
+            if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(name).save_file() {
+                let bytes = crate::figure::to_pdf(std::slice::from_ref(&ba.figure), "QC before and after");
+                self.status = match std::fs::write(&p, bytes) {
+                    Ok(()) => format!("Saved {}", p.display()),
+                    Err(e) => format!("Could not save {}: {e}", p.display()),
+                };
+            }
+        }
+    }
+
+    /// The settings and data a result of these samples and this population rests on. A gate's move changes it, a new
+    /// gate elsewhere too; without a population only the events count.
+    fn qc_key(&self, samples: &[usize], path: &[String], settings: impl Hash) -> u64 {
+        let data: Vec<(usize, u64, u64)> = samples.iter().map(|&s| (s, self.qc.known[s], if path.is_empty() { 0 } else { self.session.version(s) })).collect();
+        hash_of(&(data, path, settings))
     }
 
     /// The population picker the bead, Levey-Jennings and detection-limit views share (sample 0's tree).
@@ -674,6 +755,14 @@ impl App {
                 }
             });
         });
+    }
+
+    /// A Levey-Jennings result as the screen's Compute button keeps it.
+    #[cfg(test)]
+    pub(crate) fn qc_put_lj(&mut self, runs: &[usize], rcv: bool, baseline: usize, r: R<LjReport>) {
+        self.qc_sync();
+        let key = self.qc_key(runs, &[], (rcv, baseline));
+        keep(&mut self.qc.lj, key, r);
     }
 
     fn qc_fluor_channels(&self, si: usize) -> Vec<String> {
@@ -706,6 +795,9 @@ impl App {
             }
         });
         let runs: Vec<usize> = self.qc.runs.iter().enumerate().filter(|(_, t)| **t).map(|(i, _)| i).collect();
+        let baseline = if self.qc.baseline == 0 { runs.len() } else { self.qc.baseline.clamp(2, runs.len().max(2)) };
+        let path = self.qc.population.clone();
+        let key = self.qc_key(&runs, &path, (self.qc.rcv, baseline));
         ui.horizontal(|ui| {
             ui.label("Baseline runs");
             let mut b = if self.qc.baseline == 0 { runs.len() } else { self.qc.baseline };
@@ -713,18 +805,23 @@ impl App {
                 self.qc.baseline = if b >= runs.len() { 0 } else { b };
             }
             if ui.add_enabled(runs.len() >= 3, egui::Button::new(RichText::new("Compute").strong()).fill(theme::accent_dim())).on_disabled_hover_text("A Levey-Jennings series needs three or more runs").clicked() {
-                let baseline = if self.qc.baseline == 0 { runs.len() } else { self.qc.baseline.clamp(2, runs.len()) };
-                let path = self.qc.population.clone();
                 let channels = self.qc_fluor_channels(runs[0]);
                 let r = self.lj_report(&runs, &path, &channels, self.qc.rcv, baseline);
-                self.qc.lj = Some((runs.clone(), r));
+                keep(&mut self.qc.lj, key, r);
             }
         });
         ui.add_space(6.0);
-        let Some((used, r)) = self.qc.lj.clone() else { return };
+        let Some(r) = kept(&self.qc.lj, key) else { return not_yet(ui, &self.qc.lj, "Compute") };
+        let used = runs;
         match r {
             Err(e) => theme::caption(ui, e),
             Ok(rep) => {
+                let short: Vec<String> = used.iter().map(|&s| names[s].trim_end_matches(".fcs").to_string()).collect();
+                if let Some(k) = qc_charts::levey_jennings(ui, &rep, &short, baseline) {
+                    self.qc.picked = Some(used[k]);
+                    self.qc.view = QcView::Score;
+                }
+                ui.add_space(10.0);
                 egui::Grid::new("qc_lj").num_columns(4).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
                     for h in ["Channel", "Target ± SD", "CV", "Runs out of control"] {
                         ui.label(RichText::new(h).color(theme::muted()).size(11.5));
@@ -774,26 +871,35 @@ impl App {
             self.qc.bead_sample = b;
         });
         self.qc_population(ui, "qc_bead_pop", true);
+        let (si, path, peaks) = (self.qc.bead_sample, self.qc.population.clone(), self.qc.bead_peaks);
+        let key = self.qc_key(&[si], &path, peaks);
         ui.horizontal(|ui| {
             ui.label("Peaks");
             ui.add(egui::DragValue::new(&mut self.qc.bead_peaks).range(0..=20).custom_formatter(|v, _| if v == 0.0 { "found".into() } else { format!("{v:.0}") })).on_hover_text("The number of bead peaks expected; 'found' lets the data decide.");
             if ui.add(egui::Button::new(RichText::new("Find peaks").strong()).fill(theme::accent_dim())).clicked() {
-                let si = self.qc.bead_sample;
-                let path = self.qc.population.clone();
+                let key = self.qc_key(&[si], &path, self.qc.bead_peaks);
                 let channels = self.qc_fluor_channels(si);
                 let expected = (self.qc.bead_peaks > 0).then_some(self.qc.bead_peaks);
                 let r = self.node_at(si, &path).and_then(|node| self.bead_report(si, node, &channels, expected, None));
-                self.qc.bead = Some((si, r));
+                keep(&mut self.qc.bead, key, r);
             }
         });
         ui.add_space(6.0);
-        let Some((_, r)) = self.qc.bead.clone() else { return };
+        let Some(r) = kept(&self.qc.bead, key) else { return not_yet(ui, &self.qc.bead, "Find peaks") };
         match r {
             Err(e) => theme::caption(ui, e),
             Ok(rows) => {
                 if rows.iter().all(|r| r.peaks.is_err()) {
                     theme::caption(ui, "No bead peaks found on any channel: is this a multi-peak bead file?");
                 }
+                for r in &rows {
+                    if let Ok(p) = &r.peaks {
+                        let shape = self.shapes(ui.ctx(), &[si], &path, &r.channel);
+                        let scale = self.session.default_scale_of(si, &r.channel);
+                        qc_charts::bead_peaks(ui, &r.label, &shape, &scale, p);
+                    }
+                }
+                ui.add_space(8.0);
                 egui::Grid::new("qc_bead").num_columns(6).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
                     for h in ["Channel", "Peaks (median, robust CV)", "Q", "Background", "Noise SD", "CV floor"] {
                         ui.label(RichText::new(h).color(theme::muted()).size(11.5));
@@ -835,7 +941,7 @@ impl App {
                         ui.end_row();
                     }
                 });
-                theme::caption(ui, "MEF calibration needs the bead lot's MEF values per channel: give them to the bead_qc tool.");
+                theme::caption(ui, "MEF calibration needs the bead lot's MEF values per channel: an agent can give them (its bead_qc tool).");
             }
         }
     }
@@ -859,23 +965,27 @@ impl App {
         });
         let blanks: Vec<usize> = self.qc.roles.iter().enumerate().filter(|(_, r)| **r == 1).map(|(i, _)| i).collect();
         let low: Vec<usize> = self.qc.roles.iter().enumerate().filter(|(_, r)| **r == 2).map(|(i, _)| i).collect();
+        let path = self.qc.population.clone();
+        let all: Vec<usize> = blanks.iter().chain(&low).copied().collect();
+        let key = self.qc_key(&all, &path, (blanks.len(), self.qc.cv.to_bits()));
         ui.horizontal(|ui| {
             ui.label("CV target");
             ui.add(egui::DragValue::new(&mut self.qc.cv).range(1.0..=100.0).suffix("%"));
             let ok = !blanks.is_empty() && !self.qc.population.is_empty();
             if ui.add_enabled(ok, egui::Button::new(RichText::new("Compute").strong()).fill(theme::accent_dim())).on_disabled_hover_text("Mark one or more blank samples and pick a population").clicked() {
-                let path = self.qc.population.clone();
                 let groups: Vec<Vec<usize>> = if low.is_empty() { vec![] } else { vec![low.clone()] };
                 let r = self.limits_report(&path, &blanks, &groups, self.qc.cv);
-                self.qc.limits = Some(r);
+                let key = self.qc_key(&all, &path, (blanks.len(), self.qc.cv.to_bits()));
+                keep(&mut self.qc.limits, key, r);
             }
         });
         ui.add_space(6.0);
-        let Some(r) = self.qc.limits.clone() else { return };
+        let Some(r) = kept(&self.qc.limits, key) else { return not_yet(ui, &self.qc.limits, "Compute") };
         match r {
             Err(e) => theme::caption(ui, e),
             Ok(rep) => {
                 let l = &rep.limits;
+                qc_charts::limits_line(ui, &rep);
                 egui::Grid::new("qc_limits").num_columns(2).striped(true).spacing([18.0, 3.0]).show(ui, |ui| {
                     ui.label(RichText::new("Blanks").color(theme::muted()));
                     ui.label(format!("{}: {}", rep.blanks.len(), rep.blanks.iter().map(|&v| pct(v)).collect::<Vec<_>>().join(", ")));
@@ -907,17 +1017,19 @@ impl App {
                 }
             }
         });
+        let model: Vec<u64> = self.spec.model.iter().map(|m| m.qc.condition.to_bits()).collect();
+        let lib_key = |path: &str, tol: f64| hash_of(&(path, tol.to_bits(), &model, std::fs::metadata(path).and_then(|m| m.modified()).ok()));
         ui.horizontal(|ui| {
             ui.label("Tolerance");
             ui.add(egui::DragValue::new(&mut self.qc.tol).range(0.001..=0.5).speed(0.005).fixed_decimals(3));
             let path = self.qc.lib_path.trim().to_string();
             if ui.add_enabled(!path.is_empty(), egui::Button::new(RichText::new("Compare").strong()).fill(theme::accent_dim())).clicked() {
                 let r = self.library_report(&path, self.qc.tol);
-                self.qc.lib = Some(r);
+                keep(&mut self.qc.lib, lib_key(&path, self.qc.tol), r);
             }
         });
         ui.add_space(6.0);
-        let Some(r) = self.qc.lib.clone() else { return };
+        let Some(r) = kept(&self.qc.lib, lib_key(self.qc.lib_path.trim(), self.qc.tol)) else { return not_yet(ui, &self.qc.lib, "Compare") };
         match r {
             Err(e) => theme::caption(ui, e),
             Ok(rep) => {
@@ -972,7 +1084,7 @@ fn removed_key(ui: &mut egui::Ui, t: &QcTrace) {
 }
 
 /// The fill of a stretch that lost `extra` of its events beyond the even share; none below 10 %.
-fn removed_fill(extra: f64) -> Option<Color32> {
+pub(super) fn removed_fill(extra: f64) -> Option<Color32> {
     let w = theme::warn();
     let a = if extra > 0.5 {
         if theme::is_dark() { 90 } else { 80 }
@@ -984,69 +1096,30 @@ fn removed_fill(extra: f64) -> Option<Color32> {
     Some(Color32::from_rgba_unmultiplied(w.r(), w.g(), w.b(), a))
 }
 
-/// One series over the run: a line on the trace's stretches, removed stretches shaded behind it, the range at the
-/// left, the run's start and end below, and on hover the stretch's time, value and share removed.
-fn line_chart(ui: &mut egui::Ui, id: &str, unit: &str, t: &QcTrace, y: &[f64], h: f32, stroke: f32) {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h + 14.0), egui::Sense::hover());
-    let p = ui.painter_at(rect);
-    let plot = egui::Rect::from_min_max(egui::pos2(rect.left() + 46.0, rect.top() + 4.0), egui::pos2(rect.right() - 4.0, rect.bottom() - 14.0));
-    let fin: Vec<f64> = y.iter().copied().filter(|v| v.is_finite()).collect();
-    if fin.is_empty() || t.x.len() < 2 {
-        return;
+fn hash_of(v: &impl Hash) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+/// Forward scatter (area first), else the first channel there is.
+fn first_scatter(channels: &[String]) -> Option<String> {
+    let c = |f: &dyn Fn(&String) -> bool| channels.iter().find(|c| f(c)).cloned();
+    c(&|c| c.eq_ignore_ascii_case("FSC-A")).or_else(|| c(&|c| c.to_ascii_uppercase().starts_with("FSC"))).or_else(|| channels.first().cloned())
+}
+
+/// What the pointer does on the charts, or the stretch shown and the way back to the whole run.
+fn run_hint(ui: &mut egui::Ui, t: &QcTrace, v: &mut qc_run::View) {
+    if v.span.is_none() {
+        return theme::caption(ui, "Drag along a chart to look closer at a stretch; all charts follow.");
     }
-    let (mut lo, mut hi) = fin.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, &v| (a.0.min(v), a.1.max(v)));
-    if hi - lo < 1e-9 {
-        lo -= 1.0;
-        hi += 1.0;
-    }
-    let pad = 0.06 * (hi - lo);
-    let (lo, hi) = (lo - pad, hi + pad);
-    let (x0, x1) = (t.x[0], t.x[t.x.len() - 1]);
-    let bw = (x1 - x0) / (t.x.len() - 1) as f64;
-    let sx = |x: f64| plot.left() + ((x - x0 + 0.5 * bw) / (x1 - x0 + bw)) as f32 * plot.width();
-    let sy = |v: f64| plot.bottom() - ((v - lo) / (hi - lo)) as f32 * plot.height();
-    for (i, &share) in t.removed.iter().enumerate() {
-        if let Some(fill) = removed_fill(share - t.evenly) {
-            let (a, b) = (sx(t.x[i] - 0.5 * bw), sx(t.x[i] + 0.5 * bw));
-            p.rect_filled(egui::Rect::from_min_max(egui::pos2(a, plot.top()), egui::pos2(b.max(a + 1.0), plot.bottom())), 0.0, fill);
+    ui.horizontal_wrapped(|ui| match v.span {
+        None => {}
+        Some((a, b)) => {
+            theme::caption(ui, format!("Showing {} to {}.", qc_run::moment(t, a), qc_run::moment(t, b)));
+            if ui.link(RichText::new("Whole run").size(12.0)).on_hover_text("Also double-click or Esc").clicked() {
+                v.span = None;
+            }
         }
-    }
-    let axis = egui::Stroke::new(1.0f32, theme::plot_axis());
-    p.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
-    p.line_segment([plot.left_top(), plot.left_bottom()], axis);
-    let small = egui::FontId::proportional(10.0);
-    let fmt = |v: f64| super::assistant_tools::fmt_val(v);
-    p.text(egui::pos2(plot.left() - 4.0, plot.top()), egui::Align2::RIGHT_TOP, fmt(hi), small.clone(), theme::muted());
-    p.text(egui::pos2(plot.left() - 4.0, plot.bottom()), egui::Align2::RIGHT_BOTTOM, fmt(lo), small.clone(), theme::muted());
-    let xl = |x: f64| if t.seconds { format!("{x:.0} s") } else { format!("{x:.0}") };
-    p.text(egui::pos2(plot.left(), plot.bottom() + 2.0), egui::Align2::LEFT_TOP, xl(x0 - 0.5 * bw), small.clone(), theme::muted());
-    p.text(egui::pos2(plot.right(), plot.bottom() + 2.0), egui::Align2::RIGHT_TOP, xl(x1 + 0.5 * bw), small.clone(), theme::muted());
-    if !unit.is_empty() {
-        p.text(egui::pos2(plot.left() + 4.0, plot.top()), egui::Align2::LEFT_TOP, unit, small, theme::muted());
-    }
-    // the line, broken where a stretch has no events
-    let ink = egui::Stroke::new(stroke, theme::plot_ink());
-    let mut run: Vec<egui::Pos2> = Vec::new();
-    for (i, &v) in y.iter().enumerate() {
-        if v.is_finite() {
-            run.push(egui::pos2(sx(t.x[i]), sy(v)));
-        } else if !run.is_empty() {
-            p.add(egui::Shape::line(std::mem::take(&mut run), ink));
-        }
-    }
-    if !run.is_empty() {
-        p.add(egui::Shape::line(run, ink));
-    }
-    if let Some(pos) = resp.hover_pos().filter(|q| plot.contains(*q)) {
-        let f = ((pos.x - plot.left()) / plot.width()) as f64;
-        let i = ((f * t.x.len() as f64) as usize).min(t.x.len() - 1);
-        p.line_segment([egui::pos2(sx(t.x[i]), plot.top()), egui::pos2(sx(t.x[i]), plot.bottom())], egui::Stroke::new(1.0f32, theme::plot_axis()));
-        let at = if t.seconds { format!("{:.1} s", t.x[i]) } else { format!("event {:.0}", t.x[i]) };
-        let removed = if t.removed[i] > 0.0 { format!(" · {:.0}% removed", 100.0 * t.removed[i]) } else { String::new() };
-        let value = if y[i].is_finite() { fmt(y[i]) } else { "no events".into() };
-        egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new(id), |ui| {
-            ui.label(format!("{at}: {value}{}{removed}", if unit.is_empty() { String::new() } else { format!(" {unit}") }));
-        });
-    }
+    });
 }

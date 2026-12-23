@@ -1,13 +1,12 @@
 //! Dim. Reduction and Clustering panels (plan fuse step 6): the map's Quality tab (run_dim_reduction's quality
 //! figures, the unreliable-region shade, add_to_map), the Stability tab (the PAC curve run_clustering chose k from,
-//! check_cluster_stability per cluster) and the Cluster table dock (sizes, medians, Jaccard, describe_clusters' MEM
-//! labels). Every number is read from what the tool computed; nothing is computed here a second time.
+//! check_cluster_stability per cluster) and describe_clusters' MEM labels for the
+//! cluster list. Every number is read from what the tool computed; nothing is computed here a second time.
 
 use super::assistant_discover::fmt_n;
 use super::discover_view::{ColorBy, PALETTE};
 use super::{theme, App, Module};
 use crate::embed::{self, ClusterResult, Method};
-use crate::session::short_name;
 use eframe::egui::{self, Align, Align2, FontId, Layout, Pos2, RichText, Sense, Stroke};
 use sf_core::json::Json;
 
@@ -62,7 +61,7 @@ impl App {
         egui::Frame::none().inner_margin(egui::Margin { left: 6.0, right: 4.0, top: 3.0, bottom: 3.0 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let cur = self.disc_second_tab();
-                for (on_second, label) in [(false, "Clusters"), (true, second)] {
+                for (on_second, label) in [(false, if self.module == Module::Clustering { "Method" } else { "Clusters" }), (true, second)] {
                     let on = cur == on_second;
                     if ui.add(egui::SelectableLabel::new(on, RichText::new(label).size(12.5).strong())).clicked() && !on {
                         pick = Some(on_second);
@@ -227,6 +226,10 @@ impl App {
             self.check_stability_now();
         }
         ui.add_space(6.0);
+        if self.disc.look.checking() {
+            theme::caption(ui, "Checking this clustering now: 10 re-runs on seeded 90% subsets.");
+            return;
+        }
         let Some(r) = self.disc.stability.clone() else {
             theme::caption(ui, "Not checked yet. A cluster that dissolves when the clustering is re-run on a subset is not a population to report.");
             return;
@@ -288,10 +291,10 @@ impl App {
         });
     }
 
-    // ---- Cluster table (Clustering's bottom dock) -----------------------------------------------------------
+    // ---- MEM labels of the cluster list ---------------------------------------------------------------------
 
     /// The MEM labels of the current clustering, computed once per clustering with describe_clusters' function.
-    fn ensure_mem(&mut self) {
+    pub(super) fn ensure_mem(&mut self) {
         let (Some(inp), Some(c)) = (self.disc.input.as_ref(), self.disc.clus.as_ref()) else { return };
         let key = clus_key(c);
         if self.disc.mem.as_ref().map(|m| m.0) == Some(key) {
@@ -300,93 +303,6 @@ impl App {
         let feats: Vec<String> = inp.request.features.iter().map(|f| self.session.channel_label(f)).collect();
         let labels = embed::mem_labels(inp, c, &feats);
         self.disc.mem = Some((key, labels));
-    }
-
-    pub(super) fn cluster_table(&mut self, ui: &mut egui::Ui) {
-        self.ensure_mem();
-        let (Some(inp), Some(c)) = (self.disc.input.as_ref(), self.disc.clus.as_ref()) else {
-            egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| theme::caption(ui, "Cluster the pooled events: this table lists each cluster's size, medians, stability and MEM label."));
-            return;
-        };
-        let key = clus_key(c);
-        let d = inp.d();
-        let markers: Vec<String> = inp.request.features.iter().map(|f| self.session.marker(f).unwrap_or_else(|| short_name(f))).collect();
-        let total = c.counts.iter().sum::<usize>().max(1);
-        let jac: Option<&embed::Stability> = self.disc.stability.as_ref().filter(|r| r.key == key).map(|r| &r.stab);
-        let mem: Option<&Vec<String>> = self.disc.mem.as_ref().filter(|m| m.0 == key).and_then(|m| m.1.as_ref());
-        let names: Vec<String> = (0..c.n_clusters).map(|k| self.cluster_name(k)).collect();
-        let mut copy = false;
-        let mut row = None;
-        egui::Frame::none().inner_margin(egui::Margin { left: 10.0, right: 10.0, top: 6.0, bottom: 6.0 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                theme::caption(ui, format!("{} clusters · {} · medians in transformed units · MEM labels as describe_clusters prints them (|MEM| >= 2)", c.n_clusters, c.actual.label()));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    copy = ui.small_button("Copy table").on_hover_text("The table as tab-separated text").clicked();
-                });
-            });
-            ui.add_space(4.0);
-            let cols = 3 + d + usize::from(jac.is_some()) + 1;
-            egui::ScrollArea::horizontal().id_salt("cluster_table_h").show(ui, |ui| {
-            egui::Grid::new("cluster_table").num_columns(cols).spacing([14.0, 3.0]).striped(true).show(ui, |ui| {
-                let head = |ui: &mut egui::Ui, t: &str| ui.label(RichText::new(t).size(11.5).color(theme::muted()));
-                head(ui, "Cluster");
-                head(ui, "Events");
-                head(ui, "%");
-                for m in &markers {
-                    head(ui, m);
-                }
-                if jac.is_some() {
-                    head(ui, "Jaccard");
-                }
-                head(ui, "MEM label");
-                ui.end_row();
-                for k in 0..c.n_clusters {
-                    ui.horizontal(|ui| {
-                        let (rr, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                        ui.painter().rect_filled(rr, 2.0, PALETTE[k % PALETTE.len()]);
-                        if ui.selectable_label(self.disc.picked.get(k).copied().unwrap_or(false), RichText::new(&names[k]).size(12.0)).clicked() {
-                            row = Some(k);
-                        }
-                    });
-                    ui.label(RichText::new(fmt_n(c.counts[k])).monospace().size(11.5));
-                    ui.label(RichText::new(format!("{:.1}", 100.0 * c.counts[k] as f64 / total as f64)).monospace().size(11.5));
-                    for j in 0..d {
-                        ui.label(RichText::new(format!("{:.2}", c.medians[k * d + j])).monospace().size(11.5));
-                    }
-                    if let Some(s) = jac {
-                        let j = s.jaccard[k];
-                        let col = if j.is_finite() && j <= 0.5 { theme::warn() } else { theme::text() };
-                        ui.label(RichText::new(if j.is_nan() { "–".to_string() } else { format!("{j:.2}") }).monospace().size(11.5).color(col)).on_hover_text(stability_verdict(j));
-                    }
-                    let label = mem.map(|m| m[k].as_str()).unwrap_or("");
-                    ui.label(RichText::new(if label.is_empty() && mem.is_some() { "–" } else { label }).monospace().size(11.5));
-                    ui.end_row();
-                }
-            });
-            });
-            if jac.is_none() {
-                theme::caption(ui, "Jaccard appears here after Check stability (Stability tab).");
-            }
-        });
-        if copy {
-            let mut t = format!("cluster\tevents\tpercent\t{}{}\tMEM\n", markers.join("\t"), if jac.is_some() { "\tjaccard" } else { "" });
-            for k in 0..c.n_clusters {
-                t += &format!(
-                    "{}\t{}\t{:.1}\t{}{}\t{}\n",
-                    names[k],
-                    c.counts[k],
-                    100.0 * c.counts[k] as f64 / total as f64,
-                    (0..d).map(|j| format!("{:.4}", c.medians[k * d + j])).collect::<Vec<_>>().join("\t"),
-                    jac.map_or(String::new(), |s| format!("\t{:.2}", s.jaccard[k])),
-                    mem.map_or("", |m| m[k].as_str())
-                );
-            }
-            ui.ctx().copy_text(t);
-            self.status = "Cluster table copied.".into();
-        }
-        if let Some(k) = row {
-            self.disc_pick_cluster(Some(k), ui.input(|i| i.modifiers.command || i.modifiers.shift));
-        }
     }
 }
 

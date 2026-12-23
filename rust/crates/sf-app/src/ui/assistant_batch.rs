@@ -4,7 +4,7 @@
 
 use super::App;
 use crate::assist::ToolOutput;
-use crate::batch_norm::{back, forward, transformed, NormSetup, NORM_PREFIX};
+use crate::batch_norm::{back, forward, transformed, How, NormSetup, NORM_PREFIX};
 use sf_core::batchnorm::{emd_before_after, emd_flags, marker_flags, BatchData, BatchFlagOptions, ControlSample, Design, EmdOptions, Goal, NormModel, NormOptions};
 use sf_core::json::Json;
 use sf_gating::GateTree;
@@ -18,6 +18,11 @@ fn text<'a>(input: &'a Json, key: &str) -> Option<&'a str> {
 
 fn path_of(input: &Json, key: &str) -> Vec<String> {
     input.get(key).and_then(Json::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).filter(|s| s != "All Events").collect()).unwrap_or_default()
+}
+
+/// How much nearer the batches came; nothing to say when they were together already.
+fn change(reduction_pct: Option<f64>) -> String {
+    reduction_pct.map_or(String::new(), |r| if r >= 0.0 { format!("  ({r:.0}% less)") } else { format!("  ({:.0}% MORE)", -r) })
 }
 
 /// At most `n` of `rows`, seeded (all of them when there are fewer).
@@ -214,6 +219,67 @@ impl App {
         Ok(out)
     }
 
+    /// ComBat on every event of the batches' files, inside groups of similar cells or on all of them.
+    fn b_combat(&mut self, input: &Json, by_cluster: bool, batches: Vec<(String, Vec<usize>)>, channels: Vec<String>, path: Vec<String>, cofactor: f64) -> R<String> {
+        let labels = self.labels_of(&channels);
+        let used: Vec<usize> = batches.iter().flat_map(|b| b.1.iter().copied()).collect();
+        let mut condition = BTreeMap::new();
+        if let Some(c) = input.get("condition") {
+            for (name, members) in self.parse_groups(&Json::obj().with("groups", c.clone()), 2).map_err(|e| e.replace("'groups'", "'condition'").replace("group(s)", "condition(s)"))? {
+                for s in members.into_iter().filter(|s| used.contains(s)) {
+                    condition.insert(self.session.sample(s).name.clone(), name.clone());
+                }
+            }
+            // a condition that sits in one batch cannot be told from it
+            let of = |s: usize| condition.get(&self.session.sample(s).name);
+            if batches.iter().all(|b| b.1.iter().all(|&s| of(s) == of(b.1[0]))) {
+                return Err("every batch holds one condition only, so ComBat cannot tell the batch from the biology: nothing was changed".into());
+            }
+        }
+        let seed = input.get("seed").and_then(Json::as_f64).map_or(1, |v| v as u64);
+        let batch_of: BTreeMap<String, String> = batches.iter().flat_map(|(b, m)| m.iter().map(move |&s| (s, b.clone()))).map(|(s, b)| (self.session.sample(s).name.clone(), b)).collect();
+        let description = format!(
+            "Batch effects were removed with ComBat (Johnson et al. 2007) on arcsinh-transformed values (cofactor {cofactor}){}{}.",
+            if by_cluster { format!(", separately in groups of similar cells found by an 8 x 8 self-organizing map on batch-wise z-scores (the cyCombine approach, Pedersen et al. 2022; seed {seed})") } else { " of all cells of each batch".into() },
+            if condition.is_empty() { "" } else { ", with the condition of each sample as a covariate" }
+        );
+        let measure = |app: &mut App, ch: &[String]| -> R<Vec<(String, Vec<Vec<f64>>)>> {
+            let mut out = Vec::new();
+            for (bi, (b, members)) in batches.iter().enumerate() {
+                let mut pooled = vec![Vec::new(); ch.len()];
+                for (k, &s) in members.iter().enumerate() {
+                    for (p, col) in pooled.iter_mut().zip(app.batch_values(s, &path, ch, cofactor, 10_000, 7 + (bi * 1000 + k) as u64)?) {
+                        p.extend(col);
+                    }
+                }
+                out.push((b.clone(), pooled));
+            }
+            Ok(out)
+        };
+        let before = measure(self, &channels)?;
+        let notes = self.session.set_normalization(NormSetup { how: How::Combat { by_cluster, condition, seed }, channels: channels.clone(), cofactor, batch_of, description: description.clone() });
+        if self.session.norm.is_none() {
+            return Err(notes.join("; "));
+        }
+        let after = measure(self, &channels.iter().map(|c| format!("{NORM_PREFIX}{c}")).collect::<Vec<_>>())?;
+        let emd = emd_before_after(&before, &after, &EmdOptions::default())?;
+        let mut out = format!("Corrected {} channel(s) across {} batches with ComBat{}; {} sample(s) now carry Norm- channels (e.g. {NORM_PREFIX}{}), next to the originals, which are unchanged. Gate on the Norm- channels to use the corrected values.\n", channels.len(), batches.len(), if by_cluster { " inside groups of similar cells" } else { "" }, used.len(), channels[0]);
+        for n in &notes {
+            out.push_str(n);
+            out.push('\n');
+        }
+        out.push_str(&format!("Largest distance between two batches on {} (bins of 0.1 arcsinh units), before -> after:\n", if path.is_empty() { "All Events".to_string() } else { path.join(" > ") }));
+        for ch in &emd.channels {
+            out.push_str(&format!("  {:<14} {:>6.2} -> {:>5.2}{}\n", labels[ch.channel].chars().take(14).collect::<String>(), ch.max_before, ch.max_after, change(ch.reduction_pct)));
+        }
+        let worse: Vec<&str> = emd.channels.iter().filter(|c| c.max_after > c.max_before + 1.0 || c.reduction_pct.is_some_and(|r| r < -10.0)).map(|c| labels[c.channel].as_str()).collect();
+        if !worse.is_empty() {
+            out.push_str(&format!("Caution: the batches lie further apart than before on {}. Do not use the Norm- channel there.\n", worse.join(", ")));
+        }
+        out.push_str(&description);
+        Ok(out)
+    }
+
     fn b_normalize(&mut self, input: &Json) -> R<String> {
         if input.get("clear").and_then(Json::as_bool) == Some(true) {
             let had = self.session.norm.is_some();
@@ -221,6 +287,11 @@ impl App {
             return Ok(if had { "The Norm- channels were removed from every sample.".into() } else { "No batch normalisation was in place.".into() });
         }
         let (batches, channels, path, cofactor) = self.batch_setup(input)?;
+        match text(input, "method") {
+            None | Some("quantile") => {}
+            Some(m @ ("cluster_combat" | "combat")) => return self.b_combat(input, m == "cluster_combat", batches, channels, path, cofactor),
+            Some(m) => return Err(format!("method '{m}': use 'quantile' (default), 'cluster_combat' or 'combat'")),
+        }
         let labels = self.labels_of(&channels);
         // training samples: the reference controls named per batch, else every sample of the batch (CytoNorm 2.0)
         let train: BTreeMap<String, Vec<usize>> = match input.get("train_on") {
@@ -287,7 +358,7 @@ impl App {
                 _ => "the mean of the batches' quantiles".to_string(),
             }
         );
-        let setup = NormSetup { model: model.clone(), channels: channels.clone(), cofactor, batch_of, description: description.clone() };
+        let setup = NormSetup { how: How::Quantile(model.clone()), channels: channels.clone(), cofactor, batch_of, description: description.clone() };
         let notes = self.session.set_normalization(setup);
         let n_norm = self.session.samples().iter().filter(|s| s.channels.iter().any(|c| c.starts_with(NORM_PREFIX))).count();
         let mut out = format!(
@@ -300,7 +371,7 @@ impl App {
         out.push_str(&format!("Learned on {where_} ({}), goal {}.\n", if design == Design::Controls { "reference controls" } else { "all files of each batch" }, model.goal_description));
         out.push_str("Largest distance between two batches (bins of 0.1 arcsinh units), before -> after, on the training cells:\n");
         for ch in &emd.channels {
-            out.push_str(&format!("  {:<14} {:>6.2} -> {:>5.2}{}\n", labels[ch.channel].chars().take(14).collect::<String>(), ch.max_before, ch.max_after, ch.reduction_pct.map_or(String::new(), |r| format!("  ({r:.0}% less)"))));
+            out.push_str(&format!("  {:<14} {:>6.2} -> {:>5.2}{}\n", labels[ch.channel].chars().take(14).collect::<String>(), ch.max_before, ch.max_after, change(ch.reduction_pct)));
         }
         if let Some(r) = emd.mean_reduction_pct {
             out.push_str(&format!("Mean reduction {r:.0}% over the channels that differed (distance above 2 bins).\n"));

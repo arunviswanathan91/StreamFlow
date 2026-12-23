@@ -31,7 +31,7 @@ pub fn sides(m: Module) -> [(Side, Option<&'static str>); 3] {
         Module::Qc => (Some("Files"), Some("Instrument"), None),
         Module::Assays => (Some("Inputs"), None, None),
         Module::DimReduction => (Some("Setup"), Some("Clusters"), None),
-        Module::Clustering => (Some("Setup"), Some("Clusters"), Some("Cluster table")),
+        Module::Clustering => (Some("Setup"), Some("Method"), None),
         Module::Spectral => (Some("Setup"), Some("Unmixing check"), None),
         Module::PanelDesigner => (Some("Setup"), None, None),
         Module::Export | Module::Plugins | Module::AnalysisLog => (None, None, None),
@@ -58,8 +58,7 @@ impl Default for DockState {
 /// which is part of the screen's job.
 fn default_state(m: Module) -> DockState {
     // Compensation opens with its matrix check below and the applied matrix beside it, as in the demo
-    // Clustering opens with its cluster table (sizes, stability, MEM labels) under the heat map
-    DockState { bottom: matches!(m, Module::Compensation | Module::Clustering), right: m == Module::Compensation, ..DockState::default() }
+    DockState { bottom: m == Module::Compensation, right: m == Module::Compensation, ..DockState::default() }
 }
 
 impl App {
@@ -179,7 +178,7 @@ impl App {
                     return;
                 }
             } else if side == Side::Right && matches!(app.module, Module::DimReduction | Module::Clustering) {
-                // Dim. Reduction: Clusters and Quality; Clustering: Clusters and Stability
+                // Dim. Reduction: Clusters and Quality; Clustering: Method and Stability
                 if app.disc_right_tabs(ui) {
                     app.set_dock(side, false);
                 }
@@ -278,7 +277,7 @@ impl App {
                 if primary(ui, "Run QC") {
                     self.run_busy("Scoring every file…", |app| app.run_qc_screen());
                 }
-                ui.checkbox(&mut self.qc.make_gate, "QC pass gate").on_hover_text("Run QC also makes a 'QC pass' population of the events that pass, under All Events in every sample (one undo step each)");
+                self.qc_rule_button(ui);
                 ui.separator();
                 self.qc_view_tabs(ui);
             }

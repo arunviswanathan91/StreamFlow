@@ -265,13 +265,9 @@ pub(crate) struct QcTrace {
 pub(crate) fn qc_trace(s: &crate::sample::LoadedSample, keep: &[bool], bins: usize) -> QcTrace {
     let n = s.n_events;
     let bins = bins.clamp(2, n.max(2));
-    let has_step = s.keywords.keys().any(|k| k.trim().eq_ignore_ascii_case("$TIMESTEP"));
-    let time = qc_time(s).filter(|t| t.windows(2).all(|w| w[1] >= w[0]) && t.last() > t.first());
-    let seconds = time.is_some() && has_step;
-    let (lo, hi, pos): (f64, f64, Vec<f64>) = match &time {
-        Some(t) => (t[0], t[n - 1], t.clone()),
-        None => (0.0, n as f64, (0..n).map(|i| i as f64).collect()),
-    };
+    let (pos, timed) = qc_positions(s);
+    let seconds = timed && s.keywords.keys().any(|k| k.trim().eq_ignore_ascii_case("$TIMESTEP"));
+    let (lo, hi) = if timed { (pos[0], pos[n - 1]) } else { (0.0, n as f64) };
     let width = (hi - lo) / bins as f64;
     let bin_of = |x: f64| (((x - lo) / width) as usize).min(bins - 1);
     let mut count = vec![0usize; bins];
@@ -299,6 +295,14 @@ pub(crate) fn qc_trace(s: &crate::sample::LoadedSample, keep: &[bool], bins: usi
     QcTrace { x, seconds, rate, removed, evenly, channels }
 }
 
+/// Each event's place in the run: its Time where the file has a usable one (true), else its number.
+pub(crate) fn qc_positions(s: &crate::sample::LoadedSample) -> (Vec<f64>, bool) {
+    match qc_time(s).filter(|t| t.windows(2).all(|w| w[1] >= w[0]) && t.last() > t.first()) {
+        Some(t) => (t, true),
+        None => ((0..s.n_events).map(|i| i as f64).collect(), false),
+    }
+}
+
 /// The Time channel's values in acquisition order, if the sample has one.
 pub(crate) fn qc_time(s: &crate::sample::LoadedSample) -> Option<Vec<f64>> {
     let nc = s.channels.len();
@@ -309,7 +313,14 @@ pub(crate) fn qc_time(s: &crate::sample::LoadedSample) -> Option<Vec<f64>> {
 impl App {
     pub(super) fn run_qc_tool(&mut self, name: &str, input: &Json) -> Option<ToolOutput> {
         let r = match name {
-            "run_qc" => self.q_run(input),
+            "run_qc" => self.q_run(input).map(|mut t| {
+                if input.get("create_gate").and_then(Json::as_bool) == Some(true) {
+                    if let Some(w) = self.qc_mixed(&(0..self.session.samples().len()).collect::<Vec<_>>()) {
+                        t.push_str(&format!("\nWarning: not every file is cleaned alike: {w} Use one method for all samples you compare."));
+                    }
+                }
+                t
+            }),
             "qc_report" => return Some(self.q_report(input).unwrap_or_else(ToolOutput::err)),
             _ => return None,
         };
@@ -344,7 +355,7 @@ impl App {
                     100.0 * o.share_min_abs,
                     if kinetic { "; kinetic: fluorescence is expected to change, so only the rate and scatter remove events" } else { "" }
                 );
-                return self.q_masked(head, &samples, gate, &name, |s| {
+                return self.q_masked(head, &samples, gate, (&name, if kinetic { "StreamFLOW QC, kinetic" } else { "StreamFLOW QC" }), |s| {
                     let r = streamflow_qc(s, kinetic)?;
                     let d = streamflow_detail(&r);
                     Ok((r.keep, d))
@@ -359,7 +370,7 @@ impl App {
                     if paper { ", the paper's rules" } else { ", StreamFLOW rules (each measure's z from the median and MAD of the segments, not their mean and SD, so a long fault cannot hide by widening the spread; rules 'paper' for the original)" },
                     o.segment, o.max_of_means, o.mean_of_means, o.max_contin, 100.0 * o.max_perc_cut, o.remove_multi_sd
                 );
-                return self.q_masked(head, &samples, gate, &name, |s| {
+                return self.q_masked(head, &samples, gate, (&name, if paper { "flowCut, paper's rules" } else { "flowCut" }), |s| {
                     let fl: Vec<Vec<f64>> = qc_fluor(s).into_iter().map(|f| f.1).collect();
                     let t = qc_time(s).ok_or("no Time channel")?;
                     let c = sf_core::flowcut::clean(&fl, &t, &o)?;
@@ -389,7 +400,7 @@ impl App {
                     o.bins, o.n_cell_cutoff, o.min_phenotypes, o.fc_max,
                     if paper { "the longest segment's level (the paper's rule)" } else { "the run's typical level, the median bin (StreamFLOW rule: the longest segment can sit at one end of a drifting run; rules 'paper' for the original)" }
                 );
-                return self.q_masked(head, &samples, gate, &name, |s| {
+                return self.q_masked(head, &samples, gate, (&name, if paper { "flowClean, paper's rules" } else { "flowClean" }), |s| {
                     let fl: Vec<Vec<f64>> = qc_fluor(s).into_iter().map(|f| f.1).collect();
                     let c = sf_core::flowclean::clean(&fl, &o)?;
                     let bad = c.bad_bins.iter().filter(|b| **b).count();
@@ -417,7 +428,7 @@ impl App {
                 line.push_str(" (no Time channel or too few events: the flow rate was not judged)");
             }
             if gate {
-                match self.put_qc_pass(si, &q.keep, &name) {
+                match self.put_qc_pass(si, &q.keep, &name, "Score") {
                     Ok(_) => {
                         made += 1;
                         line.push_str(&format!(" -> '{name}' holds {kept} of {} events", self.session.sample(si).n_events));
@@ -438,14 +449,19 @@ impl App {
     }
 
     /// The events `keep` marks as a population `name` under All Events (made, or updated in place keeping the gates
-    /// below it): `run_qc` with create_gate, and the QC screen's "QC pass gate".
-    pub(crate) fn put_qc_pass(&mut self, si: usize, keep: &[bool], name: &str) -> R<()> {
+    /// below it): `run_qc` with create_gate, and the QC screen's Make 'QC pass'. The population says which
+    /// `rule` made it.
+    pub(crate) fn put_qc_pass(&mut self, si: usize, keep: &[bool], name: &str, rule: &str) -> R<()> {
         let rows: Vec<u32> = keep.iter().enumerate().filter(|(_, &k)| k).map(|(i, _)| i as u32).collect();
-        self.session.set_index_population(si, GateTree::ROOT, name, rows).map(|_| ())
+        let n = self.session.set_index_population(si, GateTree::ROOT, name, rows)?;
+        self.session.set_node_made(si, n, Some(format!("{}{rule}", super::qc_rule::MADE)));
+        Ok(())
     }
 
     /// PeacoQC-style signal-stability cleaning (`sf_core::peacoqc`), per sample.
     fn q_peacoqc(&mut self, input: &Json, samples: &[usize], gate: bool, name: &str) -> R<String> {
+        let own = ["mad", "consecutive_bins", "events_per_bin", "isolation_tree", "it_limit"].iter().any(|k| input.get(k).is_some());
+        let rule = if own { "PeacoQC, other settings" } else { "PeacoQC" };
         let num = |k: &str| input.get(k).and_then(Json::as_f64);
         let opt = sf_core::peacoqc::Options {
             mad: num("mad").filter(|m| (2.0..=20.0).contains(m)).unwrap_or(6.0),
@@ -502,7 +518,7 @@ impl App {
                 line.push_str(" - more than 20 % removed: look at the Time plots before trusting this acquisition");
             }
             if gate {
-                match self.put_qc_pass(si, &r.keep, name) {
+                match self.put_qc_pass(si, &r.keep, name, rule) {
                     Ok(_) => {
                         made += 1;
                         line.push_str(&format!(" -> '{name}' holds {kept} events"));
@@ -578,7 +594,7 @@ impl App {
         Ok(ToolOutput { text: t, png, is_error: false, data: None })
     }
 
-    fn q_masked(&mut self, mut out: String, samples: &[usize], gate: bool, name: &str, f: impl Fn(&crate::sample::LoadedSample) -> R<(Vec<bool>, String)>) -> R<String> {
+    fn q_masked(&mut self, mut out: String, samples: &[usize], gate: bool, (name, rule): (&str, &str), f: impl Fn(&crate::sample::LoadedSample) -> R<(Vec<bool>, String)>) -> R<String> {
         let mut made = 0;
         for &si in samples {
             let s = self.session.sample(si);
@@ -597,7 +613,7 @@ impl App {
                 line.push_str(" - more than 20 % removed: look at the Time plots before trusting this acquisition");
             }
             if gate {
-                match self.put_qc_pass(si, &keep, name) {
+                match self.put_qc_pass(si, &keep, name, rule) {
                     Ok(_) => {
                         made += 1;
                         line.push_str(&format!(" -> '{name}' holds {kept} events"));
@@ -618,6 +634,8 @@ impl App {
 
     /// flowAI-style acquisition QC (`sf_core::flowai`): flow rate, signal acquisition, dynamic range, per sample.
     fn q_flowai(&mut self, input: &Json, samples: &[usize], gate: bool, name: &str, paper: bool) -> R<String> {
+        let own = ["checks", "alpha", "penalty"].iter().any(|k| input.get(k).is_some());
+        let rule = if paper { "flowAI, paper's rules" } else if own { "flowAI, other settings" } else { "flowAI" };
         let num = |k: &str| input.get(k).and_then(Json::as_f64);
         let checks: Vec<String> = match input.get("checks").and_then(Json::as_arr) {
             Some(a) => a.iter().filter_map(Json::as_str).map(str::to_string).collect(),
@@ -734,7 +752,7 @@ impl App {
                 line.push_str(" - more than 20 % removed: look at the Time plots before trusting this acquisition");
             }
             if gate {
-                match self.put_qc_pass(si, &keep, name) {
+                match self.put_qc_pass(si, &keep, name, rule) {
                     Ok(_) => {
                         made += 1;
                         line.push_str(&format!(" -> '{name}' holds {kept} events"));

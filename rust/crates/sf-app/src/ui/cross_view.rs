@@ -30,12 +30,14 @@ pub struct State {
     pub bpop: Vec<String>,
     pub batch: Option<super::batches_view::BatchReport>,
     pub norm_text: Option<String>,
+    /// Normalise batches: an index into `NORM_METHODS`.
+    pub norm_method: usize,
     pub dist: Option<super::batches_view::DistReport>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { sel: vec![], tab: Tab::Matrix, matrix: None, drift_pop: 0, drift: None, use_pop: vec![], class: None, seed: 42, bpop: vec![], batch: None, norm_text: None, dist: None }
+        State { sel: vec![], tab: Tab::Matrix, matrix: None, drift_pop: 0, drift: None, use_pop: vec![], class: None, seed: 42, bpop: vec![], batch: None, norm_text: None, norm_method: 0, dist: None }
     }
 }
 
@@ -256,6 +258,8 @@ impl App {
         });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
+            let used: Vec<usize> = (0..self.xs.sel.len()).filter(|&i| self.xs.sel[i]).collect();
+            self.qc_mixed_note(ui, &used);
             ui.horizontal(|ui| {
                 for (t, l) in [(Tab::Matrix, "Matrix"), (Tab::Consistency, "Consistency"), (Tab::Radar, "Radar"), (Tab::Drift, "MFI drift"), (Tab::Batches, "Batches")] {
                     if theme::toggle(ui, self.xs.tab == t, l).clicked() {

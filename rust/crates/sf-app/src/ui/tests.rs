@@ -4323,6 +4323,10 @@ fn snapshots() {
         app.load_files(&[dir.join(std::env::var("SF_QC_FILE").unwrap_or_else(|_| "TREG_ZOMBIE AL700_003.fcs".into()))]);
         app.show_qc_cleaning(&std::env::var("SF_QC_METHOD").unwrap_or_else(|_| "streamflow".into()));
         let _ = run(&mut app, &mut snap, &mut t, 4);
+        while !app.qc_idle() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = run(&mut app, &mut snap, &mut t, 1);
+        }
         let o = run(&mut app, &mut snap, &mut t, 8);
         let rgba = snap.render(&ctx, &o, w, h);
         let suffix = if theme::is_dark() { "dark" } else { "light" };
@@ -4558,6 +4562,99 @@ fn snapshots() {
         let suffix = if theme::is_dark() { "dark" } else { "light" };
         let name = if stab { "clusterstab" } else { "mapquality" };
         super::snapshot::write_png(&out.join(format!("{name}-{suffix}.png")), w, h, &rgba).unwrap();
+        return;
+    }
+    if want.iter().any(|w| w == "clusters" || w == "qcrules") {
+        // Clustering with one cluster approved and another looked at, the same map in Dim. Reduction, and the QC rules on three files
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        let save = |app: &mut App, snap: &mut super::snapshot::Snapshotter, t: &mut f64, name: &str| {
+            let o = run(app, snap, t, 8);
+            super::snapshot::write_png(&out.join(format!("{name}-{suffix}.png")), w, h, &snap.render(&ctx, &o, w, h)).unwrap();
+        };
+        if want.iter().any(|w| w == "clusters") {
+            app.set_headless();
+            for (tool, input) in [("run_dim_reduction", r#"{"samples":[0,1,2],"events_per_sample":2000,"method":"umap","seed":1}"#), ("run_clustering", r#"{"method":"flowsom","k":8,"seed":3}"#)] {
+                let r = app.run_tool(tool, &j(input));
+                assert!(!r.is_error, "{}", r.text);
+                app.run_tool("wait_for_job", &j("{}"));
+            }
+            app.set_module(Module::Clustering);
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs() < 40 && app.disc.stability.is_none() {
+                let _ = run(&mut app, &mut snap, &mut t, 1);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            app.disc_look_at(Some(1), false);
+            app.disc_name(&[1], "CD4 T cells");
+            app.approve_now(&[1], embed::Scope::FullFile);
+            app.disc_look_at(Some(4), false);
+            save(&mut app, &mut snap, &mut t, "clusters");
+            app.set_module(Module::DimReduction);
+            save(&mut app, &mut snap, &mut t, "clusters-map");
+            app.set_module(Module::Workstation);
+            save(&mut app, &mut snap, &mut t, "clusters-tree");
+        }
+        if want.iter().any(|w| w == "qcrules") {
+            app.set_module(Module::Qc);
+            let _ = run(&mut app, &mut snap, &mut t, 1);
+            app.qc.picked = Some(1);
+            app.qc.view = qc_view::QcView::Cleaning;
+            app.qc.own = vec![None, Some(2), None];
+            app.qc.runs_kept.make_all = true;
+            for _ in 0..2000 {
+                let _ = run(&mut app, &mut snap, &mut t, 1);
+                if app.qc_idle() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            app.qc.clean_method = 0;
+            app.qc_want_all(Some(0));
+            while !app.qc_idle() {
+                let _ = run(&mut app, &mut snap, &mut t, 1);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            save(&mut app, &mut snap, &mut t, "qcrules");
+            app.set_module(Module::CrossSample);
+            app.run_cross_sample();
+            save(&mut app, &mut snap, &mut t, "qcrules-cross");
+        }
+        return;
+    }
+    if want.iter().any(|w| w == "engines") {
+        // PHATE and the t mixture on three real files, ComBat between them, and an image wall (SF_CELLS = a folder of class folders)
+        let suffix = if theme::is_dark() { "dark" } else { "light" };
+        app.set_headless();
+        let tool = |app: &mut App, name: &str, input: &str| {
+            let t0 = std::time::Instant::now();
+            let r = app.run_tool(name, &j(input));
+            let w = if name.starts_with("run_") { app.run_tool("wait_for_job", &j("{}")).text } else { String::new() };
+            println!("== {name} {input}: {:.1} s\n{}\n{w}\n", t0.elapsed().as_secs_f64(), r.text);
+            assert!(!r.is_error && !w.starts_with("failed"), "{name}");
+        };
+        tool(&mut app, "run_dim_reduction", r#"{"method":"phate","events_per_sample":2000,"seed":1}"#);
+        tool(&mut app, "run_clustering", r#"{"method":"tmix","k":6,"seed":3}"#);
+        tool(&mut app, "describe_clusters", "{}");
+        app.set_module(Module::Clustering);
+        app.disc_look_at(Some(2), false);
+        let o = run(&mut app, &mut snap, &mut t, 8);
+        super::snapshot::write_png(&out.join(format!("phate-{suffix}.png")), w, h, &snap.render(&ctx, &o, w, h)).unwrap();
+        for m in ["cluster_combat", "quantile"] {
+            tool(&mut app, "normalize_batches", &format!(r#"{{"batches":{{"A":[0,1],"B":[2]}},"method":"{m}"}}"#));
+        }
+        return;
+    }
+    if want.iter().any(|w| w == "wall") {
+        // an image wall (SF_CELLS = a folder of class folders)
+        if let Ok(dir) = std::env::var("SF_CELLS") {
+            let mut app = App::new();
+            app.set_headless();
+            let tool = |app: &mut App, name: &str, input: &str| assert!(!app.run_tool(name, &j(input)).is_error);
+            tool(&mut app, "open_images", &format!(r#"{{"path":"{dir}"}}"#));
+            let r = app.run_tool("image_wall", &j(r#"{"sample":0,"population":[]}"#));
+            assert!(!r.is_error, "{}", r.text);
+            std::fs::write(out.join("wall.png"), r.png.expect("a picture")).unwrap();
+        }
         return;
     }
     if want.iter().any(|w| w == "grid") {
@@ -5509,7 +5606,7 @@ fn an_agent_maps_clusters_names_and_approves_populations_without_a_window() {
     assert!(named.text.contains("T helper = CD3-A+CD4-A+") || named.text.contains("T helper = CD3+CD4+") || named.text.contains("T helper ="), "{}", named.text);
     assert!(named.text.contains("Cluster names now") && named.text.contains("T helper"), "the CD3+ CD4+ cluster takes the rule's name: {}", named.text);
     let ok = run(&mut app, "approve_clusters", r#"{"scope":"pooled"}"#);
-    assert!(ok.text.contains("Added 4 population(s) across 2 sample(s)"), "{}", ok.text);
+    assert!(ok.text.contains("T helper to the gating tree") && ok.text.contains("in 2 samples (map events only)"), "{}", ok.text);
     assert!(app.session.tree(0).find(&["T helper"]).is_some() && app.session.tree(1).find(&["T helper"]).is_some(), "{}", app.run_tool("get_gating_tree", &j(r#"{"sample":0}"#)).text);
     let dir = std::env::temp_dir().join(format!("sf-disc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -6182,6 +6279,22 @@ fn an_agent_finds_a_shifted_batch_normalises_it_and_the_normalisation_survives_a
     let t = app.run_tool("normalize_batches", &j(&format!(r#"{{{batches},"channels":["CD3-A"],"train_on":{{"D1":[0],"D2":[2],"D3":[4],"D4":[6]}},"goal":"D1"}}"#)));
     assert!(!t.is_error && t.text.contains("reference controls") && !t.text.contains("Caution"), "{}", t.text);
     assert!(app.run_tool("normalize_batches", &j(&format!(r#"{{{batches},"train_on":{{"D1":[0]}}}}"#))).text.contains("no control for batch"));
+
+    // ComBat: the days agree, the file's own values stay, and a reopened workspace has the same values again
+    for method in ["cluster_combat", "combat"] {
+        let r = app.run_tool("normalize_batches", &j(&format!(r#"{{{batches},"channels":["CD3-A","FSC-A"],"method":"{method}"}}"#)));
+        assert!(!r.is_error && r.text.contains("Johnson et al. 2007") && r.text.contains("no condition was given"), "{}", r.text);
+        assert_eq!(r.text.contains("same mix of cells ("), method == "cluster_combat", "{}", r.text);
+        let (d1, d3) = (median_of(&app, 0, "Norm-CD3-A"), median_of(&app, 4, "Norm-CD3-A"));
+        assert!((d3 / d1 - 1.0).abs() < 0.08, "{method}: {d1} vs {d3}");
+        let doc = app.session.to_workspace_json();
+        app.run_tool("normalize_batches", &j(r#"{"clear":true}"#));
+        app.session.apply_workspace_json(&doc).unwrap();
+        assert_eq!(median_of(&app, 4, "Norm-CD3-A"), d3, "{method}: worked out again to the same values");
+    }
+    // a condition that is the batch cannot be protected from it
+    let r = app.run_tool("normalize_batches", &j(&format!(r#"{{{batches},"channels":["CD3-A","FSC-A"],"method":"cluster_combat","condition":{{"a":[0,1,2,3],"b":[4,5,6,7]}}}}"#)));
+    assert!(r.is_error && r.text.contains("cannot tell the batch from the biology"), "{}", r.text);
 }
 
 #[test]
@@ -6271,7 +6384,7 @@ fn densmap_pacmap_and_localmap_maps_run_report_their_quality_and_say_what_they_c
     let mut app = marker_app();
     app.set_module(Module::DimReduction);
     settle(&mut app, &ctx);
-    for (method, label) in [("densmap", "densMAP"), ("pacmap", "PaCMAP"), ("localmap", "LocalMAP")] {
+    for (method, label) in [("phate", "PHATE"), ("densmap", "densMAP"), ("pacmap", "PaCMAP"), ("localmap", "LocalMAP")] {
         let r = app.run_tool("run_dim_reduction", &j(&format!(r#"{{"method":"{method}","events_per_sample":300}}"#)));
         assert!(!r.is_error && r.text.contains(label), "{}", r.text);
         wait_for(&mut app, &ctx, "the map", |a| a.disc.emb.is_some() && !a.disc.is_busy());
@@ -6286,7 +6399,7 @@ fn densmap_pacmap_and_localmap_maps_run_report_their_quality_and_say_what_they_c
     let e = app.disc.emb.clone().unwrap();
     let err = crate::map_compare::point_cross_entropy(&e).unwrap_err();
     assert!(err.contains("LocalMAP") && err.contains("UMAP or t-SNE"), "{err}");
-    assert!(app.run_tool("run_dim_reduction", &j(r#"{"method":"phate"}"#)).text.contains("densmap, pacmap"));
+    assert!(app.run_tool("run_dim_reduction", &j(r#"{"method":"isomap"}"#)).text.contains("densmap, pacmap"));
 }
 
 #[test]
@@ -7860,9 +7973,8 @@ fn the_cleaning_view_shows_what_run_qc_removes_over_the_run() {
     app.qc.picked = Some(0);
     app.qc.clean_method = 2;
     app.qc_clean_picked();
-    let (si, m, res) = app.qc.cleaned.clone().unwrap();
-    let (keep, detail, trace) = res.unwrap();
-    assert_eq!((si, m), (0, 2));
+    let done = app.qc_cleaned(0, 2).unwrap().clone().unwrap();
+    let (keep, detail, trace) = (&done.keep, &done.detail, &done.trace);
     assert_eq!(keep.iter().filter(|k| **k).count(), kept_by_tool, "screen and run_qc agree: {detail}");
     assert!(trace.seconds && trace.x.len() == 300, "Time in seconds, 300 stretches");
     assert!((trace.rate[150] - 1000.0).abs() < 60.0, "1,000 events per second: {}", trace.rate[150]);
@@ -8352,12 +8464,15 @@ fn the_qc_screen_shows_the_qc_tools_numbers() {
     frame(&mut app, &ctx);
     assert_eq!(app.qc_view_reason(qc_view::QcView::Library), Some("Needs an unmixing model (Spectral Unmixing) to compare with a saved library"));
     assert!(app.qc_view_reason(qc_view::QcView::LeveyJennings).is_none() && app.qc_view_reason(qc_view::QcView::Limits).is_none());
-    app.qc.make_gate = true;
+    app.qc.rule = super::qc_run::SCORE;
     app.run_qc_screen();
+    app.qc.runs_kept.make_all = true;
+    until_idle(&mut app, &ctx);
     let order: Vec<usize> = app.qc.scores.iter().map(|s| s.0).collect();
     assert_eq!(order[0], 1, "lowest score first: {order:?}");
     assert!(app.qc.scores.windows(2).all(|w| w[0].1.score <= w[1].1.score));
-    assert_eq!(app.qc.picked, Some(1));
+    assert_eq!(app.qc.picked, Some(0), "the file looked at stays");
+    app.qc.picked = Some(1);
     for (si, q) in &app.qc.scores {
         let line = r.text.lines().find(|l| l.trim_start().starts_with(&format!("sample {si} "))).unwrap();
         let slices = if q.slow + q.fast > 0 { format!(" ({} slow / {} fast slices)", q.slow, q.fast) } else { String::new() };
@@ -8716,7 +8831,7 @@ fn the_map_quality_stability_and_cluster_table_show_the_tools_numbers() {
     app.disc.stability_tab = true;
     tall(&mut app, &ctx);
     let text = drawn_text(&tall(&mut app, &ctx));
-    // the Cluster table (its own bottom dock, open by default) computed the MEM labels with describe_clusters' function
+    // the list of clusters computed the MEM labels with describe_clusters' function
     let mem = app.disc.mem.clone().expect("the table computes MEM labels");
     assert_eq!(mem.0, clus_key(&c));
     let labels = mem.1.expect("labels cover the pooled events");
@@ -8724,7 +8839,7 @@ fn the_map_quality_stability_and_cluster_table_show_the_tools_numbers() {
         "k by consensus (PAC)".to_string(),
         "check_cluster_stability".into(),
         format!("{:.2} to the original", r.stab.ari),
-        "Cluster table".into(),
+        "Clusters".into(),
         "Stability".into(),
         "Per cluster".into(),
         format!("{} runs on seeded 90% subsets", r.stab.runs),
@@ -8748,7 +8863,7 @@ fn the_map_quality_stability_and_cluster_table_show_the_tools_numbers() {
     run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":3}"#);
     run(&mut app, "wait_for_job", "{}");
     let text = drawn_text(&tall(&mut app, &ctx));
-    assert!(text.iter().any(|t| t == "The clustering changed since the last check: check again."), "{text:?}");
+    assert!(text.iter().any(|t| t.starts_with("Checking this clustering now")), "{text:?}");
     app.check_stability_now();
     for _ in 0..8 {
         tall(&mut app, &ctx);
@@ -8829,7 +8944,7 @@ fn the_batches_tab_shows_check_batches_and_compare_samples_numbers() {
         assert!(out.text.contains(f.as_str()), "the tab's flag is the tool's line: {f}\n{}", out.text);
     }
     let text = drawn_text(&tall(&mut app, &ctx));
-    let mut want = vec!["Batch check".to_string(), "check_batches".into(), "2 batches".into(), "FACSAria, 01-JAN-2026: 2 file(s)".into(), "Check again".into(), "Normalise batches…".into()];
+    let mut want = vec!["Batch check".to_string(), "check_batches".into(), "2 batches".into(), "FACSAria, 01-JAN-2026: 2 file(s)".into(), "Check again".into(), "Normalise batches".into()];
     want.push("Batch and group: Cramér's V 1.00 over 4 samples: tangled, a batch effect would look like a group difference".into());
     for row in &r.medians {
         for v in row.iter().flatten() {
@@ -8881,7 +8996,7 @@ fn the_batches_tab_shows_check_batches_and_compare_samples_numbers() {
     // other samples ticked: both answers are stale, and one batch greys Normalise
     app.xs.sel = vec![true, true, false, false];
     let text = drawn_text(&tall(&mut app, &ctx));
-    for w in ["One batch", "every tube: FACSAria, 01-JAN-2026", "Normalise batches…", "The samples or the population changed since the comparison: compare again."] {
+    for w in ["One batch", "every tube: FACSAria, 01-JAN-2026", "Normalise batches", "The samples or the population changed since the comparison: compare again."] {
         assert!(text.iter().any(|t| t == w), "missing {w:?} in {text:?}");
     }
     app.xs.sel = vec![true, true, true, false];
@@ -11237,6 +11352,318 @@ fn window_pictures() {
         run(&mut app, 20, Some("opened"));
         app.ws.detached.insert(sub);
         run(&mut app, 20, Some("detached"));
+    }
+}
+
+/// A run of 20,000 events over 20 s with a burst in one detector at 10 s.
+fn qc_run_app(names: &[&str]) -> App {
+    let mut app = App::new();
+    app.set_headless();
+    for (k, name) in names.iter().enumerate() {
+        let mut ev: Vec<f32> = Vec::new();
+        for i in 0..20_000usize {
+            let r = |m: usize| ((i * 7919 + 131 * k + 17 * m) % 1000) as f32 / 1000.0;
+            let burst = if (10_000..10_500).contains(&i) { 6.0 } else { 1.0 };
+            ev.extend([i as f32 / 1000.0, 50_000.0 + 20_000.0 * r(1), 2_000.0 * burst * (1.0 + 0.3 * r(2)), 500.0 * (1.0 + 0.4 * r(3))]);
+        }
+        let mut s = LoadedSample::synthetic(name, &["Time", "FSC-A", "PE-A", "FITC-A"], vec![262_144.0; 4], ev);
+        s.keywords.insert("$TIMESTEP".into(), "1".into());
+        app.session.add_sample(s);
+    }
+    app.set_module(Module::Qc);
+    app
+}
+
+fn until_idle(app: &mut App, ctx: &egui::Context) {
+    for _ in 0..3 {
+        frame(app, ctx);
+    }
+    let t0 = std::time::Instant::now();
+    while !app.qc_idle() {
+        assert!(t0.elapsed().as_secs() < 60, "the QC work did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        frame(app, ctx);
+    }
+    frame(app, ctx);
+}
+
+/// The method shown cleans by itself; another method, file or view does not lose what is worked out, and only a
+/// change of the events does.
+#[test]
+fn a_qc_result_stays_until_its_events_change() {
+    let ctx = egui::Context::default();
+    let mut app = qc_run_app(&["a.fcs", "b.fcs", "c.fcs"]);
+    app.qc.view = qc_view::QcView::Cleaning;
+    app.qc.clean_method = 2;
+    until_idle(&mut app, &ctx);
+    let first = app.qc_cleaned(0, 2).expect("cleaned without a press").clone().unwrap();
+    app.qc.clean_method = 4;
+    until_idle(&mut app, &ctx);
+    app.qc.picked = Some(1);
+    until_idle(&mut app, &ctx);
+    app.run_qc_screen();
+    assert_eq!(app.qc.view, qc_view::QcView::Score);
+    until_idle(&mut app, &ctx);
+    let same = app.qc_cleaned(0, 2).unwrap().clone().unwrap();
+    assert!(std::rc::Rc::ptr_eq(&first, &same), "the same result, not worked out again");
+    assert!(app.qc_cleaned(0, 4).is_some() && app.qc_cleaned(1, 4).is_some() && app.qc_cleaned(1, 2).is_none());
+    // gating does not touch it, other events do
+    app.put_qc_pass(0, &first.keep, "QC pass", "flowCut").unwrap();
+    frame(&mut app, &ctx);
+    assert!(app.qc_cleaned(0, 2).is_some());
+    let mut other = app.session.sample(0).clone();
+    other.events.iter_mut().for_each(|v| *v *= 1.5);
+    assert_ne!(super::qc_run::run_id(app.session.sample(0)), super::qc_run::run_id(&other), "compensated or unmixed events are another run");
+}
+
+/// One press cleans every file and makes the population in each, while the window stays usable; also when the user
+/// is on another screen.
+#[test]
+fn qc_pass_is_made_in_every_file() {
+    let ctx = egui::Context::default();
+    let mut app = qc_run_app(&["a.fcs", "b.fcs", "c.fcs"]);
+    app.qc.view = qc_view::QcView::Cleaning;
+    app.qc.clean_method = 2;
+    frame(&mut app, &ctx);
+    app.qc.rule = 2;
+    app.qc.own = vec![None, Some(4), None];
+    app.qc.runs_kept.make_all = true;
+    frame(&mut app, &ctx);
+    app.set_module(Module::Workstation);
+    until_idle(&mut app, &ctx);
+    assert!(!app.qc.runs_kept.make_all);
+    for s in 0..3 {
+        let kept = app.qc_cleaned(s, app.qc_rule_of(s)).unwrap().clone().unwrap().keep.iter().filter(|k| **k).count();
+        let n = app.session.tree(s).find(&["QC pass"]).expect("made");
+        assert_eq!(app.session.count(s, n), kept);
+    }
+    // the file with its own rule is named wherever these files are compared, and only when it is among them
+    let w = app.qc_mixed(&[0, 1, 2]).expect("two rules");
+    assert!(w.starts_with("b (StreamFLOW QC) differs from the rest, which are cleaned by flowCut"), "{w}");
+    assert_eq!(app.qc_mixed(&[0, 2]), None);
+    // a workspace opened again has the rules its populations say
+    app.qc = qc_view::State::new();
+    app.set_module(Module::Qc);
+    frame(&mut app, &ctx);
+    assert_eq!((app.qc.rule, app.qc.own.clone()), (2, vec![None, Some(4), None]));
+    // one Undo takes the population back in every file
+    app.do_undo(0);
+    assert!((0..3).all(|s| app.session.tree(s).find(&["QC pass"]).is_none()), "{}", app.status);
+}
+
+/// Scores, ticks and roles stay with their files when others are removed, and a file added later is listed.
+#[test]
+fn qc_choices_stay_with_their_files() {
+    let ctx = egui::Context::default();
+    let mut app = qc_run_app(&["a.fcs", "b.fcs", "c.fcs"]);
+    app.run_qc_screen();
+    app.qc.roles = vec![0, 1, 2];
+    app.qc.runs = vec![true, false, true];
+    app.qc.picked = Some(2);
+    frame(&mut app, &ctx);
+    let c = app.qc.scores.iter().find(|s| s.0 == 2).unwrap().1.score;
+    // another workspace with b and c only, then with a file more
+    let mut next = qc_run_app(&["x.fcs", "b.fcs", "c.fcs"]);
+    let (b, last) = (app.session.sample(1).clone(), app.session.sample(2).clone());
+    next.session = crate::session::Session::new();
+    [b, last].into_iter().for_each(|s| {
+        next.session.add_sample(s);
+    });
+    std::mem::swap(&mut app.session, &mut next.session);
+    frame(&mut app, &ctx);
+    assert_eq!((app.qc.roles.clone(), app.qc.runs.clone(), app.qc.picked), (vec![1, 2], vec![false, true], Some(1)));
+    assert_eq!(app.qc.scores.len(), 2);
+    assert_eq!(app.qc.scores.iter().find(|s| s.0 == 1).unwrap().1.score, c);
+    let extra = qc_run_app(&["d.fcs"]).session.sample(0).clone();
+    app.session.add_sample(extra);
+    frame(&mut app, &ctx);
+    assert_eq!((app.qc.scores.len(), app.qc.runs.clone()), (2, vec![false, true, true]), "a new file waits for its score and loses nobody else's");
+}
+
+/// Dragging along one chart zooms all of them, a double-click shows the whole run again.
+#[test]
+fn a_drag_on_a_run_chart_zooms_every_chart() {
+    let ctx = egui::Context::default();
+    let mut app = qc_run_app(&["a.fcs"]);
+    app.qc.view = qc_view::QcView::Cleaning;
+    app.qc.clean_method = 2;
+    until_idle(&mut app, &ctx);
+    let t = app.qc_cleaned(0, 2).unwrap().clone().unwrap();
+    let mut time = 10.0;
+    let mut go = |app: &mut App, events: Vec<egui::Event>, dt: f64| {
+        time += dt;
+        let o = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0))), time: Some(time), events, ..Default::default() }, |c| app.show(c));
+        o
+    };
+    // the flow-rate chart: found by its name on the left
+    let o = go(&mut app, vec![], 0.05);
+    let o = if o.shapes.is_empty() { go(&mut app, vec![], 0.05) } else { o };
+    let at = o.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "events / s" => Some(t.pos),
+        _ => None,
+    }).next().expect("the flow-rate chart");
+    let (a, b) = (at + egui::vec2(300.0, 40.0), at + egui::vec2(500.0, 40.0));
+    let press = |p: Pos2, down: bool| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() };
+    go(&mut app, vec![egui::Event::PointerMoved(a)], 0.05);
+    go(&mut app, vec![press(a, true)], 0.05);
+    go(&mut app, vec![egui::Event::PointerMoved(a + egui::vec2(60.0, 0.0))], 0.05);
+    go(&mut app, vec![egui::Event::PointerMoved(b)], 0.05);
+    go(&mut app, vec![press(b, false)], 0.05);
+    go(&mut app, vec![], 0.05);
+    let (x0, x1) = app.qc.runs_kept.span().expect("zoomed");
+    assert!(x0 > 0.5 && x1 > x0 + 1.0 && x1 < *t.trace.x.last().unwrap() - 0.5, "{x0} {x1}");
+    go(&mut app, vec![], 1.0);
+    for _ in 0..2 {
+        go(&mut app, vec![press(b, true)], 0.05);
+        go(&mut app, vec![press(b, false)], 0.05);
+    }
+    go(&mut app, vec![], 0.05);
+    assert_eq!(app.qc.runs_kept.span(), None, "the whole run again");
+}
+
+/// The chosen part of a segmented control has its whole outline drawn after every fill beside it.
+#[test]
+fn a_segmented_control_draws_its_choice_last() {
+    let ctx = egui::Context::default();
+    let draw = |on: usize| {
+        let mut o = None;
+        for _ in 0..2 {
+            o = Some(ctx.run(Default::default(), |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    super::panel_result::seg(ui, &[("Panel", ""), ("Spread", ""), ("Order list", "")], on);
+                });
+            }));
+        }
+        o.unwrap().shapes.into_iter().filter_map(|s| match s.shape {
+            egui::Shape::Rect(r) => Some(r),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    for on in 0..3 {
+        let r = draw(on);
+        let last = r.last().unwrap();
+        assert!(last.stroke.color == theme::accent() && last.fill == egui::Color32::TRANSPARENT, "{on}: the outline comes last");
+        let track = r.iter().find(|x| x.fill == theme::input() && x.rect.width() > last.rect.width() * 1.5).expect("one track under all");
+        assert!(track.rect.contains_rect(last.rect), "{on}");
+    }
+}
+
+/// Changing the sample and coming back brings the fit back; so does an earlier clustering after a newer one.
+#[test]
+fn a_fit_and_a_clustering_come_back() {
+    let ctx = egui::Context::default();
+    let mut app = qc_run_app(&["a.fcs", "b.fcs"]);
+    app.set_module(Module::Apoptosis);
+    frame(&mut app, &ctx);
+    (app.ana.annexin_channel, app.ana.pi_channel) = ("PE-A".into(), "FITC-A".into());
+    app.run_apoptosis();
+    let first = app.ana.apop.clone().expect(&app.status);
+    frame(&mut app, &ctx);
+    app.ana.sample = 1;
+    frame(&mut app, &ctx);
+    app.run_apoptosis();
+    let second = app.ana.apop.clone().expect(&app.status);
+    assert_ne!(first.0, second.0);
+    app.ana.sample = 0;
+    frame(&mut app, &ctx);
+    let back = app.ana.apop.clone().unwrap();
+    assert_eq!((back.0, back.1.quadrants.live), (first.0, first.1.quadrants.live), "the first sample's own numbers again");
+    // clusterings
+    app.set_module(Module::Clustering);
+    frame(&mut app, &ctx);
+    app.disc.per_sample = 300;
+    app.disc.cluster_method = crate::embed::ClusterMethod::KMeans;
+    let cluster = |app: &mut App, k: usize| {
+        app.disc.k = k;
+        app.disc_run_clustering();
+        let t0 = std::time::Instant::now();
+        while app.disc.is_busy() {
+            assert!(t0.elapsed().as_secs() < 60);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            frame(app, &ctx);
+        }
+        app.disc.clus.clone().expect(&app.status)
+    };
+    let four = cluster(&mut app, 4);
+    app.disc.names[0] = "Mine".into();
+    let seven = cluster(&mut app, 7);
+    assert_eq!((app.disc.shelf.len(), seven.n_clusters), (1, 7));
+    app.disc_bring_back(0);
+    assert_eq!(app.disc.clus.as_ref().unwrap().labels, four.labels);
+    assert_eq!(app.disc.names[0], "Mine", "with the names it had");
+    app.disc_bring_back(0);
+    assert_eq!(app.disc.clus.as_ref().unwrap().labels, seven.labels, "and back again");
+    frame(&mut app, &ctx);
+}
+
+/// Light and dark pictures of the QC views and of the Inspector on a gate (`SF_SNAPSHOT_DIR`).
+#[test]
+#[ignore]
+fn qc_and_inspector_pictures() {
+    let dir = sf_fcs::test_assets().join("Treg-exp01");
+    let file = dir.join("TREG_ZOMBIE AL700_003.fcs");
+    if !file.exists() {
+        eprintln!("SKIPPED: Treg-exp01 missing");
+        return;
+    }
+    let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
+    std::fs::create_dir_all(&out).unwrap();
+    for dark in [false, true] {
+        let ctx = egui::Context::default();
+        let mut snap = super::snapshot::Snapshotter::default();
+        let mut app = App::new();
+        app.theme_choice = if dark { theme::Choice::Dark } else { theme::Choice::Light };
+        app.load_files(&["TREG_ZOMBIE AL700_003.fcs", "TREG_G1-1_014.fcs", "TREG_G1-2_015.fcs", "TREG_G2-1_018.fcs"].iter().map(|f| dir.join(f)).collect::<Vec<_>>());
+        let mut t = 1.0;
+        let mut run = |app: &mut App, n: usize, at: Option<Pos2>, name: Option<&str>| {
+            let high = if name == Some("cleaning") { 2300 } else { 1200 };
+            for i in 0..n {
+                t += 0.05;
+                let events = at.map(egui::Event::PointerMoved).into_iter().collect();
+                // tall: the whole of a view on one picture
+                let o = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, high as f32))), time: Some(t), events, ..Default::default() }, |c| app.show(c));
+                snap.update(&o.textures_delta);
+                if let Some(name) = name.filter(|_| i + 1 == n) {
+                    super::snapshot::write_png(&out.join(format!("qc-{name}-{}.png", if dark { "dark" } else { "light" })), 1440, high, &snap.render(&ctx, &o, 1440, high)).unwrap();
+                }
+            }
+        };
+        let wait = |app: &mut App, run: &mut dyn FnMut(&mut App, usize, Option<Pos2>, Option<&str>)| {
+            run(app, 4, None, None);
+            while !app.qc_idle() {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                run(app, 1, None, None);
+            }
+        };
+        app.set_module(Module::Qc);
+        app.run_qc_screen();
+        app.qc.picked = Some(0);
+        wait(&mut app, &mut run);
+        run(&mut app, 6, Some(Pos2::new(800.0, 500.0)), Some("score"));
+        app.show_qc_cleaning("streamflow");
+        run(&mut app, 2, None, Some("cleaning-first"));
+        for m in [0, 1, 2, 3] {
+            app.qc.clean_method = m;
+            app.qc_clean_picked();
+        }
+        app.qc.clean_method = 1;
+        wait(&mut app, &mut run);
+        run(&mut app, 6, Some(Pos2::new(900.0, 250.0)), Some("cleaning"));
+        app.qc.view = qc_view::QcView::LeveyJennings;
+        for (runs, rcv) in [(vec![0, 1, 2, 3], false)] {
+            let ch: Vec<String> = ["FITC-A", "APC-A", "BV711-A"].iter().map(|c| c.to_string()).collect();
+            let r = app.lj_report(&runs, &[], &ch, rcv, 4);
+            app.qc_put_lj(&runs, rcv, 4, r);
+        }
+        run(&mut app, 4, Some(Pos2::new(700.0, 330.0)), Some("lj"));
+        app.set_module(Module::Workstation);
+        let root = app.open_tab(1, GateTree::ROOT).unwrap();
+        let cells = app.session.commit_shape(root, &Shape::Rect { x0: 50_000.0, x1: 240_000.0, y0: 10_000.0, y1: 200_000.0 }, "Cells").unwrap();
+        let w = app.open_tab(1, cells).unwrap();
+        let sub = app.session.commit_shape(w, &Shape::Rect { x0: 60_000.0, x1: 160_000.0, y0: 20_000.0, y1: 120_000.0 }, "Singlets").unwrap();
+        let _ = app.open_tab(1, sub).unwrap();
+        app.ws.options_open = true;
+        run(&mut app, 20, None, Some("inspector"));
     }
 }
 

@@ -506,45 +506,18 @@ impl App {
                     self.wall_inspector(ui, id, &w);
                     return;
                 }
-                theme::section(ui, "Active graph");
-                egui::Grid::new("insp").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Sample").color(theme::muted()));
-                    ui.label(self.session.samples()[w.sample].name.trim_end_matches(".fcs"));
-                    ui.end_row();
-                    ui.label(RichText::new("Population").color(theme::muted()));
-                    let path: Vec<String> = self.session.breadcrumb(w.sample, w.node).into_iter().map(|c| c.0).collect();
-                    ui.add(egui::Label::new(path.join(" ▸ ")).wrap());
-                    ui.end_row();
-                    ui.label(RichText::new("Plot").color(theme::muted()));
-                    ui.label(w.kind.label());
-                    ui.end_row();
-                    ui.label(RichText::new("X").color(theme::muted()));
-                    ui.label(self.session.channel_label(&w.x_chan));
-                    ui.end_row();
-                    if w.kind != PlotKind::Histogram {
-                        ui.label(RichText::new("Y").color(theme::muted()));
-                        ui.label(self.session.channel_label(&w.y_chan));
-                        ui.end_row();
-                    }
-                    // how precisely the counts are known: exact 95% intervals (Garwood for the count, Clopper-Pearson
-                    // for the share of the parent)
-                    let (events, of_parent) = population_precision(&mut self.session, w.sample, w.node);
-                    ui.label(RichText::new("Events").color(theme::muted()));
-                    ui.add(egui::Label::new(events).wrap()).on_hover_text("95% interval of the count if the tube were run again (exact Poisson, Garwood 1936), and its counting CV.");
-                    ui.end_row();
-                    if let Some(p) = of_parent {
-                        ui.label(RichText::new("% of parent").color(theme::muted()));
-                        ui.add(egui::Label::new(p).wrap()).on_hover_text("Exact 95% binomial interval (Clopper-Pearson 1934): how precisely this share is known from this many events.");
-                        ui.end_row();
-                    }
-                });
+                self.route_section(ui, &w);
                 self.trust_section(ui, w.sample, w.node);
                 self.share_section(ui, &w);
                 ui.add_space(6.0);
                 theme::section(ui, "Axes");
                 self.axes_editor(ui, id);
+                ui.add_space(4.0);
+                self.axis_ranges(ui, id, &w);
                 ui.add_space(6.0);
-                self.graph_options(ui, id, &w);
+                self.axis_numbers(ui, id, &w);
+                ui.add_space(6.0);
+                self.graph_sections(ui, id, &w);
             });
         });
     }
@@ -638,6 +611,71 @@ impl App {
                 self.go_to(s, n);
                 let text = format!("{} in {}.", self.pop_name(s, n), self.short_sample(s));
                 self.say(text);
+            }
+        }
+    }
+}
+
+impl App {
+    /// The population as the route of gates that leads to it: each step's cells and what it kept of the step before.
+    /// A step is also the way there: a click opens its graph.
+    fn route_section(&mut self, ui: &mut egui::Ui, w: &crate::session::GraphWindow) {
+        let steps: Vec<(String, sf_gating::NodeId)> = self.session.breadcrumb(w.sample, w.node);
+        let counts: Vec<usize> = steps.iter().map(|s| self.session.count(w.sample, s.1)).collect();
+        let all = counts.first().copied().unwrap_or(0).max(1);
+        let last = steps.len().saturating_sub(1);
+        theme::caption(ui, self.session.samples()[w.sample].name.trim_end_matches(".fcs").to_string());
+        ui.add_space(2.0);
+        let width = ui.available_width();
+        let mut go = None;
+        for (k, (name, node)) in steps.iter().enumerate() {
+            let here = k == last;
+            let (rect, r) = ui.allocate_exact_size(egui::vec2(width, 24.0), if here { Sense::hover() } else { Sense::click() });
+            let share = if k == 0 { None } else { Some(100.0 * counts[k] as f64 / counts[k - 1].max(1) as f64) };
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !here, name));
+            let p = ui.painter();
+            if !here && (r.hovered() || r.has_focus()) {
+                p.rect_filled(rect, 3.0, theme::hover());
+            }
+            let font = egui::FontId::proportional(if here { 14.0 } else { 12.5 });
+            let mono = egui::FontId::monospace(12.0);
+            let ink = if here { theme::text() } else { theme::muted() };
+            let y = rect.center().y - 2.0;
+            let pct = share.map_or(String::new(), |s| format!("{s:.1}%"));
+            p.text(egui::pos2(rect.right(), y), egui::Align2::RIGHT_CENTER, pct, mono.clone(), theme::text());
+            p.text(egui::pos2(rect.right() - 56.0, y), egui::Align2::RIGHT_CENTER, super::shell::thousands(counts[k]), mono, ink);
+            p.text(egui::pos2(rect.left() + 2.0, y), egui::Align2::LEFT_CENTER, theme::elide_middle(ui, name, &font, width - 128.0), font, ink);
+            // what is left of all events, drawn to size
+            let bar = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 3.0), rect.max);
+            p.rect_filled(bar, 1.0, theme::line());
+            let mut left = bar;
+            left.set_width((bar.width() * (counts[k] as f32 / all as f32)).max(if counts[k] > 0 { 1.0 } else { 0.0 }));
+            p.rect_filled(left, 1.0, if here { theme::accent() } else { theme::muted() });
+            let of_all = 100.0 * counts[k] as f64 / all as f64;
+            let r = r.on_hover_text(if here { format!("{name}: {of_all:.2}% of all events") } else { format!("{name}: {of_all:.2}% of all events. Click to open its graph.") });
+            if !here && r.clicked() {
+                go = Some(*node);
+            }
+        }
+        // how precisely the numbers are known: exact 95% intervals (Garwood for the count, Clopper-Pearson for the
+        // share of the parent)
+        ui.add_space(4.0);
+        let (events, of_parent) = population_precision(&mut self.session, w.sample, w.node);
+        egui::Grid::new("insp").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
+            let mut row = |k: &str, v: String, tip: &str| {
+                ui.label(RichText::new(k).size(12.0).color(theme::muted()));
+                ui.add(egui::Label::new(RichText::new(v).size(12.0)).wrap()).on_hover_text(tip);
+                ui.end_row();
+            };
+            row("Events", events, "95% interval of the count if the tube were run again (exact Poisson, Garwood 1936), and its counting CV.");
+            if let Some(p) = of_parent {
+                row("% of parent", p, "Exact 95% binomial interval (Clopper-Pearson 1934): how precisely this share is known from this many events.");
+                row("% of sample", format!("{:.2}%", 100.0 * counts[last] as f64 / all as f64), "Of all events in the file.");
+            }
+        });
+        if let Some(n) = go {
+            if let Err(e) = self.open_tab(w.sample, n) {
+                self.fail(e);
             }
         }
     }

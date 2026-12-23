@@ -231,8 +231,9 @@ impl App {
             "localmap" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Localmap),
             "trimap" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Trimap),
             "embedsom" => (self.disc.umap, self.disc.variant) = (true, MapVariant::EmbedSom),
+            "phate" => (self.disc.umap, self.disc.variant) = (true, MapVariant::Phate),
             "tsne" | "t-sne" => (self.disc.umap, self.disc.variant) = (false, MapVariant::Standard),
-            m => return Err(format!("method must be umap, densmap, pacmap, localmap, trimap, embedsom or tsne, not '{m}'")),
+            m => return Err(format!("method must be umap, densmap, pacmap, localmap, trimap, embedsom, phate or tsne, not '{m}'")),
         }
         if let Some(v) = num(input, "n_neighbors") {
             self.disc.n_neighbors = (v as usize).clamp(2, 200);
@@ -259,6 +260,7 @@ impl App {
             (true, MapVariant::Pacmap) => "PaCMAP".to_string(),
             (true, MapVariant::Localmap) => "LocalMAP".to_string(),
             (true, MapVariant::Trimap) => "TriMap (12 inliers x 4 outliers + 3 random triplets per event, 400 steps)".to_string(),
+            (true, MapVariant::Phate) => "PHATE (5 neighbours, decay 10, diffusion time chosen by the entropy knee)".to_string(),
             (true, MapVariant::EmbedSom) => "EmbedSOM (events placed between the positions of their 20 nearest nodes of a self-organizing map)".to_string(),
         };
         Ok(format!("Started {m} on {}. It runs in the background: call wait_for_job (repeat while it says running), then describe_clusters / view_map.", self.d_pool_text()))
@@ -279,15 +281,16 @@ impl App {
                 "flowpeaks" => ClusterMethod::FlowPeaks,
                 "immunoclust" => ClusterMethod::ImmunoClust,
                 "kmeans" => ClusterMethod::KMeans,
+                "tmix" | "tmixture" | "flowclust" => ClusterMethod::TMix,
                 "bayesian" | "gmm" | "dpgmm" => ClusterMethod::Bayesian,
                 "flowgrid" => ClusterMethod::FlowGrid,
-                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, bayesian, flowgrid, hdbscan, xshift, flowpeaks or immunoclust, not '{m}'")),
+                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, bayesian, flowgrid, hdbscan, xshift, flowpeaks, immunoclust or tmix, not '{m}'")),
             };
         }
         match input.get("k") {
             Some(v) if v.as_str() == Some("auto") => {
                 if self.disc.cluster_method != ClusterMethod::FlowSom {
-                    return Err("k \"auto\" is for flowsom (phenograph, leiden, hdbscan, xshift, flowpeaks, immunoclust and flowgrid find their own number; give kmeans and bayesian a number)".into());
+                    return Err("k \"auto\" is for flowsom (phenograph, leiden, hdbscan, xshift, flowpeaks, immunoclust and flowgrid find their own number; give kmeans, bayesian and tmix a number)".into());
                 }
                 self.disc.k_auto = true;
             }
@@ -894,10 +897,7 @@ impl App {
             }
             for (&c, n) in which.iter().zip(names) {
                 if let Some(s) = n.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    if self.disc.names.len() < k {
-                        self.disc_rename();
-                    }
-                    self.disc.names[c] = s.to_string();
+                    self.put_names(&[c], s);
                 }
             }
         }

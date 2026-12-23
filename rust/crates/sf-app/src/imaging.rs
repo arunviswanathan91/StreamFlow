@@ -851,24 +851,48 @@ impl ChannelDisplay {
     }
 }
 
+/// A channel's display range, shared by every picture on the page so that they stay comparable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Range {
+    pub lo: f32,
+    pub hi: f32,
+    /// Full brightness above a picture's own background (its rim: the cell sits in the middle).
+    pub above: f32,
+}
+
+/// The background of one picture: the median of its rim.
+fn ground(p: &Plane) -> f32 {
+    let last = p.px.len().saturating_sub(p.w);
+    let mut rim: Vec<f32> = (0..p.px.len()).filter(|&i| i % p.w == 0 || i % p.w == p.w - 1 || i < p.w || i >= last).map(|i| p.px[i]).filter(|v| v.is_finite()).collect();
+    rim.sort_by(f32::total_cmp);
+    rim.get(rim.len() / 2).copied().unwrap_or(0.0)
+}
+
 /// The display range of each channel over a set of images: from the 0.5th to the 99.5th percentile of their
-/// pixels (one hot pixel cannot darken the rest).
-pub fn auto_ranges(imgs: &[&EventImage], n_channels: usize) -> Vec<(f32, f32)> {
+/// pixels (one hot pixel cannot darken the rest), and the same above each picture's own background, which can differ
+/// from picture to picture. A channel that holds only the camera's noise is not stretched to full brightness.
+pub fn auto_ranges(imgs: &[&EventImage], n_channels: usize) -> Vec<Range> {
     (0..n_channels)
         .map(|c| {
-            let mut v: Vec<f32> = imgs.iter().filter_map(|i| i.planes.get(c)).flat_map(|p| p.px.iter().copied().filter(|x| x.is_finite())).collect();
-            if v.is_empty() {
-                return (0.0, 1.0);
-            }
+            let planes: Vec<(&Plane, f32)> = imgs.iter().filter_map(|i| i.planes.get(c)).filter(|p| p.w > 0 && !p.px.is_empty()).map(|p| (p, ground(p))).collect();
             // a cap on the work for large pages: every k-th pixel
-            if v.len() > 400_000 {
-                let k = v.len() / 400_000 + 1;
-                v = v.into_iter().step_by(k).collect();
+            let step = planes.iter().map(|p| p.0.px.len()).sum::<usize>() / 400_000 + 1;
+            let sorted = |own: bool| {
+                let mut v: Vec<f32> = planes.iter().flat_map(|&(p, g)| p.px.iter().map(move |v| if own { v - g } else { *v })).filter(|x| x.is_finite()).step_by(step).collect();
+                v.sort_by(f32::total_cmp);
+                v
+            };
+            let q = |v: &[f32], p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+            let v = sorted(false);
+            if v.is_empty() {
+                return Range { lo: 0.0, hi: 1.0, above: 1.0 };
             }
-            v.sort_by(f32::total_cmp);
-            let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-            let (lo, hi) = (q(0.005), q(0.995));
-            (lo, if hi > lo { hi } else { lo + 1.0 })
+            let (lo, hi, bright) = (q(&v, 0.005), q(&v, 0.995), q(&sorted(true), 0.995));
+            let mut off: Vec<f32> = planes.iter().flat_map(|&(p, g)| (0..p.px.len()).filter(|&i| i % p.w == 0 || i % p.w == p.w - 1).map(move |i| (p.px[i] - g).abs())).filter(|x| x.is_finite()).collect();
+            off.sort_by(f32::total_cmp);
+            let noise = 1.4826 * off.get(off.len() / 2).copied().unwrap_or(0.0);
+            let above = bright.max(10.0 * noise);
+            Range { lo, hi: if hi > lo { hi } else { lo + 1.0 }, above: if above > 0.0 { above } else { 1.0 } }
         })
         .collect()
 }
@@ -893,16 +917,19 @@ fn smooth3(p: &Plane) -> Vec<f32> {
         .collect()
 }
 
-/// One channel's display level in 0..1 at every pixel.
-fn levels(p: &Plane, d: &ChannelDisplay, range: (f32, f32)) -> Vec<f32> {
+/// One channel's display level in 0..1 at every pixel. In an overlay a coloured channel is light from the cell, so
+/// black is this picture's own background; a white or grey one, and any channel shown alone, keeps its whole range
+/// (brightfield is darker than its background in places).
+fn levels(p: &Plane, d: &ChannelDisplay, range: Range, overlay: bool) -> Vec<f32> {
     let src = if d.smooth { smooth3(p) } else { p.px.clone() };
-    let (lo, hi) = range;
+    let [r, g, b] = d.colour;
+    let (lo, hi) = if overlay && !(r == g && g == b) { let z = ground(p); (z, z + range.above) } else { (range.lo, range.hi) };
     let g = if d.gamma > 0.0 { 1.0 / d.gamma } else { 1.0 };
     src.iter().map(|&v| (((v - lo) / (hi - lo)) * d.exposure).clamp(0.0, 1.0).powf(g)).collect()
 }
 
 /// One event as a picture: all channels overlaid, then each channel alone, in one row: `(w, h, rgba)`.
-pub fn event_strip(img: &EventImage, disp: &[ChannelDisplay], ranges: &[(f32, f32)], tile: usize) -> (usize, usize, Vec<u8>) {
+pub fn event_strip(img: &EventImage, disp: &[ChannelDisplay], ranges: &[Range], tile: usize) -> (usize, usize, Vec<u8>) {
     let n = img.planes.len();
     let gap = 2;
     let w = (n + 1) * tile + (n + 2) * gap;
@@ -927,7 +954,7 @@ pub fn event_strip(img: &EventImage, disp: &[ChannelDisplay], ranges: &[(f32, f3
 /// Draw `planes` (composite of the shown channels, or one channel when `only` is set) into an RGBA `size x size`
 /// square of `out` (`stride` pixels per row) at `(ox, oy)`, scaled to fit with its aspect kept, on black.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_image(out: &mut [u8], stride: usize, ox: usize, oy: usize, size: usize, img: &EventImage, disp: &[ChannelDisplay], ranges: &[(f32, f32)], only: Option<usize>) {
+pub fn draw_image(out: &mut [u8], stride: usize, ox: usize, oy: usize, size: usize, img: &EventImage, disp: &[ChannelDisplay], ranges: &[Range], only: Option<usize>) {
     let Some(p0) = img.planes.first() else { return };
     let (w, h) = (p0.w, p0.h);
     let scale = size as f32 / w.max(h) as f32;
@@ -941,7 +968,7 @@ pub fn draw_image(out: &mut [u8], stride: usize, ox: usize, oy: usize, size: usi
         .iter()
         .filter_map(|&c| {
             let d = disp.get(c).cloned().unwrap_or(ChannelDisplay { show: true, colour: PALETTE[c % 8], exposure: 1.0, gamma: 1.0, smooth: false });
-            Some((c, levels(img.planes.get(c)?, &d, ranges.get(c).copied().unwrap_or((0.0, 1.0)))))
+            Some((c, levels(img.planes.get(c)?, &d, ranges.get(c).copied().unwrap_or(Range { lo: 0.0, hi: 1.0, above: 1.0 }), only.is_none())))
         })
         .collect();
     for ty in 0..dh {
@@ -1030,7 +1057,7 @@ pub enum WallMode {
 
 /// A page of the wall as an RGBA picture: `(width, height, pixels)`. `cells` are the page's events in order
 /// (`None` = an event with no image, drawn as an empty square); `labels` are burnt into each cell when given.
-pub fn render_page(cells: &[(usize, Option<Arc<EventImage>>)], cols: usize, tile: usize, mode: WallMode, disp: &[ChannelDisplay], ranges: &[(f32, f32)], labels: bool) -> (usize, usize, Vec<u8>) {
+pub fn render_page(cells: &[(usize, Option<Arc<EventImage>>)], cols: usize, tile: usize, mode: WallMode, disp: &[ChannelDisplay], ranges: &[Range], labels: bool) -> (usize, usize, Vec<u8>) {
     let gap = 2;
     let shown: Vec<usize> = (0..disp.len()).filter(|&c| disp[c].show).collect();
     let per = if mode == WallMode::Channels { shown.len().max(1) } else { 1 };
@@ -1317,6 +1344,8 @@ mod tests {
         d
     }
 
+    const TEN: Range = Range { lo: 0.0, hi: 10.0, above: 10.0 };
+
     #[test]
     fn file_names_give_the_image_number_and_the_channel() {
         assert_eq!(parse_name("00000123.tiff"), (Some(123), None));
@@ -1500,22 +1529,23 @@ mod tests {
         sort_rows(&mut b, &WallSort::Random { seed: 9 }, &s);
         assert_eq!(a, b, "the same seed gives the same order");
         assert_ne!(a, (0..50).collect::<Vec<_>>());
-        // a 2-channel image: channel 0 bright everywhere, channel 1 dark: composite in channel 0's colour only
-        let img = Arc::new(EventImage { planes: vec![Plane::new(4, 4, vec![10.0; 16]).unwrap(), Plane::new(4, 4, vec![0.0; 16]).unwrap()] });
+        // a 2-channel image: channel 0 a bright cell on a dark background, channel 1 dark: composite in channel 0's colour only
+        let cell = (0..16).map(|i| if [5, 6, 9, 10].contains(&i) { 10.0 } else { 0.0 }).collect();
+        let img = Arc::new(EventImage { planes: vec![Plane::new(4, 4, cell).unwrap(), Plane::new(4, 4, vec![0.0; 16]).unwrap()] });
         let mut disp = ChannelDisplay::defaults(2);
         disp[0].colour = [255, 0, 0];
-        let (w, h, px) = render_page(&[(5, Some(img.clone())), (6, None)], 2, 8, WallMode::Composite, &disp, &[(0.0, 10.0), (0.0, 10.0)], false);
+        let (w, h, px) = render_page(&[(5, Some(img.clone())), (6, None)], 2, 8, WallMode::Composite, &disp, &[TEN; 2], false);
         assert_eq!((w, h), (2 * 8 + 3 * 2, 8 + 2 * 2));
         let at = |x: usize, y: usize| &px[(y * w + x) * 4..(y * w + x) * 4 + 4];
         assert_eq!(at(2 + 4, 2 + 4), &[255, 0, 0, 255], "red composite");
         assert_eq!(at(2 + 8 + 2 + 4, 2 + 4), &[0, 0, 0, 255], "no image: an empty square");
         // channel mode: two squares per event
-        let (w2, _, _) = render_page(&[(5, Some(img))], 1, 8, WallMode::Channels, &disp, &[(0.0, 10.0), (0.0, 10.0)], true);
+        let (w2, _, _) = render_page(&[(5, Some(img))], 1, 8, WallMode::Channels, &disp, &[TEN; 2], true);
         assert_eq!(w2, 2 * 8 + 2 + 2 * 2);
         // exposure and gamma act on the display only
         let p = Plane::new(1, 1, vec![2.5]).unwrap();
         let d = ChannelDisplay { show: true, colour: [255; 3], exposure: 2.0, gamma: 2.0, smooth: false };
-        assert!((levels(&p, &d, (0.0, 10.0))[0] - 0.5f32.powf(0.5)).abs() < 1e-6);
+        assert!((levels(&p, &d, TEN, false)[0] - 0.5f32.powf(0.5)).abs() < 1e-6);
     }
 
     #[test]
@@ -1543,6 +1573,36 @@ mod tests {
 
     /// Reads the Hennig example TIFFs if they are on this machine (local check only: they are not licensed for the
     /// repository and are never copied into it).
+    /// In an overlay each picture's own background is black for a coloured channel, noise alone stays dark, and a
+    /// white channel (brightfield) keeps its dark parts.
+    #[test]
+    fn a_background_or_noise_is_not_stretched_to_full_brightness() {
+        let mut rng = sf_core::rng::Rng::new(4);
+        let side = 40;
+        let mut plane = |ground: f32, cell: f32| Plane { w: side, h: side, px: (0..side * side).map(|i| {
+            let (x, y) = ((i % side) as f32 - 19.5, (i / side) as f32 - 19.5);
+            let noise = (0..12).map(|_| rng.next_f64()).sum::<f64>() as f32 - 6.0;
+            ground + 3.0 * noise + if x * x + y * y < 100.0 { cell } else { 0.0 }
+        }).collect() };
+        // the second picture's camera offset is half as high as the first one's cell
+        let a = EventImage { planes: vec![plane(100.0, 0.0), plane(100.0, 400.0), plane(100.0, -60.0)] };
+        let b = EventImage { planes: vec![plane(100.0, 0.0), plane(300.0, 400.0), plane(100.0, -60.0)] };
+        let r = auto_ranges(&[&a, &b], 3);
+        let look = |colour| ChannelDisplay { show: true, colour, exposure: 1.0, gamma: 1.0, smooth: false };
+        let level = |img: &EventImage, c: usize, colour| {
+            let l = levels(&img.planes[c], &look(colour), r[c], true);
+            (l[5 * side + 5], l[20 * side + 20])
+        };
+        let (green, white) = ([0, 255, 0], [255, 255, 255]);
+        assert!(levels(&a.planes[0], &look(green), r[0], true).iter().sum::<f32>() / 1600.0 < 0.1, "noise alone stays dark");
+        for img in [&a, &b] {
+            let (out, cell) = level(img, 1, green);
+            assert!(out < 0.05 && cell > 0.9, "{out} {cell}");
+            let (out, cell) = level(img, 2, white);
+            assert!(out > 0.6 && cell < 0.4, "the cell is darker than its background: {out} {cell}");
+        }
+    }
+
     #[test]
     #[ignore]
     fn the_local_hennig_example_tiffs_decode() {

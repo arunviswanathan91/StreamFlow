@@ -93,3 +93,8 @@ pub mod trex;
 pub mod trimap;
 pub mod transforms;
 pub mod umap;
+pub mod cancel;
+pub mod combat;
+pub mod cluster_combat;
+pub mod tmix;
+pub mod phate;

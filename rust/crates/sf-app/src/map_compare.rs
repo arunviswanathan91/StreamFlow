@@ -196,7 +196,7 @@ pub fn point_cross_entropy(emb: &Embedding) -> Result<PointCe, String> {
             let method = format!("UMAP fuzzy point cross entropy (Roca et al. 2023){dens}, {n_neighbors} neighbours, min_dist {min_dist}");
             Ok(PointCe { ce: ce::umap_point_cross_entropy(&g, &emb.xy, 2, a, b)?, method })
         }
-        Method::Pacmap { .. } | Method::Trimap | Method::EmbedSom => Err(format!(
+        Method::Pacmap { .. } | Method::Trimap | Method::EmbedSom | Method::Phate => Err(format!(
             "point cross entropy is defined for the affinities of t-SNE and UMAP maps; this map is {}, which has none: make a UMAP or t-SNE map to compare groups by cross entropy (inside_clusters and changed_regions work on any map)",
             input.request.method.label()
         )),

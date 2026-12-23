@@ -950,6 +950,18 @@ impl Session {
         }
     }
 
+    /// How an index-set population was made ("qc: PeacoQC", "cluster: whole files"), if it says.
+    pub fn node_made(&self, sample: usize, node: NodeId) -> Option<&str> {
+        self.states.get(sample)?.meta.get(&node)?.made.as_deref()
+    }
+
+    /// Note how a population was made. Part of the step that made it: no undo step of its own.
+    pub fn set_node_made(&mut self, sample: usize, node: NodeId, made: Option<String>) {
+        if let Some(st) = self.states.get_mut(sample) {
+            st.meta.entry(node).or_default().made = made;
+        }
+    }
+
     /// The gate of a population, if it is a real gate (not the root, a Boolean or a quadrant sector).
     pub fn gate_of(&self, sample: usize, node: NodeId) -> Option<sf_gating::Gate> {
         match self.states.get(sample)?.tree.kind(node) {
@@ -1263,6 +1275,8 @@ impl Session {
         };
         match r {
             Ok(n) => {
+                // other events now: what the note said about the old ones no longer holds
+                self.set_node_made(sample, n, None);
                 self.touch(sample);
                 Ok(n)
             }
@@ -1290,7 +1304,10 @@ impl Session {
                 None => self.states[sample].tree.replace_gate(parent, &name, gate),
             };
             match made {
-                Ok(n) => ids.push(n),
+                Ok(n) => {
+                    self.set_node_made(sample, n, None);
+                    ids.push(n);
+                }
                 Err(e) => {
                     // the populations placed before this one are taken back too: all or none
                     self.roll_back(&[sample]);
@@ -1503,8 +1520,24 @@ impl Session {
     /// Returns notes (events left unchanged, samples that could not be normalised).
     pub fn set_normalization(&mut self, setup: crate::batch_norm::NormSetup) -> Vec<String> {
         let mut notes = Vec::new();
+        let mut together = None;
+        if let crate::batch_norm::How::Combat { .. } = setup.how {
+            match setup.combat_columns(&self.samples) {
+                Ok((cols, n)) => {
+                    notes.extend(n);
+                    together = Some(cols.into_iter().collect::<std::collections::BTreeMap<_, _>>());
+                }
+                Err(e) => {
+                    self.clear_normalization();
+                    return vec![format!("not normalised: {e}")];
+                }
+            }
+        }
         for i in 0..self.samples.len() {
-            let res = setup.columns_for(&self.samples[i]);
+            let res = match &mut together {
+                Some(t) => Ok(t.remove(&i).map(|c| (setup.channels.iter().map(|ch| format!("{}{ch}", crate::batch_norm::NORM_PREFIX)).collect(), c, Vec::new()))),
+                None => setup.columns_for(&self.samples[i]),
+            };
             match res {
                 Ok(Some((names, cols, n))) => {
                     let ranges: Vec<f64> = setup.channels.iter().map(|c| self.samples[i].channel_index(c).map_or(262_144.0, |k| self.samples[i].ranges[k])).collect();

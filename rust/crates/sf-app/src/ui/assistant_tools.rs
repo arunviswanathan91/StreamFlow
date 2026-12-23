@@ -264,6 +264,8 @@ impl App {
             "get_gating_tree" => self.t_tree(input).and_then(|t| Ok(ToolOutput::ok(t).with_data(self.tree_data(input)?))),
             "view_plot" => self.t_view(input),
             "channel_summary" => self.t_channels(input).map(ToolOutput::ok),
+            // a gate on All Events by mistake is worse than an error
+            "create_gate" if input.get("population").is_some() && input.get("parent").is_none() => Err("create_gate takes the population to gate inside as 'parent', not 'population': nothing was made".into()),
             "create_gate" => self.t_create(input).map(ToolOutput::ok),
             "edit_gate" => self.t_edit(input).map(ToolOutput::ok),
             "rename_population" => self.t_rename(input).map(ToolOutput::ok),

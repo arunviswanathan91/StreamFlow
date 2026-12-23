@@ -84,6 +84,13 @@ fn fmt_p(p: f64) -> String {
     if p < 1e-4 { format!("{p:.1e}") } else { format!("{p:.4}") }
 }
 
+/// `normalize_batches`' methods: its name, the screen's, and when it fits.
+const NORM_METHODS: [(&str, &str, &str); 3] = [
+    ("quantile", "Quantile splines", "CytoNorm: each channel's distribution is mapped onto the batches' mean. Best with a reference control in every batch."),
+    ("cluster_combat", "ComBat in similar cells", "cyCombine: similar cells of all batches are corrected together. Needs no reference control. Corrects every event, so large files take a while."),
+    ("combat", "ComBat on all cells", "Only sound when every batch holds the same mix of cell types."),
+];
+
 impl App {
     /// The Stats Comparison groups of `sel` as compare_groups takes them, when at least two groups have samples.
     fn batch_groups(&self, sel: &[usize]) -> Option<Json> {
@@ -131,11 +138,15 @@ impl App {
         });
     }
 
-    /// "Normalise batches…": normalize_batches on the same batches and population (Norm- channels next to the originals).
+    /// "Normalise batches": normalize_batches on the same batches and population (Norm- channels next to the originals).
     pub(super) fn run_normalise_batches(&mut self) {
         let sel = self.xs_selected();
         let batches = crate::fcs_diag::run_batches(self.session.samples(), &sel);
-        let input = Json::obj().with("batches", Self::batches_json(&batches)).with("population", self.batch_population_json());
+        let m = NORM_METHODS[self.xs.norm_method].0;
+        let mut input = Json::obj().with("batches", Self::batches_json(&batches)).with("population", self.batch_population_json()).with("method", Json::Str(m.into()));
+        if let Some(g) = self.batch_groups(&sel).filter(|_| m != "quantile") {
+            input = input.with("condition", g);
+        }
         self.run_busy("Normalising batches…", move |app| {
             let out = app.run_tool("normalize_batches", &input);
             app.status = if out.is_error { format!("Cannot normalise: {}", out.text) } else { out.text.lines().next().unwrap_or_default().to_string() };
@@ -205,7 +216,7 @@ impl App {
                             theme::pill(ui, theme::Pill::Ok, "One batch");
                             theme::caption(ui, format!("every tube: {}", batches[0].0));
                         });
-                        ui.add_enabled(false, egui::Button::new("Normalise batches…").small()).on_disabled_hover_text("Needs two or more batches (run day, plate or site)");
+                        ui.add_enabled(false, egui::Button::new("Normalise batches").small()).on_disabled_hover_text("Needs two or more batches (run day, plate or site)");
                     }
                     n => {
                         ui.horizontal(|ui| {
@@ -220,10 +231,21 @@ impl App {
                             if ui.add_enabled(!busy, egui::Button::new(if have { "Check again" } else { "Check batches" })).on_hover_text("check_batches: each batch's medians against the other batches' Tukey fences and its distribution distance to the others (CytoBatchFlagR)").clicked() {
                                 self.run_check_batches();
                             }
-                            if ui.add_enabled(!busy, egui::Button::new("Normalise batches…")).on_hover_text("normalize_batches: per-channel quantile splines (CytoNorm) add Norm- channels next to the originals").clicked() {
+                            if ui.add_enabled(!busy, egui::Button::new("Normalise batches")).on_hover_text("normalize_batches: adds Norm- channels next to the originals, which stay as they are").clicked() {
                                 self.run_normalise_batches();
                             }
+                            theme::combo("xs_norm_method").width(190.0).selected_text(NORM_METHODS[self.xs.norm_method].1).show_ui(ui, |ui| {
+                                for (i, m) in NORM_METHODS.iter().enumerate() {
+                                    if ui.selectable_label(self.xs.norm_method == i, m.1).on_hover_text(m.2).clicked() {
+                                        self.xs.norm_method = i;
+                                    }
+                                }
+                            });
                         });
+                        theme::caption(ui, NORM_METHODS[self.xs.norm_method].2);
+                        if self.xs.norm_method > 0 && self.batch_groups(&sel).is_none() {
+                            super::qc_rule::warning(ui, "No groups are set in Stats Comparison, so a real difference between the batches is corrected away too. Set them first to protect it.");
+                        }
                         match self.xs.batch.as_ref() {
                             None => theme::caption(ui, "Not checked yet."),
                             Some(r) if r.batches != batches || r.population != population => {

@@ -637,90 +637,137 @@ impl App {
         }
     }
 
+    /// The options of a graph that has them beside itself (the Inspector shows the same parts under its own head).
     pub(super) fn graph_options(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
-        {
-            ui.label(RichText::new("Plot options").strong().size(15.0));
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new("Population").default_open(true).show(ui, |ui| {
-                let s = self.session.sample(w.sample);
-                let (xi, yi) = (s.channel_index(&w.x_chan), s.channel_index(&w.y_chan));
-                let version = self.session.version(w.sample);
-                let key = hash_of((version, w.node, &w.x_chan, &w.y_chan, self.session.fmo(&w.x_chan).map(|f| f.level.to_bits()), self.session.fmo(&w.y_chan).map(|f| f.level.to_bits())));
-                let cached = self.ws.graphs.get(&id).and_then(|g| g.summary.as_ref()).filter(|(k, _)| *k == key).map(|(_, v)| v.clone());
-                let rows = match cached {
-                    Some(r) => r,
-                    None => {
-                        let total = self.session.samples()[w.sample].n_events.max(1);
-                        let c = self.session.count(w.sample, w.node);
-                        let parent = self.session.tree(w.sample).parent(w.node).ok().flatten().map(|p| self.session.count(w.sample, p)).unwrap_or(total).max(1);
-                        let mut rows = vec![("Events".to_string(), format!("{c}")), ("% of parent".to_string(), format!("{:.2}", 100.0 * c as f64 / parent as f64)), ("% of sample".to_string(), format!("{:.2}", 100.0 * c as f64 / total as f64))];
-                        for (chan, idx) in [(&w.x_chan, xi), (&w.y_chan, yi)] {
-                            if idx.is_some() && !(chan == &w.y_chan && w.kind == PlotKind::Histogram) {
-                                if let Ok(vals) = self.session.population_values(w.sample, w.node, chan) {
-                                    if !vals.is_empty() {
-                                        rows.push((format!("{chan} median"), format!("{:.1}", stats::median(&vals))));
-                                        rows.push((format!("{chan} mean"), format!("{:.1}", stats::mean(&vals))));
-                                        rows.push((format!("{chan} CV %"), format!("{:.1}", stats::cv(&vals))));
-                                        if let Some(frac) = self.session.fraction_above_fmo(w.sample, w.node, chan) {
-                                            rows.push((format!("{chan} ≥ FMO"), format!("{:.2} %", 100.0 * frac)));
-                                        }
-                                    }
+        ui.label(RichText::new("Plot options").strong().size(15.0));
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Population").default_open(true).show(ui, |ui| {
+            let (total, c) = (self.session.sample(w.sample).n_events.max(1), self.session.count(w.sample, w.node));
+            let parent = self.session.tree(w.sample).parent(w.node).ok().flatten().map(|p| self.session.count(w.sample, p)).unwrap_or(total).max(1);
+            egui::Grid::new(("g_pop", id)).num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
+                for (k, v) in [("Events", format!("{c}")), ("% of parent", format!("{:.2}", 100.0 * c as f64 / parent as f64)), ("% of sample", format!("{:.2}", 100.0 * c as f64 / total as f64))] {
+                    ui.label(RichText::new(k).color(theme::muted()).size(12.0));
+                    ui.label(RichText::new(v).monospace().size(12.0));
+                    ui.end_row();
+                }
+            });
+            self.axis_numbers(ui, id, w);
+        });
+        egui::CollapsingHeader::new("View").default_open(true).show(ui, |ui| self.axis_ranges(ui, id, w));
+        self.graph_sections(ui, id, w);
+    }
+
+    /// Median, mean, CV and the share above the FMO line, a column per axis.
+    pub(super) fn axis_numbers(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
+        let s = self.session.sample(w.sample);
+        let (xi, yi) = (s.channel_index(&w.x_chan), s.channel_index(&w.y_chan));
+        let version = self.session.version(w.sample);
+        let key = hash_of((version, w.node, &w.x_chan, &w.y_chan, self.session.fmo(&w.x_chan).map(|f| f.level.to_bits()), self.session.fmo(&w.y_chan).map(|f| f.level.to_bits())));
+        let cached = self.ws.graphs.get(&id).and_then(|g| g.summary.as_ref()).filter(|(k, _)| *k == key).map(|(_, v)| v.clone());
+        let rows = match cached {
+            Some(r) => r,
+            None => {
+                let mut rows = Vec::new();
+                for (chan, idx) in [(&w.x_chan, xi), (&w.y_chan, yi)] {
+                    if idx.is_some() && !(chan == &w.y_chan && w.kind == PlotKind::Histogram) {
+                        if let Ok(vals) = self.session.population_values(w.sample, w.node, chan) {
+                            if !vals.is_empty() {
+                                rows.push((format!("{chan} median"), format!("{:.1}", stats::median(&vals))));
+                                rows.push((format!("{chan} mean"), format!("{:.1}", stats::mean(&vals))));
+                                rows.push((format!("{chan} CV %"), format!("{:.1}", stats::cv(&vals))));
+                                if let Some(frac) = self.session.fraction_above_fmo(w.sample, w.node, chan) {
+                                    rows.push((format!("{chan} ≥ FMO"), format!("{:.2} %", 100.0 * frac)));
                                 }
                             }
                         }
-                        if let Some(g) = self.ws.graphs.get_mut(&id) {
-                            g.summary = Some((key, rows.clone()));
-                        }
-                        rows
                     }
-                };
-                egui::Grid::new(("g_pop", id)).num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
-                    for (k, v) in rows {
-                        ui.label(RichText::new(k).color(theme::muted()).size(12.0));
-                        ui.label(RichText::new(v).monospace().size(12.0));
-                        ui.end_row();
-                    }
-                });
-            });
-            egui::CollapsingHeader::new("View").default_open(true).show(ui, |ui| {
+                }
                 if let Some(g) = self.ws.graphs.get_mut(&id) {
-                    if let Some(r) = g.range.as_mut() {
-                        for (label, scale, lo, hi) in [("X", &w.x_scale, &mut r.x0, &mut r.x1), ("Y", &w.y_scale, &mut r.y0, &mut r.y1)] {
-                            if label == "Y" && w.kind == PlotKind::Histogram {
-                                continue;
+                    g.summary = Some((key, rows.clone()));
+                }
+                rows
+            }
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let chans: Vec<String> = [&w.x_chan, &w.y_chan].into_iter().take(if w.kind == PlotKind::Histogram || w.x_chan == w.y_chan { 1 } else { 2 }).cloned().collect();
+        egui::Grid::new(("g_axis", id)).num_columns(1 + chans.len()).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+            ui.label("");
+            for c in &chans {
+                let full = self.session.channel_label(c);
+                let short = theme::elide_middle(ui, &full, &egui::FontId::proportional(12.0), 96.0);
+                ui.label(RichText::new(short).color(theme::muted()).size(12.0)).on_hover_text(full);
+            }
+            ui.end_row();
+            for what in ["median", "mean", "CV %", "≥ FMO"] {
+                let cells: Vec<Option<&String>> = chans.iter().map(|c| rows.iter().find(|r| r.0 == format!("{c} {what}")).map(|r| &r.1)).collect();
+                if cells.iter().all(|c| c.is_none()) {
+                    continue;
+                }
+                ui.label(RichText::new(match what { "median" => "Median", "mean" => "Mean", w => w }).color(theme::muted()).size(12.0));
+                for v in cells {
+                    ui.label(RichText::new(v.map_or("—", |v| v.as_str())).monospace().size(12.0));
+                }
+                ui.end_row();
+            }
+        });
+    }
+
+    /// The part of the axes shown, in the data's own numbers.
+    pub(super) fn axis_ranges(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
+        if let Some(g) = self.ws.graphs.get_mut(&id) {
+            if let Some(r) = g.range.as_mut() {
+                for (label, scale, lo, hi) in [("X", &w.x_scale, &mut r.x0, &mut r.x1), ("Y", &w.y_scale, &mut r.y0, &mut r.y1)] {
+                    if label == "Y" && w.kind == PlotKind::Histogram {
+                        continue;
+                    }
+                    if let Ok(t) = scale.build() {
+                        let (mut a, mut b) = (t.inverse(*lo), t.inverse(*hi));
+                        ui.label(RichText::new(format!("{label} range (data units)")).size(12.0).color(theme::muted()));
+                        let speed = ((b - a).abs() / 200.0).max(1e-9);
+                        ui.horizontal(|ui| {
+                            let ra = ui.add(egui::DragValue::new(&mut a).speed(speed));
+                            ui.label("to");
+                            let rb = ui.add(egui::DragValue::new(&mut b).speed(speed));
+                            if ra.changed() || rb.changed() {
+                                let (na, nb) = (t.forward(a), t.forward(b));
+                                if na.is_finite() && nb.is_finite() && nb > na {
+                                    *lo = na;
+                                    *hi = nb;
+                                }
                             }
-                            if let Ok(t) = scale.build() {
-                                let (mut a, mut b) = (t.inverse(*lo), t.inverse(*hi));
-                                ui.label(RichText::new(format!("{label} range (data units)")).size(12.0).color(theme::muted()));
-                                let speed = ((b - a).abs() / 200.0).max(1e-9);
-                                ui.horizontal(|ui| {
-                                    let ra = ui.add(egui::DragValue::new(&mut a).speed(speed));
-                                    ui.label("to");
-                                    let rb = ui.add(egui::DragValue::new(&mut b).speed(speed));
-                                    if ra.changed() || rb.changed() {
-                                        let (na, nb) = (t.forward(a), t.forward(b));
-                                        if na.is_finite() && nb.is_finite() && nb > na {
-                                            *lo = na;
-                                            *hi = nb;
-                                        }
-                                    }
-                                });
-                            }
-                        }
+                        });
                     }
                 }
-                if ui.button("Fit to population").clicked() {
-                    if let Some(g) = self.ws.graphs.get_mut(&id) {
-                        g.refit = true;
-                    }
-                }
-            });
-            egui::CollapsingHeader::new("Plot style").default_open(true).show(ui, |ui| {
+            }
+        }
+        if ui.button("Fit to population").clicked() {
+            if let Some(g) = self.ws.graphs.get_mut(&id) {
+                g.refit = true;
+            }
+        }
+    }
+
+    /// The foldable parts: each says in its title what it is set to, so a folded one can be read without opening it.
+    pub(super) fn graph_sections(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
+        let title = |what: &str, state: String| if state.is_empty() { what.to_string() } else { format!("{what} · {state}") };
+        let g = self.ws.graphs.get(&id);
+        let backgate = g.and_then(|g| g.backgate.as_ref()).and_then(|p| p.last().cloned()).unwrap_or_default();
+        let intercept = if g.is_some_and(|g| g.intercept.is_some()) { "shown".to_string() } else { String::new() };
+        let gates = g.map_or(String::new(), |g| [(g.style.labels, "names"), (g.style.freqs, "frequencies"), (g.style.medians, "medians"), (g.style.fill, "tint")].iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(", "));
+        let fmo = match self.session.fmo_all().len() {
+            0 => String::new(),
+            n => format!("{n} set"),
+        };
+        let comp = self.session.sample(w.sample).comp.as_ref().map_or("none".to_string(), |c| c.source.clone());
+        {
+            egui::CollapsingHeader::new(title("Plot style", w.kind.label().to_string())).id_salt("opt_style").default_open(true).show(ui, |ui| {
                 if let Some(g) = self.ws.graphs.get_mut(&id) {
                     super::plot_style_ui::plot_style_controls(ui, w.kind, &mut g.plot, "gw_style");
                 }
             });
-            egui::CollapsingHeader::new("Gates").default_open(true).show(ui, |ui| {
+            egui::CollapsingHeader::new(title("Gates", gates)).id_salt("opt_gates").default_open(false).show(ui, |ui| {
                 if let Some(g) = self.ws.graphs.get_mut(&id) {
                     ui.horizontal(|ui| {
                         ui.label("Colour");
@@ -735,7 +782,7 @@ impl App {
                     ui.checkbox(&mut g.style.fill, "Tint inside");
                 }
             });
-            egui::CollapsingHeader::new("Backgate").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(title("Backgate", backgate)).id_salt("opt_backgate").default_open(false).show(ui, |ui| {
                 theme::caption(ui, "Draw a population gated further down on this plot, to check where its cells sit here.");
                 let tree = self.session.tree(w.sample).clone();
                 let base = tree.path(w.node).unwrap_or_default();
@@ -767,7 +814,7 @@ impl App {
                     }
                 }
             });
-            egui::CollapsingHeader::new("FMO reference").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(title("FMO reference", fmo)).id_salt("opt_fmo").default_open(false).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Percentile");
                     ui.add(egui::DragValue::new(&mut self.ws.fmo_pct).range(50.0..=100.0).speed(0.1));
@@ -803,7 +850,7 @@ impl App {
                 }
                 theme::caption(ui, "A visual guide for placing positive gates. Drag a dashed line to adjust it. It does not gate anything by itself.");
             });
-            egui::CollapsingHeader::new("Intercept lines").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(title("Intercept lines", intercept)).id_salt("opt_intercept").default_open(false).show(ui, |ui| {
                 let range = self.ws.graphs.get(&id).and_then(|g| g.range);
                 let mut on = self.ws.graphs.get(&id).map_or(false, |g| g.intercept.is_some());
                 if ui.checkbox(&mut on, "Show a crosshair with the % of events on each side").changed() {
@@ -831,7 +878,7 @@ impl App {
                 }
                 theme::caption(ui, "Drag a line, or type a value (channel units). A guide only: it gates nothing.");
             });
-            egui::CollapsingHeader::new("Compensation").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(title("Compensation", comp)).id_salt("opt_comp").default_open(false).show(ui, |ui| {
                 let s = self.session.sample(w.sample);
                 match &s.comp {
                     Some(c) => {

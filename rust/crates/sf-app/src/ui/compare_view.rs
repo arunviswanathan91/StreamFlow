@@ -320,6 +320,8 @@ impl App {
                 }
             },
             |app, ui| {
+                let used: Vec<usize> = (0..app.cmp.groups.len()).filter(|&i| !app.cmp.groups[i].trim().is_empty()).collect();
+                app.qc_mixed_note(ui, &used);
                 if app.cmp.question != 0 {
                     return app.diff_results(ui);
                 }

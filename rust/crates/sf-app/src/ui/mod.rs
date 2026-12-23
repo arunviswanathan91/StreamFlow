@@ -68,9 +68,13 @@ mod panel_result;
 mod panel_view;
 mod batches_view;
 mod discover_view;
+mod cluster_look;
 mod discover_panels;
 mod map_compare_view;
 mod positivity_view;
+mod qc_charts;
+mod qc_run;
+mod qc_rule;
 mod qc_view;
 mod layout_editor;
 mod gate_menu;
@@ -326,7 +330,7 @@ impl App {
             disc_last_click: None,
             spec: spectral_view::State::default(),
             act: activity::State::default(),
-            qc: qc_view::State::default(),
+            qc: qc_view::State::new(),
             assays: assays_view::State::default(),
             pd: panel_view::State::default(),
             pb: panel_builder::State::default(),
@@ -624,6 +628,9 @@ impl App {
         self.linked_frame(ctx);
         self.look_frame(ctx);
         self.record_activity();
+        if !self.qc_idle() {
+            self.qc_step(ctx); // cleaning goes on while another screen is open
+        }
         self.assistant_frame(ctx);
         self.dock_shortcuts(ctx);
         self.shortcuts(ctx);

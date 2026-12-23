@@ -26,6 +26,13 @@ pub struct Shape {
     heights: Vec<f32>,
 }
 
+impl Shape {
+    /// The two ends of its axis, on the channel's scale.
+    pub(super) fn ends(&self) -> (f64, f64) {
+        (self.lo, self.hi)
+    }
+}
+
 struct Kept<T> {
     /// The sample's version, its events and the scale: a change of any of them voids the picture.
     of: (u64, usize, usize),

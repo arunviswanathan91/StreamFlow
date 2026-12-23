@@ -65,6 +65,21 @@ pub struct State {
     /// Per screen (by [`Kind`]), the graph window the screen opened for its live graph, closed again when it shows
     /// another sample. A window the user already had open is borrowed, never recorded here, so never closed.
     pub live_win: [Option<u64>; 3],
+    /// Results by screen and by the settings and cells they were worked out from, newest last.
+    pub(super) kept: Vec<((usize, u64), Kept)>,
+    /// Per screen: the settings the result shown was worked out with, and the settings as of the last frame.
+    ran: [Option<u64>; 3],
+    seen: [Option<u64>; 3],
+    /// The population's cells in one number, for the state they were last read in.
+    cells: Option<((usize, u64, Vec<String>), u64)>,
+}
+
+/// One kept result.
+#[derive(Clone)]
+pub(super) enum Kept {
+    Cycle((String, CycleResult), Option<Source>),
+    Prolif((String, ProliferationResult)),
+    Apop((String, ApoptosisResult, Vec<(f64, f64)>), Option<Source>),
 }
 
 /// The sample, population path and channels a result was computed on.
@@ -102,6 +117,10 @@ impl Default for State {
             apop_src: None,
             shown: None,
             live_win: [None; 3],
+            kept: vec![],
+            ran: [None; 3],
+            seen: [None; 3],
+            cells: None,
         }
     }
 }
@@ -181,7 +200,76 @@ impl App {
         Source { sample: self.ana.sample, restrict: self.ana.restrict.clone(), channels: channels.iter().map(|c| c.as_ref().to_string()).collect() }
     }
 
+    /// The settings and the cells a run of this screen would use now.
+    fn ana_key(&mut self, kind: Kind) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let hash = |f: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            f(&mut h);
+            h.finish()
+        };
+        let si = self.ana.sample.min(self.session.samples().len().saturating_sub(1));
+        let at = (si, self.session.version(si), self.ana.restrict.clone());
+        let cells = match &self.ana.cells {
+            Some((k, v)) if *k == at => *v,
+            _ => {
+                let rows = self.node_at(si, &at.2).ok().and_then(|n| self.session.population_rows(si, n).ok());
+                let v = hash(&|h| rows.iter().for_each(|r| r.iter().for_each(|x| x.hash(h))));
+                self.ana.cells = Some((at, v));
+                v
+            }
+        };
+        let a = &self.ana;
+        let set = match kind {
+            Kind::Cycle => format!("{:?}", (&a.cycle_channel, a.dj_fox, &a.cycle_model, a.use_hint, a.mu_hint, a.use_g2_hint, a.g2_hint, a.cycle_bins)),
+            Kind::Prolif => format!("{:?}", (&a.prolif_channel, a.generations)),
+            Kind::Apoptosis => format!("{:?}", (&a.annexin_channel, &a.pi_channel, a.cofactor, &a.control, a.control_percentile)),
+        };
+        let run = super::qc_run::run_id(self.session.sample(si));
+        hash(&|h| (si, run, cells, &a.restrict, &set).hash(h))
+    }
+
+    /// Put the result shown aside under the settings it was worked out with.
+    fn ana_put_aside(&mut self, kind: Kind) {
+        let k = kind as usize;
+        let Some(key) = self.ana.ran[k] else { return };
+        let a = &self.ana;
+        let it = match kind {
+            Kind::Cycle => a.cycle.clone().map(|r| Kept::Cycle(r, a.cycle_src.clone())),
+            Kind::Prolif => a.prolif.clone().map(Kept::Prolif),
+            Kind::Apoptosis => a.apop.clone().map(|r| Kept::Apop(r, a.apop_src.clone())),
+        };
+        let Some(it) = it else { return };
+        self.ana.kept.retain(|x| x.0 != (k, key));
+        self.ana.kept.push(((k, key), it));
+        if self.ana.kept.len() > 60 {
+            self.ana.kept.remove(0);
+        }
+    }
+
+    /// Settings, sample or population changed: a result worked out for them earlier comes back.
+    fn ana_follow(&mut self, kind: Kind) {
+        let (k, key) = (kind as usize, self.ana_key(kind));
+        if self.ana.seen[k] == Some(key) {
+            return;
+        }
+        self.ana.seen[k] = Some(key);
+        if self.ana.ran[k] == Some(key) {
+            return;
+        }
+        self.ana_put_aside(kind);
+        let Some(it) = self.ana.kept.iter().find(|x| x.0 == (k, key)).map(|x| x.1.clone()) else { return };
+        match it {
+            Kept::Cycle(r, src) => (self.ana.cycle, self.ana.cycle_src) = (Some(r), src),
+            Kept::Prolif(r) => self.ana.prolif = Some(r),
+            Kept::Apop(r, src) => (self.ana.apop, self.ana.apop_src) = (Some(r), src),
+        }
+        self.ana.ran[k] = Some(key);
+    }
+
     pub fn run_cell_cycle(&mut self) {
+        self.ana_put_aside(Kind::Cycle);
+        self.ana.ran[Kind::Cycle as usize] = None;
         // a run that fails must never leave the previous run's numbers looking like this run's
         self.ana.cycle = None;
         self.ana.cycle_src = None;
@@ -205,6 +293,7 @@ impl App {
                 self.status = format!("Cell cycle: G0/G1 {:.1}%, S {:.1}%, G2/M {:.1}% (R² {:.3}).", r.g1_pct, r.s_pct, r.g2_pct, r.r2);
                 self.ana.cycle = Some((self.ana_label(), r));
                 self.ana.cycle_src = Some(self.ana_source(&[&ch]));
+                self.ana.ran[Kind::Cycle as usize] = Some(self.ana_key(Kind::Cycle));
             }
             Err(e) => {
                 self.fail(e);
@@ -214,6 +303,8 @@ impl App {
     }
 
     pub fn run_proliferation(&mut self) {
+        self.ana_put_aside(Kind::Prolif);
+        self.ana.ran[Kind::Prolif as usize] = None;
         self.ana.prolif = None;
         if self.session.samples().is_empty() {
             self.status = "Load a sample first.".into();
@@ -226,6 +317,7 @@ impl App {
             Ok(r) => {
                 self.status = format!("Proliferation: {} generations, PI {:.2}, DI {:.2}, {:.1}% divided.", r.generations.len(), r.pi, r.di, r.pct_divided);
                 self.ana.prolif = Some((self.ana_label(), r));
+                self.ana.ran[Kind::Prolif as usize] = Some(self.ana_key(Kind::Prolif));
             }
             Err(e) => {
                 self.fail(e);
@@ -235,6 +327,8 @@ impl App {
     }
 
     pub fn run_apoptosis(&mut self) {
+        self.ana_put_aside(Kind::Apoptosis);
+        self.ana.ran[Kind::Apoptosis as usize] = None;
         // cleared first: every early return below leaves no result rather than the previous sample's numbers
         self.ana.apop = None;
         self.ana.apop_src = None;
@@ -278,6 +372,7 @@ impl App {
                 self.status = format!("Apoptosis: live {:.1}%, early {:.1}%, late {:.1}%, necrotic {:.1}%.{}", q.live, q.early, q.late, q.necrotic, if r.annexin_basis.is_doubtful() || r.pi_basis.is_doubtful() { " The thresholds are an automatic guess with weak support: check them against a control." } else { "" });
                 self.ana.apop = Some((self.ana_label(), r, pts));
                 self.ana.apop_src = Some(self.ana_source(&[&a_ch, &p_ch]));
+                self.ana.ran[Kind::Apoptosis as usize] = Some(self.ana_key(Kind::Apoptosis));
             }
             Err(e) => {
                 self.fail(e);
@@ -796,6 +891,7 @@ impl App {
             return;
         }
         self.ana_sync();
+        self.ana_follow(kind);
         self.dock(ui, super::docks::Side::Left, 300.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
             super::theme::panel_scroll(ui, |ui| app.ana_panel(ui, kind));

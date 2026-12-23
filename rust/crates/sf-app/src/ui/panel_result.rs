@@ -50,14 +50,27 @@ pub(super) fn seg(ui: &mut egui::Ui, items: &[(&str, &str)], on: usize) -> Optio
     let w = seg_width(ui, &items.iter().map(|i| i.0).collect::<Vec<_>>());
     ui.allocate_ui_with_layout(Vec2::new(w, 22.0), Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
+        // one track under all of them, and the chosen one's outline last: no neighbour paints over another's edge
+        let v = ui.visuals_mut();
+        (v.widgets.inactive.expansion, v.widgets.hovered.expansion, v.widgets.active.expansion) = (0.0, 0.0, 0.0);
+        let track = ui.painter().add(egui::Shape::Noop);
+        let (mut all, mut chosen) = (egui::Rect::NOTHING, None);
         for (k, (t, tip)) in items.iter().enumerate() {
             let sel = k == on;
-            let b = egui::Button::new(RichText::new(*t).size(12.0).color(if sel { theme::text() } else { theme::muted() })).fill(if sel { theme::raised() } else { theme::input() }).stroke(Stroke::new(1.0_f32, if sel { theme::accent() } else { Color32::TRANSPARENT })).min_size(Vec2::new(44.0, 22.0));
+            let b = egui::Button::new(RichText::new(*t).size(12.0).color(if sel { theme::text() } else { theme::muted() })).fill(if sel { theme::raised() } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).rounding(4.0).min_size(Vec2::new(44.0, 22.0));
             let r = ui.add(b);
+            all = all.union(r.rect);
+            if sel {
+                chosen = Some(r.rect);
+            }
             let r = if tip.is_empty() { r } else { r.on_hover_text(*tip) };
             if r.clicked() && !sel {
                 out = Some(k);
             }
+        }
+        ui.painter().set(track, egui::Shape::rect_filled(all, 4.0, theme::input()));
+        if let Some(r) = chosen {
+            ui.painter().rect_stroke(r.shrink(0.5), 4.0, Stroke::new(1.0_f32, theme::accent()));
         }
     });
     out

@@ -296,23 +296,111 @@ fn a_cluster_is_selected_by_clicking_it_on_the_map() {
     for i in [0usize, 1] {
         let (want, at) = (labels[i].unwrap(), place(&app, i));
         click(&mut app, at, false);
-        assert_eq!(app.disc.picked, (0..2).map(|c| c == want).collect::<Vec<_>>(), "event {i}: {}", app.status);
-        assert_eq!(app.disc.color, super::discover_view::ColorBy::Cluster);
+        assert_eq!(app.disc.look.sel, (0..2).map(|c| c == want).collect::<Vec<_>>(), "event {i}: {}", app.status);
+        assert_eq!(app.disc.picked, vec![false, false], "looking decides nothing");
     }
     let at = place(&app, 0);
     click(&mut app, at, true);
-    assert_eq!(app.disc.picked, vec![true, true]);
-    // empty ground clears
+    assert_eq!(app.disc.look.sel, vec![true, true]);
+    // empty ground lets go
     let corner = app.disc.plot_rect.unwrap().right_bottom() - egui::vec2(3.0, 3.0);
     click(&mut app, corner, false);
-    assert_eq!(app.disc.picked, vec![false, false], "{}", app.status);
+    assert_eq!(app.disc.look.sel, vec![false, false], "{}", app.status);
+    // the colour chosen for the map stays through a click
+    app.disc.color = super::discover_view::ColorBy::Sample;
     let at = place(&app, 0);
     click(&mut app, at, false);
+    assert_eq!(app.disc.color, super::discover_view::ColorBy::Sample);
+    app.disc_tick(&[labels[0].unwrap()], true);
     let n = app.disc.clus.as_ref().unwrap().counts[labels[0].unwrap()];
     app.disc_approve_clusters(crate::embed::Scope::Embedded);
     let kids = app.session.tree(0).children(GateTree::ROOT).unwrap().to_vec();
     assert_eq!(kids.len(), 1, "{}", app.status);
     assert_eq!(app.session.count(0, kids[0]), n);
+}
+
+/// Names decide, looks do not: one name on two clusters is one population, a typed name outlives the naming method, a
+/// rename reaches the tree, and Ctrl+Z takes each step back.
+#[test]
+fn a_name_makes_a_population_and_every_step_can_be_undone() {
+    let ctx = egui::Context::default();
+    let mut app = App::new();
+    let mut rng = Rng::new(8);
+    for f in ["a.fcs", "b.fcs"] {
+        let events = (0..900).flat_map(|i| { let c = i % 3; [0, 1, 2].map(|m| if m == c { 9_000.0 } else { 300.0 }).map(|v: f64| (v * (0.9 + 0.2 * rng.next_f64())) as f32) }).collect();
+        app.session.add_sample(LoadedSample::synthetic(f, &["CD3-A", "CD4-A", "CD8-A"], vec![262_144.0; 3], events));
+    }
+    app.set_module(Module::Clustering);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 300;
+    app.disc.k = 3;
+    app.disc.cluster_method = crate::embed::ClusterMethod::KMeans;
+    app.disc_run_clustering();
+    let t = std::time::Instant::now();
+    while app.disc.clus.is_none() || app.disc.stability.is_none() || app.cluster_share(&[0], crate::embed::Scope::FullFile).iter().any(|s| s.1.is_none()) {
+        assert!(t.elapsed().as_secs() < 90, "timed out: {}", app.status);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        settle(&mut app, &ctx);
+    }
+    // the setup folds away once there is a result, and stability came without being asked for
+    assert!(!app.dock_open(Side::Left));
+    assert!(app.disc.stability.as_ref().unwrap().stab.jaccard.iter().all(|j| *j > 0.75));
+    // whole files: every event of the file is counted, 300 per cluster in each sample
+    assert_eq!(app.cluster_share(&[0], crate::embed::Scope::FullFile), vec![(0, Some((300, 900))), (1, Some((300, 900)))]);
+    let auto = app.disc.names.clone();
+    app.disc_name(&[0], "T cells");
+    app.disc_name(&[1], "T cells");
+    assert_eq!(app.disc_ready(), vec![0, 1], "a name ticks the cluster: {}", app.status);
+    app.disc.name_method = crate::embed::NameMethod::GlobalMedian;
+    app.disc_rename();
+    assert_eq!((app.disc.names[0].as_str(), app.disc.names[1].as_str()), ("T cells", "T cells"), "a typed name stays");
+    app.disc.name_method = crate::embed::NameMethod::ZScore;
+    app.disc_rename();
+    app.disc_undo(false);
+    assert_eq!((app.disc.names[1].clone(), app.disc_ready()), (auto[1].clone(), vec![0]));
+    app.disc_undo(true);
+    assert_eq!(app.disc_ready(), vec![0, 1]);
+    app.disc_approve_clusters(crate::embed::Scope::FullFile);
+    let kids = |app: &App, s: usize| app.session.tree(s).children(GateTree::ROOT).unwrap().iter().map(|&n| app.session.tree(s).name(n).unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!((kids(&app, 0), kids(&app, 1)), (vec!["T cells".to_string()], vec!["T cells".to_string()]), "{}", app.status);
+    let node = app.session.tree(1).children(GateTree::ROOT).unwrap()[0];
+    assert_eq!(app.session.count(1, node), 600);
+    assert!(app.disc_ready().is_empty() && app.disc_placed(0).is_some());
+    // renaming one of its clusters renames the population, in every sample
+    app.disc_name(&[1], "Lymphocytes");
+    assert_eq!((kids(&app, 0), kids(&app, 1)), (vec!["Lymphocytes".to_string()], vec!["Lymphocytes".to_string()]), "{}", app.status);
+    assert_eq!(app.disc.names[0], "Lymphocytes");
+    // a third cluster given that name joins it, the earlier two stay in
+    app.disc_name(&[2], "Lymphocytes");
+    app.disc.picked = vec![false, false, true];
+    app.disc_approve_clusters(crate::embed::Scope::FullFile);
+    let node = app.session.tree(1).children(GateTree::ROOT).unwrap()[0];
+    assert_eq!((kids(&app, 1).len(), app.session.count(1, node)), (1, 900), "{}", app.status);
+    // back through: the third, then the rename, then the approval, in every sample at once
+    app.disc_undo(false);
+    let node = app.session.tree(1).children(GateTree::ROOT).unwrap()[0];
+    assert_eq!(app.session.count(1, node), 600);
+    app.disc_undo(false);
+    app.disc_undo(false);
+    assert_eq!(kids(&app, 0), vec!["T cells".to_string()], "{}", app.status);
+    app.disc_undo(false);
+    assert!(kids(&app, 0).is_empty() && kids(&app, 1).is_empty(), "{}", app.status);
+    assert!(app.disc_placed(0).is_none(), "out of the tree, so it can be approved again");
+    settle(&mut app, &ctx);
+}
+
+/// The line round a cluster holds most of its events and leaves the other cluster out.
+#[test]
+fn the_outline_goes_round_the_cluster_and_no_other() {
+    let mut rng = Rng::new(2);
+    let xy: Vec<f64> = (0..2000).flat_map(|i| { let c = if i % 2 == 0 { -5.0 } else { 5.0 }; [c + rng.next_f64() * 2.0, rng.next_f64() * 2.0] }).collect();
+    let o = super::cluster_look::outline(&xy, &|i| i % 2 == 0);
+    assert!(!o.is_empty());
+    assert!(o.iter().flatten().all(|p| p.0 < 0.0), "the line stays on its own side");
+    // even-odd test against the line's segments
+    let inside = |x: f64, y: f64| o.iter().filter(|[a, b]| (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0)).count() % 2 == 1;
+    let n = (0..2000).step_by(2).filter(|&i| inside(xy[2 * i], xy[2 * i + 1])).count();
+    assert!((850..=1000).contains(&n), "{n} of 1000");
 }
 
 /// The sidebar the user is working in must not jump when an option is chosen: scrolled down, the clusters of the

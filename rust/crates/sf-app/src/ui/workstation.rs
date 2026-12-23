@@ -454,6 +454,19 @@ impl App {
         if !marker.is_empty() {
             ui.painter().text(egui::pos2(galley.right(), rect.center().y), egui::Align2::LEFT_CENTER, marker, font, if own.is_empty() { name_color } else { theme::warn() });
         }
+        // a population made without drawing says by what
+        let made = self.session.node_made(si, node).and_then(|m| match super::qc_rule::short_rule(m) {
+            Some(r) => Some((r.to_string(), format!("Made by the QC rule {r}"))),
+            None => m.ends_with("map events").then(|| ("map".to_string(), "Holds only the events drawn on the map, so its % is too small".to_string())),
+        });
+        if let Some((t, tip)) = made {
+            let g = ui.painter().layout_no_wrap(t, egui::FontId::proportional(11.0), theme::faint());
+            let x = galley.right() + mark_w + 8.0;
+            if x + g.size().x < num.left() - 8.0 {
+                ui.painter().galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, theme::faint());
+            }
+            resp.clone().on_hover_text(tip);
+        }
         let owner = if !own.is_empty() {
             Some(format!("{}{}: own position of this gate", own.iter().take(6).map(|&s| self.short_sample(s)).collect::<Vec<_>>().join(", "), if own.len() > 6 { format!(" and {} more", own.len() - 6) } else { String::new() }))
         } else {
