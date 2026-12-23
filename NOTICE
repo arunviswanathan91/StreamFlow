@@ -253,3 +253,7 @@ This product includes or derives from the following third-party work.
    Product records in the StreamFLOW data pack (antibody-products.json), a separate download.
    A selection of antigens, conjugate names matched to one spelling; cite products by RRID
    (https://creativecommons.org/licenses/by/4.0/).
+
+15. Fluorophores.org (https://fluorophores.tugraz.at), free use without restriction.
+   Measured absorption and emission spectra in the StreamFLOW data pack (dyes-2.json), a
+   separate download that is shared freely. Record ids left out.
