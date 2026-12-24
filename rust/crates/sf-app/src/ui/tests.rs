@@ -10884,6 +10884,90 @@ fn quick_nudges_are_one_undo_step_that_names_itself_and_an_open_end_stays() {
     assert_eq!(app.undo_name(0, false).as_deref(), Some("Moved 'Low'"), "a step done again keeps its name");
 }
 
+/// Whole-window pictures of any files, off screen, so they never touch an open StreamFLOW or its saved state. SF_PIC
+/// names a JSON file: {"out": folder, "files": [..], "steps": [..]}, each step one of {"tool": name, "args": {..}},
+/// {"module": label}, {"open": [population path], "sample": n}, {"clean": method}, {"run": "cross" or "statistics"}, {"wall": [x, y], "pick": event}, {"docks": [left, right]} or
+/// {"save": name} (written light and dark at twice the size: name-light.png, name-dark.png).
+#[test]
+#[ignore]
+fn pictures_of_open_files() {
+    use sf_core::json::Json;
+    let Some(spec) = std::env::var_os("SF_PIC") else { return };
+    let spec = Json::parse(&std::fs::read_to_string(spec).unwrap()).unwrap();
+    let text = |j: &Json, k: &str| j.get(k).and_then(Json::as_str).map(str::to_string);
+    let out = std::path::PathBuf::from(text(&spec, "out").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let files: Vec<std::path::PathBuf> = spec.get("files").and_then(Json::as_arr).unwrap().iter().map(|f| f.as_str().unwrap().into()).collect();
+    let (pw, ph, scale) = (1440.0f32, 900.0f32, 2.0f32);
+    let mut app = App::new();
+    app.set_headless();
+    app.load_files(&files);
+    let draw = |app: &mut App, dark: bool, n: usize| {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        let mut snap = super::snapshot::Snapshotter::default();
+        let mut last = None;
+        for k in 0..n {
+            // the app sets its colours when the theme changes, so a new context starts in the other theme
+            app.theme_choice = if dark == (k > 0) { theme::Choice::Dark } else { theme::Choice::Light };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(pw, ph))), time: Some(1.0 + k as f64 * 0.05), ..Default::default() };
+            let o = ctx.run(input, |c| app.show(c));
+            snap.update(&o.textures_delta);
+            last = Some(o);
+        }
+        let (w, h) = ((pw * scale) as usize, (ph * scale) as usize);
+        (w, h, snap.render(&ctx, &last.unwrap(), w, h))
+    };
+    for step in spec.get("steps").and_then(Json::as_arr).unwrap() {
+        if let Some(tool) = text(step, "tool") {
+            let r = app.run_tool(&tool, step.get("args").unwrap_or(&j("{}")));
+            println!("PIC {tool}: {}", r.text.lines().take(12).collect::<Vec<_>>().join(" / "));
+            assert!(!r.is_error, "{tool}: {}", r.text);
+            while app.run_tool("wait_for_job", &j("{}")).text.starts_with("running") {}
+        } else if let Some(m) = text(step, "module") {
+            let all = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied());
+            app.set_module(all.into_iter().find(|x| x.label() == m).unwrap_or_else(|| panic!("no module {m}")));
+        } else if let Some(path) = step.get("open").and_then(Json::as_arr) {
+            let sample = step.get("sample").and_then(Json::as_f64).unwrap_or(0.0) as usize;
+            let mut node = GateTree::ROOT;
+            for name in path.iter().filter_map(Json::as_str) {
+                node = app.session.tree(sample).children(node).unwrap().iter().copied().find(|&c| app.session.tree(sample).name(c).unwrap() == name).unwrap();
+            }
+            app.open_tab(sample, node).unwrap();
+        } else if let Some(what) = text(step, "run") {
+            match what.as_str() {
+                "cross" => app.run_cross_sample(),
+                _ => drop(app.compute_statistics()),
+            }
+        } else if let Some(axes) = step.get("wall").and_then(Json::as_arr) {
+            // the first sample's plot on two channels, with its Image Wall beside it
+            let plot = app.open_tab(0, GateTree::ROOT).unwrap();
+            let ch: Vec<String> = axes.iter().filter_map(Json::as_str).map(str::to_string).collect();
+            let (xs, ys) = (app.session.default_scale_of(0, &ch[0]), app.session.default_scale_of(0, &ch[1]));
+            let w = app.session.window_mut(plot).unwrap();
+            (w.x_chan, w.y_chan, w.x_scale, w.y_scale) = (ch[0].clone(), ch[1].clone(), xs, ys);
+            app.open_image_wall(0, GateTree::ROOT).unwrap();
+            app.pick_event(0, step.get("pick").and_then(Json::as_f64).unwrap_or(0.0) as usize);
+            app.set_module(Module::Workstation);
+        } else if let Some(m) = text(step, "clean") {
+            app.show_qc_cleaning(&m);
+            let _ = draw(&mut app, false, 4);
+            while !app.qc_idle() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let _ = draw(&mut app, false, 1);
+            }
+        } else if let Some(d) = step.get("docks").and_then(Json::as_arr) {
+            app.set_dock(super::docks::Side::Left, d[0].as_bool() == Some(true));
+            app.set_dock(super::docks::Side::Right, d[1].as_bool() == Some(true));
+        } else if let Some(name) = text(step, "save") {
+            for dark in [false, true] {
+                let (w, h, rgba) = draw(&mut app, dark, 10);
+                super::snapshot::write_png(&out.join(format!("{name}-{}.png", if dark { "dark" } else { "light" })), w, h, &rgba).unwrap();
+            }
+        }
+    }
+}
+
 /// Pictures of the linked parts on real files: `SF_SNAPSHOT_DIR=<folder> cargo test ... linked_pictures -- --ignored`
 #[test]
 #[ignore]
