@@ -8,12 +8,13 @@
 //! `sf_core::antigens` with their starting values. Each antibody can be searched for on the web
 //! (`crate::web_search`). Panels save and open as files, and the last one comes back when the app starts
 //! (`sf_core::panelfile`). Picking an alternative, or dragging a row to another detector, keeps it and fits the rest
-//! around it. Similarity and the panel's spectra laser by laser follow. Spectra viewer: any fluorochrome of the
+//! around it. Two markers in one colour, room for one more, the control tubes with the Fc block, and brightness from
+//! the user's tubes are in `panel_room`. Similarity and the panel's spectra laser by laser follow. Spectra viewer: any fluorochrome of the
 //! StreamFLOW dye database. Order list: the CSV to buy from.
 //!
 //! The maths is `sf_core::panelbuild`; the spectra are the user's dye library (`crate::dye_library`), the products
 //! the user's product lists (`crate::antibody_products`). In the screen the dye data is "the StreamFLOW dye
-//! database" and fluorochromes are called by name. The fourth tab, From controls, is the Panel Designer that assigns
+//! database" and fluorochromes are called by name. The last tab, From controls, is the Panel Designer that assigns
 //! a workspace's single-stain controls (`panel_view`).
 
 use super::docks::Side;
@@ -31,16 +32,19 @@ use std::collections::BTreeSet;
 pub enum Tab {
     #[default]
     Panel,
+    /// The control tubes the panel needs (`panel_room`).
+    Tubes,
     Viewer,
     Order,
     Controls,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Panel, Tab::Viewer, Tab::Order, Tab::Controls];
+    pub const ALL: [Tab; 5] = [Tab::Panel, Tab::Tubes, Tab::Viewer, Tab::Order, Tab::Controls];
     pub fn label(self) -> &'static str {
         match self {
             Tab::Panel => "Panel",
+            Tab::Tubes => "Tubes to stain",
             Tab::Viewer => "Spectra viewer",
             Tab::Order => "Order list",
             Tab::Controls => "From controls",
@@ -49,6 +53,7 @@ impl Tab {
     fn tip(self) -> &'static str {
         match self {
             Tab::Panel => "Antigens, the suggested fluorochromes and antibodies, checks and spectra",
+            Tab::Tubes => "The control tubes this panel needs: single stains, FMO, Fc block or isotype controls",
             Tab::Viewer => "Excitation and emission of any fluorochrome in the StreamFLOW dye database",
             Tab::Order => "The antibodies to order, as CSV",
             Tab::Controls => "Assign this workspace's single-stain controls to its markers (the Panel Designer)",
@@ -61,10 +66,12 @@ pub(super) const RARELY_SOLD: f64 = 0.4;
 
 /// What the screen derived from its inputs; rebuilt when they change.
 #[derive(Default)]
-struct Derived {
+pub(super) struct Derived {
     key: String,
     /// Fluorochromes on offer per antigen.
-    offers: Vec<Vec<String>>,
+    pub(super) offers: Vec<Vec<String>>,
+    /// The product list has nothing for the antigen in this species, whichever vendors are selected.
+    unlisted: Vec<bool>,
     /// The antigen has no product for this species, so its offers are the database's best per detector.
     from_db: Vec<bool>,
     /// (vendor, products for this species), most first.
@@ -103,6 +110,8 @@ pub struct State {
     pub(crate) try_move: Option<TryMove>,
     /// The row whose cell is being dragged.
     pub(crate) drag: Option<usize>,
+    /// Shared colours, room for more, control tubes, own brightness.
+    pub full: super::panel_room::Full,
     pub all_alts: bool,
     /// The spread of `result`'s panel, and how long the fit took.
     pub spread: Option<pb::Spread>,
@@ -111,13 +120,13 @@ pub struct State {
     pub edit_cyt: bool,
     pub all_vendors: bool,
     /// The panel replaced by the last starting list.
-    previous: Option<sf_core::panelfile::PanelDoc>,
+    pub(super) previous: Option<sf_core::panelfile::PanelDoc>,
     pub viewer: Vec<String>,
     pub viewer_query: String,
     pub viewer_ex: bool,
     pub viewer_em: bool,
     pub viewer_cyt: bool,
-    derived: Derived,
+    pub(super) derived: Derived,
     db_offers: Option<(String, Vec<String>)>,
     /// The dye database's fixable viability dyes, every viability dye and reporter dyes, for one cytometer.
     specials: Option<(String, [Vec<String>; 3])>,
@@ -168,6 +177,7 @@ impl Default for State {
             show_spread: false,
             try_move: None,
             drag: None,
+            full: Default::default(),
             all_alts: false,
             spread: None,
             ms: 0,
@@ -238,6 +248,24 @@ pub(crate) enum Act {
     ViewerClear,
     SaveCsv,
     CopyCsv,
+    /// Two rows read in one colour, and the row that tells them apart.
+    Share(usize, usize, usize),
+    Unshare(usize),
+    ShareBy(String),
+    /// Pick up a row that has no detector, to click where it goes.
+    Hold(Option<usize>),
+    /// Show an empty detector in Selected row.
+    Room(Option<pb::DetRef>),
+    /// Add an antigen and keep it in this detector.
+    AddAt(String, pb::DetRef),
+    FcBlock(bool),
+    /// Stain a row's FMO tube, or not.
+    Fmo(usize),
+    CopyTubes,
+    Own(bool),
+    OwnTubes(Vec<(String, f64)>),
+    OpenAssays,
+    Go(Tab),
 }
 
 const ORDER_COLS: [&str; 12] = ["Antigen", "Density", "Fluorochrome", "Laser", "Detector", "Filter", "Reactivity", "Vendor", "Catalogue number", "Clone", "Product", "RRID"];
@@ -263,7 +291,7 @@ impl State {
     }
 
     /// A row name no other row has: `base`, or `base 2`, `base 3`...
-    fn unique_name(&self, base: &str) -> String {
+    pub(super) fn unique_name(&self, base: &str) -> String {
         let taken = |n: &str| self.markers.iter().any(|m| m.name == n);
         if !taken(base) {
             return base.into();
@@ -463,7 +491,14 @@ pub(super) fn products_for<'a>(prods: &'a Products, name: &str) -> Vec<&'a Produ
 impl App {
     fn pb_inputs_key(&self) -> String {
         let s = &self.pb;
-        format!("{}|{:?}|{:?}|{:?}|{:?}|{}", s.species, s.cyt, s.markers, s.excluded, s.pairs, s.any_dye)
+        let own = if s.full.own { &s.full.tubes[..] } else { &[] };
+        format!("{}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{own:?}", s.species, s.cyt, s.markers, s.excluded, s.pairs, s.any_dye, s.full.shares)
+    }
+
+    /// Everything a panel file keeps: the inputs, and the choices that change no fit.
+    fn pb_kept_key(&self) -> String {
+        let f = &self.pb.full;
+        format!("{}|{}|{:?}|{}|{:?}", self.pb_inputs_key(), f.fc_block, f.fmo, f.own, f.tubes)
     }
 
     /// Checks once whether the suggestion still matches the inputs; drawing reads the answer through `pb_current`.
@@ -491,6 +526,7 @@ impl App {
         let mut is_known = |d: &str| *known.entry(d.to_string()).or_insert_with(|| lib.get(d).is_some_and(|r| r.excitation.len() > 1 && r.emission.len() > 1));
         let mut offers = Vec::new();
         let mut from_db = Vec::new();
+        let mut unlisted = Vec::new();
         let db_key = format!("{lib_id}|{:?}", self.pb.cyt);
         let needs_special = self.pb.markers.iter().any(|m| matches!(m.kind, Kind::Viability { .. } | Kind::Reporter));
         if needs_special && self.pb.specials.as_ref().is_none_or(|(k, _)| *k != db_key) {
@@ -556,6 +592,7 @@ impl App {
                 Kind::Reserved(_) => (Vec::new(), false),
             };
             from_db.push(db_used);
+            unlisted.push(m.kind == Kind::Antigen && !listed(&m.name));
             offers.push(v);
         }
         self.pb.db_offers = db_cache;
@@ -566,7 +603,7 @@ impl App {
         let mut vendors: Vec<(String, usize)> = count.into_iter().map(|(v, n)| (v.to_string(), n)).collect();
         vendors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let antigens = prods.by_antigen.iter().filter(|(a, rows)| !names.iter().any(|n| antigens::same(n, a)) && rows.iter().any(|p| reacts(p, &species))).map(|(a, _)| a.clone()).collect();
-        self.pb.derived = Derived { key, offers, from_db, vendors, antigens, common };
+        self.pb.derived = Derived { key, offers, unlisted, from_db, vendors, antigens, common };
         self.pb.colours.borrow_mut().clear();
         self.pb.curves.borrow_mut().clear();
     }
@@ -586,8 +623,29 @@ impl App {
             self.status = "No dye database yet: Download data in the Setup panel (Data).".into();
             return;
         }
+        // the user's own brightness ratings, where they measured them
+        let lib = match self.pb_mine(&lib, lib_id) {
+            Some(Ok((_, own))) => own,
+            _ => lib,
+        };
+        let dropped = self.pb_prune_shares();
         let t0 = std::time::Instant::now();
-        let res = pb::suggest_sold(&self.pb.markers, &self.pb.derived.offers, &self.pb.pairs, &lib, &self.pb.cyt, pb::Options::default(), &self.pb.derived.common);
+        let fit = sf_core::panelroom::suggest_shared(&self.pb.markers, &self.pb.derived.offers, &self.pb.pairs, &self.pb_shares(), &lib, &self.pb.cyt, pb::Options::default(), &self.pb.derived.common);
+        let res = match fit {
+            Ok(mut r) => {
+                // a gap in the list is not the vendors' doing
+                for (i, why) in &mut r.unplaced {
+                    if self.pb.derived.unlisted.get(*i) == Some(&true) && why.starts_with("no selected vendor") {
+                        *why = "the product list has no antibody to it for this species; Any fluorochrome takes one from the dye database".into();
+                    }
+                }
+                r
+            }
+            Err(e) => {
+                self.status = format!("Not fitted: {e}.");
+                return;
+            }
+        };
         let ms = t0.elapsed().as_millis();
         let mut keep: Vec<(String, Option<String>)> = Vec::new();
         for (i, m) in self.pb.markers.iter().enumerate() {
@@ -614,6 +672,12 @@ impl App {
         } else {
             format!("The suggestion broke a rule: {}. Please report this.", res.check.join("; "))
         };
+        if !dropped.is_empty() {
+            self.status = format!("{} {}", dropped.join(" "), self.status);
+        }
+        let common = std::mem::take(&mut self.pb.derived.common);
+        self.pb_measure(&res, &lib, &common);
+        self.pb.derived.common = common;
         self.pb.spread = Some(pb::spread(&self.pb.markers, &res.assign, &self.pb.pairs, &lib, &self.pb.cyt));
         self.pb.ms = ms;
         self.pb.try_move = None;
@@ -708,6 +772,11 @@ impl App {
                             }
                         }
                     }
+                    for n in self.pb.full.shares.iter_mut().flatten() {
+                        if let Some((_, to)) = swap.iter().find(|(f, _)| f == n) {
+                            *n = to.to_string();
+                        }
+                    }
                     self.status = format!("Species: {s}.");
                     self.pb.species = s;
                 }
@@ -750,12 +819,67 @@ impl App {
                         self.pb.pairs.push((a, b));
                     }
                 }
-                Act::Select(i) => self.pb.sel = i,
+                Act::Select(i) => {
+                    self.pb.sel = i;
+                    self.pb.full.sel_room = None;
+                }
                 Act::ShowSpread(on) => self.pb.show_spread = on,
                 Act::AllAlts(on) => self.pb.all_alts = on,
                 Act::AllVendors(on) => self.pb.all_vendors = on,
-                Act::Drag(i) => self.pb.drag = i,
-                Act::TryOn(i, d) => self.pb_try_on(i, d),
+                Act::Drag(i) => {
+                    self.pb.drag = i;
+                    self.pb.full.hold = None;
+                }
+                Act::TryOn(i, d) => {
+                    self.pb.full.hold = None;
+                    self.pb.full.sel_room = None;
+                    self.pb.full.by = self.pb_teller(i, d);
+                    self.pb_try_on(i, d);
+                }
+                Act::Share(a, b, by) => self.pb_do_share(a, b, by),
+                Act::Unshare(i) => {
+                    if let Some(s) = self.pb_share_of(i) {
+                        let (a, b) = (self.pb.markers[s.a].name.clone(), self.pb.markers[s.b].name.clone());
+                        self.pb.full.shares.retain(|x| x[0] != a || x[1] != b);
+                        self.pb_suggest();
+                        self.status = format!("{a} and {b} each have a colour of their own again. {}", self.status);
+                    }
+                }
+                Act::ShareBy(n) => self.pb.full.by = Some(n),
+                Act::Hold(i) => self.pb.full.hold = i,
+                Act::Room(d) => {
+                    self.pb.full.sel_room = d;
+                    if d.is_some() {
+                        self.pb.sel = None;
+                    }
+                }
+                Act::AddAt(n, d) => self.pb_add_at(n, d),
+                Act::FcBlock(on) => {
+                    self.pb.full.fc_block = on;
+                    self.status = if on { "Fc block added: no isotype controls needed.".into() } else { "No Fc block: isotype controls suggested.".into() };
+                }
+                Act::Fmo(i) => self.pb_fmo_toggle(i),
+                Act::CopyTubes => {
+                    let l = self.pb_tube_list();
+                    self.status = format!("{} control tubes copied, one per line.", l.len());
+                    self.pb.copy = Some(l.join("\n"));
+                }
+                Act::Own(on) => {
+                    self.pb.full.own = on;
+                    if on && self.pb.full.tubes.is_empty() {
+                        self.pb.full.tubes = self.pb_assay_tubes(&crate::dye_library::get());
+                    }
+                    suggest |= self.pb.result.is_some() && (!on || !self.pb.full.tubes.is_empty());
+                }
+                Act::OwnTubes(v) => {
+                    self.pb.full.tubes = v;
+                    suggest |= self.pb.result.is_some();
+                }
+                Act::OpenAssays => {
+                    self.assays.tab = super::assays_view::Tab::Brightness;
+                    self.set_module(super::Module::Assays);
+                }
+                Act::Go(t) => self.pb.tab = t,
                 Act::Untry => {
                     self.pb.try_move = None;
                     self.status = "Put back.".into();
@@ -871,6 +995,8 @@ impl App {
                 }
                 Act::Lock(i, d) => {
                     let picked = d.is_some();
+                    // a shared colour is chosen once, on the first of its two rows
+                    let i = self.pb_lead(i);
                     self.pb.markers[i].lock = d;
                     if picked {
                         released.extend(self.pb_release_clashing_locks(i));
@@ -912,8 +1038,12 @@ impl App {
                 }
             }
         }
+        let dropped = self.pb_prune_shares();
         if suggest {
             self.pb_suggest();
+        }
+        if !dropped.is_empty() {
+            self.status = format!("{} {}", self.status, dropped.join(" "));
         }
         if !released.is_empty() {
             self.status = format!("Your new choice clashes with {} (same fluorochrome or detector), so that choice was let go. {}", released.join(" and "), self.status);
@@ -937,6 +1067,8 @@ impl App {
         self.pb.result = None;
         self.pb.sel = None;
         self.pb.try_move = None;
+        self.pb.full.shares.clear();
+        self.pb.full.fmo = None;
     }
 
     /// Change what row `i` is. An antigen made a dump channel is its first antigen; a dump channel made antigens gives
@@ -981,6 +1113,14 @@ impl App {
                 if *side == old {
                     *side = name.to_string();
                 }
+            }
+        }
+        for n in self.pb.full.shares.iter_mut().flatten().filter(|n| **n == old) {
+            *n = name.to_string();
+        }
+        if let Some(p) = self.pb.full.fmo.as_mut() {
+            if p.remove(&old) {
+                p.insert(name.to_string());
             }
         }
         self.pb.product.remove(&old);
@@ -1090,6 +1230,11 @@ impl App {
             pairs: self.pb.pairs.clone(),
             excluded: self.pb.excluded.iter().cloned().collect(),
             any_dye: self.pb.any_dye,
+            shared: self.pb.full.shares.clone(),
+            fc_block: self.pb.full.fc_block,
+            fmo: self.pb.full.fmo.as_ref().map(|p| p.iter().cloned().collect()),
+            tubes: self.pb.full.tubes.clone(),
+            own_brightness: self.pb.full.own,
         }
     }
 
@@ -1101,6 +1246,7 @@ impl App {
         self.pb.pairs = d.pairs;
         self.pb.excluded = d.excluded.into_iter().collect();
         self.pb.any_dye = d.any_dye;
+        self.pb.full = super::panel_room::Full { shares: d.shared, fc_block: d.fc_block, fmo: d.fmo.map(|v| v.into_iter().collect()), tubes: d.tubes, own: d.own_brightness, ..Default::default() };
         self.pb.result = None;
         self.pb.sel = None;
         self.pb.try_move = None;
@@ -1145,7 +1291,7 @@ impl App {
             }
         }
         self.pb.autosave = true;
-        self.pb.saved = self.pb_inputs_key();
+        self.pb.saved = self.pb_kept_key();
     }
 
     /// Keep the panel when its inputs changed since it was last kept.
@@ -1153,7 +1299,7 @@ impl App {
         if !self.pb.autosave {
             return;
         }
-        let key = self.pb_inputs_key();
+        let key = self.pb_kept_key();
         if key == self.pb.saved {
             return;
         }
@@ -1179,18 +1325,24 @@ impl App {
         if !self.pb.fresh {
             self.pb.try_move = None;
             self.pb.drag = None;
+            self.pb.full.hold = None;
+            self.pb.full.sel_room = None;
         }
         self.pb.sel = self.pb.sel.filter(|&i| i < self.pb.markers.len());
         let mut acts = Vec::new();
         if self.pb.try_move.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             acts.push(Act::Untry);
         }
-        self.dock(ui, Side::Left, 300.0, |app, ui| app.pb_setup(ui, &lib, &prods, &mut acts));
+        if self.pb.full.hold.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            acts.push(Act::Hold(None));
+        }
+        self.dock(ui, Side::Left, 300.0, |app, ui| app.pb_setup(ui, &lib, lib_id, &prods, &mut acts));
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             super::theme::panel_scroll(ui, |ui| {
                 self.pb_head(ui, &lib, &prods.products);
                 match self.pb.tab {
                     Tab::Panel => self.pb_panel(ui, &lib, &prods.products, &mut acts),
+                    Tab::Tubes => self.pb_tubes(ui, &lib, &mut acts),
                     Tab::Viewer => self.pb_viewer(ui, &lib, &mut acts),
                     Tab::Order => self.pb_order(ui, &prods.products, &mut acts),
                     Tab::Controls => {}
@@ -1258,7 +1410,7 @@ impl App {
 
     // ---------------------------------------------------------------- the Setup dock
 
-    fn pb_setup(&mut self, ui: &mut egui::Ui, lib: &DyeLibrary, prods: &crate::antibody_products::Loaded, acts: &mut Vec<Act>) {
+    fn pb_setup(&mut self, ui: &mut egui::Ui, lib: &std::sync::Arc<DyeLibrary>, lib_id: u64, prods: &crate::antibody_products::Loaded, acts: &mut Vec<Act>) {
         // the dock scrolls both ways, so a row wider than the dock widens everything after it: the content is held to
         // what the dock shows (its clip rect, which no child can widen), less the 10-point margins and the scroll bar
         let w = (ui.clip_rect().width() - 20.0 - ui.spacing().scroll.allocated_width()).max(160.0);
@@ -1268,10 +1420,13 @@ impl App {
                 theme::section(ui, "Instrument");
                 self.pb_cytometer(ui, acts);
                 ui.add_space(8.0);
-                theme::section(ui, "Species");
+                theme::section(ui, "Species and Fc block");
                 if let Some(k) = seg(ui, &[("Human", "Anti-human antibodies"), ("Mouse", "Anti-mouse antibodies")], usize::from(self.pb.species == "mouse")) {
                     acts.push(Act::Species(if k == 1 { "mouse" } else { "human" }.into()));
                 }
+                self.pb_fc_setup(ui, acts);
+                ui.add_space(8.0);
+                self.pb_brightness_setup(ui, lib, lib_id, acts);
                 ui.add_space(8.0);
                 theme::section(ui, "Vendors");
                 self.pb_vendors(ui, prods, acts);
@@ -1628,7 +1783,10 @@ impl App {
                                 }
                             });
                         });
-                        cell(ui, wn, |ui| self.pb_name_cell(ui, i, offers, from_db, acts));
+                        cell(ui, wn, |ui| {
+                            self.pb_name_cell(ui, i, offers, from_db, acts);
+                            self.pb_shared_sub(ui, i);
+                        });
                         cell(ui, wc, |ui| {
                             if !m.kind.takes_dye() {
                                 return;
@@ -1838,6 +1996,7 @@ impl App {
 
     fn pb_fluor_cell(&self, ui: &mut egui::Ui, lib: &DyeLibrary, i: usize, w: f32, acts: &mut Vec<Act>) {
         let m = &self.pb.markers[i];
+        let lock = &self.pb.markers[self.pb_lead(i)].lock;
         let res = self.pb_current();
         if let Kind::Reserved(at) = m.kind {
             let why = res.and_then(|r| r.unplaced.iter().find(|u| u.0 == i).map(|u| u.1.clone()));
@@ -1848,7 +2007,7 @@ impl App {
             };
             return;
         }
-        let (label, col, warn) = match (res, &m.lock) {
+        let (label, col, warn) = match (res, lock) {
             (Some(r), _) => match &r.assign[i] {
                 Some(d) => (d.clone(), Some(self.pb.colour(lib, d)), false),
                 None => ("Not placed".to_string(), None, true),
@@ -1860,10 +2019,10 @@ impl App {
             }
         };
         let popup = egui::Id::new(("pb_alts", i));
-        let resp = egui::Frame::none().fill(theme::input()).stroke(Stroke::new(1.0_f32, if m.lock.is_some() { theme::accent() } else { theme::line() })).rounding(4.0_f32).inner_margin(egui::Margin::symmetric(6.0, 2.0)).show(ui, |ui| {
+        let resp = egui::Frame::none().fill(theme::input()).stroke(Stroke::new(1.0_f32, if lock.is_some() { theme::accent() } else { theme::line() })).rounding(4.0_f32).inner_margin(egui::Margin::symmetric(6.0, 2.0)).show(ui, |ui| {
             ui.set_width(w - 14.0);
             ui.horizontal(|ui| {
-                if m.lock.is_some() {
+                if lock.is_some() {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
                     icons::paint(ui.painter(), r, Icon::Lock, theme::accent());
                 }
@@ -1882,7 +2041,7 @@ impl App {
         let resp = ui.interact(resp.response.rect, popup.with("btn"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let tip = match res.and_then(|r| r.unplaced.iter().find(|u| u.0 == i)) {
             Some((_, why)) => format!("Not placed: {why}. Click for every fluorochrome on offer."),
-            None => format!("{}Other fluorochromes for {}", if m.lock.is_some() { "Chosen by you. " } else { "" }, m.name),
+            None => format!("{}Other fluorochromes for {}", if lock.is_some() { "Chosen by you. " } else { "" }, m.name),
         };
         let resp = resp.on_hover_text(tip);
         if resp.clicked() {
@@ -1962,7 +2121,7 @@ impl App {
                         ui.end_row();
                         let hover = format!("{} on {}{}", a.dye, d.name, a.clash.map(|k| format!(": {} is on this fluorochrome or detector and would move", self.pb.markers[k].name)).unwrap_or_default());
                         if row.inner.on_hover_text(hover).clicked() {
-                            if !(now && m.lock.is_some()) {
+                            if !(now && lock.is_some()) {
                                 acts.push(Act::Lock(i, Some(a.dye.clone())));
                             }
                             ui.memory_mut(|mem| mem.close_popup());
@@ -1974,7 +2133,7 @@ impl App {
             ui.horizontal(|ui| {
                 theme::caption(ui, format!("Picking one keeps it for {} and fits the rest around it.", m.name));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add_enabled(m.lock.is_some(), egui::Button::new("Let StreamFLOW choose")).clicked() {
+                    if ui.add_enabled(lock.is_some(), egui::Button::new("Let StreamFLOW choose")).clicked() {
                         acts.push(Act::Lock(i, None));
                         ui.memory_mut(|mem| mem.close_popup());
                     }
@@ -2125,7 +2284,8 @@ impl App {
     /// (antigen index, fluorochrome) of every placed antigen, with the prediction of those fluorochromes.
     fn pb_placed(&self, lib: &DyeLibrary) -> Option<(Vec<(usize, String)>, pb::Prediction)> {
         let r = self.pb_current()?;
-        let list: Vec<(usize, String)> = r.assign.iter().enumerate().filter_map(|(i, d)| d.clone().map(|d| (i, d))).collect();
+        // a colour two markers share is one fluorochrome: listed at the first of the pair
+        let list: Vec<(usize, String)> = r.assign.iter().enumerate().filter(|(i, _)| self.pb_lead(*i) == *i).filter_map(|(i, d)| d.clone().map(|d| (i, d))).collect();
         let curves: Vec<std::sync::Arc<pb::Curves>> = list.iter().filter_map(|(_, d)| self.pb.curves_of(lib, d)).collect();
         if curves.len() != list.len() || list.is_empty() {
             return None;
@@ -2200,7 +2360,8 @@ impl App {
                 line(ui, false, format!("Rule broken: {e}"), None);
             }
             if r.check.is_empty() {
-                line(ui, true, "Each fluorochrome is used once, each detector holds one (a viability dye may share the dump channel).".into(), None);
+                let shared = self.pb_shares().len();
+                line(ui, true, format!("Each fluorochrome is used once{}, each detector holds one (a viability dye may share the dump channel).", if shared > 0 { ", but for the colours you share" } else { "" }), None);
             }
             for (i, why) in &r.unplaced {
                 line(ui, false, format!("{} not placed: {why}.", names(*i)), Some(*i));
@@ -2270,11 +2431,11 @@ impl App {
         let font = egui::FontId::proportional(10.5);
         let o = rect.min + Vec2::new(lab_w, head_h);
         for (a, (i, _)) in list.iter().enumerate() {
-            let name = theme::elide_middle(ui, &self.pb.markers[*i].name, &font, lab_w - 6.0);
+            let name = theme::elide_middle(ui, &self.pb_label(*i), &font, lab_w - 6.0);
             p.text(Pos2::new(o.x - 4.0, o.y + (a as f32 + 0.5) * cs), egui::Align2::RIGHT_CENTER, name.clone(), font.clone(), theme::muted());
             // shortened first: elide_middle takes the font lock itself, and egui's lock is not re-entrant (taking it
             // inside `ui.fonts` froze the window)
-            let short = theme::elide_middle(ui, &self.pb.markers[*i].name, &font, head_h - 4.0);
+            let short = theme::elide_middle(ui, &self.pb_label(*i), &font, head_h - 4.0);
             let g = ui.fonts(|f| f.layout_no_wrap(short, font.clone(), theme::muted()));
             let pos = Pos2::new(o.x + (a as f32 + 0.5) * cs - g.size().y / 2.0, o.y - 3.0);
             p.add(egui::epaint::TextShape::new(pos, g, theme::muted()).with_angle(-std::f32::consts::FRAC_PI_2));
@@ -2364,7 +2525,7 @@ impl App {
                         p.add(egui::Shape::mesh(mesh));
                         p.add(egui::Shape::line(pts.clone(), Stroke::new(1.5_f32, col)));
                         let top = pts.iter().copied().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or(pts[0]);
-                        labels.push((top.x.min(rect.right() - 20.0), top.y, self.pb.markers[list[j].0].name.clone()));
+                        labels.push((top.x.min(rect.right() - 20.0), top.y, self.pb_label(list[j].0)));
                     } else {
                         p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.2_f32, col), 4.0, 3.0));
                     }

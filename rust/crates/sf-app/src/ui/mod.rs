@@ -67,6 +67,7 @@ mod assays_view;
 mod measure_view;
 mod panel_builder;
 mod panel_result;
+mod panel_room;
 mod panel_view;
 mod batches_view;
 mod discover_view;

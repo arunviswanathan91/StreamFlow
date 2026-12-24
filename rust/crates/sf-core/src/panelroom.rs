@@ -44,6 +44,32 @@ pub fn share_problem(markers: &[Marker], same_cells: &[(String, String)], others
     None
 }
 
+/// Whether the marker that tells a pair apart sits on the cells of `a` (`Some(true)`) or of `b` (`Some(false)`), from
+/// the pairs marked in the panel and, where they say nothing, the antigen table. `None` when they do not decide it.
+pub fn told_by_a(markers: &[Marker], same_cells: &[(String, String)], s: Share) -> Option<bool> {
+    let n = |i: usize| markers.get(i).map(|m| m.name.as_str());
+    let (a, b, by) = (n(s.a)?, n(s.b)?, n(s.by)?);
+    let marked = |x: &str| same_cells.iter().any(|(p, q)| (p == x && q == by) || (p == by && q == x));
+    let known = |x: &str| crate::antigens::co_expressed(x, by);
+    match (marked(a), marked(b)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (true, true) => None,
+        (false, false) => (known(a) != known(b)).then(|| known(a)),
+    }
+}
+
+/// The marker of the panel best suited to tell `a` and `b` apart: found on the cells of one of them only, a must-have
+/// and a clear on/off marker before others. `None` when the panel holds none that is known to do it.
+pub fn best_teller(markers: &[Marker], same_cells: &[(String, String)], others: &[Share], a: usize, b: usize) -> Option<usize> {
+    (0..markers.len())
+        .filter(|&by| {
+            let s = Share { a, b, by };
+            share_problem(markers, same_cells, others, s).is_none() && told_by_a(markers, same_cells, s).is_some()
+        })
+        .max_by(|&x, &y| (markers[x].priority.tier(), -markers[x].density.need()).partial_cmp(&(markers[y].priority.tier(), -markers[y].density.need())).unwrap_or(std::cmp::Ordering::Equal).then(y.cmp(&x)))
+}
+
 /// [`suggest_sold`] with some pairs in one colour: a pair is fitted as one row that takes only fluorochromes on
 /// offer for both, is as hard to see as the dimmer of the two, and is on the same cells as either.
 #[allow(clippy::too_many_arguments)]
@@ -94,6 +120,12 @@ pub fn suggest_shared(markers: &[Marker], offers: &[Vec<String>], same_cells: &[
     r.alternatives.iter_mut().flatten().for_each(|a| a.clash = a.clash.map(back));
     r.unplaced.iter_mut().for_each(|u| u.0 = back(u.0));
     let n = markers.len();
+    for s in shares {
+        // neither is at fault alone: nothing is on offer for the two together
+        if !offers.get(s.a).is_some_and(|o| o.iter().any(|d| offers.get(s.b).is_some_and(|v| v.contains(d)))) {
+            r.unplaced.iter_mut().filter(|u| u.0 == s.a).for_each(|u| u.1 = format!("no fluorochrome is on offer for both {} and {}", markers[s.a].name, markers[s.b].name));
+        }
+    }
     let (mut assign, mut why, mut alts) = (vec![None; n], vec![None; n], vec![Vec::new(); n]);
     for i in 0..n {
         let from = shares.iter().find(|s| s.b == i).map_or(i, |s| s.a);
@@ -168,8 +200,9 @@ pub struct Fmo {
     /// The spread the rest of the panel puts into the row's detector, as the panel score counts it (more for a dim
     /// marker, and for light from a marker on the same cells).
     pub received: f64,
-    /// The rows it comes from, most first (those giving at least a tenth of it).
-    pub from: Vec<usize>,
+    /// The rows it comes from and how much each gives, most first (those giving at least a tenth of it). A colour two
+    /// markers share gives its light once, at the first of the two.
+    pub from: Vec<(usize, f64)>,
 }
 
 /// The FMO tubes: dim markers first, then by the light received. Those that receive nothing are left out. Two markers
@@ -184,7 +217,10 @@ pub fn fmo_order(markers: &[Marker], assign: &[Option<String>], spread: &Spread)
             continue;
         }
         let mates: Vec<usize> = (i..markers.len()).filter(|&k| assign[k] == assign[i]).collect();
-        let give: Vec<(usize, f64)> = (0..markers.len()).map(|k| (k, mates.iter().map(|&t| spread.cost[k][t]).fold(0.0, f64::max))).collect();
+        let give: Vec<(usize, f64)> = (0..markers.len())
+            .filter(|&k| assign[k].is_none() || !(0..k).any(|e| assign[e] == assign[k]))
+            .map(|k| (k, (k..markers.len()).filter(|&e| e == k || (assign[k].is_some() && assign[e] == assign[k])).flat_map(|e| mates.iter().map(move |&t| spread.cost[e][t])).fold(0.0, f64::max)))
+            .collect();
         let received: f64 = give.iter().map(|g| g.1).sum();
         if received <= 0.0 {
             continue;
@@ -192,7 +228,7 @@ pub fn fmo_order(markers: &[Marker], assign: &[Option<String>], spread: &Spread)
         let mut from: Vec<(usize, f64)> = give.into_iter().filter(|g| g.1 >= 0.1 * received).collect();
         from.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let dim = mates.iter().any(|&t| markers[t].density == crate::panelbuild::Density::Dim);
-        out.push(Fmo { row: i, dim, received, from: from.into_iter().map(|g| g.0).collect() });
+        out.push(Fmo { row: i, dim, received, from });
     }
     out.sort_by(|a, b| b.dim.cmp(&a.dim).then(b.received.total_cmp(&a.received)).then(a.row.cmp(&b.row)));
     out
@@ -228,6 +264,10 @@ pub fn fc_advice(markers: &[Marker], assign: &[Option<String>], mouse: bool, blo
         } else {
             format!("{list} in the panel is itself an Fc receptor: check on a test tube that the block does not dim its antibody.")
         });
+    }
+    if mouse && placed.iter().any(|&i| crate::antigens::same(&markers[i].name, "NK1.1")) {
+        // De Visscher et al., Scand J Immunol 2025, 101:e70027
+        notes.push("NK1.1 in inflamed tissue: clone PK136 still binds macrophages through another Fc receptor (FcγRIV) after this block. Exclude myeloid cells, or add rat or mouse serum.".into());
     }
     let mut isotype = Vec::new();
     if blocked {
@@ -303,6 +343,18 @@ mod tests {
     }
 
     #[test]
+    fn a_pair_with_no_fluorochrome_in_common_says_so() {
+        let m = |n: &str| Marker { name: n.into(), kind: Kind::Antigen, ..Marker::default() };
+        let ms = [m("CD8"), m("IgD"), m("CD19")];
+        let lib = DyeLibrary::from_dyes(Vec::new());
+        let cyt = crate::panelbuild::example_cytometers().remove(0);
+        let r = suggest_shared(&ms, &[vec!["PE".into()], vec![], vec![]], &[], &[Share { a: 0, b: 1, by: 2 }], &lib, &cyt, Options::default(), &Sold::default()).unwrap();
+        for i in [0, 1] {
+            assert_eq!(r.unplaced.iter().find(|u| u.0 == i).unwrap().1, "no fluorochrome is on offer for both CD8 and IgD");
+        }
+    }
+
+    #[test]
     fn a_pair_needs_a_marker_that_tells_it_apart_and_nothing_shared_twice() {
         let m = rows(&["CD3", "CD19", "CD8", "IgD", "CD4"]);
         let same = vec![("CD3".to_string(), "CD4".to_string())];
@@ -313,6 +365,16 @@ mod tests {
         assert!(share_problem(&m, &same, &[ok], Share { a: 2, b: 4, by: 1 }).unwrap().contains("one other"));
         assert!(share_problem(&m, &same, &[ok], Share { a: 1, b: 4, by: 0 }).unwrap().starts_with("CD19 must keep"), "CD19 tells the first pair apart");
         assert!(share_problem(&m, &same, &[ok], Share { a: 0, b: 4, by: 3 }).is_some());
+    }
+
+    #[test]
+    fn the_marker_that_tells_a_pair_apart_is_on_one_side_only() {
+        let m = rows(&["CD8", "IgD", "CD45", "CD19", "CD3"]);
+        let same: Vec<(String, String)> = [("CD8", "CD3"), ("IgD", "CD19"), ("CD8", "CD45"), ("IgD", "CD45")].map(|(a, b)| (a.to_string(), b.to_string())).to_vec();
+        let by = best_teller(&m, &same, &[], 0, 1).unwrap();
+        assert!(by == 3 || by == 4, "CD45 is on both");
+        assert_eq!((told_by_a(&m, &same, Share { a: 0, b: 1, by: 4 }), told_by_a(&m, &same, Share { a: 0, b: 1, by: 3 }), told_by_a(&m, &same, Share { a: 0, b: 1, by: 2 })), (Some(true), Some(false), None));
+        assert_eq!(best_teller(&rows(&["x", "y", "z"]), &[], &[], 0, 1), None);
     }
 
     #[test]
@@ -328,7 +390,7 @@ mod tests {
         let sp = Spread { spill: cost.clone(), cost, complexity: 1.0 };
         let f = fmo_order(&m, &assign, &sp);
         assert_eq!(f.iter().map(|x| x.row).collect::<Vec<_>>(), [1, 3]);
-        assert!((f[0].received - 0.63).abs() < 1e-12 && f[0].from == [0], "{f:?}");
+        assert!((f[0].received - 0.63).abs() < 1e-12 && f[0].from.iter().map(|g| g.0).eq([0]), "{f:?}");
         m[3].density = Density::Dim;
         let f = fmo_order(&m, &assign, &sp);
         assert_eq!(f.iter().map(|x| (x.row, x.dim)).collect::<Vec<_>>(), [(3, true), (1, false)], "a dim marker goes first");
@@ -392,5 +454,7 @@ mod tests {
         m[1].density = Density::Bright;
         assert_eq!(fc_advice(&m, &a, false, false).isotype, [0, 1, 2]);
         assert_eq!(fc_advice(&[], &[], false, false), FcAdvice::default());
+        let nk = fc_advice(&rows(&["NK1.1"]), &[Some("x".into())], true, true);
+        assert!(nk.notes[0].contains("PK136"), "{nk:?}");
     }
 }

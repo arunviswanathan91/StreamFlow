@@ -108,7 +108,7 @@ fn step_fill(step: usize) -> Color32 {
 }
 
 /// A label at the left (wrapping) and a value at the right, with a hairline below.
-fn kv(ui: &mut egui::Ui, label: &str, value: &str, warn: bool, tip: &str) {
+pub(super) fn kv(ui: &mut egui::Ui, label: &str, value: &str, warn: bool, tip: &str) {
     let w = ui.available_width();
     let vw = (text_w(ui, value, 12.0) + 2.0).min(w * 0.6);
     let r = ui
@@ -147,7 +147,7 @@ impl App {
     }
 
     /// The rows reading in a detector, a dump channel before the viability dye that shares it.
-    fn pb_occupants(&self, det: DetRef) -> Vec<usize> {
+    pub(super) fn pb_occupants(&self, det: DetRef) -> Vec<usize> {
         let Some(r) = self.pb_current() else { return Vec::new() };
         let mut v: Vec<usize> = (0..r.assign.len()).filter(|&i| r.why[i].as_ref().is_some_and(|w| w.detector == det)).collect();
         v.sort_by_key(|&i| !matches!(self.pb.markers[i].kind, Kind::Dump(_)));
@@ -215,6 +215,7 @@ impl App {
                             }
                         }
                     }
+                    self.pb_share_line(ui, t, acts);
                     return;
                 }
                 let takes = self.pb.markers.iter().filter(|m| m.kind.takes_dye()).count();
@@ -233,6 +234,9 @@ impl App {
                 }
                 let t = if self.pb.any_dye { "Any fluorochrome where the product list has none" } else { "Only fluorochromes sold for each antigen" };
                 ui.label(RichText::new(format!("· {t}")).size(12.0).color(theme::muted()));
+                if self.pb_current().is_some_and(|r| r.placed() > 0) {
+                    self.pb_full_summary(ui, acts);
+                }
             });
         });
         ui.add_space(GAP);
@@ -292,11 +296,12 @@ impl App {
                 }
                 if !self.pb.show_spread && self.pb.spread.is_some() {
                     let t = match focus.and_then(|i| self.pb_current().and_then(|r| r.why[i].as_ref()).map(|w| (i, w.detector))) {
-                        Some((i, d)) => format!("Light that the others put into {}, where {} is read, as % of their own signal (5% and over).", self.pb.cyt.detector(d).name, self.pb.markers[i].name),
+                        Some((i, d)) => format!("Light that the others put into {}, where {} is read, as % of their own signal (5% and over).", self.pb.cyt.detector(d).name, self.pb_label(i)),
                         None => "Point at a detector to see which others shine into it.".to_string(),
                     };
                     ui.add(egui::Label::new(RichText::new(t).size(11.5).color(theme::muted())).truncate());
                 }
+                self.pb_left_over(ui, acts);
                 // a drag ends wherever the pointer is let go
                 if let Some(row) = self.pb.drag {
                     if ui.input(|i| i.pointer.any_released() || !i.pointer.any_down()) {
@@ -323,10 +328,13 @@ impl App {
         let who = self.pb_occupants(det);
         let kept = self.pb.markers.iter().position(|m| m.kind == Kind::Reserved(Some(det)));
         let trying = self.pb.try_move.as_ref().filter(|t| t.det == det).and_then(|t| t.alt.as_ref().map(|a| (t.row, a)));
-        let n = if trying.is_some() { 1 } else { who.len().max(1) };
+        let shared = who.first().and_then(|&i| self.pb_share_of(i));
+        let n = if trying.is_some() || shared.is_some() { 1 } else { who.len().max(1) };
+        let room_for = self.pb_room_at(det).filter(|_| who.is_empty() && kept.is_none() && trying.is_none() && !self.pb.show_spread);
+        let can_share = trying.is_none() && self.pb_could_share(&who);
         let h = 14.0 + 30.0 * n as f32;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
-        let sel = self.pb.sel.is_some_and(|s| who.contains(&s) || kept == Some(s));
+        let sel = self.pb.sel.is_some_and(|s| who.contains(&s) || kept == Some(s)) || (room_for.is_some() && self.pb.full.sel_room == Some(det));
         let rec = who.iter().map(|&i| self.pb_received(i)).fold(0.0, f64::max);
         let step = if self.pb.show_spread && trying.is_none() { spread_step(rec) } else { 0 };
         let over = self.pb.drag.is_some() && ui.ctx().pointer_interact_pos().is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p));
@@ -345,7 +353,7 @@ impl App {
         } else {
             theme::raised()
         };
-        let line = if sel || over || trying.is_some() {
+        let line = if sel || over || trying.is_some() || can_share {
             theme::accent()
         } else if step >= 4 {
             theme::warn()
@@ -391,6 +399,15 @@ impl App {
         let mut lines: Vec<(String, String, Color32)> = Vec::new();
         if let Some((row, a)) = trying {
             lines.push((self.pb.markers[row].name.clone(), format!("{} · trying", a.dye), self.pb.colour(lib, &a.dye)));
+        } else if let Some(s) = shared {
+            let dye = self.pb_current().and_then(|r| r.assign[s.a].clone()).unwrap_or_default();
+            // the marker that tells them apart, where there is room for it
+            let short = super::panel_builder::short_dye(&dye).to_string();
+            let long = format!("{short} · by {}", self.pb.markers[s.by].name);
+            let fits = super::panel_builder::text_w(ui, &long, 11.0) <= rect.width() - 88.0;
+            lines.push((self.pb_label(s.a), if fits { long } else { short }, self.pb.colour(lib, &dye)));
+        } else if let Some(r) = room_for {
+            lines.push((format!("room: {}", super::panel_builder::short_dye(&r.dye)), self.pb_room_text(r), self.pb.colour(lib, &r.dye)));
         } else {
             for &i in &who {
                 let dye = self.pb_current().and_then(|r| r.assign[i].clone()).unwrap_or_default();
@@ -400,7 +417,7 @@ impl App {
         }
         let mut y = rect.center().y - 15.0 * lines.len() as f32;
         for (k, (name, dye, c)) in lines.iter().enumerate() {
-            let g = fit(ui, name, 12.0, strong(ui), room - if k == 0 { spw } else { 0.0 });
+            let g = fit(ui, name, 12.0, if room_for.is_some() { theme::muted() } else { strong(ui) }, room - if k == 0 { spw } else { 0.0 });
             p.galley(Pos2::new(x, y), g, theme::text());
             p.circle_filled(Pos2::new(x + 4.0, y + 22.0), 4.0, *c);
             let whole = text_w(ui, dye, 11.0) <= room - 13.0;
@@ -429,7 +446,7 @@ impl App {
             "{} {}: {}",
             d.name,
             d.filter.label(),
-            if lines.is_empty() { kept.map_or("free".to_string(), |k| self.pb.markers[k].name.clone()) } else { lines.iter().map(|l| format!("{} on {}", l.0, l.1)).collect::<Vec<_>>().join(", ") }
+            if lines.is_empty() { kept.map_or("free".to_string(), |k| self.pb.markers[k].name.clone()) } else { lines.iter().map(|l| if room_for.is_some() { format!("{}, {}", l.0, l.1) } else { format!("{} on {}", l.0, l.1) }).collect::<Vec<_>>().join(", ") }
         );
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &words));
         if resp.drag_started() {
@@ -441,6 +458,10 @@ impl App {
             if let Some(row) = self.pb.drag {
                 acts.push(Act::TryOn(row, det));
             }
+        } else if resp.clicked() && self.pb.full.hold.is_some() && !who.is_empty() {
+            acts.push(Act::TryOn(self.pb.full.hold.unwrap_or_default(), det));
+        } else if resp.clicked() && room_for.is_some() {
+            acts.push(Act::Room(if self.pb.full.sel_room == Some(det) { None } else { Some(det) }));
         } else if resp.clicked() {
             if let Some(i) = who.first().copied().or(kept) {
                 acts.push(Act::Select(if self.pb.sel == Some(i) { None } else { Some(i) }));
@@ -448,22 +469,26 @@ impl App {
         }
         if self.pb.drag.is_none() {
             let resp = if who.is_empty() { resp } else { resp.on_hover_cursor(egui::CursorIcon::Grab) };
-            resp.on_hover_text(if who.is_empty() { words } else { format!("{words}\nDrag to another detector to try it there") });
+            resp.on_hover_text(if who.is_empty() { words } else { format!("{words}\nDrag to another detector to try it there, or onto a marker to share its colour") });
         }
     }
 
     // ---------------------------------------------------------------- the selected row
 
     pub(super) fn pb_selected(&self, ui: &mut egui::Ui, lib: &DyeLibrary, prods: &Products, acts: &mut Vec<Act>) {
+        if let Some(r) = self.pb.full.sel_room.and_then(|d| self.pb_room_at(d)) {
+            self.pb_room_card(ui, lib, r, acts);
+            return;
+        }
         let Some(i) = self.pb.sel.filter(|&i| i < self.pb.markers.len()) else {
-            card(ui, "Selected row", |_| {}, |ui| theme::caption(ui, "Select a detector or a row to see why its fluorochrome was chosen, what spreads into it, and the alternatives."));
+            card(ui, "Selected row", |_| {}, |ui| theme::caption(ui, "Select a detector or a row to see why its fluorochrome was chosen, what spreads into it, and the alternatives. Drag a marker onto another to let both use one colour."));
             return;
         };
         let m = &self.pb.markers[i];
         let res = self.pb_current();
         let why = res.and_then(|r| r.why[i].as_ref());
         let title = match why {
-            Some(w) => format!("{} · {}", m.name, self.pb_det_text(w.detector)),
+            Some(w) => format!("{} · {}", self.pb_label(i), self.pb_det_text(w.detector)),
             None => m.name.clone(),
         };
         let mut close = false;
@@ -509,9 +534,15 @@ impl App {
                     return;
                 };
                 let label = |k: usize| format!("{} ({})", r.assign[k].as_deref().unwrap_or(""), self.pb.markers[k].name);
+                if let Some(s) = self.pb_share_of(i) {
+                    self.pb_reading(ui, lib, s, acts);
+                }
                 small_head(ui, &format!("Why {dye}"));
                 kv(ui, "Signal on this instrument", &pct(w.signal), w.signal < 0.5, "What this laser and filter collect of it, against a standard set-up; laser power is left out, as the brightness rating already describes it");
                 kv(ui, "Brightness", &w.brightness.map_or("not rated".into(), |b| format!("{b} of 5")), false, "Not rated counts as 3 of 5");
+                if let Some(v) = self.pb.full.sif.get(i) {
+                    kv(ui, "Its negatives in the panel", &format!("{} as wide as alone", super::panel_room::times(*v)), *v >= sf_core::panel::SIF_MODERATE, "Predicted from the signatures of the whole panel");
+                }
                 if m.kind == Kind::Antigen {
                     let list = self.pb_products(prods, &m.name, dye);
                     let mut v: Vec<&str> = list.iter().map(|p| p.vendor.as_str()).collect();
@@ -560,7 +591,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     web(ui, acts, dye);
-                    if m.lock.is_some() && ui.button("Let StreamFLOW choose").on_hover_text("This fluorochrome is your choice; let the suggester pick again").clicked() {
+                    if self.pb.markers[self.pb_lead(i)].lock.is_some() && ui.button("Let StreamFLOW choose").on_hover_text("This fluorochrome is your choice; let the suggester pick again").clicked() {
                         acts.push(Act::Lock(i, None));
                     }
                 });

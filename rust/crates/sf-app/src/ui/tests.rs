@@ -4501,6 +4501,35 @@ fn snapshots() {
             "-spread" => app.pb.show_spread = true,
             "-edit" => app.pb.edit_cyt = true,
             "-rows" => app.pb.result = None, // before any suggestion
+            t if t.starts_with("-full") => {
+                // a panel too big for the cytometer: -full, -fullroom, -fulltry, -fullshared, -fulltubes, -fullblock
+                let names = r#"{"cytometer":"16","markers":["CD45","CD3","CD4","CD8","CD45RA","CCR7","CD25","CD127","PD-1","CD19","IgD","CD38","CD14","CD16","CD56","HLA-DR","CD11c","CD123"]}"#;
+                let names = if t.starts_with("-fullbig") { r#"{"cytometer":"16","any_fluorochrome":true,"markers":["CD45","CD3","CD4","CD8","CD45RA","CCR7","CD25","CD127","PD-1","CD19","IgD","CD38","CD14","CD16","CD56","HLA-DR","CD11c","CD123"]}"# } else if t == "-fullroom" { r#"{"cytometer":"16","markers":["CD45","CD3","CD4","CD8","PD-1","CD19","CD38","CD14","HLA-DR","CD11c"]}"# } else { names };
+                let o = app.run_tool("plan_panel", &j(names));
+                eprintln!("{}", o.text);
+                use super::panel_builder::Act;
+                let row = |app: &App, n: &str| app.pb.markers.iter().position(|m| m.name == n).unwrap_or(0);
+                let (cd8, igd, by) = (row(&app, "CD8"), row(&app, "IgD"), row(&app, "CD19"));
+                match t {
+                    "-fullroom" => {
+                        let d = app.pb.full.room.first().map(|r| r.detector);
+                        app.pb_apply(vec![Act::Room(d)]);
+                    }
+                    "-fulltry" => {
+                        let r = &app.pb.result.as_ref().unwrap().1;
+                        let (from, to) = if r.assign[igd].is_none() { (igd, cd8) } else { (cd8, igd) };
+                        let d = r.why[to].as_ref().unwrap().detector;
+                        app.pb_apply(vec![Act::TryOn(from, d)]);
+                    }
+                    "-fullshared" | "-fullbig" => app.pb_apply(vec![Act::Share(cd8, igd, by)]),
+                    "-fulltubes" => app.pb.tab = super::panel_builder::Tab::Tubes,
+                    "-fullblock" => {
+                        app.pb_apply(vec![Act::Share(cd8, igd, by), Act::FcBlock(true)]);
+                        app.pb.tab = super::panel_builder::Tab::Tubes;
+                    }
+                    _ => {}
+                }
+            }
             "-alts" => {
                 let i = app.pb.markers.iter().position(|m| m.name == "CD25").unwrap_or(0);
                 ctx.memory_mut(|m| m.open_popup(egui::Id::new(("pb_alts", i))));
@@ -10235,7 +10264,7 @@ fn the_panel_builder_suggests_a_panel_and_fits_every_width() {
     app.pb.sel = Some(0);
     app.pb.show_spread = true;
     // every tab at every width: nothing cut by an edge, no widget only partly visible
-    for tab in [super::panel_builder::Tab::Panel, super::panel_builder::Tab::Viewer, super::panel_builder::Tab::Order] {
+    for tab in [super::panel_builder::Tab::Panel, super::panel_builder::Tab::Tubes, super::panel_builder::Tab::Viewer, super::panel_builder::Tab::Order] {
         app.pb.tab = tab;
         for wpx in [960.0, 1280.0, 1490.0, 1900.0] {
             app.set_dock(docks::Side::Left, true);
@@ -10347,6 +10376,109 @@ fn the_panel_builder_suggests_names_adds_every_kind_of_row_and_keeps_panels() {
     assert_eq!(app.pb_doc(), before);
     assert!(!app.pb.autosave, "tests never write the user's last panel");
     let _ = std::fs::remove_dir_all(&dir);
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// A full panel in the Panel Builder: two markers share a colour and a choice for one is a choice for both; the pair
+/// is let go when it stops being allowed; an empty detector says what fits; the tubes to stain follow the Fc block;
+/// the user's own tubes change the ratings; a panel file keeps all of it; and plan_panel does the same for an agent.
+#[test]
+fn a_full_panel_shares_colours_and_lists_the_tubes_to_stain() {
+    use super::panel_builder::{Act, Tab};
+    let (lib, prods) = panel_builder_data();
+    let rated: Vec<sf_core::dyelib::Dye> = lib.dyes.iter().cloned().enumerate().map(|(k, d)| sf_core::dyelib::Dye { brightness: Some((k % 5 + 1) as u8), stain_index: Some(10f64.powf(0.4 * (k % 5 + 1) as f64)), ..d }).collect();
+    crate::dye_library::set_override(Some(sf_core::dyelib::DyeLibrary::from_dyes(rated.clone())));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    let o = app.run_tool("plan_panel", &j(r#"{"species":"human","markers":["CD3",{"name":"PD-1","density":"dim"},"CD8","CD45RA","CD38"],"viability":false}"#));
+    assert!(!o.is_error && o.text.contains("not blocked; best is: Human Fc receptor block") && o.text.contains("Isotype control: "), "{}", o.text);
+    let row = |app: &App, n: &str| app.pb.markers.iter().position(|m| m.name == n).unwrap();
+    let (cd3, cd8, ra) = (row(&app, "CD3"), row(&app, "CD8"), row(&app, "CD45RA"));
+    // dropped on another's detector: the bar offers the shared colour, or says why not
+    let ctx = egui::Context::default();
+    let det = |app: &App, i: usize| app.pb.result.as_ref().unwrap().1.why[i].as_ref().unwrap().detector;
+    let d = det(&app, cd8);
+    app.pb_apply(vec![Act::TryOn(cd3, d)]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.contains("cannot share one colour") && t.contains("same cells")), "{text:?}");
+    let d = det(&app, ra);
+    app.pb_apply(vec![Act::TryOn(cd8, d)]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Share the colour"), "{text:?}");
+    app.pb_apply(vec![Act::Untry, Act::Share(ra, cd8, cd3)]);
+    let r = app.pb.result.clone().unwrap().1;
+    assert_eq!(r.assign[cd8], r.assign[ra]);
+    assert!(r.assign[ra].is_some() && r.check.is_empty() && app.status.contains("share a colour"), "{}", app.status);
+    app.pb_apply(vec![Act::Select(Some(cd8))]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    for w in ["CD45RA or CD8", "Give each its own colour"] {
+        assert!(text.iter().any(|t| t.contains(w)), "{w}: {text:?}");
+    }
+    assert!(!text.iter().any(|t| t.contains("look alike") && t.contains("CD8")), "a shared colour is not a clash");
+    // choosing a dye on the second of the pair chooses it for both
+    if let Some(a) = r.alternatives[cd8].iter().find(|a| a.delta.is_some() && r.assign[cd8].as_ref() != Some(&a.dye)).map(|a| a.dye.clone()) {
+        app.pb_apply(vec![Act::Lock(cd8, Some(a.clone()))]);
+        let r = &app.pb.result.as_ref().unwrap().1;
+        assert_eq!((r.assign[ra].as_ref(), r.assign[cd8].as_ref()), (Some(&a), Some(&a)));
+    }
+    // one tube for the shared colour; the dim marker's FMO; isotype controls until a block is chosen
+    let tubes = app.pb_tube_list();
+    assert_eq!(tubes.iter().filter(|t| t.contains("CD45RA or CD8") && t.starts_with("Single stain")).count(), 1, "{tubes:?}");
+    assert!(tubes.iter().any(|t| t.starts_with("Isotype control") && t.contains("PD-1")), "{tubes:?}");
+    app.pb.tab = Tab::Tubes;
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Fc receptors: not blocked") && text.iter().any(|t| t == "Use the block"), "{text:?}");
+    app.pb_apply(vec![Act::FcBlock(true), Act::Species("mouse".into())]);
+    app.pb_apply(vec![Act::Suggest]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Fc receptors: blocked") && text.iter().any(|t| t.contains("2.4G2")), "{text:?}");
+    assert!(app.pb_tube_list().iter().all(|t| !t.starts_with("Isotype")));
+    app.pb_apply(vec![Act::Species("human".into()), Act::Suggest]);
+    // the FMO of a marker is picked or dropped by a click, and stays with its marker when it is renamed
+    let was = app.pb_tube_list().iter().filter(|t| t.starts_with("FMO")).count();
+    let f = app.pb_fmo().first().expect("a panel with spread calls for FMO tubes").row;
+    app.pb_apply(vec![Act::Fmo(f)]);
+    let now = app.pb_tube_list().iter().filter(|t| t.starts_with("FMO")).count();
+    assert_eq!(was.abs_diff(now), 1);
+    // brightness from the user's tubes: twice as bright on every dye changes nothing, one dim dye is rated down
+    let mut mine: Vec<(String, f64)> = rated.iter().map(|d| (d.name.clone(), 2.0 * d.stain_index.unwrap())).collect();
+    let k = rated.iter().position(|d| d.brightness == Some(5)).unwrap();
+    mine[k].1 /= 40.0;
+    app.pb_apply(vec![Act::OwnTubes(mine), Act::Own(true)]);
+    let alts = &app.pb.result.as_ref().unwrap().1.alternatives;
+    let b = alts.iter().flatten().find(|a| a.dye == rated[k].name).map(|a| a.brightness);
+    assert!(b.is_none_or(|b| b < Some(5)), "{b:?}");
+    // a file keeps it
+    let doc = app.pb_doc();
+    let back = sf_core::panelfile::from_json(&j(&sf_core::panelfile::to_json(&doc).write())).unwrap();
+    assert_eq!(back, doc);
+    app.pb_set_doc(back);
+    assert_eq!(app.pb_doc(), doc);
+    // renaming keeps the pair, putting the two on the same cells ends it, and so does removing one
+    app.pb_apply(vec![Act::Rename(cd8, "CD8a".into())]);
+    assert_eq!(app.pb_shares().len(), 1);
+    app.pb_apply(vec![Act::Pair("CD8a".into(), "CD45RA".into(), true)]);
+    assert!(app.pb_shares().is_empty() && app.status.contains("no longer share"), "{}", app.status);
+    // an empty detector: what fits, and an antigen added right there
+    app.pb.tab = Tab::Panel;
+    app.pb_apply(vec![Act::Suggest]);
+    let room = app.pb.full.room.first().cloned().expect("a small panel leaves room");
+    app.pb_apply(vec![Act::Room(Some(room.detector))]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.starts_with("Room in ")), "{text:?}");
+    let n = app.pb.markers.len();
+    app.pb_apply(vec![Act::AddAt("CD27".into(), room.detector)]);
+    assert_eq!(app.pb.markers.len(), n + 1);
+    assert!(app.status.starts_with("Added CD27"), "{}", app.status);
+    // the agent's words are checked before the screen changes
+    let doc = app.pb_doc();
+    for (q, w) in [(r#"{"species":"rat"}"#, "human or mouse"), (r#"{"shared_colours":[["CD3","CD8a","CD27"]]}"#, "cannot share a colour"), (r#"{"cytometer":"nonesuch"}"#, "the examples are")] {
+        let o = app.run_tool("plan_panel", &j(q));
+        assert!(o.is_error && o.text.contains(w), "{}", o.text);
+        assert_eq!(app.pb_doc(), doc);
+    }
     crate::dye_library::set_override(None);
     crate::antibody_products::set_override(None);
 }
@@ -10487,7 +10619,7 @@ fn the_panel_builder_switches_species() {
     assert!(r.assign[i].is_some(), "{:?}", r.unplaced);
     let k = app.pb.markers.iter().position(|m| m.name == "CD3").unwrap();
     assert_eq!(r.assign[k], None);
-    assert!(r.unplaced.iter().any(|(u, why)| *u == k && why == "no selected vendor sells it conjugated"));
+    assert!(r.unplaced.iter().any(|(u, why)| *u == k && why.starts_with("the product list has no antibody to it")));
     crate::dye_library::set_override(None);
     crate::antibody_products::set_override(None);
 }
