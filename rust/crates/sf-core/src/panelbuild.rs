@@ -1371,6 +1371,66 @@ pub fn spread(markers: &[Marker], assign: &[Option<String>], same_cells: &[(Stri
     Spread { spill, cost, complexity: complexity(&predict(cyt, &own)) }
 }
 
+/// One change of fluorochrome that makes the panel's worst spread smaller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Swap {
+    pub row: usize,
+    /// The fluorochrome row `row` would take.
+    pub dye: String,
+    /// The panel's largest spreading inflation factor after the change.
+    pub worst: f64,
+    /// What the change does to the panel score ([`Alternative::delta`]); negative is worse.
+    pub delta: f64,
+}
+
+/// The placed rows' predicted signatures, detectors x rows, with the rows they belong to.
+pub fn signature_matrix(assign: &[Option<String>], lib: &DyeLibrary, cyt: &Cytometer) -> (Vec<usize>, Vec<f64>, usize) {
+    let placed: Vec<(usize, Curves)> = assign.iter().enumerate().filter_map(|(i, d)| lib.get(d.as_deref()?).and_then(Curves::of).map(|c| (i, c))).collect();
+    let pred = predict(cyt, &placed.iter().map(|(_, c)| c).collect::<Vec<_>>());
+    let sig: Vec<Vec<f64>> = (0..placed.len()).map(|j| pred.signature(j)).collect();
+    let d = cyt.detector_count();
+    (placed.into_iter().map(|(i, _)| i).collect(), (0..d).flat_map(|i| sig.iter().map(move |s| s[i])).collect(), d)
+}
+
+/// Single changes that lower the panel's worst spread, the calmest panel first, one per row. The suggester weighs
+/// fluorochromes in pairs; three or more can explain one another without any two being alike
+/// ([`crate::panel::hotspots`]), which only the whole panel shows. Tried: every alternative that breaks no rule, for
+/// the worst row and the rows entangled with it. A change must take off at least a tenth of the factor.
+pub fn calming_swaps(s: &Suggestion, lib: &DyeLibrary, cyt: &Cytometer) -> Vec<Swap> {
+    use crate::panel::hotspots;
+    let (rows, m, d) = signature_matrix(&s.assign, lib, cyt);
+    let f = rows.len();
+    let Ok(h) = hotspots(&m, d, f) else { return Vec::new() };
+    let Some(hot) = (0..f).max_by(|&a, &b| h.sif[a].total_cmp(&h.sif[b])) else { return Vec::new() };
+    let was = h.sif[hot];
+    if was < 1.5 {
+        return Vec::new();
+    }
+    let mut out: Vec<Swap> = Vec::new();
+    // rows whose removal helps the worst one; every row when the panel cannot be unmixed at all
+    let near: Vec<usize> = (0..f).filter(|&q| q == hot || !was.is_finite() || h.without(hot, q) < 0.9 * was).collect();
+    for j in near {
+        let mut best: Option<Swap> = None;
+        for a in s.alternatives.get(rows[j]).into_iter().flatten() {
+            let (Some(delta), Some(c)) = (a.delta, lib.get(&a.dye).and_then(Curves::of)) else { continue };
+            if s.assign[rows[j]].as_deref() == Some(a.dye.as_str()) {
+                continue;
+            }
+            let col = predict(cyt, &[&c]).signature(0);
+            let mut t = m.clone();
+            (0..d).for_each(|i| t[i * f + j] = col[i]);
+            let Ok(n) = hotspots(&t, d, f) else { continue };
+            let worst = n.sif.iter().copied().fold(1.0, f64::max);
+            if worst < 0.9 * was && best.as_ref().is_none_or(|b| worst < b.worst) {
+                best = Some(Swap { row: rows[j], dye: a.dye.clone(), worst, delta });
+            }
+        }
+        out.extend(best);
+    }
+    out.sort_by(|a, b| a.worst.total_cmp(&b.worst));
+    out
+}
+
 /// A polymer dye (Brilliant Violet, Ultraviolet or Blue, Super Bright): two or more in one tube need a polymer
 /// stain buffer, or they stick to each other.
 pub fn is_polymer(name: &str) -> bool {
@@ -1775,6 +1835,21 @@ mod tests {
         // a list whose fluorochromes the database lacks falls back to the database
         let none: Sold = [("Unknown".to_string(), 0.9)].into_iter().collect();
         assert!(!fallback_offers(&cyt, &lib, &none, 3).is_empty());
+    }
+
+    /// Two look-alike dyes widen each other's negatives; the swap offered is the one that ends it, with what it costs.
+    #[test]
+    fn a_calming_swap_replaces_one_of_two_look_alike_dyes() {
+        let lib = DyeLibrary::from_dyes(vec![dye("A", 405.0, 525.0, 30.0, 3), dye("Near", 405.0, 534.0, 30.0, 3), dye("Far", 640.0, 670.0, 20.0, 3)]);
+        let cyt = example_cytometers().remove(0);
+        let markers = [Marker::new("CD3", Density::Bright), Marker::new("CD19", Density::Bright)];
+        let mut s = suggest(&markers, &[vec!["A".into()], vec!["Near".into(), "Far".into()]], &[], &lib, &cyt, Options::default());
+        assert_eq!(s.assign[1].as_deref(), Some("Far"));
+        assert!(calming_swaps(&s, &lib, &cyt).is_empty(), "nothing to calm");
+        s.assign[1] = Some("Near".into());
+        let c = calming_swaps(&s, &lib, &cyt);
+        assert_eq!((c.len(), c[0].row, c[0].dye.as_str()), (1, 1, "Far"));
+        assert!(c[0].worst < 1.1, "{c:?}");
     }
 
     /// A synthetic dye: Gaussian excitation and emission.

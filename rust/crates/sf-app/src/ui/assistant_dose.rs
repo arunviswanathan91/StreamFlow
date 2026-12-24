@@ -161,6 +161,7 @@ impl App {
         let tol = input.get("tolerance_pct").and_then(Json::as_f64).filter(|t| (1.0..=50.0).contains(t)).unwrap_or(10.0) / 100.0;
         let (mut steps, mut skipped) = (Vec::new(), Vec::new());
         let mut names: Vec<(f64, String)> = Vec::new();
+        let mut shown: Vec<(f64, Vec<f32>)> = Vec::new();
         for &si in &samples {
             let s = self.session.sample(si);
             let kw = |k: &str| s.keywords.iter().find(|(key, _)| key.trim().eq_ignore_ascii_case(k)).map(|(_, v)| v.trim().to_string());
@@ -188,6 +189,7 @@ impl App {
                 Some(st) => {
                     steps.push(st);
                     names.push((volt, format!("{si} {name}")));
+                    shown.push((volt, v.iter().step_by((v.len() / 5000).max(1)).map(|&x| x as f32).collect()));
                 }
                 None => skipped.push(format!("{si} ({name}: fewer than 50 events)")),
             }
@@ -208,7 +210,9 @@ impl App {
         }
         // unsaturated steps only: a clipped population is narrower than the detector made it
         let on: Vec<_> = w.steps.iter().filter(|s| s.saturated <= 0.01).collect();
-        match sf_core::stain::electronic_noise(&on.iter().map(|s| (s.median, s.rsd)).collect::<Vec<_>>()) {
+        let noise = sf_core::stain::electronic_noise(&on.iter().map(|s| (s.median, s.rsd)).collect::<Vec<_>>());
+        self.assays.volt = Some(super::measure_view::VoltReport::new(&det, if path.is_empty() { "All Events".into() } else { path.join(" > ") }, &w, &shown, &noise, skipped.clone()));
+        match noise {
             Ok(en) => {
                 let at = |y: &dyn Fn(&sf_core::voltwalk::WalkStep) -> f64, t: f64| sf_core::stain::voltage_reaching(&on.iter().map(|s| (s.voltage, y(s))).collect::<Vec<_>>(), t).map_or("not crossed in this walk".to_string(), |v| format!("{v:.0} V"));
                 out.push_str(&format!(

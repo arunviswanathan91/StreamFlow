@@ -245,6 +245,12 @@ impl App {
             score: s.total,
             brightness_only: r.brightness_only.total,
             notes,
+            signatures: {
+                let mut used = r.dye_of_marker.clone();
+                used.sort_unstable();
+                used.dedup();
+                (used.iter().map(|&j| dye_names[j].clone()).collect(), (0..d).flat_map(|i| used.iter().map(move |&j| (i, j))).map(|(i, j)| m_det_dye[i * f + j]).collect())
+            },
         });
         t.push_str("Nothing was changed. Check the chosen dyes with spectral_unmix on single-stain controls before ordering reagents.");
         Ok(t)

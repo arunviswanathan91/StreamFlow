@@ -460,6 +460,15 @@ pub struct Hotspots {
     pub with: Vec<Vec<usize>>,
 }
 
+impl Hotspots {
+    /// Dye `j`'s factor in the same panel without dye `q`. Dropping a row and column of a matrix changes its inverse by
+    /// `inv_jj - inv_jq^2 / inv_qq` (Schur complement), so nothing is solved again.
+    pub fn without(&self, j: usize, q: usize) -> f64 {
+        let f = self.sif.len();
+        (self.sif[j].powi(2) - self.matrix[j * f + q].powi(4) / self.sif[q].powi(2)).max(1.0).sqrt()
+    }
+}
+
 /// The paper's rough guide: below 3 of little concern, 3 to 8 to manage in the design, above 8 severe.
 pub const SIF_MODERATE: f64 = 3.0;
 pub const SIF_SEVERE: f64 = 8.0;
@@ -1094,6 +1103,15 @@ mod tests {
         assert!(g.cosine[1] < 0.1 && g.cosine[2] < 0.75, "{:?}", g.cosine);
         assert!(h.sif[2] > SIF_MODERATE && (h.sif[3] - 1.0).abs() < 1e-9, "{:?}", h.sif);
         assert!(h.with[2].contains(&0) && h.with[2].contains(&1) && h.with[3].is_empty(), "{:?}", h.with);
+        // the factor after a removal, against the smaller panel solved from the start
+        for q in 0..f {
+            let keep: Vec<usize> = (0..f).filter(|&j| j != q).collect();
+            let small: Vec<f64> = (0..d).flat_map(|i| keep.iter().map(move |&j| (i, j))).map(|(i, j)| m[i * f + j]).collect();
+            let s = hotspots(&small, d, f - 1).unwrap();
+            for (k, &j) in keep.iter().enumerate() {
+                assert!((h.without(j, q) - s.sif[k]).abs() < 1e-9, "{j} without {q}");
+            }
+        }
         // the scale of a signature changes nothing
         let m2: Vec<f64> = m.iter().enumerate().map(|(k, v)| v * (1.0 + (k % f) as f64)).collect();
         assert!(hotspots(&m2, d, f).unwrap().sif.iter().zip(&h.sif).all(|(a, b)| (a - b).abs() < 1e-9));

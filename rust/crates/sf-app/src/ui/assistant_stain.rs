@@ -23,6 +23,8 @@ pub(crate) struct StainRow {
     pub grade: Option<u8>,
     /// The negatives' rSD over the unstained tube's on the same detector (clean negatives: about 1 or less).
     pub neg_width: Option<f64>,
+    /// The tube's own histogram on the ruler of the Brightness screen (empty for two populations).
+    pub hist: Vec<f32>,
 }
 
 /// Negatives this many times wider than unstained cells hold dimly or non-specifically stained cells; the stain index
@@ -78,7 +80,7 @@ impl App {
             let (pn, qn) = (self.node_at(si, &p)?, self.node_at(si, &q)?);
             let (pos, neg) = (self.session.population_values(si, pn, &chan)?, self.session.population_values(si, qn, &chan)?);
             let sep = separation(&pos, &neg).ok_or("no stain index: a population is empty, or the negatives have no spread")?;
-            rows.push(StainRow { sample: si, name: self.session.sample(si).name.clone(), channel: chan, sep, cut: None, from_unstained: false, grade: None, neg_width: None });
+            rows.push(StainRow { sample: si, name: self.session.sample(si).name.clone(), channel: chan, sep, cut: None, from_unstained: false, grade: None, neg_width: None, hist: Vec::new() });
             return Ok((rows, left));
         }
         let dets_of = |a: &App, i: usize| super::comp_view::fluor_detectors(a.session.sample(i).base_channels());
@@ -117,7 +119,7 @@ impl App {
             let take = |ix: &[usize]| ix.iter().map(|&i| v[i]).collect::<Vec<f64>>();
             let (pos, neg) = (take(&split.pos), take(&split.neg));
             match separation(&pos, &neg).filter(|x| x.n_pos >= 50 && x.n_neg >= 50) {
-                Some(sep) => rows.push(StainRow { sample: si, name, channel: det, cut: pos.iter().copied().reduce(f64::min), from_unstained: split.from_unstained.is_some(), neg_width: blank.map(|b| sep.rsd_neg / b), sep, grade: None }),
+                Some(sep) => rows.push(StainRow { sample: si, name, channel: det, cut: pos.iter().copied().reduce(f64::min), from_unstained: split.from_unstained.is_some(), neg_width: blank.map(|b| sep.rsd_neg / b), hist: super::measure_view::ruler_hist(&v, sep.median_neg, 2.0 * sep.rsd_neg), sep, grade: None }),
                 None => left.push(format!("sample {si} ({name}) on {det}: {} positive and {} negative events, 50 of each are needed", pos.len(), neg.len())),
             }
         }
@@ -169,6 +171,11 @@ impl App {
         }
         if !left.is_empty() {
             t.push_str(&format!("Left out: {}.\n", left.join("; ")));
+        }
+        if rows[0].cut.is_some() {
+            // the Brightness screen shows this run, whoever asked for it
+            self.assays.b_pick = None;
+            self.assays.bright = Some(super::measure_view::BrightReport { rows, left, same, population: path_text(&path_arg(input, "population")?) });
         }
         Ok(t.trim_end().to_string())
     }

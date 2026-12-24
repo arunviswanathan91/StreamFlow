@@ -10532,10 +10532,10 @@ fn the_inspector_says_how_far_a_gate_can_be_trusted() {
     app.run_tool("create_gate", &j(CELLS));
     let r = app.review_report(0, &["Cells".to_string()]).unwrap();
     let lines = super::graph_area::trust_lines(&r, &|s| format!("s{s}"));
-    assert!(lines[0].1.starts_with("Moving the edge by 1 %") && lines[1].1.contains("Too few samples"), "{lines:?}");
+    assert!(lines[0].1.starts_with("Counting error") && lines[1].1.starts_with("Moving the edge by 1 %") && lines[2].1.contains("Too few samples"), "{lines:?}");
     let mut odd = r.clone();
     odd.freqs = vec![(0, 50.0, 0.1), (1, 51.0, 0.6), (2, 20.0, -9.0), (3, 50.5, 0.3)];
-    assert_eq!(super::graph_area::trust_lines(&odd, &|s| format!("s{s}"))[1], (false, "Differs strongly from the other samples: s2.".to_string()));
+    assert_eq!(super::graph_area::trust_lines(&odd, &|s| format!("s{s}"))[2], (false, "Differs strongly from the other samples: s2.".to_string()));
 }
 
 // ---- the Workstation's linked parts (linked.rs) ------------------------------------------------------------
@@ -11838,4 +11838,190 @@ fn a_detached_graph_has_the_same_tools_and_goes_back() {
 fn a_dye_name_is_shortened_without_losing_its_number() {
     use super::panel_builder::short_dye;
     assert_eq!(["Brilliant Violet 421", "Brilliant Ultraviolet 395", "Alexa Fluor 700", "PE-Cy7"].map(short_dye), ["BV421", "BUV395", "AF700", "PE-Cy7"]);
+}
+
+// ---- cytometer measurements (measure_view.rs) ----------------------------------------------------------------
+
+/// Five dyes on one marker at stain indexes 20 to 400 and an unstained tube; the FITC tube's negatives are widened.
+fn stain_tubes() -> App {
+    let mut rng = Rng::new(17);
+    let mut normal = move || sf_core::distrib::norm_ppf(rng.next_f64() * 0.9998 + 0.0001);
+    let dets = ["FITC-A", "PE-A", "APC-A", "BV421-A", "BV711-A", "BV605-A"];
+    let chans: Vec<&str> = std::iter::once("FSC-A").chain(dets).collect();
+    let si = [20.0, 200.0, 60.0, 400.0, 30.0, 90.0];
+    let mut app = App::new();
+    for tube in 0..7usize {
+        let ev: Vec<f32> = (0..6_000)
+            .flat_map(|i| {
+                let mut row = vec![50_000.0f32];
+                row.extend((0..6).map(|k| {
+                    let sd = if tube == 0 && k == 0 { 200.0 } else { 50.0 };
+                    (100.0 + sd * normal() + if k == tube && i % 2 == 0 { 100.0 * si[k] * (1.0 + 0.1 * normal()) } else { 0.0 }) as f32
+                }));
+                row
+            })
+            .collect();
+        let name = if tube == 6 { "Unstained.fcs".to_string() } else { format!("CD4 {}.fcs", dets[tube].trim_end_matches("-A")) };
+        app.session.add_sample(LoadedSample::synthetic(&name, &chans, vec![262_144.0; 7], ev));
+    }
+    app
+}
+
+fn walk_tubes() -> App {
+    let mut rng = Rng::new(9);
+    let mut app = App::new();
+    for v in [400.0f64, 450.0, 500.0, 550.0, 600.0, 650.0, 700.0] {
+        let signal = 200.0 * (v / 400.0).powi(7);
+        let ev: Vec<f32> = (0..5_000)
+            .flat_map(|_| {
+                let mut z = || sf_core::distrib::norm_ppf(rng.next_f64() * 0.9998 + 0.0001);
+                [50_000.0f32, (signal * (1.0 + 0.04 * z()) + 40.0 * z()) as f32]
+            })
+            .collect();
+        let mut s = LoadedSample::synthetic(&format!("walk_{v}.fcs"), &["FSC-A", "PE-A"], vec![262_144.0; 2], ev);
+        for (k, val) in [("$PAR", "2".to_string()), ("$P1N", "FSC-A".into()), ("$P2N", "PE-A".into()), ("$P1V", "300".into()), ("$P2V", v.to_string())] {
+            s.keywords.insert(k.into(), val);
+        }
+        app.session.add_sample(s);
+    }
+    app
+}
+
+/// Assays ▸ Brightness and Voltage: every number on the screen is the tool's.
+#[test]
+fn the_brightness_and_voltage_tabs_show_their_tools_numbers() {
+    use super::assays_view::Tab as ATab;
+    let ctx = egui::Context::default();
+    let mut app = stain_tubes();
+    app.set_headless();
+    app.set_module(Module::Assays);
+    app.assays.tab = ATab::Brightness;
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Measure") && app.assays_reason().is_none(), "{text:?}");
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.assays.bright.clone().expect("stain_index stores its report");
+    assert_eq!(r.rows.len(), 6);
+    let has = |text: &[String], w: &str| assert!(text.iter().any(|t| t.contains(w)), "missing {w:?} in {text:?}");
+    for x in &r.rows {
+        assert!((x.hist.iter().copied().fold(0f32, f32::max) - 1.0).abs() < 1e-6);
+        has(&text, if x.unclean() { "too low" } else { "BV" });
+        if !x.unclean() {
+            has(&text, &super::measure_view::nice(x.sep.stain_index));
+        }
+    }
+    assert_eq!(r.rows.iter().filter(|x| x.unclean()).map(|x| x.channel.as_str()).collect::<Vec<_>>(), ["FITC-A"]);
+    assert!(r.rows.iter().all(|x| x.grade.is_none()));
+    // ticking the box grades what is there, as the tool would
+    app.assays.same_antigen = true;
+    let (tool, input) = app.assays_input();
+    let out = app.run_tool(tool, &input);
+    assert!(out.text.contains("brightness 5 of 5"), "{}", out.text);
+    app.assays.b_pick = Some(0);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    has(&text, "5 of 5");
+    has(&text, "Width against unstained");
+    let tsv = app.assays.bright.as_ref().unwrap().tsv();
+    assert!(tsv.lines().count() == 7 && tsv.lines().all(|l| l.matches('\t').count() == 10), "{tsv}");
+
+    // the two populations of a gate leave the screen alone; a workspace without controls says what is missing
+    let mut plain = app_with_sample();
+    plain.assays.tab = ATab::Brightness;
+    assert!(plain.assays_reason().unwrap().contains("named after their dye"));
+    plain.assays.tab = ATab::Voltage;
+    assert!(plain.assays_reason().unwrap().contains("three or more voltages"));
+
+    let mut app = walk_tubes();
+    app.set_headless();
+    app.set_module(Module::Assays);
+    app.assays.tab = ATab::Voltage;
+    assays_settle(&mut app, &ctx);
+    app.assays.v_channel = "PE-A".into();
+    assert_eq!(app.assays_reason(), None);
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let v = app.assays.volt.clone().expect("voltage_walk stores its report");
+    let (tool, input) = app.assays_input();
+    let out = app.run_tool(tool, &input).text;
+    let (a, b) = (v.by_spread.unwrap(), v.by_median.unwrap());
+    assert!(out.contains(&format!("at: {a:.0} V.")) && out.contains(&format!("at: {b:.0} V.")), "{out}");
+    has(&text, &format!("{a:.0} V: clear of the noise"));
+    has(&text, "electronic noise");
+    assert_eq!(v.steps.len(), 7);
+    assert!(v.steps.windows(2).all(|w| w[0].noise_pct > w[1].noise_pct), "{:?}", v.steps.iter().map(|s| s.noise_pct).collect::<Vec<_>>());
+}
+
+/// The spread panel: a dye that three others explain is named with its factor, and a click says what helps.
+#[test]
+fn the_spread_of_a_panel_is_drawn_and_answers_a_click() {
+    let col = [[1.0, 0.2, 0.0, 0.0], [0.0, 0.2, 1.0, 0.0], [0.7, 0.35, 0.7, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let m: Vec<f64> = (0..4).flat_map(|i| (0..4).map(move |j| col[j][i])).collect();
+    let names: Vec<String> = ["A", "B", "Sum", "Free"].iter().map(|s| s.to_string()).collect();
+    let ctx = egui::Context::default();
+    let show = |events: Vec<egui::Event>| {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 400.0))), events, ..Default::default() };
+        drawn_text(&ctx.run(input, |c| {
+            egui::CentralPanel::default().show(c, |ui| super::measure_view::spread_widths(ui, "t", &names, &m, 4));
+        }))
+    };
+    show(vec![]);
+    let text = show(vec![]);
+    let h = sf_core::panel::hotspots(&m, 4, 4).unwrap();
+    assert!(text.contains(&format!("{:.1}×", h.sif[2])) && !text.iter().any(|t| t == "Free") && text.iter().any(|t| t.contains("The other 1 stay")), "{text:?}");
+    let at = Pos2::new(60.0, 30.0);
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    show(vec![egui::Event::PointerMoved(at)]);
+    show(vec![press(true)]);
+    show(vec![press(false)]);
+    let text = show(vec![]);
+    let (left, q) = super::measure_view::best_removal(&h, 2).unwrap();
+    assert!(text.contains(&format!("without {}: {left:.1}×", names[q])), "{text:?}");
+}
+
+/// Light and dark pictures of these screens (`SF_SNAPSHOT_DIR`); the Panel Builder needs STREAMFLOW_DYE_LIBRARY.
+#[test]
+#[ignore]
+fn measurement_pictures() {
+    use super::assays_view::Tab as ATab;
+    let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
+    std::fs::create_dir_all(&out).unwrap();
+    for dark in [false, true] {
+        let shoot = |app: &mut App, name: &str, h: usize| {
+            let ctx = egui::Context::default();
+            let mut snap = super::snapshot::Snapshotter::default();
+            app.theme_choice = if dark { theme::Choice::Dark } else { theme::Choice::Light };
+            for k in 0..14 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, h as f32))), time: Some(1.0 + k as f64 * 0.05), ..Default::default() };
+                let o = ctx.run(input, |c| app.show(c));
+                snap.update(&o.textures_delta);
+                if k == 13 {
+                    super::snapshot::write_png(&out.join(format!("measure-{name}-{}.png", if dark { "dark" } else { "light" })), 1440, h, &snap.render(&ctx, &o, 1440, h)).unwrap();
+                }
+            }
+        };
+        let mut app = stain_tubes();
+        app.set_module(Module::Assays);
+        app.assays.tab = ATab::Brightness;
+        shoot(&mut app, "ready", 900);
+        // a new window needs a new app: the theme is set once per app
+        let mut app = stain_tubes();
+        app.set_module(Module::Assays);
+        app.assays.tab = ATab::Brightness;
+        app.assays.same_antigen = true;
+        let (t, i) = app.assays_input();
+        assert!(!app.run_tool(t, &i).is_error);
+        app.assays.b_pick = Some(1);
+        shoot(&mut app, "brightness", 900);
+        let mut app = walk_tubes();
+        app.set_module(Module::Assays);
+        app.assays.tab = ATab::Voltage;
+        app.assays.v_channel = "PE-A".into();
+        let (t, i) = app.assays_input();
+        assert!(!app.run_tool(t, &i).is_error);
+        shoot(&mut app, "voltage", 900);
+        let mut app = app_with_sample();
+        app.set_module(Module::PanelDesigner);
+        app.pb_suggest();
+        shoot(&mut app, "builder", 2600);
+    }
 }

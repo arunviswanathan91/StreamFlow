@@ -1,5 +1,5 @@
-//! The Assays screen: dose-response (fit_dose_response), antibody titration (analyze_titration) and absolute counts
-//! (absolute_counts). The inputs dock builds each tool's input, the tool fills the report below and the screen only
+//! The Assays screen: dose-response (fit_dose_response), antibody titration (analyze_titration), absolute counts
+//! (absolute_counts), and in `measure_view` brightness (stain_index) and voltage (voltage_walk). The inputs dock builds each tool's input, the tool fills the report below and the screen only
 //! reads it, so its numbers are the tools'.
 
 use super::analysis_view::{plot_area, Frame};
@@ -17,15 +17,27 @@ pub enum Tab {
     Dose,
     Titration,
     Counts,
+    Brightness,
+    Voltage,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Dose, Tab::Titration, Tab::Counts];
+    pub const ALL: [Tab; 5] = [Tab::Dose, Tab::Titration, Tab::Counts, Tab::Brightness, Tab::Voltage];
+    /// The button that runs the tab's tool.
+    pub fn verb(self) -> &'static str {
+        match self {
+            Tab::Dose | Tab::Titration => "Fit",
+            Tab::Counts => "Count",
+            Tab::Brightness | Tab::Voltage => "Measure",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Tab::Dose => "Dose-response",
             Tab::Titration => "Titration",
             Tab::Counts => "Absolute counts",
+            Tab::Brightness => "Brightness",
+            Tab::Voltage => "Voltage",
         }
     }
 }
@@ -129,6 +141,16 @@ pub struct State {
     pub dose: Option<DoseReport>,
     pub titr: Option<TitrReport>,
     pub counts: Option<CountsReport>,
+    pub b_population: Vec<String>,
+    /// the unstained tube; None finds it by its name
+    pub b_unstained: Option<usize>,
+    pub same_antigen: bool,
+    /// the tube whose numbers the dock shows
+    pub b_pick: Option<usize>,
+    pub v_channel: String,
+    pub v_population: Vec<String>,
+    pub bright: Option<super::measure_view::BrightReport>,
+    pub volt: Option<super::measure_view::VoltReport>,
     /// the last run's error, shown above the results
     pub note: Option<String>,
 }
@@ -162,6 +184,10 @@ impl App {
         if !chans.contains(&a.t_channel) {
             a.t_channel = fl();
         }
+        if !chans.contains(&a.v_channel) {
+            a.v_channel = fl();
+        }
+        a.b_unstained = a.b_unstained.filter(|&i| i < n);
     }
 
     /// Every population path of sample 0's tree, All Events first (as an empty path).
@@ -208,6 +234,8 @@ impl App {
                     None
                 }
             }
+            Tab::Brightness => self.brightness_reason(),
+            Tab::Voltage => self.voltage_reason(),
         }
     }
 
@@ -265,6 +293,14 @@ impl App {
                 }
                 ("absolute_counts", input)
             }
+            Tab::Brightness => {
+                let mut input = Json::obj().with("population", path_json(&a.b_population)).with("same_antigen", Json::Bool(a.same_antigen));
+                if let Some(u) = a.b_unstained {
+                    input = input.with("unstained", Json::Num(u as f64));
+                }
+                ("stain_index", input)
+            }
+            Tab::Voltage => ("voltage_walk", Json::obj().with("channel", Json::Str(a.v_channel.clone())).with("population", path_json(&a.v_population))),
         }
     }
 
@@ -279,6 +315,8 @@ impl App {
             Tab::Dose => "Fitting the dose-response…",
             Tab::Titration => "Fitting the titration…",
             Tab::Counts => "Counting…",
+            Tab::Brightness => "Measuring the stains…",
+            Tab::Voltage => "Measuring the walk…",
         };
         self.run_busy(label, move |app| {
             let out = app.run_tool(tool, &input);
@@ -301,7 +339,7 @@ impl App {
         }
         ui.separator();
         let reason = self.assays_reason();
-        let r = ui.add_enabled(!busy && reason.is_none(), egui::Button::new(RichText::new(if self.assays.tab == Tab::Counts { "Count" } else { "Fit" }).strong()).fill(theme::accent_dim()));
+        let r = ui.add_enabled(!busy && reason.is_none(), egui::Button::new(RichText::new(self.assays.tab.verb()).strong()).fill(theme::accent_dim()));
         let r = match reason {
             Some(why) => r.on_disabled_hover_text(why),
             None => r,
@@ -332,6 +370,8 @@ impl App {
                     Tab::Dose => self.assays_dose_view(ui),
                     Tab::Titration => self.assays_titr_view(ui),
                     Tab::Counts => self.assays_counts_view(ui),
+                    Tab::Brightness => self.brightness_view(ui),
+                    Tab::Voltage => self.voltage_view(ui),
                 }
             });
         });
@@ -346,11 +386,13 @@ impl App {
                     Tab::Dose => self.assays_dose_inputs(ui),
                     Tab::Titration => self.assays_titr_inputs(ui),
                     Tab::Counts => self.assays_counts_inputs(ui),
+                    Tab::Brightness => self.brightness_inputs(ui),
+                    Tab::Voltage => self.voltage_inputs(ui),
                 }
                 ui.add_space(10.0);
                 let reason = self.assays_reason();
                 let busy = self.is_busy();
-                let label = if self.assays.tab == Tab::Counts { "Count" } else { "Fit" };
+                let label = self.assays.tab.verb();
                 let r = ui.add_enabled(!busy && reason.is_none(), egui::Button::new(RichText::new(label).strong()).fill(theme::accent_dim()).min_size(egui::vec2(ui.available_width(), 30.0)));
                 let r = match reason {
                     Some(why) => r.on_disabled_hover_text(why),
@@ -363,7 +405,7 @@ impl App {
         });
     }
 
-    fn pop_combo(&self, ui: &mut egui::Ui, id: &str, label: &str, cur: &mut Vec<String>) {
+    pub(super) fn pop_combo(&self, ui: &mut egui::Ui, id: &str, label: &str, cur: &mut Vec<String>) {
         let paths = self.assay_paths();
         ui.horizontal(|ui| {
             ui.label(label);
@@ -377,7 +419,7 @@ impl App {
         });
     }
 
-    fn channel_combo(&self, ui: &mut egui::Ui, id: &str, cur: &mut String) {
+    pub(super) fn channel_combo(&self, ui: &mut egui::Ui, id: &str, cur: &mut String) {
         let chans = self.session.sample(0).channels.clone();
         ui.horizontal(|ui| {
             ui.label("Channel");
@@ -532,10 +574,9 @@ impl App {
 
     // ---------------------------------------------------------------- results
 
-    fn empty_state(&self, ui: &mut egui::Ui, makes: &str) {
+    pub(super) fn empty_state(&self, ui: &mut egui::Ui, makes: &str) {
         let why = self.assays_reason();
-        let press = if self.assays.tab == Tab::Counts { "Count" } else { "Fit" };
-        super::glance::ready(ui, makes, &[(why.is_none(), why.unwrap_or("Everything needed is given").to_string())], press);
+        super::glance::ready(ui, makes, &[(why.is_none(), why.unwrap_or("Everything needed is given").to_string())], self.assays.tab.verb());
     }
 
     fn assays_dose_view(&mut self, ui: &mut egui::Ui) {
