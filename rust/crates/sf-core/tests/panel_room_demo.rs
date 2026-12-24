@@ -105,7 +105,11 @@ fn write_the_panel_room_demo_data() {
                 _ => Json::Null,
             }))
             .with("room", arr(&rm, |x| Json::obj().with("det", det(x.detector)).with("dye", s(&x.dye)).with("own", n(x.own)).with("worst", n(x.worst)).with("row", n(x.hurts.0 as f64)).with("then", n(x.hurts.1)).with("rgb", rgb(lib.get(&x.dye).and_then(|d| d.em_max_nm)))))
-            .with("fmo", arr(&fmo, |f| Json::obj().with("row", n(f.row as f64)).with("got", n(f.received)).with("from", arr(&f.from, |k| n(*k as f64)))))
+            .with("fmo", arr(&fmo, |f| Json::obj().with("row", n(f.row as f64)).with("dim", Json::Bool(f.dim)).with("got", n(f.received)).with("from", arr(&f.from, |k| n(*k as f64)))))
+            .with("fc", arr([(false, false), (false, true), (true, false), (true, true)], |(mouse, blocked)| {
+                let f = fc_advice(&markers, &r.assign, mouse, blocked);
+                Json::obj().with("block", s(&f.block)).with("iso", arr(&f.isotype, |i| n(*i as f64))).with("notes", arr(&f.notes, |x| s(x)))
+            }))
             .with("cost", arr(&sp.cost, |r| arr(r, |v| n(*v))))
     };
     let all = |lib: &DyeLibrary| arr(0..1usize << shares.len(), |k| state(lib, &shares.iter().enumerate().filter(|(i, _)| k >> i & 1 == 1).map(|(_, x)| *x).collect::<Vec<_>>()));

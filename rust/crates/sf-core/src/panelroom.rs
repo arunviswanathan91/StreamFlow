@@ -163,6 +163,8 @@ pub fn room(assign: &[Option<String>], markers: &[Marker], dyes: &[String], lib:
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fmo {
     pub row: usize,
+    /// A dim marker (or a dim one sharing the colour): its cutoff cannot be placed without this tube.
+    pub dim: bool,
     /// The spread the rest of the panel puts into the row's detector, as the panel score counts it (more for a dim
     /// marker, and for light from a marker on the same cells).
     pub received: f64,
@@ -170,8 +172,11 @@ pub struct Fmo {
     pub from: Vec<usize>,
 }
 
-/// The antigens in the order their FMO tube is worth staining. Those that receive nothing are left out. Two markers
+/// The FMO tubes: dim markers first, then by the light received. Those that receive nothing are left out. Two markers
 /// in one colour are one tube: leave out both, listed at the first.
+///
+/// `received` says where light comes from, not which tube may be skipped: against the real FMO tubes of four open
+/// panels (112 tubes, 21 to 34 each) an order by received light alone agreed no better than chance.
 pub fn fmo_order(markers: &[Marker], assign: &[Option<String>], spread: &Spread) -> Vec<Fmo> {
     let mut out: Vec<Fmo> = Vec::new();
     for (i, m) in markers.iter().enumerate() {
@@ -186,10 +191,55 @@ pub fn fmo_order(markers: &[Marker], assign: &[Option<String>], spread: &Spread)
         }
         let mut from: Vec<(usize, f64)> = give.into_iter().filter(|g| g.1 >= 0.1 * received).collect();
         from.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        out.push(Fmo { row: i, received, from: from.into_iter().map(|g| g.0).collect() });
+        let dim = mates.iter().any(|&t| markers[t].density == crate::panelbuild::Density::Dim);
+        out.push(Fmo { row: i, dim, received, from: from.into_iter().map(|g| g.0).collect() });
     }
-    out.sort_by(|a, b| b.received.total_cmp(&a.received).then(a.row.cmp(&b.row)));
+    out.sort_by(|a, b| b.dim.cmp(&a.dim).then(b.received.total_cmp(&a.received)).then(a.row.cmp(&b.row)));
     out
+}
+
+/// What to do about antibodies that stick to Fc receptors instead of their antigen.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FcAdvice {
+    /// The block to use for the species, in one sentence.
+    pub block: String,
+    /// Without a block: the rows whose antibody needs an isotype control, the dim antigens (where sticking is taken
+    /// for staining); every antigen when none is dim. Empty with a block.
+    pub isotype: Vec<usize>,
+    pub notes: Vec<String>,
+}
+
+/// Fc receptors sit on most leukocytes, most of all on monocytes and macrophages, and bind mouse IgG1 and IgG2a
+/// (Andersen et al., Cytometry A 2016, 89:1001). The same paper finds isotype controls unreliable for placing gates,
+/// so they are offered only to show sticking when nothing is blocked; the gate stays with the FMO.
+pub fn fc_advice(markers: &[Marker], assign: &[Option<String>], mouse: bool, blocked: bool) -> FcAdvice {
+    let antigen = |i: &usize| markers[*i].kind == Kind::Antigen && assign.get(*i).is_some_and(Option::is_some);
+    let placed: Vec<usize> = (0..markers.len()).filter(antigen).collect();
+    if placed.is_empty() {
+        return FcAdvice::default();
+    }
+    let block = if mouse { "Anti-mouse CD16/CD32 (clone 2.4G2 or 93), unlabelled, before the antibodies." } else { "Human Fc receptor block, or purified human IgG at 100 µg/mL, before the antibodies." };
+    let mut notes = Vec::new();
+    let receptors: Vec<&str> = placed.iter().map(|&i| markers[i].name.as_str()).filter(|n| ["CD16", "CD32", "CD64"].iter().any(|r| crate::antigens::same(n, r))).collect();
+    if !receptors.is_empty() {
+        let list = receptors.join(" and ");
+        notes.push(if mouse && receptors.iter().any(|n| !crate::antigens::same(n, "CD64")) {
+            format!("{list} in the panel: the block binds CD16/CD32 itself and can hide it. Stain the labelled antibody first, or block with another reagent.")
+        } else {
+            format!("{list} in the panel is itself an Fc receptor: check on a test tube that the block does not dim its antibody.")
+        });
+    }
+    let mut isotype = Vec::new();
+    if blocked {
+        notes.push("Block every tube with cells the same way: samples, FMO and single stains.".into());
+    } else {
+        isotype = placed.iter().copied().filter(|&i| markers[i].density == crate::panelbuild::Density::Dim).collect();
+        if isotype.is_empty() {
+            isotype = placed;
+        }
+        notes.push("An isotype control matches its antibody in species, isotype, fluorochrome and amount. It shows sticking; it does not place the gate, the FMO does.".into());
+    }
+    FcAdvice { block: block.into(), isotype, notes }
 }
 
 /// Brightness ratings from the user's tubes.
@@ -267,7 +317,7 @@ mod tests {
 
     #[test]
     fn the_fmo_that_receives_most_comes_first_and_a_shared_colour_is_one_tube() {
-        let m = rows(&["A", "B", "C", "D"]);
+        let mut m = rows(&["A", "B", "C", "D"]);
         let dye = |d: &str| Some(d.to_string());
         let assign = vec![dye("x"), dye("y"), dye("y"), dye("z")];
         let mut cost = vec![vec![0.0; 4]; 4];
@@ -275,9 +325,13 @@ mod tests {
         cost[3][2] = 0.03;
         cost[0][1] = 0.2;
         cost[1][3] = 0.1;
-        let f = fmo_order(&m, &assign, &Spread { spill: cost.clone(), cost, complexity: 1.0 });
+        let sp = Spread { spill: cost.clone(), cost, complexity: 1.0 };
+        let f = fmo_order(&m, &assign, &sp);
         assert_eq!(f.iter().map(|x| x.row).collect::<Vec<_>>(), [1, 3]);
         assert!((f[0].received - 0.63).abs() < 1e-12 && f[0].from == [0], "{f:?}");
+        m[3].density = Density::Dim;
+        let f = fmo_order(&m, &assign, &sp);
+        assert_eq!(f.iter().map(|x| (x.row, x.dim)).collect::<Vec<_>>(), [(3, true), (1, false)], "a dim marker goes first");
     }
 
     fn dye(name: &str, ex: f64, em: f64, b: u8, si: Option<f64>) -> crate::dyelib::Dye {
@@ -322,5 +376,21 @@ mod tests {
         assert_eq!((r.dyes[4].2, r.dyes[4].3), (3, Some(5)));
         assert_eq!(with_my_brightness(&lib, &r).get("D5").unwrap().brightness, Some(3));
         assert!(my_brightness(&tubes[..2], &lib).unwrap_err().contains("three are needed"));
+    }
+
+    #[test]
+    fn without_an_fc_block_isotype_controls_are_suggested_for_the_dim_antigens() {
+        let mut m = rows(&["CD3", "PD-1", "FcγRIII", "CCR7"]);
+        m[1].density = Density::Dim;
+        m[3].density = Density::Dim;
+        let a = vec![Some("x".to_string()), Some("y".to_string()), Some("z".to_string()), None];
+        let open = fc_advice(&m, &a, false, false);
+        assert_eq!(open.isotype, [1], "CCR7 has no fluorochrome");
+        assert!(open.block.contains("Human") && open.notes[0].contains("FcγRIII") && open.notes.last().unwrap().contains("FMO"), "{open:?}");
+        let mouse = fc_advice(&m, &a, true, true);
+        assert!(mouse.isotype.is_empty() && mouse.block.contains("2.4G2") && mouse.notes[0].contains("hide it"), "{mouse:?}");
+        m[1].density = Density::Bright;
+        assert_eq!(fc_advice(&m, &a, false, false).isotype, [0, 1, 2]);
+        assert_eq!(fc_advice(&[], &[], false, false), FcAdvice::default());
     }
 }
