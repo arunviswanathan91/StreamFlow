@@ -33,6 +33,8 @@ pub struct Dye {
     pub filter: Option<String>,
     /// Relative brightness 1 (dim) to 5 (brightest), as the source rates it.
     pub brightness: Option<u8>,
+    /// Measured stain index on CD4 cells, relative to PE = 100 (the median over the instruments it was measured on).
+    pub stain_index: Option<f64>,
     pub tandem: Option<bool>,
     /// `(nm, value)`, ascending, maximum 1, never negative. Empty when the record has no curve.
     pub excitation: Vec<(f64, f64)>,
@@ -176,6 +178,7 @@ pub fn parse_record(r: &Json, source: &str) -> Option<Dye> {
         laser_nm: num(r.get("laser_nm")).or_else(|| num(r.get("optimal_laser_nm"))),
         filter: text(r.get("filter")).or_else(|| text(r.get("optimal_filter"))),
         brightness: num(r.get("brightness")).or_else(|| num(r.get("relative_brightness_1to5"))).filter(|b| (1.0..=5.0).contains(b)).map(|b| b.round() as u8),
+        stain_index: num(r.get("stain_index_vs_pe")),
         tandem: r.get("tandem").and_then(Json::as_bool),
         excitation: Vec::new(),
         emission: Vec::new(),
@@ -474,6 +477,7 @@ mod tests {
             laser_nm: Some(laser),
             filter: None,
             brightness: None,
+            stain_index: None,
             tandem: None,
             excitation: gauss(ex, 25.0, 300.0, 850.0),
             emission: gauss(em, 20.0, 300.0, 850.0),

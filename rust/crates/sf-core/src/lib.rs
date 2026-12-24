@@ -73,6 +73,7 @@ pub mod ot;
 pub mod panel;
 pub mod panelbuild;
 pub mod panelfile;
+pub mod panelroom;
 pub mod peakgates;
 pub mod pacmap;
 pub mod peacoqc;

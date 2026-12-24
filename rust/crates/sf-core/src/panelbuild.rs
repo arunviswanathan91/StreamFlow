@@ -513,7 +513,7 @@ impl Density {
         Density::ALL.into_iter().find(|d| d.word().eq_ignore_ascii_case(s.trim()))
     }
     /// Dim antigens gain most from a bright fluorochrome.
-    fn need(self) -> f64 {
+    pub(crate) fn need(self) -> f64 {
         match self {
             Density::Dim => 4.0,
             Density::Medium => 2.0,
@@ -568,7 +568,7 @@ impl Priority {
     pub fn parse(s: &str) -> Option<Priority> {
         Priority::ALL.into_iter().find(|p| p.word().eq_ignore_ascii_case(s.trim()) || p.label().eq_ignore_ascii_case(s.trim()))
     }
-    fn tier(self) -> i32 {
+    pub(crate) fn tier(self) -> i32 {
         match self {
             Priority::Must => 2,
             Priority::Wanted => 1,
@@ -1387,9 +1387,13 @@ pub struct Swap {
 pub fn signature_matrix(assign: &[Option<String>], lib: &DyeLibrary, cyt: &Cytometer) -> (Vec<usize>, Vec<f64>, usize) {
     let placed: Vec<(usize, Curves)> = assign.iter().enumerate().filter_map(|(i, d)| lib.get(d.as_deref()?).and_then(Curves::of).map(|c| (i, c))).collect();
     let pred = predict(cyt, &placed.iter().map(|(_, c)| c).collect::<Vec<_>>());
-    let sig: Vec<Vec<f64>> = (0..placed.len()).map(|j| pred.signature(j)).collect();
+    // one per detector: rows read together there (a viability dye in the dump channel, two markers in one colour) are
+    // one thing to unmix
+    let first: Vec<usize> = (0..placed.len()).filter(|&j| !pred.primary[..j].contains(&pred.primary[j])).collect();
+    let placed: Vec<usize> = first.iter().map(|&j| placed[j].0).collect();
+    let sig: Vec<Vec<f64>> = first.iter().map(|&j| pred.signature(j)).collect();
     let d = cyt.detector_count();
-    (placed.into_iter().map(|(i, _)| i).collect(), (0..d).flat_map(|i| sig.iter().map(move |s| s[i])).collect(), d)
+    (placed, (0..d).flat_map(|i| sig.iter().map(move |s| s[i])).collect(), d)
 }
 
 /// Single changes that lower the panel's worst spread, the calmest panel first, one per row. The suggester weighs
@@ -1840,7 +1844,11 @@ mod tests {
     /// Two look-alike dyes widen each other's negatives; the swap offered is the one that ends it, with what it costs.
     #[test]
     fn a_calming_swap_replaces_one_of_two_look_alike_dyes() {
-        let lib = DyeLibrary::from_dyes(vec![dye("A", 405.0, 525.0, 30.0, 3), dye("Near", 405.0, 534.0, 30.0, 3), dye("Far", 640.0, 670.0, 20.0, 3)]);
+        // rows read together in one detector are one signature
+        let two = DyeLibrary::from_dyes(vec![dye("P", 405.0, 450.0, 20.0, 3), dye("Q", 405.0, 455.0, 20.0, 3), dye("R", 640.0, 670.0, 20.0, 3)]);
+        let (rows, m, d) = signature_matrix(&[Some("P".into()), Some("Q".into()), None, Some("R".into())], &two, &example_cytometers()[0]);
+        assert_eq!((rows, m.len()), (vec![0, 3], 2 * d));
+        let lib = DyeLibrary::from_dyes(vec![dye("A", 405.0, 570.0, 45.0, 3), dye("Near", 405.0, 595.0, 45.0, 3), dye("Far", 640.0, 670.0, 20.0, 3)]);
         let cyt = example_cytometers().remove(0);
         let markers = [Marker::new("CD3", Density::Bright), Marker::new("CD19", Density::Bright)];
         let mut s = suggest(&markers, &[vec!["A".into()], vec!["Near".into(), "Far".into()]], &[], &lib, &cyt, Options::default());
@@ -1863,6 +1871,7 @@ mod tests {
             laser_nm: None,
             filter: None,
             brightness: Some(b),
+            stain_index: None,
             tandem: None,
             excitation: g(ex, 25.0),
             emission: g(em, width),
@@ -2231,7 +2240,7 @@ mod timing {
         let dyes: Vec<Dye> = spec
             .iter()
             .enumerate()
-            .map(|(k, &(ex, em, b))| Dye { name: format!("F{k}"), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: None, filter: None, brightness: Some(b), tandem: None, excitation: g(ex, 30.0), emission: g(em, 16.0), excitation_is_absorption: false, source: "t".into(), note: None })
+            .map(|(k, &(ex, em, b))| Dye { name: format!("F{k}"), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: None, filter: None, brightness: Some(b), stain_index: None, tandem: None, excitation: g(ex, 30.0), emission: g(em, 16.0), excitation_is_absorption: false, source: "t".into(), note: None })
             .collect();
         let lib = DyeLibrary::from_dyes(dyes);
         let names = ["CD45", "CD3", "CD4", "CD8", "CD45RA", "CCR7", "CD27", "CD25", "CD127", "HLA-DR", "CD38", "PD-1"];

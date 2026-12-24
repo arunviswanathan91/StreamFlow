@@ -1523,8 +1523,10 @@ impl App {
             self.pb_checks(ui, lib, acts);
         }
         if let Some((list, p)) = self.pb_placed(lib).filter(|(l, _)| l.len() >= 2) {
-            let names: Vec<String> = list.iter().map(|(_, d)| d.clone()).collect();
-            let sig: Vec<Vec<f64>> = (0..list.len()).map(|j| p.signature(j)).collect();
+            // one per detector: a viability dye in the dump channel is read together with the dump
+            let first: Vec<usize> = (0..list.len()).filter(|&j| !p.primary[..j].contains(&p.primary[j])).collect();
+            let names: Vec<String> = first.iter().map(|&j| list[j].1.clone()).collect();
+            let sig: Vec<Vec<f64>> = first.iter().map(|&j| p.signature(j)).collect();
             let d = sig[0].len();
             let m: Vec<f64> = (0..d).flat_map(|i| sig.iter().map(move |s| s[i])).collect();
             card(ui, "Spread of the negatives, alone and in the panel", |_| {}, |ui| super::measure_view::spread_widths(ui, "builder", &names, &m, d));

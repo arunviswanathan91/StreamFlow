@@ -9333,7 +9333,7 @@ fn the_panel_designer_uses_the_dye_library_ratings_and_draws_its_spectra() {
     use super::panel_view::Level;
     use sf_core::dyelib::{Dye, DyeLibrary};
     let g = |c: f64| (300..=850).map(|x| (x as f64, (-((x as f64) - c).powi(2) / 800.0).exp())).collect::<Vec<_>>();
-    let d = |name: &str, ex: f64, em: f64, laser: f64, b: u8| Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: None, brightness: Some(b), tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "test.json".into(), note: None };
+    let d = |name: &str, ex: f64, em: f64, laser: f64, b: u8| Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: None, brightness: Some(b), stain_index: None, tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "test.json".into(), note: None };
     crate::dye_library::set_override(Some(DyeLibrary::from_dyes(vec![d("FITC", 495.0, 519.0, 488.0, 3), d("PE", 565.0, 578.0, 561.0, 5)])));
     let mut app = comp_app();
     app.set_headless();
@@ -10147,6 +10147,7 @@ fn panel_builder_data() -> (sf_core::dyelib::DyeLibrary, sf_core::antibodies::Pr
             laser_nm: None,
             filter: None,
             brightness: Some(b),
+            stain_index: None,
             tandem: None,
             excitation: g(ex, 30.0),
             emission: g(em, 16.0),

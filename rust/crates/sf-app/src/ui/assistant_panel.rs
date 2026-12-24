@@ -264,7 +264,7 @@ mod dye_tests {
 
     fn d(name: &str, ex: f64, em: f64, laser: f64) -> Dye {
         let g = |c: f64| (300..=850).map(|x| (x as f64, (-((x as f64) - c).powi(2) / 800.0).exp())).collect::<Vec<_>>();
-        Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: Some("530/30".into()), brightness: Some(4), tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "t.json".into(), note: None }
+        Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: Some("530/30".into()), brightness: Some(4), stain_index: None, tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "t.json".into(), note: None }
     }
 
     #[test]
