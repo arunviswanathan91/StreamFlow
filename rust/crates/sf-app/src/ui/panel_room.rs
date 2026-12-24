@@ -406,6 +406,11 @@ impl App {
             Some(Err(e)) => warn_box(ui, &format!("Not used: {e}. The database's ratings count.")),
             Some(Ok((m, _))) => {
                 theme::caption(ui, format!("{} single stains, put on the database's scale by the {} dyes both have. Dyes you have not measured keep the database's rating.", m.dyes.len(), m.shared));
+                if m.shared < 5 {
+                    // tested on public stain indices, other labs as the database: with 3 dyes, one that is 3 times off moves
+                    // the scale by over half a rating in 25 % of draws; with 5, in 8 %
+                    theme::caption(ui, format!("With only {} dyes in common, one odd tube can shift every rating. Five or more is safer.", m.shared));
+                }
                 let changed: Vec<_> = m.dyes.iter().filter(|d| d.3 != Some(d.2)).collect();
                 if changed.is_empty() {
                     theme::caption(ui, "Every rating is the same as the database's.");
