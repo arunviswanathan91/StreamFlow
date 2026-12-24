@@ -453,6 +453,7 @@ mod tests {
             laser_nm: Some(laser),
             filter: None,
             brightness: Some(3),
+            stain_index: None,
             tandem: None,
             excitation: gauss(ex, 25.0),
             emission: gauss(em, 20.0),

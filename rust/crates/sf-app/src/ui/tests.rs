@@ -4501,6 +4501,52 @@ fn snapshots() {
             "-spread" => app.pb.show_spread = true,
             "-edit" => app.pb.edit_cyt = true,
             "-rows" => app.pb.result = None, // before any suggestion
+            t if t.starts_with("-full") => {
+                // a panel too big for the cytometer: -full, -fullroom, -fulltry, -fullshared, -fulltubes, -fullblock
+                let names = r#"{"cytometer":"16","markers":["CD45","CD3","CD4","CD8","CD45RA","CCR7","CD25","CD127","PD-1","CD19","IgD","CD38","CD14","CD16","CD56","HLA-DR","CD11c","CD123"]}"#;
+                let names = if t.starts_with("-fullbig") { r#"{"cytometer":"16","any_fluorochrome":true,"markers":["CD45","CD3","CD4","CD8","CD45RA","CCR7","CD25","CD127","PD-1","CD19","IgD","CD38","CD14","CD16","CD56","HLA-DR","CD11c","CD123"]}"# } else if t == "-fullroom" { r#"{"cytometer":"16","markers":["CD45","CD3","CD4","CD8","PD-1","CD19","CD38","CD14","HLA-DR","CD11c"]}"# } else { names };
+                let o = app.run_tool("plan_panel", &j(names));
+                eprintln!("{}", o.text);
+                use super::panel_builder::Act;
+                let row = |app: &App, n: &str| app.pb.markers.iter().position(|m| m.name == n).unwrap_or(0);
+                let (cd8, igd, by) = (row(&app, "CD8"), row(&app, "IgD"), row(&app, "CD19"));
+                match t {
+                    "-fullroom" => {
+                        let d = app.pb.full.room.first().map(|r| r.detector);
+                        app.pb_apply(vec![Act::Room(d)]);
+                    }
+                    "-fulltry" => {
+                        let r = &app.pb.result.as_ref().unwrap().1;
+                        let (from, to) = if r.assign[igd].is_none() { (igd, cd8) } else { (cd8, igd) };
+                        let d = r.why[to].as_ref().unwrap().detector;
+                        app.pb_apply(vec![Act::TryOn(from, d)]);
+                    }
+                    "-fullshared" | "-fullbig" => app.pb_apply(vec![Act::Share(cd8, igd, by)]),
+                    "-fulltubes" => app.pb.tab = super::panel_builder::Tab::Tubes,
+                    "-fullblock" => {
+                        app.pb_apply(vec![Act::Share(cd8, igd, by), Act::FcBlock(true)]);
+                        app.pb.tab = super::panel_builder::Tab::Tubes;
+                    }
+                    _ => {}
+                }
+            }
+            r if r.starts_with("-rehearse") => {
+                // the single stains in the folder SF_STAINS: -rehearse, -rehearsedim (APC at 2 % beside PE-Cy5)
+                let choice = app.theme_choice;
+                app.new_workspace_now();
+                app.theme_choice = choice;
+                let dir = std::env::var("SF_STAINS").expect("SF_STAINS: a folder of single-stain FCS files");
+                let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "fcs")).collect();
+                files.sort();
+                files.iter().for_each(|f| { app.session.load_fcs(f).unwrap(); });
+                app.set_module(Module::PanelDesigner);
+                let o = app.run_tool("plan_panel", &j(r#"{"cytometer":"16","any_fluorochrome":true,"markers":["CD45","CD3","CD4","CD8","CD25","CD127","PD-1","CD19","CD38","CD14"]}"#));
+                eprintln!("{}", o.text.lines().take(14).collect::<Vec<_>>().join("\n"));
+                eprintln!("{}", app.run_tool("rehearse_double_stain", &j("{}")).text);
+                if r == "-rehearsedim" {
+                    eprintln!("{}", app.run_tool("rehearse_double_stain", &j(r#"{"dye":"APC","beside":"PE-Cy5","dye_brightness_pct":2}"#)).text);
+                }
+            }
             "-alts" => {
                 let i = app.pb.markers.iter().position(|m| m.name == "CD25").unwrap_or(0);
                 ctx.memory_mut(|m| m.open_popup(egui::Id::new(("pb_alts", i))));
@@ -7404,7 +7450,7 @@ fn an_agent_unmixes_by_truols_and_the_unstained_tube_comes_out_empty() {
     assert!(r.text.contains("TRU-OLS (Kmet & Novo 2025)") && r.text.contains("judged absent"), "{}", r.text);
     // BV421's dimmest third carries 8-23% of its peak in APC, AF700 and BV711, the brightest under 7% (numpy: cosine 0.960)
     assert!(r.text.contains("dim/bright cosine") && r.text.contains("Spectrum changes with brightness") && r.text.contains("BV421 0.9"), "{}", r.text);
-    assert!(r.text.contains("Panel: effective rank") && r.text.contains("variance inflation") && r.text.contains("Predicted spreading from the signatures"), "{}", r.text);
+    assert!(r.text.contains("Panel: effective rank") && r.text.contains("variance inflation") && r.text.contains("Hotspots (Mage et al. 2026") && r.text.contains("Predicted spreading from the signatures"), "{}", r.text);
     // the reference itself: by construction about 99.5 % of its events are below every cutoff
     let line = r.text.lines().find(|l| l.trim_start().starts_with("unstained")).expect("the unstained tube's line");
     let shares: Vec<f64> = line.split("judged absent: ").nth(1).unwrap().split(", ").map(|p| p.rsplit(' ').next().unwrap().trim_end_matches('%').parse().unwrap()).collect();
@@ -7859,9 +7905,90 @@ fn voltage_walk_reads_pnv_and_finds_the_plateau() {
     assert!(!r.is_error, "{}", r.text);
     assert!(r.text.contains("Minimum voltage on the plateau: 600 V."), "{}", r.text);
     assert!(r.text.contains("Not used: 7 (walk_none.fcs: no $PnV for PE-A)"), "{}", r.text);
+    // the electronic noise put in was 40; the median (200 at 400 V, 7th power) reaches 400 at 442 V
+    let num = |key: &str| -> f64 { r.text.split(key).nth(1).and_then(|s| s.trim_start().split(' ').next()).and_then(|s| s.parse().ok()).unwrap_or(f64::NAN) };
+    assert!((num("Electronic noise SDen") - 40.0).abs() < 2.0 && (num("Median reaches 10 x SDen at:") - 442.0).abs() < 6.0, "{}", r.text);
     // a walk over two voltages says why it cannot recommend one
     let two = app.run_tool("voltage_walk", &j(r#"{"channel":"PE-A","samples":[0,1]}"#));
     assert!(!two.is_error && two.text.contains("No voltage can be recommended") && two.text.contains("at least 3"), "{}", two.text);
+}
+
+/// Five dyes on one antigen: the stain index that was put in comes back, the unstained tube sets the cut, and grades
+/// appear only when the caller says the antigen is the same.
+#[test]
+fn an_agent_ranks_dyes_by_stain_index_and_plans_an_acquisition() {
+    let mut rng = Rng::new(17);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let dets = ["FITC-A", "PE-A", "APC-A", "BV421-A", "BV711-A"];
+    let chans: Vec<&str> = std::iter::once("FSC-A").chain(dets).collect();
+    let mut app = App::new();
+    // negatives 100 +- 50, positives at 100 + 100 x SI
+    let si = [20.0, 200.0, 60.0, 400.0, 30.0];
+    for tube in 0..6usize {
+        let ev: Vec<f32> = (0..6_000).flat_map(|i| {
+            let mut row = vec![50_000.0f32];
+            row.extend((0..5).map(|k| (100.0 + 50.0 * normal() + if k == tube && i % 2 == 0 { 100.0 * si[k] * (1.0 + 0.1 * normal()) } else { 0.0 }) as f32));
+            row
+        }).collect();
+        let name = if tube == 5 { "Unstained.fcs".to_string() } else { format!("CD4 {}.fcs", dets[tube].trim_end_matches("-A")) };
+        app.session.add_sample(LoadedSample::synthetic(&name, &chans, vec![262_144.0; 6], ev));
+    }
+    app.set_headless();
+    let (rows, left) = app.stain_rows(&j(r#"{"same_antigen":true}"#)).unwrap();
+    assert!(left.is_empty() && rows.len() == 5, "{left:?}");
+    for r in &rows {
+        let k = dets.iter().position(|d| *d == r.channel).unwrap();
+        assert!((r.sep.stain_index / si[k] - 1.0).abs() < 0.08 && r.from_unstained, "{r:?}");
+        assert!((r.sep.separation_index.unwrap() / r.sep.stain_index - 2.0).abs() < 0.12, "{r:?}");
+    }
+    assert_eq!(rows.iter().map(|r| (r.channel.as_str(), r.grade)).collect::<Vec<_>>(), [("BV421-A", Some(5)), ("PE-A", Some(4)), ("APC-A", Some(2)), ("BV711-A", Some(1)), ("FITC-A", Some(1))]);
+    // a tube whose negatives are half-stained: its low index is flagged and not graded
+    let ev: Vec<f32> = (0..6_000).flat_map(|i| {
+        let mut row = vec![50_000.0f32; 6];
+        for v in &mut row[1..] {
+            *v = (100.0 + 50.0 * normal()) as f32;
+        }
+        row[2] = if i % 2 == 0 { 40_000.0 + 3_000.0 * normal() } else { 3_000.0 + 1_500.0 * normal() } as f32;
+        row
+    }).collect();
+    app.session.add_sample(LoadedSample::synthetic("CD4 PE smear.fcs", &chans, vec![262_144.0; 6], ev));
+    let ask = j(r#"{"unstained":5,"same_antigen":true,"controls":[{"sample":0,"detector":"FITC-A"},{"sample":2,"detector":"APC-A"},{"sample":3,"detector":"BV421-A"},{"sample":4,"detector":"BV711-A"},{"sample":1,"detector":"PE-A"},{"sample":6,"detector":"PE-A"}]}"#);
+    let (rows, _) = app.stain_rows(&ask).unwrap();
+    assert!(rows.iter().all(|r| r.unclean() == (r.sample == 6) && r.grade.is_none() == (r.sample == 6)), "{rows:?}");
+    assert!(app.run_tool("stain_index", &ask).text.contains("Too low, do not use: PE-A ("));
+    let t = app.run_tool("stain_index", &j("{}"));
+    assert!(!t.is_error && !t.text.contains("brightness 5 of 5") && t.text.contains("same antigen on the same cells"), "{}", t.text);
+    assert!(app.run_tool("stain_index", &j(r#"{"sample":0,"channel":"FITC-A","positive":["A"],"negative":["A"]}"#)).is_error);
+
+    let p = app.run_tool("plan_acquisition", &j(r#"{"frequency_pct":0.01,"parent_pct":50,"events_per_second":10000}"#));
+    assert!(!p.is_error && p.text.contains("400 events of the population, so 4,000,000 of its parent and 8,000,000 events in all") && p.text.contains("13 min"), "{}", p.text);
+    assert!(app.run_tool("plan_acquisition", &j(r#"{"frequency_pct":0}"#)).is_error);
+}
+
+/// The real single stains: every control is found by its name and split at the unstained tube (numbers checked with numpy).
+#[test]
+fn stain_index_of_the_real_single_stains() {
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED: fixtures missing");
+        return;
+    }
+    let mut app = App::new();
+    let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "bv711 alone", "unstained"].iter().map(|n| dir.join(format!("{n}.fcs"))).collect();
+    app.load_files(&files);
+    let r = app.run_tool("stain_index", &j("{}"));
+    // PE and BV421: their negatives are far wider than the unstained tube's
+    assert!(!r.is_error && r.text.contains("Too low, do not use: PE-A (13x), BV421-A (23x)"), "{}", r.text);
+    let (rows, _) = app.stain_rows(&j("{}")).unwrap();
+    for (det, si, sep) in [("FITC-A", 4.27, 7.91), ("APC-A", 3.99, 6.53), ("Alexa Fluor 700-A", 5.84, 11.62), ("BV421-A", 2.84, 9.66), ("BV711-A", 10.59, 17.43)] {
+        let r = rows.iter().find(|r| r.channel == det).unwrap();
+        assert!((r.sep.stain_index / si - 1.0).abs() < 0.01 && (r.sep.separation_index.unwrap() / sep - 1.0).abs() < 0.01, "{r:?}");
+    }
+    // under a quarter of the PE tube lies below the unstained cut, so it is split automatically
+    assert!(rows.iter().any(|r| r.channel == "PE-A" && !r.from_unstained && r.unclean()));
 }
 
 /// Plan D6 through the tool: the options reach the fit and the answer says which model ran and how much was debris.
@@ -9252,7 +9379,7 @@ fn the_panel_designer_uses_the_dye_library_ratings_and_draws_its_spectra() {
     use super::panel_view::Level;
     use sf_core::dyelib::{Dye, DyeLibrary};
     let g = |c: f64| (300..=850).map(|x| (x as f64, (-((x as f64) - c).powi(2) / 800.0).exp())).collect::<Vec<_>>();
-    let d = |name: &str, ex: f64, em: f64, laser: f64, b: u8| Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: None, brightness: Some(b), tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "test.json".into(), note: None };
+    let d = |name: &str, ex: f64, em: f64, laser: f64, b: u8| Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: None, brightness: Some(b), stain_index: None, tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "test.json".into(), note: None };
     crate::dye_library::set_override(Some(DyeLibrary::from_dyes(vec![d("FITC", 495.0, 519.0, 488.0, 3), d("PE", 565.0, 578.0, 561.0, 5)])));
     let mut app = comp_app();
     app.set_headless();
@@ -10066,6 +10193,7 @@ fn panel_builder_data() -> (sf_core::dyelib::DyeLibrary, sf_core::antibodies::Pr
             laser_nm: None,
             filter: None,
             brightness: Some(b),
+            stain_index: None,
             tandem: None,
             excitation: g(ex, 30.0),
             emission: g(em, 16.0),
@@ -10153,7 +10281,7 @@ fn the_panel_builder_suggests_a_panel_and_fits_every_width() {
     app.pb.sel = Some(0);
     app.pb.show_spread = true;
     // every tab at every width: nothing cut by an edge, no widget only partly visible
-    for tab in [super::panel_builder::Tab::Panel, super::panel_builder::Tab::Viewer, super::panel_builder::Tab::Order] {
+    for tab in [super::panel_builder::Tab::Panel, super::panel_builder::Tab::Tubes, super::panel_builder::Tab::Rehearse, super::panel_builder::Tab::Viewer, super::panel_builder::Tab::Order] {
         app.pb.tab = tab;
         for wpx in [960.0, 1280.0, 1490.0, 1900.0] {
             app.set_dock(docks::Side::Left, true);
@@ -10265,6 +10393,115 @@ fn the_panel_builder_suggests_names_adds_every_kind_of_row_and_keeps_panels() {
     assert_eq!(app.pb_doc(), before);
     assert!(!app.pb.autosave, "tests never write the user's last panel");
     let _ = std::fs::remove_dir_all(&dir);
+    crate::dye_library::set_override(None);
+    crate::antibody_products::set_override(None);
+}
+
+/// A full panel in the Panel Builder: two markers share a colour and a choice for one is a choice for both; the pair
+/// is let go when it stops being allowed; an empty detector says what fits; the tubes to stain follow the Fc block;
+/// the user's own tubes change the ratings; a panel file keeps all of it; and plan_panel does the same for an agent.
+#[test]
+fn a_full_panel_shares_colours_and_lists_the_tubes_to_stain() {
+    use super::panel_builder::{Act, Tab};
+    let (lib, prods) = panel_builder_data();
+    let rated: Vec<sf_core::dyelib::Dye> = lib.dyes.iter().cloned().enumerate().map(|(k, d)| sf_core::dyelib::Dye { brightness: Some((k % 5 + 1) as u8), stain_index: Some(10f64.powf(0.4 * (k % 5 + 1) as f64)), ..d }).collect();
+    crate::dye_library::set_override(Some(sf_core::dyelib::DyeLibrary::from_dyes(rated.clone())));
+    crate::antibody_products::set_override(Some(prods));
+    let mut app = app_with_sample();
+    app.set_module(Module::PanelDesigner);
+    let o = app.run_tool("plan_panel", &j(r#"{"species":"human","markers":["CD3",{"name":"PD-1","density":"dim"},"CD8","CD45RA","CD38"],"viability":false}"#));
+    assert!(!o.is_error && o.text.contains("not blocked; block them: Human Fc receptor block") && !o.text.contains("sotype"), "{}", o.text);
+    let o = app.run_tool("plan_panel", &j(r#"{"isotype_check":true}"#));
+    assert!(o.text.contains("Isotype control, for sticking only: ") && o.text.contains("sets no gate"), "{}", o.text);
+    app.pb_apply(vec![Act::Isotypes(false), Act::Suggest]);
+    let row = |app: &App, n: &str| app.pb.markers.iter().position(|m| m.name == n).unwrap();
+    let (cd3, cd8, ra) = (row(&app, "CD3"), row(&app, "CD8"), row(&app, "CD45RA"));
+    // dropped on another's detector: the bar offers the shared colour, or says why not
+    let ctx = egui::Context::default();
+    let det = |app: &App, i: usize| app.pb.result.as_ref().unwrap().1.why[i].as_ref().unwrap().detector;
+    let d = det(&app, cd8);
+    app.pb_apply(vec![Act::TryOn(cd3, d)]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.contains("cannot share one colour") && t.contains("same cells")), "{text:?}");
+    let d = det(&app, ra);
+    app.pb_apply(vec![Act::TryOn(cd8, d)]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Share the colour"), "{text:?}");
+    app.pb_apply(vec![Act::Untry, Act::Share(ra, cd8, cd3)]);
+    let r = app.pb.result.clone().unwrap().1;
+    assert_eq!(r.assign[cd8], r.assign[ra]);
+    assert!(r.assign[ra].is_some() && r.check.is_empty() && app.status.contains("share a colour"), "{}", app.status);
+    app.pb_apply(vec![Act::Select(Some(cd8))]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    for w in ["CD45RA or CD8", "Give each its own colour"] {
+        assert!(text.iter().any(|t| t.contains(w)), "{w}: {text:?}");
+    }
+    assert!(!text.iter().any(|t| t.contains("look alike") && t.contains("CD8")), "a shared colour is not a clash");
+    // choosing a dye on the second of the pair chooses it for both
+    if let Some(a) = r.alternatives[cd8].iter().find(|a| a.delta.is_some() && r.assign[cd8].as_ref() != Some(&a.dye)).map(|a| a.dye.clone()) {
+        app.pb_apply(vec![Act::Lock(cd8, Some(a.clone()))]);
+        let r = &app.pb.result.as_ref().unwrap().1;
+        assert_eq!((r.assign[ra].as_ref(), r.assign[cd8].as_ref()), (Some(&a), Some(&a)));
+    }
+    // one tube for the shared colour; the dim marker's FMO; isotype controls only when they are asked for
+    let tubes = app.pb_tube_list();
+    assert_eq!(tubes.iter().filter(|t| t.contains("CD45RA or CD8") && t.starts_with("Single stain")).count(), 1, "{tubes:?}");
+    assert!(tubes.iter().all(|t| !t.starts_with("Isotype")), "{tubes:?}");
+    app.pb_apply(vec![Act::Isotypes(true)]);
+    let tubes = app.pb_tube_list();
+    assert!(tubes.iter().any(|t| t.starts_with("Isotype control, for sticking only") && t.contains("PD-1")), "{tubes:?}");
+    app.pb.tab = Tab::Tubes;
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Fc receptors: not blocked") && text.iter().any(|t| t == "Use the block") && text.iter().any(|t| t.contains("sets no gate")), "{text:?}");
+    app.pb_apply(vec![Act::FcBlock(true), Act::Species("mouse".into())]);
+    app.pb_apply(vec![Act::Suggest]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Fc receptors: blocked") && text.iter().any(|t| t.contains("2.4G2")), "{text:?}");
+    assert!(app.pb_tube_list().iter().all(|t| !t.starts_with("Isotype")));
+    app.pb_apply(vec![Act::Species("human".into()), Act::Suggest]);
+    // the FMO of a marker is picked or dropped by a click, and stays with its marker when it is renamed
+    let was = app.pb_tube_list().iter().filter(|t| t.starts_with("FMO")).count();
+    let f = app.pb_fmo().first().expect("a panel with spread calls for FMO tubes").row;
+    app.pb_apply(vec![Act::Fmo(f)]);
+    let now = app.pb_tube_list().iter().filter(|t| t.starts_with("FMO")).count();
+    assert_eq!(was.abs_diff(now), 1);
+    // brightness from the user's tubes: twice as bright on every dye changes nothing, one dim dye is rated down
+    let mut mine: Vec<(String, f64)> = rated.iter().map(|d| (d.name.clone(), 2.0 * d.stain_index.unwrap())).collect();
+    let k = rated.iter().position(|d| d.brightness == Some(5)).unwrap();
+    mine[k].1 /= 40.0;
+    app.pb_apply(vec![Act::OwnTubes(mine), Act::Own(true)]);
+    let alts = &app.pb.result.as_ref().unwrap().1.alternatives;
+    let b = alts.iter().flatten().find(|a| a.dye == rated[k].name).map(|a| a.brightness);
+    assert!(b.is_none_or(|b| b < Some(5)), "{b:?}");
+    // a file keeps it
+    let doc = app.pb_doc();
+    let back = sf_core::panelfile::from_json(&j(&sf_core::panelfile::to_json(&doc).write())).unwrap();
+    assert_eq!(back, doc);
+    app.pb_set_doc(back);
+    assert_eq!(app.pb_doc(), doc);
+    // renaming keeps the pair, putting the two on the same cells ends it, and so does removing one
+    app.pb_apply(vec![Act::Rename(cd8, "CD8a".into())]);
+    assert_eq!(app.pb_shares().len(), 1);
+    app.pb_apply(vec![Act::Pair("CD8a".into(), "CD45RA".into(), true)]);
+    assert!(app.pb_shares().is_empty() && app.status.contains("no longer share"), "{}", app.status);
+    // an empty detector: what fits, and an antigen added right there
+    app.pb.tab = Tab::Panel;
+    app.pb_apply(vec![Act::Suggest]);
+    let room = app.pb.full.room.first().cloned().expect("a small panel leaves room");
+    app.pb_apply(vec![Act::Room(Some(room.detector))]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.starts_with("Room in ")), "{text:?}");
+    let n = app.pb.markers.len();
+    app.pb_apply(vec![Act::AddAt("CD27".into(), room.detector)]);
+    assert_eq!(app.pb.markers.len(), n + 1);
+    assert!(app.status.starts_with("Added CD27"), "{}", app.status);
+    // the agent's words are checked before the screen changes
+    let doc = app.pb_doc();
+    for (q, w) in [(r#"{"species":"rat"}"#, "human or mouse"), (r#"{"shared_colours":[["CD3","CD8a","CD27"]]}"#, "cannot share a colour"), (r#"{"cytometer":"nonesuch"}"#, "the examples are")] {
+        let o = app.run_tool("plan_panel", &j(q));
+        assert!(o.is_error && o.text.contains(w), "{}", o.text);
+        assert_eq!(app.pb_doc(), doc);
+    }
     crate::dye_library::set_override(None);
     crate::antibody_products::set_override(None);
 }
@@ -10405,7 +10642,7 @@ fn the_panel_builder_switches_species() {
     assert!(r.assign[i].is_some(), "{:?}", r.unplaced);
     let k = app.pb.markers.iter().position(|m| m.name == "CD3").unwrap();
     assert_eq!(r.assign[k], None);
-    assert!(r.unplaced.iter().any(|(u, why)| *u == k && why == "no selected vendor sells it conjugated"));
+    assert!(r.unplaced.iter().any(|(u, why)| *u == k && why.starts_with("the product list has no antibody to it")));
     crate::dye_library::set_override(None);
     crate::antibody_products::set_override(None);
 }
@@ -10451,10 +10688,10 @@ fn the_inspector_says_how_far_a_gate_can_be_trusted() {
     app.run_tool("create_gate", &j(CELLS));
     let r = app.review_report(0, &["Cells".to_string()]).unwrap();
     let lines = super::graph_area::trust_lines(&r, &|s| format!("s{s}"));
-    assert!(lines[0].1.starts_with("Moving the edge by 1 %") && lines[1].1.contains("Too few samples"), "{lines:?}");
+    assert!(lines[0].1.starts_with("Counting error") && lines[1].1.starts_with("Moving the edge by 1 %") && lines[2].1.contains("Too few samples"), "{lines:?}");
     let mut odd = r.clone();
     odd.freqs = vec![(0, 50.0, 0.1), (1, 51.0, 0.6), (2, 20.0, -9.0), (3, 50.5, 0.3)];
-    assert_eq!(super::graph_area::trust_lines(&odd, &|s| format!("s{s}"))[1], (false, "Differs strongly from the other samples: s2.".to_string()));
+    assert_eq!(super::graph_area::trust_lines(&odd, &|s| format!("s{s}"))[2], (false, "Differs strongly from the other samples: s2.".to_string()));
 }
 
 // ---- the Workstation's linked parts (linked.rs) ------------------------------------------------------------
@@ -11757,4 +11994,317 @@ fn a_detached_graph_has_the_same_tools_and_goes_back() {
 fn a_dye_name_is_shortened_without_losing_its_number() {
     use super::panel_builder::short_dye;
     assert_eq!(["Brilliant Violet 421", "Brilliant Ultraviolet 395", "Alexa Fluor 700", "PE-Cy7"].map(short_dye), ["BV421", "BUV395", "AF700", "PE-Cy7"]);
+}
+
+// ---- cytometer measurements (measure_view.rs) ----------------------------------------------------------------
+
+/// Five dyes on one marker at stain indexes 20 to 400 and an unstained tube; the FITC tube's negatives are widened.
+fn stain_tubes() -> App {
+    let mut rng = Rng::new(17);
+    let mut normal = move || sf_core::distrib::norm_ppf(rng.next_f64() * 0.9998 + 0.0001);
+    let dets = ["FITC-A", "PE-A", "APC-A", "BV421-A", "BV711-A", "BV605-A"];
+    let chans: Vec<&str> = std::iter::once("FSC-A").chain(dets).collect();
+    let si = [20.0, 200.0, 60.0, 400.0, 30.0, 90.0];
+    let mut app = App::new();
+    for tube in 0..7usize {
+        let ev: Vec<f32> = (0..6_000)
+            .flat_map(|i| {
+                let mut row = vec![50_000.0f32];
+                row.extend((0..6).map(|k| {
+                    let sd = if tube == 0 && k == 0 { 200.0 } else { 50.0 };
+                    (100.0 + sd * normal() + if k == tube && i % 2 == 0 { 100.0 * si[k] * (1.0 + 0.1 * normal()) } else { 0.0 }) as f32
+                }));
+                row
+            })
+            .collect();
+        let name = if tube == 6 { "Unstained.fcs".to_string() } else { format!("CD4 {}.fcs", dets[tube].trim_end_matches("-A")) };
+        app.session.add_sample(LoadedSample::synthetic(&name, &chans, vec![262_144.0; 7], ev));
+    }
+    app
+}
+
+fn walk_tubes() -> App {
+    let mut rng = Rng::new(9);
+    let mut app = App::new();
+    for v in [400.0f64, 450.0, 500.0, 550.0, 600.0, 650.0, 700.0] {
+        let signal = 200.0 * (v / 400.0).powi(7);
+        let ev: Vec<f32> = (0..5_000)
+            .flat_map(|_| {
+                let mut z = || sf_core::distrib::norm_ppf(rng.next_f64() * 0.9998 + 0.0001);
+                [50_000.0f32, (signal * (1.0 + 0.04 * z()) + 40.0 * z()) as f32]
+            })
+            .collect();
+        let mut s = LoadedSample::synthetic(&format!("walk_{v}.fcs"), &["FSC-A", "PE-A"], vec![262_144.0; 2], ev);
+        for (k, val) in [("$PAR", "2".to_string()), ("$P1N", "FSC-A".into()), ("$P2N", "PE-A".into()), ("$P1V", "300".into()), ("$P2V", v.to_string())] {
+            s.keywords.insert(k.into(), val);
+        }
+        app.session.add_sample(s);
+    }
+    app
+}
+
+/// Assays ▸ Brightness and Voltage: every number on the screen is the tool's.
+#[test]
+fn the_brightness_and_voltage_tabs_show_their_tools_numbers() {
+    use super::assays_view::Tab as ATab;
+    let ctx = egui::Context::default();
+    let mut app = stain_tubes();
+    app.set_headless();
+    app.set_module(Module::Assays);
+    app.assays.tab = ATab::Brightness;
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t == "Measure") && app.assays_reason().is_none(), "{text:?}");
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let r = app.assays.bright.clone().expect("stain_index stores its report");
+    assert_eq!(r.rows.len(), 6);
+    let has = |text: &[String], w: &str| assert!(text.iter().any(|t| t.contains(w)), "missing {w:?} in {text:?}");
+    for x in &r.rows {
+        assert!((x.hist.iter().copied().fold(0f32, f32::max) - 1.0).abs() < 1e-6);
+        has(&text, if x.unclean() { "too low" } else { "BV" });
+        if !x.unclean() {
+            has(&text, &super::measure_view::nice(x.sep.stain_index));
+        }
+    }
+    assert_eq!(r.rows.iter().filter(|x| x.unclean()).map(|x| x.channel.as_str()).collect::<Vec<_>>(), ["FITC-A"]);
+    assert!(r.rows.iter().all(|x| x.grade.is_none()));
+    // ticking the box grades what is there, as the tool would
+    app.assays.same_antigen = true;
+    let (tool, input) = app.assays_input();
+    let out = app.run_tool(tool, &input);
+    assert!(out.text.contains("brightness 5 of 5"), "{}", out.text);
+    app.assays.b_pick = Some(0);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    has(&text, "5 of 5");
+    has(&text, "Width against unstained");
+    let tsv = app.assays.bright.as_ref().unwrap().tsv();
+    assert!(tsv.lines().count() == 7 && tsv.lines().all(|l| l.matches('\t').count() == 10), "{tsv}");
+
+    // the two populations of a gate leave the screen alone; a workspace without controls says what is missing
+    let mut plain = app_with_sample();
+    plain.assays.tab = ATab::Brightness;
+    assert!(plain.assays_reason().unwrap().contains("named after their dye"));
+    plain.assays.tab = ATab::Voltage;
+    assert!(plain.assays_reason().unwrap().contains("three or more voltages"));
+
+    let mut app = walk_tubes();
+    app.set_headless();
+    app.set_module(Module::Assays);
+    app.assays.tab = ATab::Voltage;
+    assays_settle(&mut app, &ctx);
+    app.assays.v_channel = "PE-A".into();
+    assert_eq!(app.assays_reason(), None);
+    app.run_assay();
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let v = app.assays.volt.clone().expect("voltage_walk stores its report");
+    let (tool, input) = app.assays_input();
+    let out = app.run_tool(tool, &input).text;
+    let (a, b) = (v.by_spread.unwrap(), v.by_median.unwrap());
+    assert!(out.contains(&format!("at: {a:.0} V.")) && out.contains(&format!("at: {b:.0} V.")), "{out}");
+    has(&text, &format!("{a:.0} V: clear of the noise"));
+    has(&text, "electronic noise");
+    assert_eq!(v.steps.len(), 7);
+    assert!(v.steps.windows(2).all(|w| w[0].noise_pct > w[1].noise_pct), "{:?}", v.steps.iter().map(|s| s.noise_pct).collect::<Vec<_>>());
+}
+
+/// The spread panel: a dye that three others explain is named with its factor, and a click says what helps.
+#[test]
+fn the_spread_of_a_panel_is_drawn_and_answers_a_click() {
+    let col = [[1.0, 0.2, 0.0, 0.0], [0.0, 0.2, 1.0, 0.0], [0.7, 0.35, 0.7, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let m: Vec<f64> = (0..4).flat_map(|i| (0..4).map(move |j| col[j][i])).collect();
+    let names: Vec<String> = ["A", "B", "Sum", "Free"].iter().map(|s| s.to_string()).collect();
+    let ctx = egui::Context::default();
+    let show = |events: Vec<egui::Event>| {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 400.0))), events, ..Default::default() };
+        drawn_text(&ctx.run(input, |c| {
+            egui::CentralPanel::default().show(c, |ui| super::measure_view::spread_widths(ui, "t", &names, &m, 4));
+        }))
+    };
+    show(vec![]);
+    let text = show(vec![]);
+    let h = sf_core::panel::hotspots(&m, 4, 4).unwrap();
+    assert!(text.contains(&format!("{:.1}×", h.sif[2])) && !text.iter().any(|t| t == "Free") && text.iter().any(|t| t.contains("The other 1 stay")), "{text:?}");
+    let at = Pos2::new(60.0, 30.0);
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    show(vec![egui::Event::PointerMoved(at)]);
+    show(vec![press(true)]);
+    show(vec![press(false)]);
+    let text = show(vec![]);
+    let (left, q) = super::measure_view::best_removal(&h, 2).unwrap();
+    assert!(text.contains(&format!("without {}: {left:.1}×", names[q])), "{text:?}");
+}
+
+/// Light and dark pictures of these screens (`SF_SNAPSHOT_DIR`); the Panel Builder needs STREAMFLOW_DYE_LIBRARY.
+#[test]
+#[ignore]
+fn measurement_pictures() {
+    use super::assays_view::Tab as ATab;
+    let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
+    std::fs::create_dir_all(&out).unwrap();
+    for dark in [false, true] {
+        let shoot = |app: &mut App, name: &str, h: usize| {
+            let ctx = egui::Context::default();
+            let mut snap = super::snapshot::Snapshotter::default();
+            app.theme_choice = if dark { theme::Choice::Dark } else { theme::Choice::Light };
+            for k in 0..14 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, h as f32))), time: Some(1.0 + k as f64 * 0.05), ..Default::default() };
+                let o = ctx.run(input, |c| app.show(c));
+                snap.update(&o.textures_delta);
+                if k == 13 {
+                    super::snapshot::write_png(&out.join(format!("measure-{name}-{}.png", if dark { "dark" } else { "light" })), 1440, h, &snap.render(&ctx, &o, 1440, h)).unwrap();
+                }
+            }
+        };
+        let mut app = stain_tubes();
+        app.set_module(Module::Assays);
+        app.assays.tab = ATab::Brightness;
+        shoot(&mut app, "ready", 900);
+        // a new window needs a new app: the theme is set once per app
+        let mut app = stain_tubes();
+        app.set_module(Module::Assays);
+        app.assays.tab = ATab::Brightness;
+        app.assays.same_antigen = true;
+        let (t, i) = app.assays_input();
+        assert!(!app.run_tool(t, &i).is_error);
+        app.assays.b_pick = Some(1);
+        shoot(&mut app, "brightness", 900);
+        let mut app = walk_tubes();
+        app.set_module(Module::Assays);
+        app.assays.tab = ATab::Voltage;
+        app.assays.v_channel = "PE-A".into();
+        let (t, i) = app.assays_input();
+        assert!(!app.run_tool(t, &i).is_error);
+        shoot(&mut app, "voltage", 900);
+        let mut app = app_with_sample();
+        app.set_module(Module::PanelDesigner);
+        app.pb_suggest();
+        shoot(&mut app, "builder", 2600);
+    }
+}
+
+/// Four single stains and an unstained tube; PE throws light and its noise into FITC, BV421 into nothing.
+fn double_stain_tubes(with_unstained: bool) -> App {
+    let mut rng = Rng::new(23);
+    let mut z = move || sf_core::distrib::norm_ppf(rng.next_f64() * 0.9998 + 0.0001);
+    let dets = ["FSC-A", "FITC-A", "PE-A", "APC-A", "BV421-A"];
+    let spec = [[1.0, 0.1, 0.0, 0.0], [0.5, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let mut app = App::new();
+    let names = ["CD3 FITC.fcs", "CD4 PE.fcs", "CD8 APC.fcs", "CD19 BV421.fcs", "Unstained.fcs"];
+    for (tube, name) in names.iter().enumerate().take(if with_unstained { 5 } else { 4 }) {
+        let mut ev: Vec<f32> = Vec::new();
+        for i in 0..4000 {
+            let amount = if tube < 4 && i % 2 == 0 { 20_000.0 * (0.2 * z()).exp() } else { 0.0 };
+            ev.push(50_000.0);
+            for d in 0..4 {
+                let m = if tube < 4 { amount * spec[tube][d] } else { 0.0 };
+                ev.push((100.0 + m + z() * (400.0 + 4.0 * m).sqrt()) as f32);
+            }
+        }
+        app.session.add_sample(LoadedSample::synthetic(name, &dets, vec![262_144.0; 5], ev));
+    }
+    app
+}
+
+/// Panel Builder ▸ Rehearse two colours reads the workspace's single stains, opens on the worst pair, dims a colour
+/// by its cloud, its axis mark or the arrow keys, and gives an agent the same numbers.
+#[test]
+fn two_single_stains_are_rehearsed_as_a_double_stain() {
+    use super::panel_builder::{Act, Tab};
+    let ctx = egui::Context::default();
+    let mut app = double_stain_tubes(true);
+    app.set_headless();
+    app.set_module(Module::PanelDesigner);
+    app.pb.tab = Tab::Rehearse;
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let has = |text: &[String], w: &str| assert!(text.iter().any(|t| t.contains(w)), "missing {w:?} in {text:?}");
+    has(&text, "4 single stains");
+    has(&text, "6 double stains");
+    // FITC beside PE is the pair in trouble, and it is the one shown
+    has(&text, "FITC beside PE");
+    let (a, b) = app.pb.reh.pick.unwrap();
+    assert_eq!((a, b), (0, 1));
+    // full brightness: seen; at 2 % of the tube PE hides it, and beside APC it does not
+    let ask = |app: &mut App, q: &str| { let o = app.run_tool("rehearse_double_stain", &j(q)); assert!(!o.is_error, "{}", o.text); o.text };
+    assert!(ask(&mut app, r#"{"dye":"FITC","beside":"PE"}"#).contains("stays clear"));
+    let t = ask(&mut app, r#"{"dye":"FITC","beside":"PE","dye_brightness_pct":1.5}"#);
+    assert!(t.contains("PE hides FITC"), "{t}");
+    let t = ask(&mut app, r#"{"dye":"FITC","beside":"APC","dye_brightness_pct":1.5}"#);
+    assert!(t.contains("stays clear"), "{t}");
+    let t = ask(&mut app, "{}");
+    assert!(t.contains("FITC beside PE: ") && !t.contains("APC beside"), "{t}");
+    for bad in [r#"{"dye":"FITC"}"#, r#"{"dye":"FITC","beside":"FITC"}"#, r#"{"dye":"BB515","beside":"PE"}"#, r#"{"dye":"FITC","beside":"PE","dye_brightness_pct":0}"#] {
+        assert!(app.run_tool("rehearse_double_stain", &j(bad)).is_error, "{bad}");
+    }
+    // the brightness stays with the dye; the button goes back to the tubes
+    has(&drawn_text(&assays_settle(&mut app, &ctx)), "Back to the tubes");
+    app.pb_apply(vec![Act::Dim("FITC".into(), 1.0), Act::Rehearse("PE".into(), "FITC".into())]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    has(&text, "PE beside FITC");
+    assert!(!text.iter().any(|t| t == "Back to the tubes"));
+    // a mark on the axis takes the focus by a click, and the arrows dim it
+    app.pb_apply(vec![Act::Rehearse("FITC".into(), "PE".into())]);
+    assays_settle(&mut app, &ctx);
+    let mark = |ctx: &egui::Context| -> Vec<Rect> { ctx.viewport(|v| v.this_pass.widgets.layers().flat_map(|(_, w)| w.iter()).filter(|w| w.sense.click && w.sense.drag && w.rect.width() == 22.0 && w.rect.height() == 22.0).map(|w| w.rect).collect()) };
+    let m = mark(&ctx);
+    assert_eq!(m.len(), 2, "{m:?}");
+    let run = |app: &mut App, events: Vec<egui::Event>| { ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), events, ..Default::default() }, |c| app.show(c)); };
+    let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let p = m[0].center();
+    run(&mut app, vec![egui::Event::PointerMoved(p)]);
+    run(&mut app, vec![button(p, true)]);
+    run(&mut app, vec![button(p, false)]);
+    run(&mut app, vec![egui::Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    run(&mut app, vec![]);
+    let f = app.pb.reh.bright["FITC"];
+    assert!((f - 1.0 / 1.15).abs() < 0.03, "{f}");
+    // the cloud itself is taken hold of: down dims the first colour, the second stays
+    let from = Pos2::new(m[0].center().x + 0.35 * (m[1].center().x - m[0].center().x), mark(&ctx)[0].center().y);
+    run(&mut app, vec![egui::Event::PointerMoved(from)]);
+    run(&mut app, vec![button(from, true)]);
+    for k in 1..=6 {
+        run(&mut app, vec![egui::Event::PointerMoved(from + egui::vec2(0.0, 20.0 * k as f32))]);
+    }
+    run(&mut app, vec![button(from + egui::vec2(0.0, 120.0), false)]);
+    run(&mut app, vec![]);
+    let g = app.pb.reh.bright["FITC"];
+    assert!(g < 0.5 * f, "{f} -> {g}");
+    assert!(app.pb.reh.bright.get("PE").copied().unwrap_or(1.0) == 1.0);
+    // let go, it stays where it is
+    run(&mut app, vec![egui::Event::PointerMoved(from)]);
+    run(&mut app, vec![]);
+    assert_eq!(app.pb.reh.bright["FITC"], g);
+}
+
+/// Without single stains the tab says what to load; without an unstained tube the tubes' own negatives serve, and
+/// the screen says so. Both at every width without anything cut.
+#[test]
+fn the_rehearsal_says_what_it_lacks_and_fits_every_width() {
+    use super::panel_builder::Tab;
+    let ctx = egui::Context::default();
+    let mut empty = app_with_sample();
+    empty.set_headless();
+    empty.set_module(Module::PanelDesigner);
+    empty.pb.tab = Tab::Rehearse;
+    let text = drawn_text(&assays_settle(&mut empty, &ctx));
+    assert!(text.iter().any(|t| t.contains("Load the single-stain tubes")), "{text:?}");
+    assert!(empty.run_tool("rehearse_double_stain", &j("{}")).is_error);
+    let ctx = egui::Context::default();
+    let mut app = double_stain_tubes(false);
+    app.set_headless();
+    app.set_module(Module::PanelDesigner);
+    app.pb.tab = Tab::Rehearse;
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.contains("no unstained tube")), "{text:?}");
+    for wpx in [960.0, 1280.0, 1490.0, 1900.0] {
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() }, |c| app.show(c)));
+        }
+        for c in &out.unwrap().shapes {
+            if let egui::Shape::Text(t) = &c.shape {
+                let r = t.visual_bounding_rect();
+                assert!(t.angle != 0.0 || !(r.right() > c.clip_rect.right() + 2.0 && r.left() < c.clip_rect.right() - 2.0), "{wpx}: {:?} cut at {r:?}, area {:?}", t.galley.text(), c.clip_rect);
+            }
+        }
+    }
 }

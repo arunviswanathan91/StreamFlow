@@ -235,6 +235,19 @@ fn panel_builder_on_real_data() {
         let bonus: f64 = s.assign.iter().flatten().map(|d| sf_core::panelbuild::SOLD_W * sold.get(d).copied().unwrap_or(0.0)).sum();
         let rare = av.iter().filter(|a| **a < 0.4).count();
         eprintln!("      availability: mean {:.2}, {rare} of {} below 0.4; score without the preference {:.3}", av.iter().sum::<f64>() / av.len().max(1) as f64, av.len(), s.score - bonus);
+        {
+            // the worst spread of the whole panel, which the pairwise score does not see, and what one change does
+            use sf_core::panelbuild::{calming_swaps, signature_matrix};
+            let (rows, m, d) = signature_matrix(&s.assign, &lib, &cyt);
+            let h = sf_core::panel::hotspots(&m, d, rows.len()).unwrap();
+            let mut v: Vec<(f64, &str)> = rows.iter().enumerate().map(|(j, &i)| (h.sif[j], s.assign[i].as_deref().unwrap())).collect();
+            v.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let t = Instant::now();
+            let sw = calming_swaps(&s, &lib, &cyt);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            eprintln!("      spread factors: {}", v.iter().take(4).map(|(x, n)| format!("{n} {x:.1}")).collect::<Vec<_>>().join(", "));
+            eprintln!("      one change ({ms:.0} ms): {}", sw.iter().take(4).map(|w| format!("{} {} -> {}: worst {:.1}, score {:+.2}", markers[w.row].name, s.assign[w.row].as_deref().unwrap(), w.dye, w.worst, w.delta)).collect::<Vec<_>>().join("; "));
+        }
         if n == 12 || n == 13 {
             let line: Vec<String> = markers.iter().zip(&s.assign).map(|(m, a)| format!("{}={}", m.name, a.as_deref().unwrap_or("-"))).collect();
             eprintln!("      panel: {}", line.join(", "));

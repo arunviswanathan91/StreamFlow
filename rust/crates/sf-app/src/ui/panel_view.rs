@@ -59,6 +59,8 @@ pub struct PanelReport {
     pub brightness_only: f64,
     /// The lines the tool prints after the score: what was missing, and its notes.
     pub notes: Vec<String>,
+    /// The proposed dyes' signatures, detectors x dyes, and their names.
+    pub signatures: (Vec<String>, Vec<f64>),
 }
 
 impl PanelReport {
@@ -521,6 +523,9 @@ impl App {
                 go_comp = true;
             }
         });
+        if r.signatures.0.len() >= 2 {
+            Self::qc_panel(ui, "Spread of the negatives, alone and in the panel", "", |ui| super::measure_view::spread_widths(ui, "designer", &r.signatures.0, &r.signatures.1, r.detectors));
+        }
         if go_comp {
             self.set_module(super::Module::Compensation);
         }

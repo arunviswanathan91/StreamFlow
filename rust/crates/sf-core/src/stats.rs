@@ -211,7 +211,7 @@ pub fn mode(v: &[f64]) -> f64 {
     lo + (peak as f64 + 0.5) / scale
 }
 
-fn sorted(v: &[f64]) -> Vec<f64> {
+pub(crate) fn sorted(v: &[f64]) -> Vec<f64> {
     let mut s = v.to_vec();
     s.sort_by(|a, b| a.total_cmp(b));
     s
@@ -228,7 +228,7 @@ fn median_sorted(s: &[f64]) -> f64 {
     }
 }
 
-fn percentile_sorted(s: &[f64], p: f64) -> f64 {
+pub(crate) fn percentile_sorted(s: &[f64], p: f64) -> f64 {
     let n = s.len();
     if n == 0 {
         return 0.0;

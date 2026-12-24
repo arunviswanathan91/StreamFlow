@@ -161,6 +161,7 @@ impl App {
         let tol = input.get("tolerance_pct").and_then(Json::as_f64).filter(|t| (1.0..=50.0).contains(t)).unwrap_or(10.0) / 100.0;
         let (mut steps, mut skipped) = (Vec::new(), Vec::new());
         let mut names: Vec<(f64, String)> = Vec::new();
+        let mut shown: Vec<(f64, Vec<f32>)> = Vec::new();
         for &si in &samples {
             let s = self.session.sample(si);
             let kw = |k: &str| s.keywords.iter().find(|(key, _)| key.trim().eq_ignore_ascii_case(k)).map(|(_, v)| v.trim().to_string());
@@ -188,6 +189,7 @@ impl App {
                 Some(st) => {
                     steps.push(st);
                     names.push((volt, format!("{si} {name}")));
+                    shown.push((volt, v.iter().step_by((v.len() / 5000).max(1)).map(|&x| x as f32).collect()));
                 }
                 None => skipped.push(format!("{si} ({name}: fewer than 50 events)")),
             }
@@ -205,6 +207,26 @@ impl App {
         match w.recommended {
             Some(v) => out.push_str(&format!("Minimum voltage on the plateau: {v} V. Higher voltages widen the dynamic range only if nothing bright saturates; check the brightest stained sample at the chosen voltage.\n")),
             None => out.push_str("No voltage can be recommended from this walk.\n"),
+        }
+        // unsaturated steps only: a clipped population is narrower than the detector made it
+        let on: Vec<_> = w.steps.iter().filter(|s| s.saturated <= 0.01).collect();
+        let noise = sf_core::stain::electronic_noise(&on.iter().map(|s| (s.median, s.rsd)).collect::<Vec<_>>());
+        self.assays.volt = Some(super::measure_view::VoltReport::new(&det, if path.is_empty() { "All Events".into() } else { path.join(" > ") }, &w, &shown, &noise, skipped.clone()));
+        match noise {
+            Ok(en) => {
+                let at = |y: &dyn Fn(&sf_core::voltwalk::WalkStep) -> f64, t: f64| sf_core::stain::voltage_reaching(&on.iter().map(|s| (s.voltage, y(s))).collect::<Vec<_>>(), t).map_or("not crossed in this walk".to_string(), |v| format!("{v:.0} V"));
+                out.push_str(&format!(
+                    "Electronic noise SDen {} (from rCV^2 = floor^2 + SDen^2 / median^2; worst step {:.0} % off the fit). Robust SD reaches 2.5 x SDen (electronic noise 16 % of the variance) at: {}. Median reaches 10 x SDen at: {}.\n",
+                    g(en.sd),
+                    100.0 * en.worst,
+                    at(&|s| s.rsd, 2.5 * en.sd),
+                    at(&|s| s.median, 10.0 * en.sd)
+                ));
+                if en.worst > 0.25 {
+                    out.push_str("Note: the walk does not follow that model well, so take these voltages as rough.\n");
+                }
+            }
+            Err(e) => out.push_str(&format!("Electronic noise: {e}.\n")),
         }
         for n in &w.notes {
             out.push_str(&format!("Note: {n}.\n"));

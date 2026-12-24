@@ -248,6 +248,7 @@ This product includes or derives from the following third-party work.
    Excitation and emission spectra in the StreamFLOW data pack (dyes.json), a separate
    download that is not part of the program. A selection, renamed and scaled to a peak of 1;
    that file is shared under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
+   Estimated spectra (dyes-3.json) are calibrated with FPbase spectra and shared under the same licence.
 
 14. The Antibody Registry (https://www.antibodyregistry.org), CC BY 4.0.
    Product records in the StreamFLOW data pack (antibody-products.json), a separate download.
@@ -257,3 +258,8 @@ This product includes or derives from the following third-party work.
 15. Fluorophores.org (https://fluorophores.tugraz.at), free use without restriction.
    Measured absorption and emission spectra in the StreamFLOW data pack (dyes-2.json), a
    separate download that is shared freely. Record ids left out.
+
+16. Openly licensed single-stain cytometry datasets (CC BY 4.0; Zenodo record 23235346 CC BY-SA 4.0).
+   The estimated spectra (dyes-3.json) and the brightness ratings (dyes.json) in the StreamFLOW
+   data pack were worked out from them. CREDITS.txt in the data pack lists each dataset with its
+   creators and link.

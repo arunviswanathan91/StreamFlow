@@ -691,6 +691,12 @@ pub(super) struct TrustCache {
 pub(crate) fn trust_lines(r: &super::assistant_tools::GateReview, name: &dyn Fn(usize) -> String) -> Vec<(bool, String)> {
     let mut out = Vec::new();
     if r.n_in > 0 {
+        let cv = sf_core::ptest::poisson_cv_pct(r.n_in as u64);
+        out.push(if cv <= 5.0 {
+            (true, format!("Counting error {}.", if cv < 1.0 { "under 1 %".into() } else { format!("{cv:.0} %") }))
+        } else {
+            (false, format!("Counting error {cv:.0} %. For 5 %, record {:.1} times as many events.", sf_core::ptest::events_for_cv(5.0) / r.n_in as f64))
+        });
         let change = r.moved.iter().filter(|m| (m.0.abs() - 0.01).abs() < 1e-9).map(|m| 100.0 * (m.1 - r.pct).abs() / r.pct).fold(0.0, f64::max);
         out.push((change <= 3.0, format!("Moving the edge by 1 % changes the count by {change:.1} %.")));
     }

@@ -128,10 +128,142 @@ impl App {
     pub(super) fn run_panel_tool(&mut self, name: &str, input: &Json) -> Option<ToolOutput> {
         let r = match name {
             "assign_panel" => self.p_assign(input),
+            "plan_panel" => self.p_plan(input),
+            "rehearse_double_stain" => self.rh_tool(input),
             "find_dyes" => return Some(find_dyes(&crate::dye_library::get(), input)),
             _ => return None,
         };
         Some(r.map(ToolOutput::ok).unwrap_or_else(ToolOutput::err))
+    }
+
+    /// `plan_panel`: the Panel Builder screen, filled in and fitted; the answer is what the screen then shows.
+    fn p_plan(&mut self, input: &Json) -> R<String> {
+        use super::panel_builder::{row_for, Act};
+        use sf_core::antigens;
+        use sf_core::panelbuild::{self as pb, Density, Kind, Marker, Priority};
+        let txt = |j: &Json, k: &str| j.get(k).and_then(Json::as_str).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        // everything is read before anything changes, so a wrong word leaves the screen as it was
+        let mut doc = self.pb_doc();
+        if let Some(s) = txt(input, "species") {
+            doc.species = match s.to_ascii_lowercase().as_str() {
+                "human" => "human".into(),
+                "mouse" => "mouse".into(),
+                _ => return Err("species is human or mouse".into()),
+            };
+        }
+        if let Some(c) = txt(input, "cytometer") {
+            let ex = pb::example_cytometers();
+            let k = ex.iter().position(|x| x.name.eq_ignore_ascii_case(&c)).or_else(|| ex.iter().position(|x| x.name.to_lowercase().contains(&c.to_lowercase()))).ok_or(format!("no cytometer '{c}'; the examples are: {}", ex.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("; ")))?;
+            doc.cytometer = ex[k].clone();
+            doc.cytometer_example = k;
+            for m in &mut doc.markers {
+                if let Kind::Reserved(d) = &mut m.kind {
+                    *d = None;
+                }
+            }
+        }
+        if let Some(b) = input.get("any_fluorochrome").and_then(Json::as_bool) {
+            doc.any_dye = b;
+        }
+        if let Some(b) = input.get("fc_block").and_then(Json::as_bool) {
+            doc.fc_block = b;
+        }
+        if let Some(b) = input.get("isotype_check").and_then(Json::as_bool) {
+            doc.isotype_check = b;
+        }
+        if let Some(rows) = input.get("markers").and_then(Json::as_arr).filter(|r| !r.is_empty()) {
+            let mut ms: Vec<Marker> = Vec::new();
+            for r in rows {
+                let name = r.as_str().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).or_else(|| txt(r, "name")).ok_or("every marker needs its name")?;
+                if ms.iter().any(|m| antigens::same(&m.name, &name)) {
+                    return Err(format!("{name} is in the list twice"));
+                }
+                let mut m = row_for(&name);
+                if let Some(d) = txt(r, "density") {
+                    m.density = Density::parse(&d).ok_or(format!("{name}: density is dim, medium or bright"))?;
+                }
+                if let Some(p) = txt(r, "priority") {
+                    m.priority = Priority::parse(&p).ok_or(format!("{name}: priority is must, wanted or optional"))?;
+                }
+                if let Some(v) = r.get("intracellular").and_then(Json::as_bool) {
+                    m.intracellular = v;
+                }
+                m.lock = txt(r, "dye");
+                ms.push(m);
+            }
+            doc.pairs = (0..ms.len()).flat_map(|i| (i + 1..ms.len()).map(move |k| (i, k))).filter(|&(i, k)| antigens::co_expressed(&ms[i].name, &ms[k].name)).map(|(i, k)| (ms[i].name.clone(), ms[k].name.clone())).collect();
+            if input.get("viability").and_then(Json::as_bool).unwrap_or(true) {
+                let fixable = true;
+                ms.push(Marker { name: "Viability".into(), density: Density::Bright, priority: Priority::Must, kind: Kind::Viability { fixable, in_dump: false }, ..Marker::default() });
+            }
+            doc.markers = ms;
+            doc.shared.clear();
+            doc.fmo = None;
+        }
+        let row = |doc: &sf_core::panelfile::PanelDoc, n: &str| doc.markers.iter().find(|m| m.kind == Kind::Antigen && antigens::same(&m.name, n)).map(|m| m.name.clone()).ok_or(format!("no antigen '{n}' in the panel"));
+        for p in input.get("same_cells").and_then(Json::as_arr).unwrap_or(&[]) {
+            let Some([a, b]) = p.as_arr() else { return Err("same_cells is a list of marker pairs, e.g. [[\"CD4\",\"CD25\"]]".into()) };
+            let (a, b) = (row(&doc, a.as_str().unwrap_or(""))?, row(&doc, b.as_str().unwrap_or(""))?);
+            if !doc.pairs.iter().any(|(x, y)| (*x == a && *y == b) || (*x == b && *y == a)) {
+                doc.pairs.push((a, b));
+            }
+        }
+        if let Some(list) = input.get("shared_colours").and_then(Json::as_arr) {
+            doc.shared.clear();
+            for x in list {
+                let Some([a, b, by]) = x.as_arr() else { return Err("shared_colours is a list of [marker, marker, marker that tells them apart]".into()) };
+                doc.shared.push([row(&doc, a.as_str().unwrap_or(""))?, row(&doc, b.as_str().unwrap_or(""))?, row(&doc, by.as_str().unwrap_or(""))?]);
+            }
+            let at = |n: &str| doc.markers.iter().position(|m| m.name == n).unwrap_or(0);
+            let all: Vec<sf_core::panelroom::Share> = doc.shared.iter().map(|[a, b, by]| sf_core::panelroom::Share { a: at(a), b: at(b), by: at(by) }).collect();
+            for (s, x) in all.iter().zip(&doc.shared) {
+                if let Some(p) = sf_core::panelroom::share_problem(&doc.markers, &doc.pairs, &all, *s) {
+                    return Err(format!("{} and {} cannot share a colour: {p}", x[0], x[1]));
+                }
+            }
+        }
+        if doc.markers.is_empty() {
+            return Err("give 'markers': the antigens of the panel".into());
+        }
+        let before = self.pb_doc();
+        if before != doc {
+            self.pb_set_doc(doc);
+            self.pb.previous = Some(before);
+        }
+        self.pb_apply(vec![Act::Suggest]);
+        let Some(r) = self.pb_current().cloned() else { return Err(self.status.clone()) };
+        let cyt = &self.pb.cyt;
+        let mut t = format!("Panel for {} {} on {}: {} of {} rows have a fluorochrome. Predicted from spectra, not measured.\n", self.pb.species, if self.pb.full.fc_block { "(Fc receptors blocked)" } else { "(no Fc block)" }, cyt.name, r.placed(), self.pb.markers.iter().filter(|m| m.kind.takes_dye()).count());
+        for (i, m) in self.pb.markers.iter().enumerate() {
+            match (&r.assign[i], &r.why[i]) {
+                (Some(d), Some(w)) => {
+                    let det = cyt.detector(w.detector);
+                    let share = self.pb_share_of(i).map_or(String::new(), |s| format!(", shared with {} and told apart by {}", self.pb.markers[if s.a == i { s.b } else { s.a }].name, self.pb.markers[s.by].name));
+                    t.push_str(&format!("  {} ({}): {d} in {} {}, brightness {}, negatives {} as wide as alone{share}\n", m.name, m.density.word(), det.name, det.filter.label(), w.brightness.map_or("not rated".into(), |b| format!("{b} of 5")), super::panel_room::times(self.pb.full.sif.get(i).copied().unwrap_or(1.0))));
+                }
+                _ if m.kind.takes_dye() => t.push_str(&format!("  {} ({}): not placed, {}\n", m.name, m.density.word(), r.unplaced.iter().find(|u| u.0 == i).map_or("no reason given", |u| u.1.as_str()))),
+                _ => {}
+            }
+        }
+        for n in &r.notes {
+            t.push_str(&format!("Note: {n}\n"));
+        }
+        if !self.pb.full.room.is_empty() {
+            t.push_str(&format!("Room for one more (widest negatives of the panel now {}): {}.\n", super::panel_room::times(self.pb_widest()), self.pb.full.room.iter().map(|x| format!("{} in {} would make it {}", x.dye, cyt.detector(x.detector).name, super::panel_room::times(x.worst))).collect::<Vec<_>>().join("; ")));
+        }
+        let fc = self.pb_fc();
+        t.push_str(&format!("Fc receptors: {}{}\n", if self.pb.full.fc_block { "" } else { "not blocked; block them: " }, fc.block));
+        fc.notes.iter().for_each(|n| t.push_str(&format!("  {n}\n")));
+        if !self.pb_isotypes().is_empty() {
+            t.push_str(&format!("  {}\n", sf_core::panelroom::ISOTYPE_NOTE));
+        }
+        if self.pb.species == "human" {
+            self.pb_shares().iter().filter_map(|s| sf_core::panelroom::share_stray(&self.pb.markers, &self.pb.pairs, *s)).for_each(|n| t.push_str(&format!("Shared colour: {n}\n")));
+        }
+        let tubes = self.pb_tube_list();
+        t.push_str(&format!("Control tubes ({}):\n  {}\n", tubes.len(), tubes.join("\n  ")));
+        t.push_str("The dim markers' FMO tubes are listed. Add one for every other marker whose cutoff decides the result; which can be skipped is not known before staining.");
+        Ok(t)
     }
 
     fn p_assign(&mut self, input: &Json) -> R<String> {
@@ -245,6 +377,12 @@ impl App {
             score: s.total,
             brightness_only: r.brightness_only.total,
             notes,
+            signatures: {
+                let mut used = r.dye_of_marker.clone();
+                used.sort_unstable();
+                used.dedup();
+                (used.iter().map(|&j| dye_names[j].clone()).collect(), (0..d).flat_map(|i| used.iter().map(move |&j| (i, j))).map(|(i, j)| m_det_dye[i * f + j]).collect())
+            },
         });
         t.push_str("Nothing was changed. Check the chosen dyes with spectral_unmix on single-stain controls before ordering reagents.");
         Ok(t)
@@ -258,7 +396,7 @@ mod dye_tests {
 
     fn d(name: &str, ex: f64, em: f64, laser: f64) -> Dye {
         let g = |c: f64| (300..=850).map(|x| (x as f64, (-((x as f64) - c).powi(2) / 800.0).exp())).collect::<Vec<_>>();
-        Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: Some("530/30".into()), brightness: Some(4), tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "t.json".into(), note: None }
+        Dye { name: name.into(), aliases: vec![], ex_max_nm: Some(ex), em_max_nm: Some(em), laser_nm: Some(laser), filter: Some("530/30".into()), brightness: Some(4), stain_index: None, tandem: Some(false), excitation: g(ex), emission: g(em), excitation_is_absorption: false, source: "t.json".into(), note: None }
     }
 
     #[test]

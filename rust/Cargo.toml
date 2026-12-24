@@ -5,7 +5,7 @@ members = ["crates/sf-fcs", "crates/sf-core", "crates/sf-gating", "crates/sf-dee
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"
-version = "0.5.0"
+version = "0.6.0"
 
 [profile.release]
 opt-level = 3

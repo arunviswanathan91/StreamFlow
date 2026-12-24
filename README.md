@@ -67,6 +67,12 @@ Notes:
   similar cells (the cyCombine approach). The originals stay; corrected channels are added.
 - **Imaging flow cytometry** — BD S8 images, Amnis `.cif` and `.rif` files and folders of images;
   an Image Wall beside the plots, image features to gate on, and image classifiers.
+- **Panel Builder** — chooses fluorochromes for your markers and cytometer, shows what each one does
+  to the others, and when a panel is full looks for two markers that can share a colour. It lists the
+  tubes to stain, with the Fc block, and can rehearse a double stain from two of your own single
+  stains. The dye database and antibody list are a separate download from inside the app.
+- **Cytometer measurements** — brightness (stain and separation index) and voltage walks with
+  electronic noise in Assays, the spread each dye causes, and how many events to record.
 - **Analysis modules** — Statistics, Cell Cycle (Watson / Dean-Jett-Fox), Proliferation,
   Apoptosis, Stats Comparison (Mann-Whitney, Wilcoxon, Kruskal-Wallis, Dunn), Kinetic,
   Cross-Sample and Classifier (PCA + random forest).
@@ -141,8 +147,8 @@ powershell -File rust\smoke-test.ps1   -Exe rust\target\release\streamflow.exe
 
 To release: set the version in `[workspace.package]` in `rust/Cargo.toml`, then push a matching
 tag (`v0.1.0` for version `0.1.0`). The workflow refuses to build if the two disagree. A manual
-run of `release.yml` is a dry run unless **publish** is ticked: the exe is attached to the
-workflow run and nothing public is created.
+run of `release.yml` is always a dry run: the exe is attached to the workflow run and nothing
+public is created.
 
 GitHub's hosted Windows runners have no usable OpenGL driver, so the "start the application" step
 is informational there. Run `rust\smoke-test.ps1` on a real PC before tagging.
