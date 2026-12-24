@@ -574,6 +574,12 @@ impl App {
                     if into.is_empty() {
                         theme::caption(ui, "Nothing above 5% of a signal.");
                     }
+                    // the doubt can be settled on the user's own cells when both dyes are in the workspace
+                    if let Some(other) = into.iter().filter_map(|(k, ..)| r.assign[*k].as_ref()).find(|d| *d != dye && self.rh_has(d) && self.rh_has(dye)) {
+                        if ui.add(egui::Link::new(RichText::new(format!("See {} beside {} in your tubes", super::panel_builder::short_dye(dye), super::panel_builder::short_dye(other))).size(12.0))).clicked() {
+                            acts.push(Act::Rehearse(dye.clone(), other.clone()));
+                        }
+                    }
                     small_head(ui, &format!("{dye} spreads into"));
                     for (k, c, v) in &out {
                         kv(ui, &format!("{} gets {}", label(*k), pct(*v)), &format!("{c:.2}"), false, "");

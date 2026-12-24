@@ -129,6 +129,7 @@ impl App {
         let r = match name {
             "assign_panel" => self.p_assign(input),
             "plan_panel" => self.p_plan(input),
+            "rehearse_double_stain" => self.rh_tool(input),
             "find_dyes" => return Some(find_dyes(&crate::dye_library::get(), input)),
             _ => return None,
         };

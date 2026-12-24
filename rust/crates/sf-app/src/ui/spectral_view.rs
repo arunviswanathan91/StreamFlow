@@ -18,7 +18,7 @@ const COLOURS: [Color32; 10] = [
     Color32::from_rgb(0x17, 0xBE, 0xCF),
 ];
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Assign {
     None,
     Single(String),

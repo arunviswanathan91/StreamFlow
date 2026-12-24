@@ -4530,6 +4530,23 @@ fn snapshots() {
                     _ => {}
                 }
             }
+            r if r.starts_with("-rehearse") => {
+                // the single stains in the folder SF_STAINS: -rehearse, -rehearsedim (APC at 2 % beside PE-Cy5)
+                let choice = app.theme_choice;
+                app.new_workspace_now();
+                app.theme_choice = choice;
+                let dir = std::env::var("SF_STAINS").expect("SF_STAINS: a folder of single-stain FCS files");
+                let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "fcs")).collect();
+                files.sort();
+                files.iter().for_each(|f| { app.session.load_fcs(f).unwrap(); });
+                app.set_module(Module::PanelDesigner);
+                let o = app.run_tool("plan_panel", &j(r#"{"cytometer":"16","any_fluorochrome":true,"markers":["CD45","CD3","CD4","CD8","CD25","CD127","PD-1","CD19","CD38","CD14"]}"#));
+                eprintln!("{}", o.text.lines().take(14).collect::<Vec<_>>().join("\n"));
+                eprintln!("{}", app.run_tool("rehearse_double_stain", &j("{}")).text);
+                if r == "-rehearsedim" {
+                    eprintln!("{}", app.run_tool("rehearse_double_stain", &j(r#"{"dye":"APC","beside":"PE-Cy5","dye_brightness_pct":2}"#)).text);
+                }
+            }
             "-alts" => {
                 let i = app.pb.markers.iter().position(|m| m.name == "CD25").unwrap_or(0);
                 ctx.memory_mut(|m| m.open_popup(egui::Id::new(("pb_alts", i))));
@@ -10264,7 +10281,7 @@ fn the_panel_builder_suggests_a_panel_and_fits_every_width() {
     app.pb.sel = Some(0);
     app.pb.show_spread = true;
     // every tab at every width: nothing cut by an edge, no widget only partly visible
-    for tab in [super::panel_builder::Tab::Panel, super::panel_builder::Tab::Tubes, super::panel_builder::Tab::Viewer, super::panel_builder::Tab::Order] {
+    for tab in [super::panel_builder::Tab::Panel, super::panel_builder::Tab::Tubes, super::panel_builder::Tab::Rehearse, super::panel_builder::Tab::Viewer, super::panel_builder::Tab::Order] {
         app.pb.tab = tab;
         for wpx in [960.0, 1280.0, 1490.0, 1900.0] {
             app.set_dock(docks::Side::Left, true);
@@ -12156,5 +12173,132 @@ fn measurement_pictures() {
         app.set_module(Module::PanelDesigner);
         app.pb_suggest();
         shoot(&mut app, "builder", 2600);
+    }
+}
+
+/// Four single stains and an unstained tube; PE throws light and its noise into FITC, BV421 into nothing.
+fn double_stain_tubes(with_unstained: bool) -> App {
+    let mut rng = Rng::new(23);
+    let mut z = move || sf_core::distrib::norm_ppf(rng.next_f64() * 0.9998 + 0.0001);
+    let dets = ["FSC-A", "FITC-A", "PE-A", "APC-A", "BV421-A"];
+    let spec = [[1.0, 0.1, 0.0, 0.0], [0.5, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let mut app = App::new();
+    let names = ["CD3 FITC.fcs", "CD4 PE.fcs", "CD8 APC.fcs", "CD19 BV421.fcs", "Unstained.fcs"];
+    for (tube, name) in names.iter().enumerate().take(if with_unstained { 5 } else { 4 }) {
+        let mut ev: Vec<f32> = Vec::new();
+        for i in 0..4000 {
+            let amount = if tube < 4 && i % 2 == 0 { 20_000.0 * (0.2 * z()).exp() } else { 0.0 };
+            ev.push(50_000.0);
+            for d in 0..4 {
+                let m = if tube < 4 { amount * spec[tube][d] } else { 0.0 };
+                ev.push((100.0 + m + z() * (400.0 + 4.0 * m).sqrt()) as f32);
+            }
+        }
+        app.session.add_sample(LoadedSample::synthetic(name, &dets, vec![262_144.0; 5], ev));
+    }
+    app
+}
+
+/// Panel Builder ▸ Rehearse two colours reads the workspace's single stains, opens on the worst pair, dims a colour
+/// by its cloud, its axis mark or the arrow keys, and gives an agent the same numbers.
+#[test]
+fn two_single_stains_are_rehearsed_as_a_double_stain() {
+    use super::panel_builder::{Act, Tab};
+    let ctx = egui::Context::default();
+    let mut app = double_stain_tubes(true);
+    app.set_headless();
+    app.set_module(Module::PanelDesigner);
+    app.pb.tab = Tab::Rehearse;
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    let has = |text: &[String], w: &str| assert!(text.iter().any(|t| t.contains(w)), "missing {w:?} in {text:?}");
+    has(&text, "4 single stains");
+    has(&text, "6 double stains");
+    // FITC beside PE is the pair in trouble, and it is the one shown
+    has(&text, "FITC beside PE");
+    let (a, b) = app.pb.reh.pick.unwrap();
+    assert_eq!((a, b), (0, 1));
+    // full brightness: seen; at 2 % of the tube PE hides it, and beside APC it does not
+    let ask = |app: &mut App, q: &str| { let o = app.run_tool("rehearse_double_stain", &j(q)); assert!(!o.is_error, "{}", o.text); o.text };
+    assert!(ask(&mut app, r#"{"dye":"FITC","beside":"PE"}"#).contains("stays clear"));
+    let t = ask(&mut app, r#"{"dye":"FITC","beside":"PE","dye_brightness_pct":1.5}"#);
+    assert!(t.contains("PE hides FITC"), "{t}");
+    let t = ask(&mut app, r#"{"dye":"FITC","beside":"APC","dye_brightness_pct":1.5}"#);
+    assert!(t.contains("stays clear"), "{t}");
+    let t = ask(&mut app, "{}");
+    assert!(t.contains("FITC beside PE: ") && !t.contains("APC beside"), "{t}");
+    for bad in [r#"{"dye":"FITC"}"#, r#"{"dye":"FITC","beside":"FITC"}"#, r#"{"dye":"BB515","beside":"PE"}"#, r#"{"dye":"FITC","beside":"PE","dye_brightness_pct":0}"#] {
+        assert!(app.run_tool("rehearse_double_stain", &j(bad)).is_error, "{bad}");
+    }
+    // the brightness stays with the dye; the button goes back to the tubes
+    has(&drawn_text(&assays_settle(&mut app, &ctx)), "Back to the tubes");
+    app.pb_apply(vec![Act::Dim("FITC".into(), 1.0), Act::Rehearse("PE".into(), "FITC".into())]);
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    has(&text, "PE beside FITC");
+    assert!(!text.iter().any(|t| t == "Back to the tubes"));
+    // a mark on the axis takes the focus by a click, and the arrows dim it
+    app.pb_apply(vec![Act::Rehearse("FITC".into(), "PE".into())]);
+    assays_settle(&mut app, &ctx);
+    let mark = |ctx: &egui::Context| -> Vec<Rect> { ctx.viewport(|v| v.this_pass.widgets.layers().flat_map(|(_, w)| w.iter()).filter(|w| w.sense.click && w.sense.drag && w.rect.width() == 22.0 && w.rect.height() == 22.0).map(|w| w.rect).collect()) };
+    let m = mark(&ctx);
+    assert_eq!(m.len(), 2, "{m:?}");
+    let run = |app: &mut App, events: Vec<egui::Event>| { ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), events, ..Default::default() }, |c| app.show(c)); };
+    let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let p = m[0].center();
+    run(&mut app, vec![egui::Event::PointerMoved(p)]);
+    run(&mut app, vec![button(p, true)]);
+    run(&mut app, vec![button(p, false)]);
+    run(&mut app, vec![egui::Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    run(&mut app, vec![]);
+    let f = app.pb.reh.bright["FITC"];
+    assert!((f - 1.0 / 1.15).abs() < 0.03, "{f}");
+    // the cloud itself is taken hold of: down dims the first colour, the second stays
+    let from = Pos2::new(m[0].center().x + 0.35 * (m[1].center().x - m[0].center().x), mark(&ctx)[0].center().y);
+    run(&mut app, vec![egui::Event::PointerMoved(from)]);
+    run(&mut app, vec![button(from, true)]);
+    for k in 1..=6 {
+        run(&mut app, vec![egui::Event::PointerMoved(from + egui::vec2(0.0, 20.0 * k as f32))]);
+    }
+    run(&mut app, vec![button(from + egui::vec2(0.0, 120.0), false)]);
+    run(&mut app, vec![]);
+    let g = app.pb.reh.bright["FITC"];
+    assert!(g < 0.5 * f, "{f} -> {g}");
+    assert!(app.pb.reh.bright.get("PE").copied().unwrap_or(1.0) == 1.0);
+    // let go, it stays where it is
+    run(&mut app, vec![egui::Event::PointerMoved(from)]);
+    run(&mut app, vec![]);
+    assert_eq!(app.pb.reh.bright["FITC"], g);
+}
+
+/// Without single stains the tab says what to load; without an unstained tube the tubes' own negatives serve, and
+/// the screen says so. Both at every width without anything cut.
+#[test]
+fn the_rehearsal_says_what_it_lacks_and_fits_every_width() {
+    use super::panel_builder::Tab;
+    let ctx = egui::Context::default();
+    let mut empty = app_with_sample();
+    empty.set_headless();
+    empty.set_module(Module::PanelDesigner);
+    empty.pb.tab = Tab::Rehearse;
+    let text = drawn_text(&assays_settle(&mut empty, &ctx));
+    assert!(text.iter().any(|t| t.contains("Load the single-stain tubes")), "{text:?}");
+    assert!(empty.run_tool("rehearse_double_stain", &j("{}")).is_error);
+    let ctx = egui::Context::default();
+    let mut app = double_stain_tubes(false);
+    app.set_headless();
+    app.set_module(Module::PanelDesigner);
+    app.pb.tab = Tab::Rehearse;
+    let text = drawn_text(&assays_settle(&mut app, &ctx));
+    assert!(text.iter().any(|t| t.contains("no unstained tube")), "{text:?}");
+    for wpx in [960.0, 1280.0, 1490.0, 1900.0] {
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(wpx, 900.0))), ..Default::default() }, |c| app.show(c)));
+        }
+        for c in &out.unwrap().shapes {
+            if let egui::Shape::Text(t) = &c.shape {
+                let r = t.visual_bounding_rect();
+                assert!(t.angle != 0.0 || !(r.right() > c.clip_rect.right() + 2.0 && r.left() < c.clip_rect.right() - 2.0), "{wpx}: {:?} cut at {r:?}, area {:?}", t.galley.text(), c.clip_rect);
+            }
+        }
     }
 }

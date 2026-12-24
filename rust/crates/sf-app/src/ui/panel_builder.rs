@@ -14,7 +14,8 @@
 //!
 //! The maths is `sf_core::panelbuild`; the spectra are the user's dye library (`crate::dye_library`), the products
 //! the user's product lists (`crate::antibody_products`). In the screen the dye data is "the StreamFLOW dye
-//! database" and fluorochromes are called by name. The last tab, From controls, is the Panel Designer that assigns
+//! database" and fluorochromes are called by name. Rehearse two colours is
+//! `rehearse_view`. The last tab, From controls, is the Panel Designer that assigns
 //! a workspace's single-stain controls (`panel_view`).
 
 use super::docks::Side;
@@ -34,17 +35,20 @@ pub enum Tab {
     Panel,
     /// The control tubes the panel needs (`panel_room`).
     Tubes,
+    /// Double stains from the workspace's single stains (`rehearse_view`).
+    Rehearse,
     Viewer,
     Order,
     Controls,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Panel, Tab::Tubes, Tab::Viewer, Tab::Order, Tab::Controls];
+    pub const ALL: [Tab; 6] = [Tab::Panel, Tab::Tubes, Tab::Rehearse, Tab::Viewer, Tab::Order, Tab::Controls];
     pub fn label(self) -> &'static str {
         match self {
             Tab::Panel => "Panel",
             Tab::Tubes => "Tubes to stain",
+            Tab::Rehearse => "Rehearse",
             Tab::Viewer => "Spectra viewer",
             Tab::Order => "Order list",
             Tab::Controls => "From controls",
@@ -54,6 +58,7 @@ impl Tab {
         match self {
             Tab::Panel => "Antigens, the suggested fluorochromes and antibodies, checks and spectra",
             Tab::Tubes => "The control tubes this panel needs: single stains, FMO, Fc block or isotype controls",
+            Tab::Rehearse => "See any two of your single stains together, at the brightness of the real markers, before staining them",
             Tab::Viewer => "Excitation and emission of any fluorochrome in the StreamFLOW dye database",
             Tab::Order => "The antibodies to order, as CSV",
             Tab::Controls => "Assign this workspace's single-stain controls to its markers (the Panel Designer)",
@@ -112,6 +117,7 @@ pub struct State {
     pub(crate) drag: Option<usize>,
     /// Shared colours, room for more, control tubes, own brightness.
     pub full: super::panel_room::Full,
+    pub reh: super::rehearse_view::Rehearsal,
     pub all_alts: bool,
     /// The spread of `result`'s panel, and how long the fit took.
     pub spread: Option<pb::Spread>,
@@ -178,6 +184,7 @@ impl Default for State {
             try_move: None,
             drag: None,
             full: Default::default(),
+            reh: Default::default(),
             all_alts: false,
             spread: None,
             ms: 0,
@@ -266,6 +273,10 @@ pub(crate) enum Act {
     OwnTubes(Vec<(String, f64)>),
     OpenAssays,
     Go(Tab),
+    /// Look at two single stains together: the first beside the second.
+    Rehearse(String, String),
+    /// Rehearse a dye at this share of its tube's signal.
+    Dim(String, f64),
 }
 
 const ORDER_COLS: [&str; 12] = ["Antigen", "Density", "Fluorochrome", "Laser", "Detector", "Filter", "Reactivity", "Vendor", "Catalogue number", "Clone", "Product", "RRID"];
@@ -880,6 +891,11 @@ impl App {
                     self.set_module(super::Module::Assays);
                 }
                 Act::Go(t) => self.pb.tab = t,
+                Act::Rehearse(a, b) => {
+                    self.pb.tab = Tab::Rehearse;
+                    self.rh_pick(&a, &b);
+                }
+                Act::Dim(n, f) => self.rh_dim(&n, f),
                 Act::Untry => {
                     self.pb.try_move = None;
                     self.status = "Put back.".into();
@@ -1322,6 +1338,7 @@ impl App {
         let (prods, prod_id) = crate::antibody_products::get_with_generation();
         self.pb_derive(&lib, lib_id, &prods.products, prod_id);
         self.pb_refresh();
+        self.rh_refresh();
         if !self.pb.fresh {
             self.pb.try_move = None;
             self.pb.drag = None;
@@ -1343,6 +1360,7 @@ impl App {
                 match self.pb.tab {
                     Tab::Panel => self.pb_panel(ui, &lib, &prods.products, &mut acts),
                     Tab::Tubes => self.pb_tubes(ui, &lib, &mut acts),
+                    Tab::Rehearse => self.rh_view(ui, &mut acts),
                     Tab::Viewer => self.pb_viewer(ui, &lib, &mut acts),
                     Tab::Order => self.pb_order(ui, &prods.products, &mut acts),
                     Tab::Controls => {}
