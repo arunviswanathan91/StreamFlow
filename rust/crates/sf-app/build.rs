@@ -11,7 +11,7 @@ fn main() {
     res.set_icon("../../../build/icon.ico");
     res.set("ProductName", "StreamFLOW");
     res.set("FileDescription", "StreamFLOW flow cytometry analysis");
-    res.set("LegalCopyright", "Apache-2.0");
+    res.set("LegalCopyright", "Copyright 2026 Arun Geetha Viswanathan, AGPL-3.0-only");
     // A machine without the Windows resource compiler can still build and run the app (it just has
     // no icon), so this is a warning. The release workflow checks the icon is really there.
     if let Err(e) = res.compile() {
