@@ -10410,7 +10410,10 @@ fn a_full_panel_shares_colours_and_lists_the_tubes_to_stain() {
     let mut app = app_with_sample();
     app.set_module(Module::PanelDesigner);
     let o = app.run_tool("plan_panel", &j(r#"{"species":"human","markers":["CD3",{"name":"PD-1","density":"dim"},"CD8","CD45RA","CD38"],"viability":false}"#));
-    assert!(!o.is_error && o.text.contains("not blocked; best is: Human Fc receptor block") && o.text.contains("Isotype control: "), "{}", o.text);
+    assert!(!o.is_error && o.text.contains("not blocked; block them: Human Fc receptor block") && !o.text.contains("sotype"), "{}", o.text);
+    let o = app.run_tool("plan_panel", &j(r#"{"isotype_check":true}"#));
+    assert!(o.text.contains("Isotype control, for sticking only: ") && o.text.contains("sets no gate"), "{}", o.text);
+    app.pb_apply(vec![Act::Isotypes(false), Act::Suggest]);
     let row = |app: &App, n: &str| app.pb.markers.iter().position(|m| m.name == n).unwrap();
     let (cd3, cd8, ra) = (row(&app, "CD3"), row(&app, "CD8"), row(&app, "CD45RA"));
     // dropped on another's detector: the bar offers the shared colour, or says why not
@@ -10440,13 +10443,16 @@ fn a_full_panel_shares_colours_and_lists_the_tubes_to_stain() {
         let r = &app.pb.result.as_ref().unwrap().1;
         assert_eq!((r.assign[ra].as_ref(), r.assign[cd8].as_ref()), (Some(&a), Some(&a)));
     }
-    // one tube for the shared colour; the dim marker's FMO; isotype controls until a block is chosen
+    // one tube for the shared colour; the dim marker's FMO; isotype controls only when they are asked for
     let tubes = app.pb_tube_list();
     assert_eq!(tubes.iter().filter(|t| t.contains("CD45RA or CD8") && t.starts_with("Single stain")).count(), 1, "{tubes:?}");
-    assert!(tubes.iter().any(|t| t.starts_with("Isotype control") && t.contains("PD-1")), "{tubes:?}");
+    assert!(tubes.iter().all(|t| !t.starts_with("Isotype")), "{tubes:?}");
+    app.pb_apply(vec![Act::Isotypes(true)]);
+    let tubes = app.pb_tube_list();
+    assert!(tubes.iter().any(|t| t.starts_with("Isotype control, for sticking only") && t.contains("PD-1")), "{tubes:?}");
     app.pb.tab = Tab::Tubes;
     let text = drawn_text(&assays_settle(&mut app, &ctx));
-    assert!(text.iter().any(|t| t == "Fc receptors: not blocked") && text.iter().any(|t| t == "Use the block"), "{text:?}");
+    assert!(text.iter().any(|t| t == "Fc receptors: not blocked") && text.iter().any(|t| t == "Use the block") && text.iter().any(|t| t.contains("sets no gate")), "{text:?}");
     app.pb_apply(vec![Act::FcBlock(true), Act::Species("mouse".into())]);
     app.pb_apply(vec![Act::Suggest]);
     let text = drawn_text(&assays_settle(&mut app, &ctx));

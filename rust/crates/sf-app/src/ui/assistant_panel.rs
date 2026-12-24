@@ -168,6 +168,9 @@ impl App {
         if let Some(b) = input.get("fc_block").and_then(Json::as_bool) {
             doc.fc_block = b;
         }
+        if let Some(b) = input.get("isotype_check").and_then(Json::as_bool) {
+            doc.isotype_check = b;
+        }
         if let Some(rows) = input.get("markers").and_then(Json::as_arr).filter(|r| !r.is_empty()) {
             let mut ms: Vec<Marker> = Vec::new();
             for r in rows {
@@ -249,8 +252,14 @@ impl App {
             t.push_str(&format!("Room for one more (widest negatives of the panel now {}): {}.\n", super::panel_room::times(self.pb_widest()), self.pb.full.room.iter().map(|x| format!("{} in {} would make it {}", x.dye, cyt.detector(x.detector).name, super::panel_room::times(x.worst))).collect::<Vec<_>>().join("; ")));
         }
         let fc = self.pb_fc();
-        t.push_str(&format!("Fc receptors: {}{}\n", if self.pb.full.fc_block { "" } else { "not blocked; best is: " }, fc.block));
+        t.push_str(&format!("Fc receptors: {}{}\n", if self.pb.full.fc_block { "" } else { "not blocked; block them: " }, fc.block));
         fc.notes.iter().for_each(|n| t.push_str(&format!("  {n}\n")));
+        if !self.pb_isotypes().is_empty() {
+            t.push_str(&format!("  {}\n", sf_core::panelroom::ISOTYPE_NOTE));
+        }
+        if self.pb.species == "human" {
+            self.pb_shares().iter().filter_map(|s| sf_core::panelroom::share_stray(&self.pb.markers, &self.pb.pairs, *s)).for_each(|n| t.push_str(&format!("Shared colour: {n}\n")));
+        }
         let tubes = self.pb_tube_list();
         t.push_str(&format!("Control tubes ({}):\n  {}\n", tubes.len(), tubes.join("\n  ")));
         t.push_str("The dim markers' FMO tubes are listed. Add one for every other marker whose cutoff decides the result; which can be skipped is not known before staining.");

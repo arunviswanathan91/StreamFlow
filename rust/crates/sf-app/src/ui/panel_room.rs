@@ -1,5 +1,5 @@
 //! The Panel Builder when the panel is full (the approved demo of 2026-12-24): two markers read in one colour, what
-//! would still fit in an empty detector, the control tubes to stain with the Fc block or isotype controls, and dye
+//! would still fit in an empty detector, the control tubes to stain with the advice on Fc receptors, and dye
 //! brightness from the user's own tubes. The maths is `sf_core::panelroom`; the instrument, the table and the
 //! selected row it adds to are `panel_result` and `panel_builder`.
 
@@ -22,6 +22,8 @@ pub struct Full {
     /// Two markers in one colour and the marker that tells them apart, by name.
     pub shares: Vec<[String; 3]>,
     pub fc_block: bool,
+    /// Without a block: isotype tubes too, as a check for sticking.
+    pub isotypes: bool,
     /// The markers whose FMO tubes were picked; `None`: the dim ones.
     pub fmo: Option<BTreeSet<String>>,
     /// The user's tubes (dye, stain index), and whether their brightness is used.
@@ -219,6 +221,10 @@ impl App {
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{hi} cells are high in {}, {lo} cells low", n(s.by))));
         }
         note(ui, &format!("How you will read it: {} says which of the two a bright cell carries. A sketch, not data. Doublets of the two cell types look like both, so gate single cells first.", n(s.by)));
+        if let Some(t) = pr::share_stray(&self.pb.markers, &self.pb.pairs, s).filter(|_| self.pb.species == "human") {
+            ui.add_space(3.0);
+            warn_box(ui, &t);
+        }
         if ui.button("Give each its own colour").clicked() {
             acts.push(Act::Unshare(s.a));
         }
@@ -342,7 +348,7 @@ impl App {
             acts.push(Act::FcBlock(on));
         }
         let f = self.pb_fc();
-        theme::caption(ui, if on && !f.block.is_empty() { f.block } else if on { "Blocked before the antibodies.".into() } else { "Not chosen: isotype controls are suggested under Tubes to stain.".into() });
+        theme::caption(ui, if on && !f.block.is_empty() { f.block } else if on { "Blocked before the antibodies.".into() } else { "Not chosen. Antibodies can stick to Fc receptors and look like staining: a block is the way to stop it.".into() });
     }
 
     /// The brightness from the user's tubes and the library that carries it; an error says what is missing.
@@ -450,9 +456,9 @@ impl App {
         self.pb_current().map(|r| pr::fc_advice(&self.pb.markers, &r.assign, self.pb.species == "mouse", self.pb.full.fc_block)).unwrap_or_default()
     }
 
-    /// The isotype control tubes: one per fluorochrome, with the rows whose antibodies it stands for.
+    /// The isotype control tubes when they were asked for: one per fluorochrome, with the rows whose antibodies it stands for.
     pub(crate) fn pb_isotypes(&self) -> Vec<(String, String)> {
-        let Some(r) = self.pb_current() else { return Vec::new() };
+        let Some(r) = self.pb_current().filter(|_| self.pb.full.isotypes) else { return Vec::new() };
         let mut out: Vec<(String, String)> = Vec::new();
         for i in self.pb_fc().isotype {
             if let Some(d) = r.assign[i].clone().filter(|d| !out.iter().any(|o| o.0 == *d)) {
@@ -498,7 +504,7 @@ impl App {
         }
         let f = self.pb_fmo();
         out.extend(self.pb_fmo_picked(&f).into_iter().map(|i| format!("FMO: all but {} ({})", self.pb_label(i), r.assign[i].as_deref().unwrap_or(""))));
-        out.extend(self.pb_isotypes().into_iter().map(|(d, who)| format!("Isotype control: {d}, for {who}")));
+        out.extend(self.pb_isotypes().into_iter().map(|(d, who)| format!("Isotype control, for sticking only: {d}, for {who}")));
         out
     }
 
@@ -514,7 +520,7 @@ impl App {
         let single = list.len() - 1 - picked.len() - iso.len();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{} control tubes", list.len())).strong());
-            let i = if self.pb.full.fc_block { String::new() } else { format!(", {} isotype", iso.len()) };
+            let i = if iso.is_empty() { String::new() } else { format!(", {} isotype", iso.len()) };
             ui.label(RichText::new(format!("· 1 unstained, {single} single stains, {} FMO{i}", picked.len())).size(12.0).color(theme::muted()));
             if ui.small_button("Copy the list").clicked() {
                 acts.push(Act::CopyTubes);
@@ -554,19 +560,25 @@ impl App {
             } else {
                 warn_box(ui, "Antibodies can stick to Fc receptors, most of all on monocytes and macrophages, and look like staining.");
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("Best: {}", f.block)).size(12.0));
+                    ui.label(RichText::new(format!("Block them: {}", f.block)).size(12.0).strong());
                     if ui.button("Use the block").clicked() {
                         acts.push(Act::FcBlock(true));
                     }
                 });
                 ui.add_space(4.0);
-                plain(ui, "Without it, stain an isotype control for:");
+                let mut check = self.pb.full.isotypes;
+                if ui.checkbox(&mut check, RichText::new("No block at hand: check for sticking with isotype controls").size(12.0)).on_hover_text("Optional. One tube per fluorochrome of the dim antigens").changed() {
+                    acts.push(Act::Isotypes(check));
+                }
                 for (d, who) in iso {
                     ui.horizontal(|ui| {
                         swatch(ui, self.pb.colour(lib, d));
                         ui.label(RichText::new(short_dye(d)).size(12.0).strong());
                         ui.add(egui::Label::new(RichText::new(format!("isotype of the {who} antibod{}", if who.contains(" or ") { "ies" } else { "y" })).size(12.0).color(theme::muted())).truncate());
                     });
+                }
+                if !iso.is_empty() {
+                    note(ui, pr::ISOTYPE_NOTE);
                 }
             }
             for n in &f.notes {
@@ -625,8 +637,7 @@ impl App {
         if self.pb.full.fc_block {
             say(ui, "· Fc receptors blocked".into());
         } else {
-            let n = self.pb_isotypes().len();
-            if n > 0 && ui.add(egui::Link::new(RichText::new(format!("no Fc block: {n} isotype control{} suggested", if n == 1 { "" } else { "s" })).size(12.0).color(theme::warn()))).on_hover_text("Opens Tubes to stain").clicked() {
+            if !self.pb_fc().block.is_empty() && ui.add(egui::Link::new(RichText::new("· Fc receptors not blocked").size(12.0).color(theme::warn()))).on_hover_text("Opens Tubes to stain").clicked() {
                 acts.push(Act::Go(Tab::Tubes));
             }
         }

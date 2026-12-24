@@ -57,7 +57,7 @@ impl Tab {
     fn tip(self) -> &'static str {
         match self {
             Tab::Panel => "Antigens, the suggested fluorochromes and antibodies, checks and spectra",
-            Tab::Tubes => "The control tubes this panel needs: single stains, FMO, Fc block or isotype controls",
+            Tab::Tubes => "The control tubes this panel needs: single stains, FMO, and what to do about Fc receptors",
             Tab::Rehearse => "See any two of your single stains together, at the brightness of the real markers, before staining them",
             Tab::Viewer => "Excitation and emission of any fluorochrome in the StreamFLOW dye database",
             Tab::Order => "The antibodies to order, as CSV",
@@ -266,6 +266,7 @@ pub(crate) enum Act {
     /// Add an antigen and keep it in this detector.
     AddAt(String, pb::DetRef),
     FcBlock(bool),
+    Isotypes(bool),
     /// Stain a row's FMO tube, or not.
     Fmo(usize),
     CopyTubes,
@@ -509,7 +510,7 @@ impl App {
     /// Everything a panel file keeps: the inputs, and the choices that change no fit.
     fn pb_kept_key(&self) -> String {
         let f = &self.pb.full;
-        format!("{}|{}|{:?}|{}|{:?}", self.pb_inputs_key(), f.fc_block, f.fmo, f.own, f.tubes)
+        format!("{}|{}|{}|{:?}|{}|{:?}", self.pb_inputs_key(), f.fc_block, f.isotypes, f.fmo, f.own, f.tubes)
     }
 
     /// Checks once whether the suggestion still matches the inputs; drawing reads the answer through `pb_current`.
@@ -867,7 +868,11 @@ impl App {
                 Act::AddAt(n, d) => self.pb_add_at(n, d),
                 Act::FcBlock(on) => {
                     self.pb.full.fc_block = on;
-                    self.status = if on { "Fc block added: no isotype controls needed.".into() } else { "No Fc block: isotype controls suggested.".into() };
+                    self.status = if on { "Fc block added.".into() } else { "No Fc block: antibodies can stick to Fc receptors.".into() };
+                }
+                Act::Isotypes(on) => {
+                    self.pb.full.isotypes = on;
+                    self.status = if on { "Isotype controls added, to check for sticking only.".into() } else { "Isotype controls left out.".into() };
                 }
                 Act::Fmo(i) => self.pb_fmo_toggle(i),
                 Act::CopyTubes => {
@@ -1248,6 +1253,7 @@ impl App {
             any_dye: self.pb.any_dye,
             shared: self.pb.full.shares.clone(),
             fc_block: self.pb.full.fc_block,
+            isotype_check: self.pb.full.isotypes,
             fmo: self.pb.full.fmo.as_ref().map(|p| p.iter().cloned().collect()),
             tubes: self.pb.full.tubes.clone(),
             own_brightness: self.pb.full.own,
@@ -1262,7 +1268,7 @@ impl App {
         self.pb.pairs = d.pairs;
         self.pb.excluded = d.excluded.into_iter().collect();
         self.pb.any_dye = d.any_dye;
-        self.pb.full = super::panel_room::Full { shares: d.shared, fc_block: d.fc_block, fmo: d.fmo.map(|v| v.into_iter().collect()), tubes: d.tubes, own: d.own_brightness, ..Default::default() };
+        self.pb.full = super::panel_room::Full { shares: d.shared, fc_block: d.fc_block, isotypes: d.isotype_check, fmo: d.fmo.map(|v| v.into_iter().collect()), tubes: d.tubes, own: d.own_brightness, ..Default::default() };
         self.pb.result = None;
         self.pb.sel = None;
         self.pb.try_move = None;

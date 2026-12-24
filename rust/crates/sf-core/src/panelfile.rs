@@ -25,6 +25,8 @@ pub struct PanelDoc {
     pub shared: Vec<[String; 3]>,
     /// Fc receptors are blocked before the antibodies.
     pub fc_block: bool,
+    /// Isotype tubes were asked for, to check for sticking without a block.
+    pub isotype_check: bool,
     /// The markers whose FMO tubes were chosen; `None` leaves it to the panel (the dim ones).
     pub fmo: Option<Vec<String>>,
     /// The user's own tubes (dye, stain index), and whether their brightness is used.
@@ -78,6 +80,7 @@ pub fn to_json(p: &PanelDoc) -> Json {
         .with("any_dye", Json::Bool(p.any_dye))
         .with("shared_colours", Json::Arr(p.shared.iter().map(|x| Json::Arr(x.iter().map(|n| s(n)).collect())).collect()))
         .with("fc_block", Json::Bool(p.fc_block))
+        .with("isotype_check", Json::Bool(p.isotype_check))
         .with("fmo_tubes", p.fmo.as_ref().map_or(Json::Null, |v| Json::Arr(v.iter().map(|n| s(n)).collect())))
         .with("own_tubes", Json::Arr(p.tubes.iter().map(|(d, v)| Json::Arr(vec![s(d), Json::num(*v)])).collect()))
         .with("own_brightness", Json::Bool(p.own_brightness))
@@ -167,6 +170,7 @@ pub fn from_json(doc: &Json) -> Result<PanelDoc, String> {
             })
             .collect(),
         fc_block: doc.get("fc_block").and_then(Json::as_bool).unwrap_or(false),
+        isotype_check: doc.get("isotype_check").and_then(Json::as_bool).unwrap_or(false),
         fmo: doc.get("fmo_tubes").and_then(Json::as_arr).map(|v| v.iter().filter_map(Json::as_str).map(String::from).collect()),
         tubes: list("own_tubes")
             .iter()
@@ -205,6 +209,7 @@ mod tests {
             any_dye: false,
             shared: vec![["CD8".into(), "IgD".into(), "CD19".into()]],
             fc_block: true,
+            isotype_check: true,
             fmo: Some(vec!["FOXP3".into()]),
             tubes: vec![("BV421".into(), 88.5)],
             own_brightness: true,
@@ -214,7 +219,7 @@ mod tests {
         assert_eq!(back, p);
         // a file from before these settings opens without them
         let old = from_json(&Json::parse(r#"{"streamflow_panel":1,"cytometer":{"lasers":[]}}"#).unwrap()).unwrap();
-        assert!(old.shared.is_empty() && !old.fc_block && old.fmo.is_none() && old.tubes.is_empty() && !old.own_brightness);
+        assert!(old.shared.is_empty() && !old.fc_block && !old.isotype_check && old.fmo.is_none() && old.tubes.is_empty() && !old.own_brightness);
     }
 
     #[test]

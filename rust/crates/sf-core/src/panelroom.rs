@@ -234,20 +234,37 @@ pub fn fmo_order(markers: &[Marker], assign: &[Option<String>], spread: &Spread)
     out
 }
 
+/// What an isotype control can and cannot say.
+pub const ISOTYPE_NOTE: &str = "An isotype control can only show that an antibody sticks. It sets no gate and gives no background level: gates come from the FMO tubes. Match species, isotype, fluorochrome and amount.";
+
+/// Cells that carry a marker besides the ones it is used for. IgD on basophils: Chen et al., Nat Immunol 2009, 10:889.
+const ALSO_ON: [(&str, &str); 2] = [("IgD", "basophils"), ("CD8", "some NK cells")];
+
+/// A third cell type that spoils a shared colour (human). Cells without `by` are read as the marker `by` is not on, so
+/// they are misread when they carry the other marker of the pair all the same.
+pub fn share_stray(markers: &[Marker], same_cells: &[(String, String)], s: Share) -> Option<String> {
+    let on_a = told_by_a(markers, same_cells, s)?;
+    let (with, without) = if on_a { (s.a, s.b) } else { (s.b, s.a) };
+    let cells = ALSO_ON.iter().find(|(m, _)| crate::antigens::same(m, &markers[with].name))?.1;
+    let (with, without, by) = (&markers[with].name, &markers[without].name, &markers[s.by].name);
+    Some(format!("{with} is also found on {cells}. They have no {by}, so here they would be read as {without}: exclude them, or ask for a marker of the {without} cells as well."))
+}
+
 /// What to do about antibodies that stick to Fc receptors instead of their antigen.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FcAdvice {
     /// The block to use for the species, in one sentence.
     pub block: String,
-    /// Without a block: the rows whose antibody needs an isotype control, the dim antigens (where sticking is taken
-    /// for staining); every antigen when none is dim. Empty with a block.
+    /// Without a block: the rows an optional isotype check looks at, the dim antigens (where sticking is taken for
+    /// staining); every antigen when none is dim. Empty with a block.
     pub isotype: Vec<usize>,
     pub notes: Vec<String>,
 }
 
 /// Fc receptors sit on most leukocytes, most of all on monocytes and macrophages, and bind mouse IgG1 and IgG2a
-/// (Andersen et al., Cytometry A 2016, 89:1001). The same paper finds isotype controls unreliable for placing gates,
-/// so they are offered only to show sticking when nothing is blocked; the gate stays with the FMO.
+/// (Andersen et al., Cytometry A 2016, 89:1001). The same paper advises against isotype controls for gates and for the
+/// background, and for a block instead: so the block is the advice, and isotype tubes are an optional check for
+/// sticking ([`ISOTYPE_NOTE`]).
 pub fn fc_advice(markers: &[Marker], assign: &[Option<String>], mouse: bool, blocked: bool) -> FcAdvice {
     let antigen = |i: &usize| markers[*i].kind == Kind::Antigen && assign.get(*i).is_some_and(Option::is_some);
     let placed: Vec<usize> = (0..markers.len()).filter(antigen).collect();
@@ -275,9 +292,12 @@ pub fn fc_advice(markers: &[Marker], assign: &[Option<String>], mouse: bool, blo
     } else {
         isotype = placed.iter().copied().filter(|&i| markers[i].density == crate::panelbuild::Density::Dim).collect();
         if isotype.is_empty() {
-            isotype = placed;
+            isotype = placed.clone();
         }
-        notes.push("An isotype control matches its antibody in species, isotype, fluorochrome and amount. It shows sticking; it does not place the gate, the FMO does.".into());
+    }
+    if mouse && placed.iter().any(|&i| markers[i].intracellular) && placed.iter().any(|&i| assign[i].as_deref().is_some_and(|d| ["PE", "R-PE"].contains(&d))) {
+        // Bohacova et al., J Immunol Methods 2021, 493:113013
+        notes.push("PE in a panel that is fixed: after fixation, activated (LPS) mouse B cells can hold PE itself, whatever the antibody. If yours are activated, exclude B cells or give that marker another fluorochrome.".into());
     }
     FcAdvice { block: block.into(), isotype, notes }
 }
@@ -441,14 +461,14 @@ mod tests {
     }
 
     #[test]
-    fn without_an_fc_block_isotype_controls_are_suggested_for_the_dim_antigens() {
+    fn a_block_is_the_advice_and_an_isotype_check_looks_at_the_dim_antigens() {
         let mut m = rows(&["CD3", "PD-1", "FcγRIII", "CCR7"]);
         m[1].density = Density::Dim;
         m[3].density = Density::Dim;
         let a = vec![Some("x".to_string()), Some("y".to_string()), Some("z".to_string()), None];
         let open = fc_advice(&m, &a, false, false);
         assert_eq!(open.isotype, [1], "CCR7 has no fluorochrome");
-        assert!(open.block.contains("Human") && open.notes[0].contains("FcγRIII") && open.notes.last().unwrap().contains("FMO"), "{open:?}");
+        assert!(open.block.contains("Human") && open.notes[0].contains("FcγRIII") && open.notes.iter().all(|n| !n.contains("sotype")), "{open:?}");
         let mouse = fc_advice(&m, &a, true, true);
         assert!(mouse.isotype.is_empty() && mouse.block.contains("2.4G2") && mouse.notes[0].contains("hide it"), "{mouse:?}");
         m[1].density = Density::Bright;
@@ -456,5 +476,26 @@ mod tests {
         assert_eq!(fc_advice(&[], &[], false, false), FcAdvice::default());
         let nk = fc_advice(&rows(&["NK1.1"]), &[Some("x".into())], true, true);
         assert!(nk.notes[0].contains("PK136"), "{nk:?}");
+        // PE on activated mouse B cells, only when the panel is fixed
+        let mut f = rows(&["CD19", "Ki-67"]);
+        let pe = [Some("PE".to_string()), Some("APC".to_string())];
+        let says = |f: &[Marker], mouse| fc_advice(f, &pe, mouse, true).notes.iter().any(|n| n.starts_with("PE in"));
+        f[1].intracellular = false;
+        assert!(!says(&f, true));
+        f[1].intracellular = true;
+        assert!(says(&f, true) && !says(&f, false));
+    }
+
+    #[test]
+    fn a_shared_colour_names_the_third_cell_that_spoils_it() {
+        let m = rows(&["CD8", "IgD", "CD19", "CD3"]);
+        let by = |k| share_stray(&m, &[], Share { a: 0, b: 1, by: k });
+        // told by CD19: a basophil has IgD and no CD19, so it is read as CD8; by CD3: an NK cell has CD8 and no CD3
+        let t = by(2).unwrap();
+        assert!(t.starts_with("IgD is also found on basophils. They have no CD19, so here they would be read as CD8"), "{t}");
+        let t = by(3).unwrap();
+        assert!(t.starts_with("CD8 is also found on some NK cells. They have no CD3, so here they would be read as IgD"), "{t}");
+        let m = rows(&["CD4", "CD19", "CD3"]);
+        assert_eq!(share_stray(&m, &[], Share { a: 0, b: 1, by: 2 }), None);
     }
 }
