@@ -445,6 +445,48 @@ pub fn diagnose(m: &[f64], d: usize, f: usize, detector_variance: Option<&[f64]>
     Ok(Diagnostics { cosine, singular_values: s, condition, effective_rank, vif, a_optimality: a_opt, d_optimality: d_opt, e_optimality: e_opt, notes })
 }
 
+// ---- hotspots -----------------------------------------------------------------------------------------
+
+/// Where a panel spreads, from its signatures alone (Mage, Konecny & Mair, Cytometry A 2026;109(6):436-455,
+/// doi:10.1002/cyto.a.70044): `H = sqrt(|(X^T X)^-1|)` with every signature `X_j` scaled to length 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hotspots {
+    /// `f x f`. The diagonal is [`Hotspots::sif`]; a large value off it names the dyes that cause a hotspot together.
+    pub matrix: Vec<f64>,
+    /// Spreading inflation factor per dye: how many times wider its unmixed amount is than alone on the detectors
+    /// (the square root of [`Diagnostics::vif`]). 1 is none; infinite when the set cannot be unmixed.
+    pub sif: Vec<f64>,
+    /// Per dye, the others it is entangled with (half or more of the way to inseparable), the worst first.
+    pub with: Vec<Vec<usize>>,
+}
+
+/// The paper's rough guide: below 3 of little concern, 3 to 8 to manage in the design, above 8 severe.
+pub const SIF_MODERATE: f64 = 3.0;
+pub const SIF_SEVERE: f64 = 8.0;
+
+/// `m` is `d x f`, as everywhere in this module.
+pub fn hotspots(m: &[f64], d: usize, f: usize) -> Result<Hotspots, PanelError> {
+    check_matrix(m, d, f)?;
+    let len: Vec<f64> = (0..f).map(|j| (0..d).map(|i| m[i * f + j].powi(2)).sum::<f64>().sqrt()).collect();
+    let x: Vec<f64> = (0..d * f).map(|k| if len[k % f] > 0.0 { m[k] / len[k % f] } else { 0.0 }).collect();
+    let (_, s, v) = svd(&x, d, f)?;
+    if s.last().map_or(true, |&l| l <= rank_tol(&s, d, f)) {
+        return Ok(Hotspots { matrix: vec![f64::INFINITY; f * f], sif: vec![f64::INFINITY; f], with: vec![Vec::new(); f] });
+    }
+    let inv = |a: usize, b: usize| (0..f).map(|k| v[a * f + k] * v[b * f + k] / (s[k] * s[k])).sum::<f64>();
+    let matrix: Vec<f64> = (0..f * f).map(|k| inv(k / f, k % f).abs().sqrt()).collect();
+    let sif: Vec<f64> = (0..f).map(|j| matrix[j * f + j].max(1.0)).collect();
+    let with = (0..f)
+        .map(|a| {
+            // |inverse_ab| / sqrt(inverse_aa inverse_bb): the correlation of the two unmixed amounts
+            let mut w: Vec<(f64, usize)> = (0..f).filter(|&b| b != a).map(|b| (matrix[a * f + b].powi(2) / (sif[a] * sif[b]), b)).filter(|(r, _)| *r >= 0.5).collect();
+            w.sort_by(|p, q| q.0.total_cmp(&p.0).then(p.1.cmp(&q.1)));
+            w.into_iter().map(|(_, b)| b).collect()
+        })
+        .collect();
+    Ok(Hotspots { matrix, sif, with })
+}
+
 // ---- spread prediction --------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1037,6 +1079,26 @@ mod tests {
         let dd = diagnose(&dep, d, f, None, None).unwrap();
         assert!(dd.vif.iter().all(|x| x.is_infinite()) && dd.d_optimality == f64::NEG_INFINITY && dd.notes.iter().any(|n| n.contains("singular")));
         assert!(diagnose(&m, 3, 4, None, None).is_err());
+    }
+
+    #[test]
+    fn hotspots_find_the_third_dye_that_similarity_misses() {
+        // a and b overlap a little, c is almost their sum: no pair is alike, the three together cannot be told apart
+        let (d, f) = (4, 4);
+        let col = [[1.0, 0.2, 0.0, 0.0], [0.0, 0.2, 1.0, 0.0], [0.7, 0.35, 0.7, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let m: Vec<f64> = (0..d).flat_map(|i| (0..f).map(move |j| col[j][i])).collect();
+        let (h, g) = (hotspots(&m, d, f).unwrap(), diagnose(&m, d, f, None, None).unwrap());
+        for j in 0..f {
+            assert!((h.sif[j] - g.vif[j].sqrt()).abs() < 1e-9, "the factor is the root of the variance inflation");
+        }
+        assert!(g.cosine[1] < 0.1 && g.cosine[2] < 0.75, "{:?}", g.cosine);
+        assert!(h.sif[2] > SIF_MODERATE && (h.sif[3] - 1.0).abs() < 1e-9, "{:?}", h.sif);
+        assert!(h.with[2].contains(&0) && h.with[2].contains(&1) && h.with[3].is_empty(), "{:?}", h.with);
+        // the scale of a signature changes nothing
+        let m2: Vec<f64> = m.iter().enumerate().map(|(k, v)| v * (1.0 + (k % f) as f64)).collect();
+        assert!(hotspots(&m2, d, f).unwrap().sif.iter().zip(&h.sif).all(|(a, b)| (a - b).abs() < 1e-9));
+        // two dyes with one spectrum: unbounded, not a large number
+        assert!(hotspots(&[1.0, 1.0, 0.5, 0.5, 0.0, 0.0], 3, 2).unwrap().sif[0].is_infinite());
     }
 
     #[test]

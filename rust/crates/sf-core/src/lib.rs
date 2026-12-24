@@ -84,6 +84,7 @@ pub mod spectral;
 pub mod spectral_cell;
 pub mod spectral_compare;
 pub mod xml;
+pub mod stain;
 pub mod stats;
 pub mod suggest;
 pub mod threshold;

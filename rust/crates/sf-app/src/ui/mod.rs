@@ -13,6 +13,7 @@ mod assistant_pseudotime;
 mod assistant_ds;
 mod assistant_speclib;
 mod assistant_dose;
+mod assistant_stain;
 mod assistant_hyper;
 mod assistant_masc;
 mod assistant_counts;

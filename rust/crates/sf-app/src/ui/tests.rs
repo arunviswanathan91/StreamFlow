@@ -7404,7 +7404,7 @@ fn an_agent_unmixes_by_truols_and_the_unstained_tube_comes_out_empty() {
     assert!(r.text.contains("TRU-OLS (Kmet & Novo 2025)") && r.text.contains("judged absent"), "{}", r.text);
     // BV421's dimmest third carries 8-23% of its peak in APC, AF700 and BV711, the brightest under 7% (numpy: cosine 0.960)
     assert!(r.text.contains("dim/bright cosine") && r.text.contains("Spectrum changes with brightness") && r.text.contains("BV421 0.9"), "{}", r.text);
-    assert!(r.text.contains("Panel: effective rank") && r.text.contains("variance inflation") && r.text.contains("Predicted spreading from the signatures"), "{}", r.text);
+    assert!(r.text.contains("Panel: effective rank") && r.text.contains("variance inflation") && r.text.contains("Hotspots (Mage et al. 2026") && r.text.contains("Predicted spreading from the signatures"), "{}", r.text);
     // the reference itself: by construction about 99.5 % of its events are below every cutoff
     let line = r.text.lines().find(|l| l.trim_start().starts_with("unstained")).expect("the unstained tube's line");
     let shares: Vec<f64> = line.split("judged absent: ").nth(1).unwrap().split(", ").map(|p| p.rsplit(' ').next().unwrap().trim_end_matches('%').parse().unwrap()).collect();
@@ -7859,9 +7859,90 @@ fn voltage_walk_reads_pnv_and_finds_the_plateau() {
     assert!(!r.is_error, "{}", r.text);
     assert!(r.text.contains("Minimum voltage on the plateau: 600 V."), "{}", r.text);
     assert!(r.text.contains("Not used: 7 (walk_none.fcs: no $PnV for PE-A)"), "{}", r.text);
+    // the electronic noise put in was 40; the median (200 at 400 V, 7th power) reaches 400 at 442 V
+    let num = |key: &str| -> f64 { r.text.split(key).nth(1).and_then(|s| s.trim_start().split(' ').next()).and_then(|s| s.parse().ok()).unwrap_or(f64::NAN) };
+    assert!((num("Electronic noise SDen") - 40.0).abs() < 2.0 && (num("Median reaches 10 x SDen at:") - 442.0).abs() < 6.0, "{}", r.text);
     // a walk over two voltages says why it cannot recommend one
     let two = app.run_tool("voltage_walk", &j(r#"{"channel":"PE-A","samples":[0,1]}"#));
     assert!(!two.is_error && two.text.contains("No voltage can be recommended") && two.text.contains("at least 3"), "{}", two.text);
+}
+
+/// Five dyes on one antigen: the stain index that was put in comes back, the unstained tube sets the cut, and grades
+/// appear only when the caller says the antigen is the same.
+#[test]
+fn an_agent_ranks_dyes_by_stain_index_and_plans_an_acquisition() {
+    let mut rng = Rng::new(17);
+    let mut normal = move || {
+        let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    };
+    let dets = ["FITC-A", "PE-A", "APC-A", "BV421-A", "BV711-A"];
+    let chans: Vec<&str> = std::iter::once("FSC-A").chain(dets).collect();
+    let mut app = App::new();
+    // negatives 100 +- 50, positives at 100 + 100 x SI
+    let si = [20.0, 200.0, 60.0, 400.0, 30.0];
+    for tube in 0..6usize {
+        let ev: Vec<f32> = (0..6_000).flat_map(|i| {
+            let mut row = vec![50_000.0f32];
+            row.extend((0..5).map(|k| (100.0 + 50.0 * normal() + if k == tube && i % 2 == 0 { 100.0 * si[k] * (1.0 + 0.1 * normal()) } else { 0.0 }) as f32));
+            row
+        }).collect();
+        let name = if tube == 5 { "Unstained.fcs".to_string() } else { format!("CD4 {}.fcs", dets[tube].trim_end_matches("-A")) };
+        app.session.add_sample(LoadedSample::synthetic(&name, &chans, vec![262_144.0; 6], ev));
+    }
+    app.set_headless();
+    let (rows, left) = app.stain_rows(&j(r#"{"same_antigen":true}"#)).unwrap();
+    assert!(left.is_empty() && rows.len() == 5, "{left:?}");
+    for r in &rows {
+        let k = dets.iter().position(|d| *d == r.channel).unwrap();
+        assert!((r.sep.stain_index / si[k] - 1.0).abs() < 0.08 && r.from_unstained, "{r:?}");
+        assert!((r.sep.separation_index.unwrap() / r.sep.stain_index - 2.0).abs() < 0.12, "{r:?}");
+    }
+    assert_eq!(rows.iter().map(|r| (r.channel.as_str(), r.grade)).collect::<Vec<_>>(), [("BV421-A", Some(5)), ("PE-A", Some(4)), ("APC-A", Some(2)), ("BV711-A", Some(1)), ("FITC-A", Some(1))]);
+    // a tube whose negatives are half-stained: its low index is flagged and not graded
+    let ev: Vec<f32> = (0..6_000).flat_map(|i| {
+        let mut row = vec![50_000.0f32; 6];
+        for v in &mut row[1..] {
+            *v = (100.0 + 50.0 * normal()) as f32;
+        }
+        row[2] = if i % 2 == 0 { 40_000.0 + 3_000.0 * normal() } else { 3_000.0 + 1_500.0 * normal() } as f32;
+        row
+    }).collect();
+    app.session.add_sample(LoadedSample::synthetic("CD4 PE smear.fcs", &chans, vec![262_144.0; 6], ev));
+    let ask = j(r#"{"unstained":5,"same_antigen":true,"controls":[{"sample":0,"detector":"FITC-A"},{"sample":2,"detector":"APC-A"},{"sample":3,"detector":"BV421-A"},{"sample":4,"detector":"BV711-A"},{"sample":1,"detector":"PE-A"},{"sample":6,"detector":"PE-A"}]}"#);
+    let (rows, _) = app.stain_rows(&ask).unwrap();
+    assert!(rows.iter().all(|r| r.unclean() == (r.sample == 6) && r.grade.is_none() == (r.sample == 6)), "{rows:?}");
+    assert!(app.run_tool("stain_index", &ask).text.contains("Too low, do not use: PE-A ("));
+    let t = app.run_tool("stain_index", &j("{}"));
+    assert!(!t.is_error && !t.text.contains("brightness 5 of 5") && t.text.contains("same antigen on the same cells"), "{}", t.text);
+    assert!(app.run_tool("stain_index", &j(r#"{"sample":0,"channel":"FITC-A","positive":["A"],"negative":["A"]}"#)).is_error);
+
+    let p = app.run_tool("plan_acquisition", &j(r#"{"frequency_pct":0.01,"parent_pct":50,"events_per_second":10000}"#));
+    assert!(!p.is_error && p.text.contains("400 events of the population, so 4,000,000 of its parent and 8,000,000 events in all") && p.text.contains("13 min"), "{}", p.text);
+    assert!(app.run_tool("plan_acquisition", &j(r#"{"frequency_pct":0}"#)).is_error);
+}
+
+/// The real single stains: every control is found by its name and split at the unstained tube (numbers checked with numpy).
+#[test]
+fn stain_index_of_the_real_single_stains() {
+    let dir = sf_fcs::test_assets().join("fcs/multi stain");
+    if !dir.join("fitc alone.fcs").exists() {
+        eprintln!("SKIPPED: fixtures missing");
+        return;
+    }
+    let mut app = App::new();
+    let files: Vec<std::path::PathBuf> = ["fitc alone", "pe alone", "apc alone", "AF700 alone", "bv421 alone", "bv711 alone", "unstained"].iter().map(|n| dir.join(format!("{n}.fcs"))).collect();
+    app.load_files(&files);
+    let r = app.run_tool("stain_index", &j("{}"));
+    // PE and BV421: their negatives are far wider than the unstained tube's
+    assert!(!r.is_error && r.text.contains("Too low, do not use: PE-A (13x), BV421-A (23x)"), "{}", r.text);
+    let (rows, _) = app.stain_rows(&j("{}")).unwrap();
+    for (det, si, sep) in [("FITC-A", 4.27, 7.91), ("APC-A", 3.99, 6.53), ("Alexa Fluor 700-A", 5.84, 11.62), ("BV421-A", 2.84, 9.66), ("BV711-A", 10.59, 17.43)] {
+        let r = rows.iter().find(|r| r.channel == det).unwrap();
+        assert!((r.sep.stain_index / si - 1.0).abs() < 0.01 && (r.sep.separation_index.unwrap() / sep - 1.0).abs() < 0.01, "{r:?}");
+    }
+    // under a quarter of the PE tube lies below the unstained cut, so it is split automatically
+    assert!(rows.iter().any(|r| r.channel == "PE-A" && !r.from_unstained && r.unclean()));
 }
 
 /// Plan D6 through the tool: the options reach the fit and the answer says which model ran and how much was debris.

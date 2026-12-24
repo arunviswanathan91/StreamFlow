@@ -623,7 +623,13 @@ pub fn compute(samples: &[&LoadedSample], setups: &[ControlSetup], detectors: &[
         let neg: Vec<usize> = (0..n).filter(|&r| primary[r] <= neg_max).collect();
         let med_pos = if pos.is_empty() { f64::NAN } else { stats::median(&pos.iter().map(|&r| primary[r]).collect::<Vec<_>>()) };
         let med_neg = if neg.is_empty() { f64::NAN } else { stats::median(&neg.iter().map(|&r| primary[r]).collect::<Vec<_>>()) };
-        let neg_sd = if neg.len() > 10 { 1.4826 * stats::mad(&neg.iter().map(|&r| primary[r]).collect::<Vec<_>>()) } else { f64::NAN };
+        // the same robust SD, (p84.13 - p15.87) / 2, as every other stain index in the app
+        let neg_sd = if neg.len() > 10 {
+            let v: Vec<f64> = neg.iter().map(|&r| primary[r]).collect();
+            (stats::percentile(&v, 84.13) - stats::percentile(&v, 15.87)) / 2.0
+        } else {
+            f64::NAN
+        };
         let stain_index = (med_pos - med_neg) / (2.0 * neg_sd);
         let mut badges = Vec::new();
         if n < 1000 {

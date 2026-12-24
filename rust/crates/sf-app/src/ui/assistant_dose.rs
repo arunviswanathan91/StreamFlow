@@ -206,6 +206,24 @@ impl App {
             Some(v) => out.push_str(&format!("Minimum voltage on the plateau: {v} V. Higher voltages widen the dynamic range only if nothing bright saturates; check the brightest stained sample at the chosen voltage.\n")),
             None => out.push_str("No voltage can be recommended from this walk.\n"),
         }
+        // unsaturated steps only: a clipped population is narrower than the detector made it
+        let on: Vec<_> = w.steps.iter().filter(|s| s.saturated <= 0.01).collect();
+        match sf_core::stain::electronic_noise(&on.iter().map(|s| (s.median, s.rsd)).collect::<Vec<_>>()) {
+            Ok(en) => {
+                let at = |y: &dyn Fn(&sf_core::voltwalk::WalkStep) -> f64, t: f64| sf_core::stain::voltage_reaching(&on.iter().map(|s| (s.voltage, y(s))).collect::<Vec<_>>(), t).map_or("not crossed in this walk".to_string(), |v| format!("{v:.0} V"));
+                out.push_str(&format!(
+                    "Electronic noise SDen {} (from rCV^2 = floor^2 + SDen^2 / median^2; worst step {:.0} % off the fit). Robust SD reaches 2.5 x SDen (electronic noise 16 % of the variance) at: {}. Median reaches 10 x SDen at: {}.\n",
+                    g(en.sd),
+                    100.0 * en.worst,
+                    at(&|s| s.rsd, 2.5 * en.sd),
+                    at(&|s| s.median, 10.0 * en.sd)
+                ));
+                if en.worst > 0.25 {
+                    out.push_str("Note: the walk does not follow that model well, so take these voltages as rough.\n");
+                }
+            }
+            Err(e) => out.push_str(&format!("Electronic noise: {e}.\n")),
+        }
         for n in &w.notes {
             out.push_str(&format!("Note: {n}.\n"));
         }

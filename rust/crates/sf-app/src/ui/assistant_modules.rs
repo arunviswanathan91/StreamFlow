@@ -579,6 +579,24 @@ fn panel_diagnostics_text(m: &crate::spectral_app::SpectralModel) -> String {
         "variance inflation (how much the other dyes widen each one's unmixed amount; 1 = none, above 10 = severe): {}.\n",
         vif.iter().map(|(v, n)| if v.is_finite() { format!("{n} {v:.1}") } else { format!("{n} unbounded") }).collect::<Vec<_>>().join(", ")
     ));
+    if let Ok(h) = sf_core::panel::hotspots(&mt, d, f) {
+        let mut hot: Vec<usize> = (0..f).filter(|&j| h.sif[j] >= sf_core::panel::SIF_MODERATE).collect();
+        hot.sort_by(|&a, &b| h.sif[b].total_cmp(&h.sif[a]));
+        t.push_str(&if hot.is_empty() {
+            "Hotspots (Mage et al. 2026): none; no dye's spread grows 3 times or more in this panel.\n".to_string()
+        } else {
+            format!(
+                "Hotspots (Mage et al. 2026; how many times wider a dye spreads in this panel than alone, 3 to 8 moderate, above 8 severe; predicted, and often up to twice what is measured): {}.\n",
+                hot.iter()
+                    .map(|&j| {
+                        let with: Vec<&str> = h.with[j].iter().take(3).map(|&k| m.fluors[k].as_str()).collect();
+                        format!("{} {}{}", m.fluors[j], if h.sif[j].is_finite() { format!("{:.1}x", h.sif[j]) } else { "cannot be unmixed".into() }, if with.is_empty() { String::new() } else { format!(" (with {})", with.join(", ")) })
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        });
+    }
     if let Ok(sp) = sf_core::panel::predict_spread(&mt, d, f, sf_core::panel::Estimator::Ols, &vec![0.0; d], 1.0, &vec![1.0; f]) {
         let mut pairs: Vec<(f64, usize, usize)> = (0..f).flat_map(|k| (0..f).filter(move |&i| i != k).map(move |i| (k, i))).map(|(k, i)| (sp.spreading[k * f + i], k, i)).collect();
         pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
