@@ -322,6 +322,10 @@ impl App {
             }
             ui.indent(("diffq", i), |ui| theme::caption(ui, if let Some(why) = &blocked { why.as_str() } else { sub }));
         }
+        let inside = self.cmp.restrict.clone();
+        for w in [super::sheet::Work::EveryPopulation, super::sheet::Work::MarkerPaths] {
+            self.sheet_button(ui, w, 0, &inside);
+        }
         if ui.link("% positive against the FMO").on_hover_text("Positivity from an FMO tube or a virtual FMO, per sample").clicked() {
             let ch = self.cmp.channel.clone();
             self.open_positivity(&ch);

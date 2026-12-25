@@ -286,7 +286,11 @@ pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), menu: &ParamMenu
             }
             ui.separator();
         }
-        channel_list(ui, chan, channels, labels)
+        channel_list(ui, chan, channels, labels);
+        ui.separator();
+        if ui.selectable_label(false, "New channel from a formula…").on_hover_text(super::sheet::Work::Formula.about().why).clicked() {
+            super::sheet::ask(ui, super::sheet::Work::Formula);
+        }
     });
     if *chan != before_c {
         *scale = menu.default_scale(chan);

@@ -855,6 +855,11 @@ impl App {
             }
         }
         // ---- rules (label-based discovery)
+        theme::section(ui, "Name cells");
+        let (si, inside) = (self.disc.sel.iter().position(|x| *x).unwrap_or(0), self.disc.restrict.clone());
+        for w in [super::sheet::Work::ClusterTree, super::sheet::Work::NameCells, super::sheet::Work::Trajectory] {
+            self.sheet_button(ui, w, si, &inside);
+        }
         theme::section(ui, "Marker rules");
         theme::caption(ui, "A rule is an AND of marker +/- calls against the thresholds below. It is evaluated on events, independent of clustering.");
         if let Some(input) = self.disc.input.clone() {

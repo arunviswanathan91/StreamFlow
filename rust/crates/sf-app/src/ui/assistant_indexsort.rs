@@ -166,7 +166,7 @@ impl App {
         }
         let label = color.as_deref().map(|c| self.session.channel_label(c)).unwrap_or_else(|| "sorted events per well".into());
         let fmt = |v: f64| if color.is_some() { fmt_val(v) } else { format!("{v:.0}") };
-        let fig = map.figure(&format!("Sample {si} index sort — {label}"), fmt, false);
+        let fig = map.figure(&format!("{}: {label}", self.session.sample(si).name.trim_end_matches(".fcs")), fmt, false);
         let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 110.0, false)?, 110.0)?;
         t.push_str(&format!("Picture: the plate, one sorted cell per well, coloured by {label} ('.' in the plate table = no sorted event).\n"));
         t.push_str(&map.to_text(fmt));

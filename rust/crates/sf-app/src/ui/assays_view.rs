@@ -401,6 +401,11 @@ impl App {
                 if r.clicked() {
                     self.run_assay();
                 }
+                ui.add_space(10.0);
+                theme::section(ui, "Also");
+                for w in [super::sheet::Work::Beads, super::sheet::Work::HowMany] {
+                    self.sheet_button(ui, w, 0, &[]);
+                }
             });
         });
     }

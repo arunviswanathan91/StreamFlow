@@ -242,6 +242,9 @@ impl App {
                         }
                     });
                 }
+                if app.session.samples().iter().any(|s| s.acquisition_matrix().is_some()) {
+                    app.sheet_button(ui, super::sheet::Work::FromFile, 0, &[]);
+                }
                 if app.spec.model.is_some() {
                     theme::section(ui, "Unmix");
                     ui.horizontal(|ui| {
@@ -278,6 +281,14 @@ impl App {
                     if ui.add(egui::Button::new(RichText::new("Unmix selected samples").strong()).min_size(egui::vec2(290.0, 30.0))).clicked() {
                         let sel: Vec<usize> = (0..n).filter(|&i| app.spec.unmix_sel[i]).collect();
                         app.run_busy(format!("Unmixing {} sample(s)…", sel.len()), move |app| app.spectral_unmix(&sel));
+                    }
+                    if ui.button("Save these spectra…").on_hover_text("As a library of this instrument. Quality Control ▸ checks later runs against it.").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Spectral library", &["sfl"]).set_file_name("spectra.sfl").save_file() {
+                            let out = app.run_as_user("save_spectral_library", &sf_core::json::Json::obj().with("path", sf_core::json::Json::Str(p.display().to_string())).with("overwrite", sf_core::json::Json::Bool(true)));
+                            if out.is_error {
+                                app.fail(out.text);
+                            }
+                        }
                     }
                     if ui.button("Remove unmixed channels from selected").clicked() {
                         for i in 0..n {
@@ -531,7 +542,6 @@ impl App {
         if !c.af.is_empty() {
             super::App::qc_panel(ui, "Autofluorescence", "compare_unmixing", |ui| theme::caption(ui, c.af.trim_start_matches("Autofluorescence: ")));
         }
-        theme::caption(ui, "Residual-by-detector plots, dim/bright splits and TRU-OLS are not built yet.");
     }
 
     fn spectral_panel_tab(&mut self, ui: &mut egui::Ui) {

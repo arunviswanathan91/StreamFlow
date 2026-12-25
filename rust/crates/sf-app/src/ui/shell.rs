@@ -303,6 +303,9 @@ impl App {
                     ui.separator();
                     let (s, n) = self.session.selected.filter(|s| s.0 == w.sample).unwrap_or((w.sample, w.node));
                     ui.menu_button(format!("Ask about {}", self.pop_name(s, n)), |ui| self.ask_items(ui, s, n));
+                    for k in [super::sheet::Work::VirtualFmo, super::sheet::Work::PooledCut] {
+                        self.sheet_item(ui, k, true, s, n);
+                    }
                     ui.separator();
                     let fmo = self.session.fmo(&w.x_chan).is_some() || (w.kind != PlotKind::Histogram && self.session.fmo(&w.y_chan).is_some());
                     if item(ui, true, if fmo { "Clear the FMO reference" } else { "Set FMO reference from this graph" }, "") {
@@ -341,6 +344,18 @@ impl App {
                         self.refit_window(id);
                     }
                     let strip = self.ws.graphs.get(&id).is_some_and(|g| g.strip_open);
+                    if item(ui, true, "New channel from a formula…", "") {
+                        ui.close_menu();
+                        self.open_sheet_here(super::sheet::Work::Formula);
+                    }
+                    if item(ui, true, "Cells on the edge of the plot…", "") {
+                        ui.close_menu();
+                        self.open_sheet_node(super::sheet::Work::Edges, w.sample, w.node);
+                    }
+                    if item(ui, true, "Scales for new workspaces…", "") {
+                        ui.close_menu();
+                        self.open_sheet_here(super::sheet::Work::Scales);
+                    }
                     if check(ui, strip, "Compare across samples", "") {
                         ui.close_menu();
                         self.set_strip_open(id, !strip);
@@ -386,6 +401,10 @@ impl App {
                         ui.close_menu();
                         let si = w.as_ref().map_or(self.ws.tree_sample, |w| w.sample).min(self.session.samples().len().saturating_sub(1));
                         self.dlg.panel = Some(self.panel_report(si));
+                    }
+                    if item(ui, !self.session.samples().is_empty(), "What each channel is…", "") {
+                        ui.close_menu();
+                        self.open_sheet_here(super::sheet::Work::Channels);
                     }
                     if item(ui, true, "Groups…", "") {
                         ui.close_menu();

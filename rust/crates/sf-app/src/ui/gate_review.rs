@@ -456,6 +456,14 @@ impl App {
             });
             ui.add_space(6.0);
         }
+        if let Some(path) = path {
+            theme::section(ui, "Make the gate follow the data");
+            let si = self.ws.tree_sample;
+            for w in [super::sheet::Work::Refine, super::sheet::Work::MoveEdges, super::sheet::Work::Candidates, super::sheet::Work::Sorter] {
+                self.sheet_button(ui, w, si, path);
+            }
+            ui.add_space(6.0);
+        }
         theme::section(ui, "Gating template");
         let has = !self.session.samples().is_empty();
         if ui.add_enabled(has, egui::Button::new("Apply a gating template…")).on_hover_text("Apply a saved .sfg template to every sample (with the compensation it was gated on).").clicked() {

@@ -806,6 +806,26 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Vec<(Option<String>, Plane)>, String> {
     (0..spp).map(|k| Ok((None, Plane::new(w, h, (0..w * h).map(|p| px[p * spp + k] as f32).collect())?))).collect()
 }
 
+/// A PNG as straight RGBA pixels, to show on screen.
+pub fn picture(bytes: &[u8]) -> Result<([usize; 2], Vec<u8>), String> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut r = dec.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; r.output_buffer_size().ok_or("PNG too large")?];
+    let info = r.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let n = info.color_type.samples();
+    let rgba = buf[..info.buffer_size()]
+        .chunks_exact(n)
+        .flat_map(|p| match n {
+            1 => [p[0], p[0], p[0], 255],
+            2 => [p[0], p[0], p[0], p[1]],
+            3 => [p[0], p[1], p[2], 255],
+            _ => [p[0], p[1], p[2], p[3]],
+        })
+        .collect();
+    Ok(([info.width as usize, info.height as usize], rgba))
+}
+
 fn decode_png(bytes: &[u8]) -> Result<Vec<(Option<String>, Plane)>, String> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND);

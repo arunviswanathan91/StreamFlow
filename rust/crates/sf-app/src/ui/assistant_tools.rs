@@ -252,7 +252,7 @@ impl App {
         out
     }
 
-    fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
+    pub(super) fn dispatch_tool(&mut self, name: &str, input: &Json) -> ToolOutput {
         if let Some(out) = self.run_investigate_tool(name, input) {
             return out;
         }

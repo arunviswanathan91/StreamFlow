@@ -3,10 +3,10 @@
 //! that curve (`sf_core::beadarray`). Changes nothing.
 
 use super::assistant_dose::g;
-use super::App;
+use super::{App, BeadCurve};
 use crate::assist::ToolOutput;
 use sf_core::beadarray::{standard_curve, Place};
-use sf_core::dose::DoseModel;
+use sf_core::dose::{predict, DoseModel};
 use sf_core::json::Json;
 
 type R<T> = Result<T, String>;
@@ -85,10 +85,11 @@ impl App {
             model.label(),
             if unit.is_empty() { String::new() } else { format!(" ({})", unit.trim()) }
         );
+        self.bead_curves.clear();
         let mut failed = 0;
         for (name, path) in &analytes {
             out.push_str(&format!("\n{name} ({}):\n", if path.is_empty() { "All Events".to_string() } else { path.join(" > ") }));
-            match self.ba_analyte(path, &reporter, &standards, &unknowns, &dilutions, model, &unit) {
+            match self.ba_analyte(name, path, &reporter, &standards, &unknowns, &dilutions, model, &unit) {
                 Ok(t) => out.push_str(&t),
                 Err(e) => {
                     failed += 1;
@@ -115,7 +116,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ba_analyte(&mut self, path: &[String], reporter: &str, standards: &[(usize, f64)], unknowns: &[usize], dilutions: &[(usize, f64)], model: DoseModel, unit: &str) -> R<String> {
+    fn ba_analyte(&mut self, name: &str, path: &[String], reporter: &str, standards: &[(usize, f64)], unknowns: &[usize], dilutions: &[(usize, f64)], model: DoseModel, unit: &str) -> R<String> {
         let (mut conc, mut mfi, mut few) = (Vec::new(), Vec::new(), Vec::new());
         for &(si, c) in standards {
             let (m, n) = self.ba_median(si, path, reporter).map_err(|e| format!("standard tube {si}: {e}"))?;
@@ -126,6 +127,13 @@ impl App {
             }
         }
         let curve = standard_curve(&conc, &mfi, model, 0.95)?;
+        let dots: Vec<(f64, f64)> = conc.iter().copied().zip(mfi.iter().copied()).filter(|d| d.0 > 0.0).collect();
+        let (lo, hi) = dots.iter().fold((f64::INFINITY, 0.0f64), |m, d| (m.0.min(d.0), m.1.max(d.0)));
+        if hi > lo {
+            // the fit is to log10 of the medians
+            let line = (0..=80).map(|k| lo * (hi / lo).powf(k as f64 / 80.0)).map(|x| (x, 10f64.powf(predict(curve.fit.model, &curve.fit.params, x)))).collect();
+            self.bead_curves.push(BeadCurve { name: name.to_string(), line, dots, range: curve.range });
+        }
         let mut out = format!("  curve: R² {:.4} on log10 medians, residual SD {:.4}, {} df\n", curve.fit.r_squared, curve.fit.residual_sd, curve.fit.df);
         out.push_str(&format!("  parameters: {}\n", curve.fit.model.param_names().iter().zip(&curve.fit.params).map(|(k, v)| format!("{k} {}", g(*v))).collect::<Vec<_>>().join(", ")));
         out.push_str("  standard    tubes  median      read back   recovery  in range\n");
