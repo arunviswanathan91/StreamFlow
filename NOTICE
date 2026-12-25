@@ -1,7 +1,15 @@
 StreamFLOW
 Copyright 2026 Arun Geetha Viswanathan
 
-Licensed under the Apache License, Version 2.0 (see LICENSE).
+StreamFLOW is free software: you can redistribute it and/or modify it under the terms of
+the GNU Affero General Public License, version 3 (AGPL-3.0-only), as published by the Free
+Software Foundation. It comes WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See LICENSE for the full text.
+Source code: https://github.com/arunviswanathan91/StreamFlow
+
+Versions up to and including 0.6.0 were released under the Apache License, Version 2.0, and
+stay available under it. The StreamFLOW data pack is a separate download with its own
+licences (items 13 to 16 below and CREDITS.txt in the data pack).
 
 This product includes or derives from the following third-party work.
 

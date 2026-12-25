@@ -4,7 +4,7 @@ members = ["crates/sf-fcs", "crates/sf-core", "crates/sf-gating", "crates/sf-dee
 
 [workspace.package]
 edition = "2021"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 version = "0.6.0"
 
 [profile.release]

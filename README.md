@@ -209,7 +209,14 @@ t mixture **Lo, Brinkman & Gottardo** (2008); PHATE **Moon et al.** (2019). Flow
 
 ## License
 
-StreamFLOW is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE).
+StreamFLOW is free software under the **GNU Affero General Public License, version 3**
+(AGPL-3.0-only) — see [LICENSE](LICENSE). You can use it for anything, including paid work, and
+your data and results are yours. If you pass on a changed version, or let others use one over a
+network, you must give them its source code under the same licence.
+
+Versions up to and including 0.6.0 were released under the Apache License 2.0 and stay available
+under it. The dye and product data pack is a separate download: the FPbase spectra in it are
+CC BY-SA 4.0, and its `CREDITS.txt` lists every source.
 
 Third-party dependencies remain under their own licenses; see [NOTICE](NOTICE),
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) and the acknowledgements above.

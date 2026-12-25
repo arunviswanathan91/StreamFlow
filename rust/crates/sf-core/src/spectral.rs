@@ -1,6 +1,6 @@
 //! Spectral unmixing. Port of `engine/spectral.py`, and checked against it (see `tests/reference.rs`).
 //!
-//! Clean-room from published methods (StreamFLOW is Apache-2.0):
+//! Clean-room from published methods (no third-party source was used):
 //! * OLS / WLS unmixing: Novo, Gregori & Rajwa, Cytometry A 2013. `X = E Wt`,
 //!   `W = (M Omega^-1 M^T)^-1 M Omega^-1`, Omega = diag(per-detector mean) (Poisson noise); OLS is
 //!   Omega = I.
