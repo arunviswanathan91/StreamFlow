@@ -298,7 +298,16 @@ impl App {
                 if dil.is_empty() { o } else { o.with("dilutions", obj_num(&dil)) }
             }
             Work::Wells => {
-                let o = o.with("sample", si).with("population", strs(&s.pop));
+                let mut o = o.with("sample", si).with("population", strs(&s.pop));
+                for (k, on) in [("order", true), ("base", true), ("plate", true), ("well_parameter", s.t("where") == "one"), ("row_parameter", s.t("where") == "two"), ("column_parameter", s.t("where") == "two")] {
+                    let v = s.t(k);
+                    if on && k.ends_with("parameter") {
+                        need(!v.is_empty(), "Choose the channel that holds the well.")?;
+                    }
+                    if on && !v.is_empty() {
+                        o = o.with(k, if matches!(k, "base" | "plate") { Json::num(v.parse().unwrap_or(0.0)) } else { word(v) });
+                    }
+                }
                 if s.on.contains("colour") { o.with("color_by", word(&s.chan)) } else { o }
             }
             Work::Certificate => o.with("path", word(s.t("path"))),
@@ -389,6 +398,24 @@ impl App {
             let step = if decimals == 0 { 1.0 } else { 10f64.powi(-(decimals as i32)) };
             ui.add(egui::DragValue::new(v).range(range).speed(step).max_decimals(decimals).suffix(suffix)).on_hover_text(tip);
         });
+    }
+
+    /// One of a few answers, kept as text under `key` ("" first where the file decides).
+    fn choice(ui: &mut egui::Ui, s: &mut Sheet, label: &str, key: &'static str, options: &[(String, String)]) {
+        let was = s.t(key).to_string();
+        let mut cur = was.clone();
+        Self::field(ui, label, |ui| {
+            let shown = options.iter().find(|o| o.0 == cur).map_or("Choose…", |o| o.1.as_str());
+            theme::combo(("sheet_choice", key)).width(220.0).truncate().selected_text(shown).show_ui(ui, |ui| {
+                for (v, t) in options {
+                    ui.selectable_value(&mut cur, v.clone(), t);
+                }
+            });
+        });
+        // only a change is written: looking at the choices must not make the answer look old
+        if cur != was {
+            s.txt.insert(key, cur);
+        }
     }
 
     fn tick_box(ui: &mut egui::Ui, s: &mut Sheet, key: &'static str, label: &str, tip: &str) {
@@ -822,6 +849,22 @@ impl App {
                 if s.on.contains("colour") {
                     self.sheet_chan(ui, "c", "Marker", si, &path, &mut s.chan);
                 }
+                egui::CollapsingHeader::new("If the plate looks turned or shifted").id_salt("wells_fix").default_open(["where", "order", "base", "plate"].iter().any(|k| !s.t(k).is_empty())).show(ui, |ui| {
+                    let own = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+                    Self::choice(ui, s, "Wells from", "where", &own(&[("", "The sorter's own record"), ("one", "A channel with the well number"), ("two", "A row and a column channel")]));
+                    let smp = self.session.sample(si);
+                    let chans: Vec<_> = smp.channels[..smp.n_base].iter().map(|c| (c.clone(), self.session.channel_label(c))).collect();
+                    match s.t("where").to_string().as_str() {
+                        "one" => Self::choice(ui, s, "Well", "well_parameter", &chans),
+                        "two" => {
+                            Self::choice(ui, s, "Row", "row_parameter", &chans);
+                            Self::choice(ui, s, "Column", "column_parameter", &chans);
+                        }
+                        _ => Self::choice(ui, s, "Written as", "order", &own(&[("", "As the file fits best"), ("row_column", "Row, then column"), ("column_row", "Column, then row")])),
+                    }
+                    Self::choice(ui, s, "Well A1 is", "base", &own(&[("", "As the file fits best"), ("0", "Counted from 0"), ("1", "Counted from 1")]));
+                    Self::choice(ui, s, "Plate", "plate", &own(&[("", "As the file says"), ("6", "6 wells"), ("12", "12 wells"), ("24", "24 wells"), ("48", "48 wells"), ("96", "96 wells"), ("384", "384 wells"), ("1536", "1536 wells")]));
+                });
             }
             Work::Certificate => {}
             Work::CheckCertificate => {

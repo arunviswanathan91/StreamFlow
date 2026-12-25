@@ -446,6 +446,19 @@ impl PlateMap {
     }
 }
 
+/// The caption of a plate of sorted cells: its wells hold cells, not samples.
+pub fn caption_cells(fig: &mut Figure, map: &PlateMap) {
+    let n = map.wells.iter().flatten().count();
+    let was = map.header();
+    for i in fig.items.iter_mut() {
+        if let Item::Text(t) = i {
+            if t.text == was {
+                t.text = format!("{} wells · {n} with a sorted cell", map.rows * map.cols);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

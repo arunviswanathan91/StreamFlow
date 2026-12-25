@@ -409,6 +409,95 @@ fn a_sorted_plate_and_a_virtual_fmo_open_from_their_places() {
     d.app.open_sheet(Work::Wells, 4, vec![]);
     d.good(Work::Wells);
     assert!(d.app.sheets.kept[&Work::Wells].answer.as_ref().unwrap().tex.is_some(), "the plate is drawn");
+    // turned and counted from 1 by hand: the window can say what an agent can
+    let s = d.app.sheets.kept.get_mut(&Work::Wells).unwrap();
+    s.txt.insert("order", "column_row".into());
+    let t = d.good(Work::Wells);
+    assert!(t.contains("\nA2\t12\t"), "{t}");
+    // a file whose channel holds the well number
+    let mut slot = LoadedSample::synthetic("slots.fcs", &["FSC-A", "Slot"], vec![262_144.0; 2], vec![5.0, 1.0, 6.0, 13.0, 7.0, 0.0]);
+    slot.keywords.insert("$CYT".into(), "other".into());
+    d.app.session.add_sample(slot);
+    let mut d = Desk::new(d.app);
+    d.app.open_sheet(Work::Wells, 5, vec![]);
+    let s = d.app.sheets.kept.get_mut(&Work::Wells).unwrap();
+    assert!(s.t("order").is_empty(), "another file starts from what it says itself");
+    s.txt.insert("where", "one".into());
+    s.txt.insert("well_parameter", "Slot".into());
+    let t = d.good(Work::Wells);
+    assert!(t.contains("\nA1\t0\t") && t.contains("\nB1\t1\t") && t.contains("Compare a few wells"), "{t}");
+    assert!(d.words().contains("The sorter's own record") || d.words().contains("A channel with the well number"));
+}
+
+/// Real index-sorted files (public; kept beside the test assets, not in the repository): the wells the window shows
+/// against the sorter's keywords and the published well tables.
+#[test]
+fn real_index_sorted_files_give_their_wells() {
+    let Ok(base) = std::env::var("STREAMFLOW_TEST_ASSETS") else { return };
+    let dir = std::path::Path::new(&base).parent().unwrap().join("index-sort-files");
+    if !dir.is_dir() {
+        return;
+    }
+    let mut app = App::new();
+    let aria = [("E18_02", 90), ("E18_03", 90), ("E18_04", 59), ("E18_C1", 90)];
+    let plates = [("Plate1_96w", 93, 8), ("Plate2_384w", 420, 16)];
+    for (f, _) in aria {
+        app.session.load_fcs(&dir.join("scifer").join(format!("{f}.fcs"))).unwrap();
+    }
+    for (f, ..) in plates {
+        app.session.load_fcs(&dir.join("astrios").join(format!("{f}.fcs"))).unwrap();
+    }
+    let mut d = Desk::new(app);
+    // (well, event) rows of the answer
+    let rows = |o: &crate::assist::ToolOutput| -> Vec<(String, usize)> {
+        o.data.as_ref().unwrap().get("wells").and_then(Json::as_arr).unwrap().iter().flat_map(|w| {
+            let name = w.get("well").and_then(Json::as_str).unwrap().to_string();
+            w.get("events").and_then(Json::as_arr).unwrap().iter().map(move |e| (name.clone(), e.get("event").and_then(Json::as_f64).unwrap() as usize)).collect::<Vec<_>>()
+        }).collect()
+    };
+    for (si, (f, n)) in aria.iter().enumerate() {
+        d.app.open_sheet(Work::Wells, si, vec![]);
+        d.app.sheets.kept.get_mut(&Work::Wells).unwrap().sample = si;
+        let o = d.press(Work::Wells);
+        assert!(!o.is_error && !o.text.contains("Note:") && !o.text.contains("Compare a few"), "{f}: {}", o.text);
+        let got = rows(&o);
+        assert_eq!(got.len(), *n, "{f}");
+        // the sorter's list, read here on its own: event i went to the i-th "row,column", from 0
+        let kw = &d.app.session.sample(si).keywords;
+        let list: String = (1..=9).filter_map(|i| kw.get(&format!("INDEX SORTING LOCATIONS_{i}"))).map(|s| s.as_str()).collect();
+        for (e, t) in list.split(';').filter(|t| !t.trim().is_empty()).enumerate() {
+            let (r, c) = t.split_once(',').unwrap();
+            let well = format!("{}{}", (b'A' + r.trim().parse::<u8>().unwrap()) as char, c.trim().parse::<usize>().unwrap() + 1);
+            assert!(got.contains(&(well.clone(), e)), "{f}: event {e} should be in {well}");
+        }
+    }
+    if let Some(dir) = std::env::var_os("SF_SHEETS") {
+        std::fs::write(std::path::Path::new(&dir).join("Wells-aria.png"), d.app.sheets.kept[&Work::Wells].answer.as_ref().unwrap().out.png.as_ref().unwrap()).unwrap();
+    }
+    for (i, (f, n, nrows)) in plates.iter().enumerate() {
+        let si = 4 + i;
+        d.app.open_sheet(Work::Wells, si, vec![]);
+        d.app.sheets.kept.get_mut(&Work::Wells).unwrap().sample = si;
+        let o = d.press(Work::Wells);
+        assert!(!o.is_error, "{f}: {}", o.text);
+        assert_eq!(o.data.as_ref().unwrap().get("rows").and_then(Json::as_f64), Some(*nrows as f64));
+        // well, time and first signal of every published row; their times above 2^31 wrapped round when written
+        let sm = d.app.session.sample(si);
+        let nc = sm.channels.len();
+        let mut got: Vec<(String, f64, f64)> = rows(&o).into_iter().map(|(w, e)| (w, sm.events[e * nc] as f64, sm.events[e * nc + 2] as f64)).collect();
+        assert_eq!(got.len(), *n, "{f}");
+        let table = std::fs::read_to_string(dir.join("astrios").join(format!("{f}_index.csv"))).unwrap();
+        for l in table.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+            let c: Vec<&str> = l.split(',').collect();
+            let (w, t, v) = (c[0].replace(' ', ""), c[1].parse::<f64>().unwrap(), c[3].parse::<f64>().unwrap());
+            let near = |a: f64, b: f64| (a - b).abs() <= 1.0 + b.abs() * 1e-6;
+            // the app shows seconds: ticks of $TIMESTEP = 10 ns
+            let time = |s: f64, ticks: f64| (s - ticks * 1e-8).abs() <= 1e-7 + ticks * 1e-14;
+            let k = got.iter().position(|g| g.0 == w && (time(g.1, t) || time(g.1, t + 2147483649.0)) && near(g.2, v));
+            got.swap_remove(k.unwrap_or_else(|| panic!("{f}: no cell in {w} at {t}")));
+        }
+        assert!(got.is_empty(), "{f}: {} cells not in the table", got.len());
+    }
 }
 
 #[test]
