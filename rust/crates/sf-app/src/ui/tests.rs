@@ -10902,15 +10902,18 @@ fn pictures_of_open_files() {
     let mut app = App::new();
     app.set_headless();
     app.load_files(&files);
-    let draw = |app: &mut App, dark: bool, n: usize| {
-        let ctx = egui::Context::default();
-        ctx.set_pixels_per_point(scale);
-        let mut snap = super::snapshot::Snapshotter::default();
+    // one context for the whole run: plots and cell images are textures of the context they were first drawn in
+    let ctx = egui::Context::default();
+    ctx.set_pixels_per_point(scale);
+    let mut snap = super::snapshot::Snapshotter::default();
+    let mut time = 1.0;
+    let mut draw = |app: &mut App, dark: bool, n: usize| {
         let mut last = None;
         for k in 0..n {
-            // the app sets its colours when the theme changes, so a new context starts in the other theme
+            // the app sets its colours when the theme changes, so every picture starts in the other theme
             app.theme_choice = if dark == (k > 0) { theme::Choice::Dark } else { theme::Choice::Light };
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(pw, ph))), time: Some(1.0 + k as f64 * 0.05), ..Default::default() };
+            time += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(pw, ph))), time: Some(time), ..Default::default() };
             let o = ctx.run(input, |c| app.show(c));
             snap.update(&o.textures_delta);
             last = Some(o);
@@ -10956,6 +10959,9 @@ fn pictures_of_open_files() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 let _ = draw(&mut app, false, 1);
             }
+        } else if let Some(p) = step.get("pair").and_then(Json::as_arr) {
+            // the two detectors of the before and after plots on the Compensation screen
+            (app.comp.prev_x, app.comp.prev_y) = (p[0].as_str().unwrap().into(), p[1].as_str().unwrap().into());
         } else if let Some(d) = step.get("docks").and_then(Json::as_arr) {
             app.set_dock(super::docks::Side::Left, d[0].as_bool() == Some(true));
             app.set_dock(super::docks::Side::Right, d[1].as_bool() == Some(true));
