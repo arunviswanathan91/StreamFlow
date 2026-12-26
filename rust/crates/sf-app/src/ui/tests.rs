@@ -1517,6 +1517,38 @@ fn two_sample_app() -> App {
 }
 
 #[test]
+fn files_dropped_on_the_window_are_opened() {
+    use super::workspace_file::Pending;
+    let dir = std::env::temp_dir().join(format!("sf-drop-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(dir.join("inner")).unwrap();
+    std::fs::write(dir.join("inner").join("b.csv"), "A,B\n1,2\n3,4\n").unwrap();
+    std::fs::write(dir.join("c.csv"), "A,B\n5,6\n7,8\n").unwrap();
+    let ctx = egui::Context::default();
+    let drop = |app: &mut App, p: std::path::PathBuf| {
+        let input = egui::RawInput { dropped_files: vec![egui::DroppedFile { path: Some(p), ..Default::default() }], ..Default::default() };
+        let _ = ctx.run(input, |ctx| app.show(ctx));
+        for _ in 0..5 {
+            let _ = ctx.run(Default::default(), |ctx| app.show(ctx));
+        }
+    };
+    let mut app = App::new();
+    drop(&mut app, dir.join("inner").join("b.csv"));
+    assert_eq!(app.session.samples().len(), 1, "{}", app.status);
+    let saved = dir.join("one.sfw");
+    app.write_workspace(&saved).unwrap();
+    // a workspace dropped over unsaved work asks first, and nothing is lost meanwhile
+    drop(&mut app, dir.join("c.csv"));
+    assert_eq!(app.session.samples().len(), 2);
+    drop(&mut app, saved.clone());
+    assert_eq!((app.file.pending, app.session.samples().len()), (Some(Pending::Open), 2));
+    // over an empty window it opens at once
+    let mut app = App::new();
+    drop(&mut app, saved);
+    assert_eq!(app.session.samples().len(), 1, "{}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn unsaved_work_is_never_lost_silently() {
     use super::workspace_file::Pending;
     let ctx = egui::Context::default();
@@ -10886,6 +10918,7 @@ fn quick_nudges_are_one_undo_step_that_names_itself_and_an_open_end_stays() {
 
 /// Whole-window pictures of any files, off screen, so they never touch an open StreamFLOW or its saved state. SF_PIC
 /// names a JSON file: {"out": folder, "files": [..], "steps": [..]}, each step one of {"tool": name, "args": {..}},
+/// {"point" or "click": word on the window}, {"at": [graph, x, y]}, {"hold": "Space", "C", "X", "U", "Shift" or ""}, {"select": [path]},
 /// {"module": label}, {"open": [population path], "sample": n}, {"clean": method}, {"run": "cross" or "statistics"}, {"wall": [x, y], "pick": event}, {"docks": [left, right]} or
 /// {"save": name} (written light and dark at twice the size: name-light.png, name-dark.png).
 #[test]
@@ -10907,15 +10940,20 @@ fn pictures_of_open_files() {
     ctx.set_pixels_per_point(scale);
     let mut snap = super::snapshot::Snapshotter::default();
     let mut time = 1.0;
+    // what the hand does: events for the next frame, and whether Shift is down
+    let hand = std::cell::RefCell::new((Vec::<egui::Event>::new(), false));
+    let seen = std::cell::RefCell::new(Vec::<(String, Pos2)>::new());
     let mut draw = |app: &mut App, dark: bool, n: usize| {
         let mut last = None;
         for k in 0..n {
             // the app sets its colours when the theme changes, so every picture starts in the other theme
             app.theme_choice = if dark == (k > 0) { theme::Choice::Dark } else { theme::Choice::Light };
             time += 0.05;
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(pw, ph))), time: Some(time), ..Default::default() };
+            let (events, shift) = { let mut h = hand.borrow_mut(); (std::mem::take(&mut h.0), h.1) };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(pw, ph))), time: Some(time), events, modifiers: egui::Modifiers { shift, ..Default::default() }, focused: true, ..Default::default() };
             let o = ctx.run(input, |c| app.show(c));
             snap.update(&o.textures_delta);
+            *seen.borrow_mut() = o.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.pos + t.galley.size() * 0.5)) } else { None }).collect();
             last = Some(o);
         }
         let (w, h) = ((pw * scale) as usize, (ph * scale) as usize);
@@ -10927,6 +10965,39 @@ fn pictures_of_open_files() {
             println!("PIC {tool}: {}", r.text.lines().take(12).collect::<Vec<_>>().join(" / "));
             assert!(!r.is_error, "{tool}: {}", r.text);
             while app.run_tool("wait_for_job", &j("{}")).text.starts_with("running") {}
+        } else if let Some(word) = text(step, "point").or_else(|| text(step, "click")) {
+            // the pointer on a word of the window (the leftmost of several), or a click on it
+            let _ = draw(&mut app, false, 4);
+            let at = seen.borrow().iter().filter(|t| t.0 == word).map(|t| t.1).min_by(|a, b| a.x.total_cmp(&b.x)).unwrap_or_else(|| panic!("no '{word}' in {:?}", seen.borrow().iter().map(|t| &t.0).collect::<Vec<_>>()));
+            hand.borrow_mut().0.push(egui::Event::PointerMoved(at));
+            let _ = draw(&mut app, false, 2);
+            if step.get("click").is_some() {
+                hand.borrow_mut().0.push(button(at, true));
+                let _ = draw(&mut app, false, 1);
+                hand.borrow_mut().0.push(button(at, false));
+            }
+            let _ = draw(&mut app, false, 6);
+        } else if let Some(d) = step.get("at").and_then(Json::as_arr) {
+            // the pointer on a place of the k-th open graph, in the numbers of its axes: [k, x, y]
+            let _ = draw(&mut app, false, 4);
+            let v: Vec<f64> = d.iter().filter_map(Json::as_f64).collect();
+            let id = app.session.windows[v[0] as usize].id;
+            let g = &app.ws.graphs[&id];
+            let map = super::graph::Mapper { rect: g.plot_rect.unwrap(), range: g.range.unwrap() };
+            let w = app.session.window(id).unwrap();
+            let at = map.to_screen((w.x_scale.build().unwrap().forward(v[1]), w.y_scale.build().unwrap().forward(v[2])));
+            hand.borrow_mut().0.push(egui::Event::PointerMoved(at));
+            let _ = draw(&mut app, false, 2);
+        } else if let Some(k) = text(step, "hold") {
+            // a key held until {"hold": ""}
+            hand.borrow_mut().1 = k == "Shift";
+            for key in [egui::Key::Space, egui::Key::C, egui::Key::X, egui::Key::U] {
+                hand.borrow_mut().0.push(egui::Event::Key { key, physical_key: None, pressed: key.name() == k, repeat: false, modifiers: Default::default() });
+            }
+            let _ = draw(&mut app, false, 6);
+        } else if let Some(path) = step.get("select").and_then(Json::as_arr) {
+            let names: Vec<&str> = path.iter().filter_map(Json::as_str).collect();
+            app.session.selected = Some((0, app.session.tree(0).find(&names).unwrap()));
         } else if let Some(m) = text(step, "module") {
             let all = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied());
             app.set_module(all.into_iter().find(|x| x.label() == m).unwrap_or_else(|| panic!("no module {m}")));

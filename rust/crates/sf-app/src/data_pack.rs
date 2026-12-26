@@ -200,17 +200,17 @@ pub fn install(m: &Manifest, base: &Path, roots: &Roots, fetch: &dyn Fn(&str) ->
     Ok(())
 }
 
-/// One file from the pack's release, through Windows' `curl.exe`.
+/// One file from the pack's release, through the system's own `curl`.
 fn curl(name: &str) -> Result<Vec<u8>, String> {
     let tmp = std::env::temp_dir().join(format!("sf-data-{}-{name}", std::process::id()));
-    let mut cmd = std::process::Command::new("curl.exe");
+    let mut cmd = std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     cmd.args(["--fail", "--silent", "--show-error", "--location", "--max-time", "600", "--max-filesize"]).arg(MAX_BYTES.to_string()).arg("--output").arg(&tmp).arg(format!("{BASE_URL}{name}"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // no console window
     }
-    let out = cmd.output().map_err(|e| format!("could not start the download ({e}); Windows 10 or 11 includes curl.exe"))?;
+    let out = cmd.output().map_err(|e| format!("could not start the download ({e}); it needs the program curl, which Windows 10, Windows 11 and macOS include"))?;
     let data = std::fs::read(&tmp);
     let _ = std::fs::remove_file(&tmp);
     if !out.status.success() {

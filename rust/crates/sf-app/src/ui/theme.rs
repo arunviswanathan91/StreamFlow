@@ -299,6 +299,15 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     });
 }
 
+/// Shortcuts as this computer writes them: Ctrl is the Command key on a Mac, where Alt is Option.
+pub fn keys(s: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_os = "macos") && (s.contains("Ctrl") || s.contains("Alt+")) {
+        s.replace("Ctrl+click", "⌘ click").replace("Ctrl+", "⌘").replace("Alt+", "⌥").replace("⌘Shift+", "⇧⌘").into()
+    } else {
+        s.into()
+    }
+}
+
 /// egui built-in fonts lack many of the symbols the interface uses (▦ ⇄ ✺ ⬠ …). Where the OS ships a symbol
 /// font, add it as a FALLBACK so those glyphs render; without it the interface still works, with boxes for them.
 fn add_symbol_font(ctx: &egui::Context) {

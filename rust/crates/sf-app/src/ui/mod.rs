@@ -743,11 +743,11 @@ impl App {
                     let other = self.share_offer().filter(|_| undo.is_some());
                     let wide = |t: &str| ui.fonts(|f| f.layout_no_wrap(t.to_string(), eframe::egui::FontId::proportional(12.0), theme::text()).size().x);
                     let room = ui.available_width() - if bad || undo.is_some() { 70.0 } else { 0.0 } - other.as_ref().map_or(0.0, |t| wide(t) + 14.0);
-                    let text = RichText::new(&self.status).size(12.0);
+                    let text = RichText::new(theme::keys(&self.status)).size(12.0);
                     let text = if bad { text.color(theme::warn()).strong() } else { text };
                     ui.scope(|ui| {
                         ui.set_max_width(room.max(60.0));
-                        ui.add(egui::Label::new(text).truncate()).on_hover_text(&self.status);
+                        ui.add(egui::Label::new(text).truncate()).on_hover_text(theme::keys(&self.status));
                     });
                     if let Some(seq) = undo {
                         if ui.link(RichText::new("Undo").size(12.0)).on_hover_text("Take this change back, on every sample it touched").clicked() {

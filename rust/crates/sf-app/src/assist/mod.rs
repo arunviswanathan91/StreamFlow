@@ -135,12 +135,17 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
-/// Where the link file and the setting live: `%APPDATA%/StreamFLOW` (or `~/.config/streamflow`). Never a workspace.
+/// Where the link file and the setting live: `%APPDATA%/StreamFLOW`, `~/Library/Application Support/StreamFLOW` on a
+/// Mac, `~/.config/streamflow` on Linux. Never a workspace.
 pub fn user_dir() -> Option<std::path::PathBuf> {
     if let Some(d) = std::env::var_os("STREAMFLOW_USER_DIR") {
         return Some(d.into());
     }
-    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("StreamFLOW")).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config").join("streamflow")))
+    if let Some(a) = std::env::var_os("APPDATA") {
+        return Some(std::path::PathBuf::from(a).join("StreamFLOW"));
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    Some(if cfg!(target_os = "macos") { home.join("Library").join("Application Support").join("StreamFLOW") } else { home.join(".config").join("streamflow") })
 }
 
 /// The agent settings (`agents.json` in [`user_dir`]); `{}` when there are none yet.

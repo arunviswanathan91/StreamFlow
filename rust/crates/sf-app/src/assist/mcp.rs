@@ -335,6 +335,12 @@ pub fn serve(headless: bool, mode: Mode, call: &mut CallFn) {
 }
 
 
+/// The `StreamFLOW.app` a Mac program runs from, if it does.
+fn mac_bundle(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let app = exe.parent()?.parent()?.parent()?;
+    (cfg!(target_os = "macos") && app.extension().is_some_and(|e| e == "app")).then(|| app.to_path_buf())
+}
+
 /// Start StreamFLOW the way Explorer would (on Windows, Explorer itself starts it): it is not a child of the MCP
 /// client, so a client that closes and kills its process tree (Claude Code does on Windows) leaves the window open, and
 /// a Microsoft Store client does not redirect the app's settings into its own package folder.
@@ -345,6 +351,10 @@ fn launch_app() -> Result<(), String> {
     let mut cmd = if cfg!(windows) && std::env::var_os("STREAMFLOW_USER_DIR").is_none() {
         let mut c = std::process::Command::new("explorer.exe");
         c.arg(&exe);
+        c
+    } else if let Some(bundle) = mac_bundle(&exe).filter(|_| std::env::var_os("STREAMFLOW_USER_DIR").is_none()) {
+        let mut c = std::process::Command::new("/usr/bin/open");
+        c.arg(bundle);
         c
     } else {
         std::process::Command::new(&exe)

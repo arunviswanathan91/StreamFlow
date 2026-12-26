@@ -133,6 +133,7 @@ mod tests {
         assert_eq!(fallback_url("IFN-γ & \"x\""), "https://duckduckgo.com/?q=IFN-%CE%B3+%26+%22x%22");
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_default_browser_is_read_from_the_registry_output() {
         let prog = "\r\nHKEY_CURRENT_USER\\Software\\...\\UserChoice\r\n    ProgId    REG_SZ    MSEdgeHTM\r\n\r\n";

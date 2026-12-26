@@ -169,6 +169,12 @@ pub fn rules() -> String {
             _ => format!("{t} {} {}", if a.access == Access::Read { "reads" } else { "writes" }, a.exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join("/")),
         });
     }
+    if !cfg!(windows) {
+        return format!(
+            "Always: give full paths (/.../file.ext); relative paths are refused. Each command takes only its own kinds of file: {}. Never written: the Library folder on a Mac, StreamFLOW's settings folder, hidden folders (.ssh, .claude, .cursor ...), and program or script files (.sh, .command, .app, .py ...). An existing file you did not write in this session is replaced only with \"overwrite\": true (ask the user first). Files larger than 4 GB are not opened.",
+            kinds.join(", ")
+        );
+    }
     format!(
         "Always: give full paths (C:\\...\\file.ext); relative, network (\\\\server) and device paths are refused. Each command takes only its own kinds of file: {}. Never written: AppData, StreamFLOW's settings folder, hidden folders (.ssh, .claude, .cursor ...), the Start Menu and Startup folders, and program or script files (.exe, .cmd, .ps1, .js, .lnk ...). An existing file you did not write in this session is replaced only with \"overwrite\": true (ask the user first). Files larger than 4 GB are not opened.",
         kinds.join(", ")
@@ -275,9 +281,11 @@ pub fn agent_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 /// Program and script files: never written by an agent.
-const EXECUTABLE: [&str; 40] = [
+const EXECUTABLE: [&str; 52] = [
     "exe", "dll", "bat", "cmd", "com", "scr", "pif", "cpl", "msi", "msp", "mst", "msc", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "js", "jse", "wsf", "wsh", "ws", "hta", "lnk", "url", "reg", "inf", "sys", "drv", "ocx",
     "jar", "py", "pyw", "sh", "scf", "appref-ms", "settingcontent-ms", "library-ms", "application",
+    // macOS and Linux
+    "app", "command", "workflow", "scpt", "applescript", "plist", "dylib", "so", "pkg", "dmg", "desktop", "service",
 ];
 
 /// The file begins "FCS" followed by a version digit ("FCS2.0", "FCS3.1"): an FCS file whatever its name.
@@ -299,14 +307,14 @@ pub fn write_refusal(p: &Path) -> Option<String> {
     }
     let temp = resolve(&std::env::temp_dir());
     let user = super::user_dir();
-    let appdata: Vec<PathBuf> = [std::env::var_os("APPDATA").map(PathBuf::from), std::env::var_os("LOCALAPPDATA").map(PathBuf::from), home().map(|h| h.join("AppData"))].into_iter().flatten().collect();
+    let appdata: Vec<PathBuf> = [std::env::var_os("APPDATA").map(PathBuf::from), std::env::var_os("LOCALAPPDATA").map(PathBuf::from), home().map(|h| h.join(if cfg!(target_os = "macos") { "Library" } else { "AppData" }))].into_iter().flatten().collect();
     for q in [lexical(p), resolve(p)] {
         if user.as_ref().is_some_and(|u| inside(&q, &resolve(u)) || inside(&q, &lexical(u))) {
             return Some("refused: AI agents never write into StreamFLOW's own settings folder".into());
         }
         // AppData holds other programs' settings and the Startup folder; the temporary folder inside it is harmless
         if appdata.iter().any(|a| inside(&q, &resolve(a)) || inside(&q, &lexical(a))) && !inside(&q, &temp) {
-            return Some(format!("refused: AI agents never write into AppData ({})", p.display()));
+            return Some(format!("refused: AI agents never write into {} ({})", if cfg!(target_os = "macos") { "the Library folder" } else { "AppData" }, p.display()));
         }
         for c in q.components() {
             if let Component::Normal(n) = c {

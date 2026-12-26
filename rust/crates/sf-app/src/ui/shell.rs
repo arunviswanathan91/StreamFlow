@@ -42,13 +42,13 @@ impl Module {
 
 /// A menu entry with its shortcut on the right; `enabled` greys it out.
 fn item(ui: &mut egui::Ui, enabled: bool, label: &str, key: &str) -> bool {
-    let b = egui::Button::new(label).shortcut_text(key).min_size(Vec2::new(230.0, 0.0));
+    let b = egui::Button::new(label).shortcut_text(theme::keys(key)).min_size(Vec2::new(230.0, 0.0));
     ui.add_enabled(enabled, b).clicked()
 }
 
 /// A checkable menu entry.
 fn check(ui: &mut egui::Ui, on: bool, label: &str, key: &str) -> bool {
-    let b = egui::Button::new(format!("{}  {label}", if on { "✓" } else { "    " })).shortcut_text(key).min_size(Vec2::new(230.0, 0.0));
+    let b = egui::Button::new(format!("{}  {label}", if on { "✓" } else { "    " })).shortcut_text(theme::keys(key)).min_size(Vec2::new(230.0, 0.0));
     ui.add(b).clicked()
 }
 
@@ -583,7 +583,7 @@ impl App {
                     ("This list", "F1"),
                 ] {
                     ui.label(what);
-                    ui.label(RichText::new(key).monospace());
+                    ui.label(RichText::new(theme::keys(key)).monospace());
                     ui.end_row();
                 }
             });

@@ -31,7 +31,15 @@ impl Dirs {
     pub fn from_env() -> Option<Dirs> {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
         let home = PathBuf::from(home);
-        let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                home.join("Library").join("Application Support")
+            } else if cfg!(windows) {
+                home.join("AppData").join("Roaming")
+            } else {
+                home.join(".config")
+            }
+        });
         let localappdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Local"));
         Some(Dirs { home, appdata, localappdata })
     }
@@ -613,16 +621,21 @@ fn write(path: &Path, old: &str, new: &str) -> Result<(), String> {
     })
 }
 
-/// A program on PATH (`claude` finds claude.exe or claude.cmd).
+/// A program on PATH (`claude` finds claude.exe or claude.cmd). A Mac app started from the Finder gets a short PATH, so
+/// the folders where command-line programs are usually installed are looked in too.
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    if let Some(h) = std::env::var_os("USERPROFILE") {
+    if let Some(h) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         dirs.push(PathBuf::from(h).join(".local").join("bin"));
     }
+    if !cfg!(windows) {
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    }
+    let endings: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
     for d in dirs {
-        for ext in ["exe", "cmd", "bat"] {
-            let p = d.join(format!("{name}.{ext}"));
+        for ext in endings {
+            let p = d.join(format!("{name}{ext}"));
             if p.is_file() {
                 return Some(p);
             }
@@ -765,6 +778,25 @@ fn step(what: impl Into<String>, text: impl Into<String>) -> Step {
 
 /// Setting an app up by hand: where its settings are and exactly what to paste or type.
 pub fn manual(c: Client, exe: &str) -> Vec<Step> {
+    let mut steps = manual_windows(c, exe);
+    if !cfg!(windows) {
+        for s in &mut steps {
+            s.what = unix_words(&s.what);
+        }
+    }
+    steps
+}
+
+/// The same instruction with the folders as a Mac or Linux names them.
+fn unix_words(what: &str) -> String {
+    let support = if cfg!(target_os = "macos") { "~/Library/Application Support/Claude/" } else { "~/.config/Claude/" };
+    what.replace("%APPDATA%\\Claude\\; the Microsoft Store version keeps it under %LOCALAPPDATA%\\Packages\\Claude_…\\LocalCache\\Roaming\\Claude\\", support)
+        .replace(" (also from the system tray)", "")
+        .replace("%USERPROFILE%\\", "~/")
+        .replace('\\', "/")
+}
+
+fn manual_windows(c: Client, exe: &str) -> Vec<Step> {
     let json = mcp_servers_json(exe);
     let q = format!("\"{exe}\"");
     match c {

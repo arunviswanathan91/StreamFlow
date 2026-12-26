@@ -35,11 +35,13 @@ pub struct FileState {
     last_autosave: f64,
     /// Where the last recovery copy went.
     pub recovery: Option<PathBuf>,
+    /// The workspace to open next, when it was dropped on the window or named at the start (else a dialog asks).
+    pub(super) opening: Option<PathBuf>,
 }
 
 impl Default for FileState {
     fn default() -> Self {
-        FileState { path: None, saved_hash: hash_doc(&Json::obj()), pending: None, allow_close: false, autosave: true, last_autosave: 0.0, recovery: None }
+        FileState { path: None, saved_hash: hash_doc(&Json::obj()), pending: None, allow_close: false, autosave: true, last_autosave: 0.0, recovery: None, opening: None }
     }
 }
 
@@ -54,7 +56,7 @@ fn hash_doc(doc: &Json) -> u64 {
 pub fn recovery_path(path: Option<&Path>) -> PathBuf {
     match path {
         Some(p) => p.with_extension("autosave.sfw"),
-        None => std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("StreamFLOW").join("unsaved.autosave.sfw"),
+        None => crate::assist::user_dir().unwrap_or_else(|| std::env::temp_dir().join("StreamFLOW")).join("unsaved.autosave.sfw"),
     }
 }
 
@@ -124,10 +126,16 @@ impl App {
     }
 
     fn open_workspace_now(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("StreamFLOW workspace", &["sfw"]).pick_file() else { return };
+        let named = self.file.opening.take();
+        let Some(path) = named.or_else(|| rfd::FileDialog::new().add_filter("StreamFLOW workspace", &["sfw"]).pick_file()) else { return };
+        self.open_workspace_fresh(&path);
+    }
+
+    /// A workspace in place of what is open now.
+    pub fn open_workspace_fresh(&mut self, path: &Path) {
         // a workspace replaces the session: start from a clean one so samples of the old workspace do not linger
         self.new_workspace_now();
-        self.status = match self.open_workspace_path(&path) {
+        self.status = match self.open_workspace_path(path) {
             Ok(w) if w.is_empty() => format!("Opened {}", path.display()),
             Ok(w) => format!("Opened {} with {} note(s): {}", path.display(), w.len(), w.join(" | ")),
             Err(e) => format!("Could not open {}: {e}", path.display()),
@@ -171,11 +179,47 @@ impl App {
         }
     }
 
+    /// Files dropped on the window: a workspace takes the place of the open one (after asking about unsaved work), a
+    /// FlowJo workspace is imported, a folder gives its FCS files, and everything else is opened as a sample.
+    pub fn open_dropped(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let ext = |p: &Path| p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if let Some(w) = paths.iter().find(|p| ext(p) == "sfw") {
+            self.file.opening = Some(w.clone());
+            self.request(Pending::Open, ctx);
+            return;
+        }
+        let (wsp, rest): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| ext(p) == "wsp");
+        let mut files = Vec::new();
+        for p in rest {
+            let inside = if p.is_dir() { App::fcs_in_folder(&p, true) } else { Vec::new() };
+            if inside.is_empty() {
+                files.push(p);
+            } else {
+                files.extend(inside);
+            }
+        }
+        if files.is_empty() && wsp.is_empty() {
+            return;
+        }
+        self.run_busy(format!("Loading {} file(s)…", files.len() + wsp.len()), move |app| {
+            if !files.is_empty() {
+                app.load_files(&files);
+            }
+            for w in &wsp {
+                app.import_flowjo_path(w);
+            }
+        });
+    }
+
     /// Called every frame: stop a window close that would lose work, ask the question, write recovery copies.
     pub(super) fn workspace_file_frame(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.file.allow_close && self.has_unsaved_changes() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.file.pending = Some(Pending::Close);
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() && self.file.pending.is_none() {
+            self.open_dropped(dropped, ctx);
         }
         self.save_changes_dialog(ctx);
         self.autosave_tick(ctx.input(|i| i.time));
