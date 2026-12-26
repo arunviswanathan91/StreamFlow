@@ -258,6 +258,11 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # for what is new in this version: rust/package/notes-<version>.txt
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
@@ -278,7 +283,9 @@ jobs:
           ls -la
           sha256sum StreamFLOW-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          cat > ../notes.md <<EOF
+          new="../rust/package/notes-${VERSION}.txt"
+          if [[ -f "$new" ]]; then cat "$new" > ../notes.md; else : > ../notes.md; fi
+          cat >> ../notes.md <<EOF
           ## Download
 
           | File | What it is |

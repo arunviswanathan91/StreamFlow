@@ -63,7 +63,7 @@ fn xml_id(name: &str) -> String {
 /// The population's own name, for a gate whose id cannot hold it.
 fn name_xml(out: &mut String, id: &str, name: &str) {
     if id != name {
-        let _ = writeln!(out, "  <data-type:custom_info><streamflow:population xmlns:streamflow=\"https://arunviswanathan91.github.io/streamflow/\" name=\"{}\"/></data-type:custom_info>", escape(name));
+        let _ = writeln!(out, "  <data-type:custom_info><streamflow:population xmlns:streamflow=\"urn:streamflow:gating-ml\" name=\"{}\"/></data-type:custom_info>", escape(name));
     }
 }
 
