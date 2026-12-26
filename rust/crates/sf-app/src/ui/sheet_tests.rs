@@ -577,3 +577,99 @@ fn every_sheet_can_be_reached_from_a_screen_or_a_menu() {
         assert!(seen.contains(t), "no way to {t}");
     }
 }
+
+/// Every option of every command behind a sheet has a control in it: a field, a button under the answer, a line in
+/// "More settings", or the other place named in `OTHERWISE`.
+#[test]
+fn every_option_of_a_sheets_command_can_be_set_in_the_window() {
+    use super::sheet_more::{more_of, OTHERWISE};
+    let forms = include_str!("sheet_forms.rs").replace("\r\n", "\n");
+    let mut missing = Vec::new();
+    for w in Work::ALL {
+        let tool = w.about().tool;
+        // the arms of this sheet in the source of the forms
+        let name = format!("Work::{w:?}");
+        let mut arms = String::new();
+        let mut inside = false;
+        for l in forms.lines() {
+            if l.starts_with("            Work::") || l.starts_with("            _ =>") || l == "        }" || l == "        })" {
+                inside = l.split(" =>").next().unwrap().split('|').any(|p| p.trim() == name);
+            }
+            if inside {
+                arms.push_str(l);
+            }
+        }
+        let more: Vec<&str> = [false, true].iter().flat_map(|&d| more_of(w, d)).map(|m| m.key).collect();
+        for k in crate::assist::tools::options(tool) {
+            if !arms.contains(&format!("\"{k}\"")) && !more.contains(&k.as_str()) && !OTHERWISE.iter().any(|o| o.0 == tool && o.1 == k) {
+                missing.push(format!("{tool}: {k}"));
+            }
+        }
+        for k in more {
+            assert!(crate::assist::tools::options(tool).iter().any(|o| o == k), "{tool} has no option {k}");
+        }
+    }
+    assert!(missing.is_empty(), "only an agent can set {missing:#?}");
+}
+
+#[test]
+fn more_settings_reach_the_command_and_only_when_changed() {
+    let mut d = Desk::new(samples());
+    d.app.open_sheet(Work::Together, 0, path(&["T cells"]));
+    let input = |d: &Desk, w: Work| d.app.sheet_input(w, &d.app.sheets.kept[&w]);
+    d.frame();
+    let plain = input(&d, Work::Together).unwrap();
+    assert!(plain.get("thresholds").is_none() && plain.get("min_events").is_none(), "nothing is sent that was not changed");
+    let chan = plain.get("markers").and_then(Json::as_arr).unwrap()[0].as_str().unwrap().to_string();
+    let s = d.app.sheets.kept.get_mut(&Work::Together).unwrap();
+    s.on.insert("more open");
+    s.extra.insert("min_events", Json::num(3.0));
+    s.extra.insert("thresholds", Json::Null);
+    s.extra_rows.insert("thresholds", vec![(String::new(), String::new(), 0.0)]);
+    assert!(input(&d, Work::Together).unwrap_err().contains("Positive from"), "an open row is asked for");
+    d.app.sheets.kept.get_mut(&Work::Together).unwrap().extra_rows.insert("thresholds", vec![(chan.clone(), String::new(), 250.0)]);
+    let o = input(&d, Work::Together).unwrap();
+    assert_eq!(o.get("thresholds").and_then(|t| t.get(&chan)).and_then(Json::as_f64), Some(250.0));
+    assert_eq!(o.get("min_events").and_then(Json::as_f64), Some(3.0));
+    // the section opens on a fresh window, says what was changed, and the command takes it
+    d.ctx = egui::Context::default();
+    d.ctx.set_pixels_per_point(1.0);
+    d.snap = Default::default();
+    let t = d.good(Work::Together);
+    assert!(t.contains("250"), "{t}");
+    let seen = d.words();
+    assert!(seen.contains("More settings (2 changed)") && seen.contains("Report from"), "{seen}");
+}
+
+/// Every setting is on screen once its section is opened.
+#[test]
+fn every_more_setting_is_drawn_open() {
+    use super::sheet_more::more_of;
+    let mut d = Desk::new(samples());
+    d.tall = 2400.0;
+    for w in Work::ALL {
+        d.ctx = egui::Context::default();
+        d.snap = Default::default();
+        d.app.open_sheet(w, 0, path(&["T cells"]));
+        for deep in [false, true] {
+            let list = more_of(w, deep);
+            if list.is_empty() || (deep && w != Work::TrainImages) {
+                continue;
+            }
+            d.ctx = egui::Context::default();
+            d.snap = Default::default();
+            let s = d.app.sheets.kept.get_mut(&w).unwrap();
+            s.on.insert("more open");
+            if deep {
+                s.on.insert("deep");
+            }
+            let seen = d.words();
+            for m in list {
+                assert!(seen.contains(m.label), "{w:?}: {} is not drawn", m.label);
+            }
+            if let Some(p) = std::env::var_os("SF_SHEETS") {
+                d.picture(&std::path::PathBuf::from(p), &format!("more-{w:?}{}", if deep { "-deep" } else { "" }));
+            }
+        }
+    }
+}

@@ -34,7 +34,7 @@ fn pick_file(what: &str, ext: &[&str]) -> Option<String> {
 }
 
 impl App {
-    fn paths_of(&self, si: usize) -> Vec<Vec<String>> {
+    pub(super) fn paths_of(&self, si: usize) -> Vec<Vec<String>> {
         if si >= self.session.samples().len() {
             return vec![];
         }
@@ -141,7 +141,7 @@ impl App {
     // ---- the command's input ----------------------------------------------------------------------------------
 
     /// The command input of a sheet, or what is still missing, as one short line beside its button.
-    pub fn sheet_input(&self, w: Work, s: &Sheet) -> R<Json> {
+    pub(super) fn sheet_fields(&self, w: Work, s: &Sheet) -> R<Json> {
         let si = Json::num(s.sample as f64);
         let o = Json::obj();
         let word = |t: &str| Json::Str(t.to_string());
@@ -876,6 +876,7 @@ impl App {
                 let n = self.session.samples().len();
                 theme::caption(ui, format!("Runs on the {} open now, in this order. Steps an agent or a sheet took are repeated; gates drawn by hand come from the workspace or a template.", super::shared::plural(n, "sample", "samples")));
                 Self::tick_box(ui, s, "on", "Go on after a step that fails", "Otherwise it stops there");
+                Self::tick_box(ui, s, "reads", "Compare the numbers it read as well", "Also repeats the steps that only looked at the data, and says where an answer differs");
             }
             Work::VirtualFmo => {
                 self.sheet_sample(ui, "s", "Stained tube", &mut s.sample);
@@ -1116,8 +1117,8 @@ impl App {
                 self.run_sheet(w, &[]);
             }
             Work::Replay => {
-                let Some((path, on)) = self.sheets.kept.get(&w).map(|s| (s.t("path").to_string(), s.on.contains("on"))) else { return };
-                self.start_replay(&path, on);
+                let Some((path, on, reads)) = self.sheets.kept.get(&w).map(|s| (s.t("path").to_string(), s.on.contains("on"), s.on.contains("reads"))) else { return };
+                self.start_replay(&path, on, reads);
             }
             Work::TrainImages => {
                 let deep = self.sheets.kept.get(&w).is_some_and(|s| s.on.contains("deep"));
@@ -1171,6 +1172,21 @@ impl App {
                 }
                 if ui.add_enabled(!self.session.scale_defaults.is_empty(), egui::Button::new("Built-in scales again")).clicked() {
                     go(self, "clear", s);
+                }
+                if has {
+                    // one channel's scale from its negative cells
+                    ui.menu_button("Fit one channel's scale…", |ui| {
+                        self.sheet_sample(ui, "w", "Sample", &mut s.sample);
+                        let (si, path) = (s.sample, s.pop.clone());
+                        self.sheet_pop(ui, "w", "Cells", si, &mut s.pop);
+                        self.sheet_chan(ui, "w", "Channel", si, &path, &mut s.chan);
+                        if ui.add_enabled(!s.chan.is_empty(), egui::Button::new("Fit it to the negative cells")).on_hover_text("The channel opens on this scale from now on in this workspace").clicked() {
+                            let input = Json::obj().with("action", Json::Str("estimate_width".into())).with("sample", Json::num(si as f64)).with("channel", Json::Str(s.chan.clone())).with("population", strs(&s.pop)).with("apply", Json::Bool(true));
+                            let out = self.run_as_user("scale_rules", &input);
+                            s.answer = Some(super::sheet::Answer { input: Json::Null, out, tex: None });
+                            ui.close_menu();
+                        }
+                    });
                 }
                 let mut robust = self.session.robust_range;
                 if ui.checkbox(&mut robust, "Axes leave out a few far outliers").changed() {

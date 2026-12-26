@@ -163,6 +163,9 @@ pub struct Sheet {
     pub pairs: Vec<Pair>,
     pub rules: Vec<Json>,
     pub event: Option<(usize, usize)>,
+    /// Changed under "More settings", by the command's own name for it; its rows where it has several.
+    pub extra: BTreeMap<&'static str, Json>,
+    pub extra_rows: BTreeMap<&'static str, Vec<(String, String, f64)>>,
     pub answer: Option<Answer>,
 }
 
@@ -302,7 +305,7 @@ impl App {
     }
 
     /// Run the steps of a saved log or workspace again, one after another through the window.
-    pub fn start_replay(&mut self, path: &str, keep_going: bool) {
+    pub fn start_replay(&mut self, path: &str, keep_going: bool, include_reads: bool) {
         if self.sheets.replaying.is_some() {
             return;
         }
@@ -317,7 +320,7 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         let (hub, halt, path) = (self.ai.hub(), stop.clone(), path.to_string());
         std::thread::spawn(move || {
-            let o = crate::assist::replay::Options { include_reads: false, keep_going, mode: Default::default() };
+            let o = crate::assist::replay::Options { include_reads, keep_going, mode: Default::default() };
             let rep = crate::assist::replay::run(
                 &path,
                 &steps,
@@ -422,6 +425,7 @@ impl App {
                 let room = (screen.height() - 190.0).max(240.0);
                 egui::ScrollArea::vertical().id_salt(("sheet_body", w)).max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                     self.sheet_form(ui, w, &mut s);
+                    self.sheet_more(ui, w, &mut s);
                     ui.add_space(8.0);
                     let input = self.sheet_input(w, &s);
                     let busy = self.is_busy() || self.sheets.replaying.is_some() || s.on.contains("training");

@@ -218,6 +218,12 @@ pub fn schema(name: &str) -> Option<Json> {
     all().into_iter().find(|t| t.get("name").and_then(Json::as_str) == Some(name)).and_then(|t| t.get("input_schema").cloned())
 }
 
+/// The options a command takes.
+#[cfg(test)]
+pub fn options(name: &str) -> Vec<String> {
+    schema(name).as_ref().and_then(|s| s.get("properties")).and_then(Json::as_obj).map(|p| p.keys().cloned().collect()).unwrap_or_default()
+}
+
 pub fn names() -> Vec<String> {
     all().iter().filter_map(|t| t.get("name").and_then(Json::as_str).map(str::to_string)).collect()
 }
