@@ -2,6 +2,8 @@
 # StreamFLOW.app for Apple Silicon and Intel in one, inside a disk image. Runs on a Mac.
 #   bash rust/package/mac.sh <version> <output folder>
 set -euo pipefail
+# on GitHub, the line that failed is shown on the run's page
+trap 'echo "::error title=Mac package::line $LINENO stopped with code $?: $BASH_COMMAND"' ERR
 version="$1"; out="$(mkdir -p "$2" && cd "$2" && pwd)"
 here="$(cd "$(dirname "$0")" && pwd)"; repo="$(cd "$here/../.." && pwd)"
 target="${CARGO_TARGET_DIR:-$repo/rust/target}"
@@ -44,6 +46,13 @@ codesign --force --sign - "$app"
 codesign --verify --strict --verbose=2 "$app"
 lipo "$app/Contents/MacOS/streamflow" -verify_arch arm64 x86_64
 ln -s /Applications "$work/dmg/Applications"
-hdiutil create -volname "StreamFLOW $version" -srcfolder "$work/dmg" -format UDZO -ov "$out/StreamFLOW-$version-mac.dmg"
+# hdiutil can answer "Resource busy" while macOS is still scanning the new files: wait and try again
+for try in 1 2 3 4 5; do
+    if hdiutil create -volname "StreamFLOW $version" -srcfolder "$work/dmg" -format UDZO -ov "$out/StreamFLOW-$version-mac.dmg" 2>"$work/said"; then break; fi
+    cat "$work/said" >&2
+    if [ "$try" = 5 ]; then echo "::error title=Mac disk image::$(tail -1 "$work/said")"; exit 1; fi
+    sleep $((try * 5))
+done
+hdiutil verify "$out/StreamFLOW-$version-mac.dmg"
 rm -rf "$work"
 ls -la "$out"

@@ -193,7 +193,7 @@ jobs:
         run: |
           hdiutil attach out/*.dmg -mountpoint /tmp/sfdmg -nobrowse
           cp -R /tmp/sfdmg/StreamFLOW.app /Applications/
-          hdiutil detach /tmp/sfdmg
+          hdiutil detach /tmp/sfdmg || { sleep 5; hdiutil detach -force /tmp/sfdmg; }
           codesign --verify --strict /Applications/StreamFLOW.app
           /Applications/StreamFLOW.app/Contents/MacOS/streamflow commands | head -3
           KEEP_SHOT=mac.png bash rust/smoke-test.sh /Applications/StreamFLOW.app/Contents/MacOS/streamflow
