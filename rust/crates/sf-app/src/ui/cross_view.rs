@@ -255,6 +255,8 @@ impl App {
             if ui.add(egui::Button::new(RichText::new("Compute").strong()).fill(theme::accent_dim()).min_size(egui::vec2(250.0, 32.0))).clicked() {
                 app.run_cross_sample();
             }
+            ui.add_space(6.0);
+            app.sheet_button(ui, super::sheet::Work::MatchSamples, 0, &[]);
         });
         });
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {

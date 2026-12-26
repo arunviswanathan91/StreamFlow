@@ -109,11 +109,18 @@ mod assistant_deep;
 mod workspace_file;
 mod workstation;
 mod certificate;
+mod about_samples;
+mod sheet;
+mod sheet_forms;
+mod sheet_full;
+mod sheet_more;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod science_tests;
+#[cfg(test)]
+mod sheet_tests;
 #[cfg(test)]
 mod glyph_tests;
 #[cfg(test)]
@@ -288,6 +295,11 @@ pub struct App {
     pub(crate) bool_dlg: boolean_view::State,
     /// Gate ▸ Range gate from percentiles… while it is open.
     pub(crate) range_dlg: Option<range_gate::Dlg>,
+    /// The open sheet and the settings and answers of the others.
+    pub(crate) sheets: sheet::State,
+    pub(crate) about: about_samples::State,
+    /// The standard curves of the last bead array, one per analyte.
+    pub(crate) bead_curves: Vec<BeadCurve>,
     /// Image Walls, the seeker and the picked event (plan I2).
     pub img: image_wall::State,
 }
@@ -361,6 +373,9 @@ impl App {
             proposals: proposals::State::default(),
             bool_dlg: boolean_view::State::default(),
             range_dlg: None,
+            sheets: Default::default(),
+            about: Default::default(),
+            bead_curves: Vec::new(),
             img: image_wall::State::default(),
         }
     }
@@ -422,7 +437,7 @@ impl App {
     // ---- file actions -------------------------------------------------------------------------
 
     pub(crate) fn open_fcs(&mut self) {
-        let Some(files) = rfd::FileDialog::new().add_filter("FCS files", &["fcs"]).add_filter("Event tables (CSV, TSV)", &["csv", "tsv"]).set_title("Open FCS files").pick_files() else { return };
+        let Some(files) = rfd::FileDialog::new().add_filter("FCS files", &["fcs"]).add_filter("Event tables (CSV, TSV)", &["csv", "tsv"]).add_filter("List-mode files (LMD)", &["lmd"]).set_title("Open FCS files").pick_files() else { return };
         self.run_busy(format!("Loading {} file(s)…", files.len()), move |app| app.load_files(&files));
     }
 
@@ -649,6 +664,8 @@ impl App {
         self.proposals_window(ctx);
         self.boolean_window(ctx);
         self.range_gate_window(ctx);
+        self.about_window(ctx);
+        self.sheet_window(ctx);
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| {
             // screens with no side dock draw no dock at all: their Activity dock comes first
             if docks::sides(self.module).iter().all(|(_, t)| t.is_none()) {
@@ -933,7 +950,7 @@ impl App {
 
     fn analysis_log(&mut self, ui: &mut egui::Ui) {
         egui::Frame::none().inner_margin(16.0).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("Analysis log");
                 if ui.button("Copy log").on_hover_text("Every step, with its time, as text").clicked() {
                     let t: String = self.journal.iter().map(|(t, m)| format!("{t}\t{m}\n")).collect();
@@ -944,6 +961,15 @@ impl App {
                     ui.ctx().copy_text(t);
                     self.status = "Methods text copied.".into();
                 }
+                if ui.button("Save the whole log…").on_hover_text("Methods, every step, and the MIFlowCyt checklist. Its steps can be run again.").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Text", &["md", "txt"]).set_file_name("analysis log.md").save_file() {
+                        let input = sf_core::json::Json::obj().with("path", sf_core::json::Json::Str(p.display().to_string())).with("overwrite", sf_core::json::Json::Bool(true));
+                        let out = self.run_as_user("save_analysis_log", &input);
+                        if out.is_error {
+                            self.fail(out.text);
+                        }
+                    }
+                }
                 if ui.button("Save methods…").clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("Text", &["txt"]).set_file_name("streamflow_methods.txt").save_file() {
                         let t = self.methods_text();
@@ -951,6 +977,12 @@ impl App {
                             Ok(()) => format!("Saved {}", p.display()),
                             Err(e) => format!("Could not save: {e}"),
                         };
+                    }
+                }
+                ui.separator();
+                for (w, label) in [(sheet::Work::Certificate, "Certificate…"), (sheet::Work::CheckCertificate, "Check a certificate…"), (sheet::Work::Replay, "Run earlier work again…")] {
+                    if ui.button(label).on_hover_text(w.about().why).clicked() {
+                        self.open_sheet(w, 0, vec![]);
                     }
                 }
                 if ui.button("Clear").clicked() {
@@ -1017,6 +1049,15 @@ impl App {
             }
         }
     }
+}
+
+/// One analyte's standard curve as it is drawn: concentration against the beads' median.
+#[derive(Debug, Clone)]
+pub(crate) struct BeadCurve {
+    pub name: String,
+    pub line: Vec<(f64, f64)>,
+    pub dots: Vec<(f64, f64)>,
+    pub range: Option<(f64, f64)>,
 }
 
 /// Where a captured region goes.

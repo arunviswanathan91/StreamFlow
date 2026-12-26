@@ -102,6 +102,8 @@ pub struct State {
     /// Bead QC: the bead file and the expected number of peaks (0: found from the data).
     pub bead_sample: usize,
     pub bead_peaks: usize,
+    /// The bead lot's MEF values as written, per channel.
+    pub mef: std::collections::BTreeMap<String, String>,
     pub(crate) bead: Kept<R<Vec<BeadChannel>>>,
     /// Detection limits: each sample's role (0 not used, 1 blank, 2 low-level replicate) and the CV target in %.
     pub roles: Vec<u8>,
@@ -941,7 +943,49 @@ impl App {
                         ui.end_row();
                     }
                 });
-                theme::caption(ui, "MEF calibration needs the bead lot's MEF values per channel: an agent can give them (its bead_qc tool).");
+                self.mef_rows(ui, &rows);
+            }
+        }
+    }
+
+    /// Calibration to molecules: the lot's values are written beside the peaks found, and the fit is shown at once.
+    fn mef_rows(&mut self, ui: &mut egui::Ui, rows: &[super::assistant_beadqc::BeadChannel]) {
+        ui.add_space(6.0);
+        theme::section(ui, "Calibrate to MEF");
+        theme::caption(ui, "Write the values from the bead lot's sheet, dimmest peak first, 0 for a blank bead.");
+        let mut make = None;
+        egui::Grid::new("qc_mef").num_columns(3).spacing([14.0, 4.0]).show(ui, |ui| {
+            for r in rows {
+                let Ok(p) = &r.peaks else { continue };
+                ui.label(&r.label).on_hover_text(&r.channel);
+                let t = self.qc.mef.entry(r.channel.clone()).or_default();
+                let hint = format!("{} values, such as 0 646 1704", p.len());
+                ui.add_sized([260.0, 22.0], egui::TextEdit::singleline(t).hint_text(RichText::new(hint).color(theme::muted())));
+                if t.trim().is_empty() {
+                    ui.label("");
+                } else {
+                    let vals: Result<Vec<f64>, String> = t.split([' ', ';', ',']).filter(|x| !x.is_empty()).map(|x| x.parse::<f64>().map_err(|_| format!("{x} is not a number."))).collect();
+                    let fit = vals.and_then(|v| sf_core::beadqc::mef_fit(&p.iter().map(|p| p.median).collect::<Vec<_>>(), &v));
+                    ui.horizontal(|ui| match fit {
+                        Ok(f) => {
+                            let off = f.residual_pct.iter().filter(|x| x.is_finite()).fold(0.0f64, |m, x| m.max(x.abs()));
+                            ui.label(format!("R² {:.4}, worst peak off by {off:.1}%", f.r2));
+                            if ui.button("Make the MEF channel").on_hover_text("In every sample. Only for files recorded at the beads' voltages.").clicked() {
+                                make = Some((format!("MEF {}", r.channel), format!("10^{} * [{}]^{}", f.intercept, r.channel, f.slope)));
+                            }
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(e).color(theme::warn()));
+                        }
+                    });
+                }
+                ui.end_row();
+            }
+        });
+        if let Some((name, expr)) = make {
+            let out = self.run_as_user("create_formula_channel", &sf_core::json::Json::obj().with("name", sf_core::json::Json::Str(name)).with("expression", sf_core::json::Json::Str(expr)));
+            if out.is_error {
+                self.fail(out.text);
             }
         }
     }

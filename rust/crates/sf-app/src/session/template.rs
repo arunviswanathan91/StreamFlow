@@ -350,7 +350,7 @@ pub fn match_channel(ch: &str, marker: Option<&str>, target: &[(String, String)]
         }
         if chosen.len() > 1 {
             let names: Vec<&str> = chosen.iter().map(|(c, _)| c.as_str()).collect();
-            return Some(Err(format!("{} is on more than one channel here ({}); say which with channel_map", marker.unwrap_or("?"), names.join(", "))));
+            return Some(Err(format!("{} is on more than one channel here ({}); name the one that is meant (channel_map)", marker.unwrap_or("?"), names.join(", "))));
         }
         Some(Ok(ChannelMatch::To(chosen[0].0.clone(), format!("{} {how}", marker.unwrap_or("?")))))
     };

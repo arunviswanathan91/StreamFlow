@@ -11,9 +11,6 @@ use sf_core::json::Json;
 
 type R<T> = Result<T, String>;
 
-/// Every index-sort layout is read from public descriptions only: no real file was available to check it on.
-pub const UNVERIFIED: &str = "Layout read from documentation, UNVERIFIED on a real index-sorted file: check a few wells against the sort report before relying on it.";
-
 impl App {
     pub(super) fn run_indexsort_tool(&mut self, name: &str, input: &Json) -> Option<ToolOutput> {
         match name {
@@ -108,7 +105,7 @@ impl App {
         // the parameters listed per well: those asked for, else every channel but time and the location parameters
         let loc_params: Vec<String> = match &ix.layout {
             crate::index_sort::Layout::RowColumn(r, c) => vec![r.clone(), c.clone()],
-            crate::index_sort::Layout::WellNumber(w) => vec![w.clone()],
+            crate::index_sort::Layout::WellNumber(w) | crate::index_sort::Layout::Classifier(w) => vec![w.clone()],
             crate::index_sort::Layout::DivaKeywords => vec![],
         };
         let chans: Vec<String> = match input.get("channels").and_then(Json::as_arr) {
@@ -118,14 +115,14 @@ impl App {
         let d = s.channels.len();
         let cidx: Vec<usize> = chans.iter().map(|c| s.channel_index(c).unwrap()).collect();
         let mut t = format!(
-            "Sample {si} ({}): index sort read from {}. {}\nPlate: {} x {} ({} wells){}. {} event(s) of {} carry a well; {} well(s) shown{}.\n",
+            "Sample {si} ({}): index sort read from {}.{}\nPlate: {} x {} ({} wells){}. {} event(s) of {} carry a well; {} well(s) shown{}.\n",
             s.name,
             ix.layout.label(),
-            UNVERIFIED,
+            ix.caution(),
             ix.rows,
             ix.cols,
             ix.rows * ix.cols,
-            ix.device.as_ref().map(|d| format!(", device \"{d}\"")).unwrap_or_default(),
+            ix.device.as_ref().filter(|d| d.chars().any(char::is_alphabetic)).map(|d| format!(", device \"{d}\"")).unwrap_or_default(),
             fmt_count(ix.sorted()),
             fmt_count(s.n_events),
             map.wells.iter().flatten().count(),
@@ -166,7 +163,9 @@ impl App {
         }
         let label = color.as_deref().map(|c| self.session.channel_label(c)).unwrap_or_else(|| "sorted events per well".into());
         let fmt = |v: f64| if color.is_some() { fmt_val(v) } else { format!("{v:.0}") };
-        let fig = map.figure(&format!("Sample {si} index sort — {label}"), fmt, false);
+        let fig = map.figure(&format!("{}: {label}", self.session.sample(si).name.trim_end_matches(".fcs")), fmt, false);
+        let mut fig = fig;
+        crate::plate::caption_cells(&mut fig, &map);
         let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 110.0, false)?, 110.0)?;
         t.push_str(&format!("Picture: the plate, one sorted cell per well, coloured by {label} ('.' in the plate table = no sorted event).\n"));
         t.push_str(&map.to_text(fmt));
@@ -214,7 +213,7 @@ mod tests {
         app.session.add_sample(s);
         let r = app.run_tool("index_sort", &j(r#"{"sample":0,"color_by":"PE-A","make_population":true}"#));
         assert!(!r.is_error, "{}", r.text);
-        assert!(r.text.contains("UNVERIFIED") && r.text.contains("8 x 12") && r.text.contains("14 event(s) of 20 carry a well"), "{}", r.text);
+        assert!(!r.text.contains("Compare a few wells") && r.text.contains("8 x 12") && r.text.contains("14 event(s) of 20 carry a well"), "{}", r.text);
         assert!(r.text.contains("B2\t13\t1013\t1300"), "{}", r.text);
         assert!(r.png.is_some());
         let wells = r.data.as_ref().unwrap().get("wells").and_then(Json::as_arr).unwrap();

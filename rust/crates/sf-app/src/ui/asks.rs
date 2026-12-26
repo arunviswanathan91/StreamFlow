@@ -513,6 +513,10 @@ impl App {
                 go = Some(k);
             }
         }
+        ui.separator();
+        for (w, on) in [(super::sheet::Work::Together, true), (super::sheet::Work::Rare, true), (super::sheet::Work::AgainstControl, self.session.samples().len() > 1), (super::sheet::Work::Candidates, gated), (super::sheet::Work::Edges, true)] {
+            self.sheet_item(ui, w, on, s, n);
+        }
         let Some(k) = go else { return };
         if s != self.ws.tree_sample {
             self.show_sample(s);

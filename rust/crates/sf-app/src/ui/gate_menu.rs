@@ -677,6 +677,9 @@ impl App {
             ui.close_menu();
             self.embed_inside(si, node);
         }
+        self.sheet_item(ui, super::sheet::Work::Sorter, node != GateTree::ROOT, si, node);
+        self.sheet_item(ui, super::sheet::Work::NameCells, true, si, node);
+        self.sheet_item(ui, super::sheet::Work::Trajectory, true, si, node);
         if ui.button("Cell cycle analysis…").clicked() {
             ui.close_menu();
             self.goto_module(Module::CellCycle, si, node);
@@ -1254,6 +1257,15 @@ impl App {
         self.carry_window(ctx);
     }
 
+    pub(super) fn groups_from_table(&mut self, p: &std::path::Path) {
+        let out = self.run_as_user("create_sample_group", &sf_core::json::Json::obj().with("path", sf_core::json::Json::Str(p.display().to_string())));
+        if out.is_error {
+            self.fail(out.text);
+        } else {
+            self.status = out.text.lines().next().unwrap_or_default().to_string();
+        }
+    }
+
     fn group_manager(&mut self, ctx: &egui::Context) {
         if !self.dlg.mgr.open {
             return;
@@ -1304,6 +1316,11 @@ impl App {
                     if ui.button("Export group…").clicked() {
                         self.gx.group = mgr.sel.clone().filter(|g| g != "" && !mgr.creating).unwrap_or_else(|| ALL_SAMPLES.to_string());
                         self.gx.open = true;
+                    }
+                    if ui.button("Groups from a table…").on_hover_text("A CSV with one row per file, the file name first. Each value of each further column becomes a group.").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Table", &["csv", "tsv", "txt"]).pick_file() {
+                            self.groups_from_table(&p);
+                        }
                     }
                     ui.add_space(6.0);
                     ui.label(RichText::new("From a keyword").size(12.0).color(theme::muted()));

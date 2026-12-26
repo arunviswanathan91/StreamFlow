@@ -383,6 +383,21 @@ mod tests {
     }
 
     #[test]
+    fn a_user_checks_the_controls_from_the_compensation_screen() {
+        use crate::ui::sheet::Work;
+        let mut a = app();
+        a.ai.headless = false;
+        a.open_sheet(Work::References, 0, vec![]);
+        a.run_sheet(Work::References, &[]);
+        let ctx = eframe::egui::Context::default();
+        while a.sheets.kept[&Work::References].answer.is_none() {
+            let _ = ctx.run(Default::default(), |c| a.show(c));
+        }
+        let o = &a.sheets.kept[&Work::References].answer.as_ref().unwrap().out;
+        assert!(!o.is_error && o.text.contains("pe alone") && !o.text.contains("sample 1 (") && o.png.is_some(), "{}", o.text);
+    }
+
+    #[test]
     fn an_agent_sees_which_control_is_wrong_and_why() {
         let mut a = app();
         let r = a.run_tool("check_compensation_references", &j(r#"{"matrix":"none"}"#));

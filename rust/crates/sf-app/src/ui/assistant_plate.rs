@@ -49,9 +49,10 @@ impl App {
             let (ix, map, notes, _) = self.index_plate(si, input, &path, colour.as_deref())?;
             let label = colour.as_deref().map(|c| self.session.channel_label(c)).unwrap_or_else(|| "sorted events per well".into());
             let fmt = |v: f64| if colour.is_none() { format!("{v:.0}") } else if v.abs() >= 100.0 { format!("{v:.0}") } else { format!("{v:.2}") };
-            let fig = map.figure(&format!("Sample {si} index sort — {label}"), fmt, false);
+            let mut fig = map.figure(&format!("Sample {si} index sort — {label}"), fmt, false);
+            crate::plate::caption_cells(&mut fig, &map);
             let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 110.0, false)?, 110.0)?;
-            let mut t = format!("Index sort of sample {si} ({}): {}-well plate, {} sorted well(s), each coloured by {label}{}. {}\n", self.session.sample(si).name, map.rows * map.cols, map.wells.iter().flatten().count(), if matches!(metric, PlateMetric::Median(_)) { " (median when a well holds several events)" } else { "" }, super::assistant_indexsort::UNVERIFIED);
+            let mut t = format!("Index sort of sample {si} ({}): {}-well plate, {} sorted well(s), each coloured by {label}{}.{}\n", self.session.sample(si).name, map.rows * map.cols, map.wells.iter().flatten().count(), if matches!(metric, PlateMetric::Median(_)) { " (median when a well holds several events)" } else { "" }, ix.caution());
             t.push_str(&map.to_text(fmt));
             for note in ix.notes.iter().chain(&notes) {
                 t.push_str(&format!("Note: {note}\n"));

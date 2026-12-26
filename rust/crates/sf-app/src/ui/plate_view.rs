@@ -221,6 +221,8 @@ impl App {
                 self.plate_save(true);
             }
         });
+        let si = self.ws.tree_sample;
+        self.sheet_button(ui, super::sheet::Work::Wells, si, &[]);
         let metric = self.plate_metric();
         let Some(m) = self.plate().cloned() else { return };
         theme::section(ui, "Wells");

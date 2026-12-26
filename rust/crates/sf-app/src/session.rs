@@ -183,6 +183,8 @@ pub struct Session {
     /// one far-off event then no longer squeezes the rest (FR-16). On by default; off shows every event. Saved with
     /// the workspace as `auto_range` ("robust" or "all").
     pub robust_range: bool,
+    /// What the user wrote about the samples: columns such as donor or day, each value by sample name.
+    pub about: Vec<(String, BTreeMap<String, String>)>,
 }
 
 /// Spillover spreading coefficients: `values[k * d + j]` is the noise SD detector `k`'s dye adds to detector `j`
@@ -230,7 +232,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, expected: BTreeMap::new(), spans: Default::default(), load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, actions: Default::default(), images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: true }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, expected: BTreeMap::new(), spans: Default::default(), load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, actions: Default::default(), images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: true, about: vec![] }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -1763,6 +1765,7 @@ impl Session {
             .with("scale_defaults", Json::Obj(self.scale_defaults.iter().map(|(c, s)| (c.clone(), Json::Str(s.to_text()))).collect()))
             .with("expected", self.expected_json(|_| true))
             .with("auto_range", Json::Str(if self.robust_range { "robust" } else { "all" }.into()))
+            .with("about_samples", Json::Arr(self.about.iter().map(|(c, v)| Json::obj().with("column", Json::Str(c.clone())).with("values", Json::Obj(v.iter().filter(|x| !x.1.trim().is_empty()).map(|(k, x)| (k.clone(), Json::Str(x.clone()))).collect()))).collect()))
     }
 
     fn gate_stats_json(&self) -> Json {
@@ -1893,6 +1896,10 @@ impl Session {
         }
         // the older "robust_range" key was saved but never read (always false, the robust range was used anyway): ignored
         self.robust_range = doc.get("auto_range").and_then(Json::as_str) != Some("all");
+        self.about = doc.get("about_samples").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(|c| {
+            let v = c.get("values")?.as_obj()?.iter().filter_map(|(k, x)| Some((k.clone(), x.as_str()?.to_string()))).collect();
+            Some((c.get("column")?.as_str()?.to_string(), v))
+        }).collect();
         self.label_offsets.clear();
         for l in doc.get("label_offsets").and_then(Json::as_arr).unwrap_or(&[]) {
             let path: Vec<String> = l.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default();

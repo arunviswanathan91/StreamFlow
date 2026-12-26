@@ -49,7 +49,7 @@ impl App {
         let mut labels = vec![String::new(); n];
         let named: Vec<(String, Vec<usize>)> = match input.get("groups") {
             Some(Json::Obj(m)) => m.iter().map(|(k, v)| Ok((k.clone(), v.as_arr().ok_or(format!("group {k}: a list of sample numbers"))?.iter().map(|x| x.as_f64().filter(|&i| i >= 0.0 && (i as usize) < n).map(|i| i as usize).ok_or(format!("group {k}: samples are numbered 0 to {}", n - 1))).collect::<R<Vec<_>>>()?))).collect::<R<_>>()?,
-            Some(Json::Arr(a)) => a.iter().filter_map(Json::as_str).map(|g| (g.to_string(), self.session.member_indices(g))).collect(),
+            Some(Json::Arr(a)) => a.iter().map(|g| self.one_group(g)).collect::<R<_>>()?,
             _ => self.session.groups.iter().map(|g| (g.name.clone(), self.session.member_indices(&g.name))).collect(),
         };
         for (g, members) in named {

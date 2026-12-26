@@ -25,7 +25,7 @@ impl App {
             "run_proliferation" => self.a_prolif(input),
             "run_apoptosis" => self.a_apop(input),
             "compare_groups" => self.a_compare(input).map(|mut o| {
-                let used: Vec<usize> = input.get("groups").and_then(Json::as_arr).into_iter().flatten().filter_map(Json::as_str).flat_map(|g| self.session.member_indices(g)).collect();
+                let used: Vec<usize> = self.parse_groups(input, 1).unwrap_or_default().into_iter().flat_map(|g| g.1).collect();
                 if let Some(w) = self.qc_mixed(&used) {
                     o.push_str(&format!("\nWarning: these files were not cleaned alike: {w}"));
                 }
@@ -490,12 +490,25 @@ impl App {
         Ok(out)
     }
 
+    /// One of a list of groups, whose order is kept (the names of an object come in alphabetical order): a sample
+    /// group's name, or {"name": .., "samples": [..]}.
+    pub(super) fn one_group(&self, g: &Json) -> R<(String, Vec<usize>)> {
+        if let Some(name) = g.as_str() {
+            return Ok((name.to_string(), self.session.member_indices(name)));
+        }
+        let n = self.session.samples().len();
+        let name = text(g, "name").ok_or("a group in a list is a sample group's name or {\"name\": .., \"samples\": [..]}")?;
+        let list = g.get("samples").and_then(Json::as_arr).ok_or(format!("group {name}: a list of sample numbers"))?;
+        let samples = list.iter().map(|x| x.as_f64().filter(|&i| i >= 0.0 && (i as usize) < n).map(|i| i as usize).ok_or(format!("group {name}: samples are numbered 0 to {}", n.saturating_sub(1)))).collect::<R<_>>()?;
+        Ok((name.to_string(), samples))
+    }
+
     /// groups: {"Control": [0, 1], "Treated": [2, 3]} or the names of sample groups; at least `min` of them.
     pub(super) fn parse_groups(&self, input: &Json, min: usize) -> R<Vec<(String, Vec<usize>)>> {
         let n = self.session.samples().len();
         let groups: Vec<(String, Vec<usize>)> = match input.get("groups") {
             Some(Json::Obj(m)) => m.iter().map(|(k, v)| Ok((k.clone(), v.as_arr().ok_or(format!("group {k}: a list of sample numbers"))?.iter().map(|x| x.as_f64().filter(|&i| i >= 0.0 && (i as usize) < n).map(|i| i as usize).ok_or(format!("group {k}: samples are numbered 0 to {}", n - 1))).collect::<R<Vec<_>>>()?))).collect::<R<_>>()?,
-            Some(Json::Arr(a)) => a.iter().filter_map(Json::as_str).map(|g| (g.to_string(), self.session.member_indices(g))).collect(),
+            Some(Json::Arr(a)) => a.iter().map(|g| self.one_group(g)).collect::<R<_>>()?,
             _ => return Err("'groups' is required: {\"name\": [sample numbers], ...} or a list of sample group names".into()),
         };
         if groups.len() < min || groups.iter().any(|(_, m)| m.is_empty()) {

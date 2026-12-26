@@ -621,6 +621,12 @@ impl App {
                 let _ = self.set_image_wall(id, false);
             }
         });
+        ui.add_space(6.0);
+        theme::section(ui, "Measure and sort");
+        let path = self.session.tree(w.sample).path(w.node).unwrap_or_default();
+        for k in [super::sheet::Work::ImageFeatures, super::sheet::Work::TrainImages, super::sheet::Work::ClassifyImages] {
+            self.sheet_button(ui, k, w.sample, &path);
+        }
         // ---- the picked event
         if let Some((si, row)) = self.img.picked.filter(|p| p.0 == w.sample) {
             ui.add_space(6.0);
@@ -631,6 +637,7 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut self.img.set_name).hint_text("Favourites").desired_width(field));
                 ui.end_row();
             });
+            self.sheet_button(ui, super::sheet::Work::SimilarCells, si, &path);
             if ui.button(format!("Add event {row} to the set")).clicked() {
                 let set = if self.img.set_name.trim().is_empty() { "Favourites".to_string() } else { self.img.set_name.trim().to_string() };
                 let e = self.session.images.sets.entry(set.clone()).or_default();
@@ -742,7 +749,7 @@ impl App {
         let d = s.channels.len();
         let all: Vec<(String, f32)> = s.channels.iter().enumerate().filter(|(_, c)| c.starts_with(imaging::IMG_PREFIX)).map(|(k, c)| (c.clone(), s.events.get(row * d + k).copied().unwrap_or(f32::NAN))).collect();
         if all.is_empty() {
-            theme::caption(ui, "No image features yet (the agent's compute_image_features adds them as Img- parameters).");
+            theme::caption(ui, "No image features yet. Measure the images, under Measure and sort, adds them as channels.");
             return;
         }
         let (c0, c1) = (names.first().cloned().unwrap_or_default(), names.get(1).or(names.first()).cloned().unwrap_or_default());

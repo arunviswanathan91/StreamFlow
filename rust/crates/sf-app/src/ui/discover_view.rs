@@ -855,6 +855,11 @@ impl App {
             }
         }
         // ---- rules (label-based discovery)
+        theme::section(ui, "Name cells");
+        let (si, inside) = (self.disc.sel.iter().position(|x| *x).unwrap_or(0), self.disc.restrict.clone());
+        for w in [super::sheet::Work::ClusterTree, super::sheet::Work::NameCells, super::sheet::Work::Trajectory] {
+            self.sheet_button(ui, w, si, &inside);
+        }
         theme::section(ui, "Marker rules");
         theme::caption(ui, "A rule is an AND of marker +/- calls against the thresholds below. It is evaluated on events, independent of clustering.");
         if let Some(input) = self.disc.input.clone() {
@@ -1141,7 +1146,7 @@ impl App {
             self.disc.by_group_open = false;
             return;
         };
-        let (groups, rows) = embed::clusters_by_group(&self.session, &input, &res);
+        let (groups, rows) = embed::clusters_by_group_in(&self.session, &input, &res, self.disc.test_groups.as_deref());
         let mut open = true;
         let (mut copy, mut copy_markers) = (false, false);
         egui::Window::new("Clusters between groups").open(&mut open).collapsible(false).resizable(true).default_width(620.0).show(ctx, |ui| {
@@ -2136,6 +2141,13 @@ impl App {
     }
 
     /// Stop waiting for a running map or clustering. The worker finishes on its own; its result is dropped.
+    /// Stop the map or the clustering that is running; what was there before stays.
+    pub(super) fn disc_stop(&mut self) {
+        if let Some(l) = self.disc_cancel_jobs() {
+            self.status = format!("Stopped {}. Nothing was changed.", l.rsplit_once(' ').map_or(l.as_str(), |x| x.0));
+        }
+    }
+
     pub(crate) fn disc_cancel_jobs(&mut self) -> Option<String> {
         let label = self.disc.job_label();
         self.disc.embed_job = None;

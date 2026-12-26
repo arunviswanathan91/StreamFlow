@@ -75,7 +75,16 @@ Notes:
   electronic noise in Assays, the spread each dye causes, and how many events to record.
 - **Analysis modules** — Statistics, Cell Cycle (Watson / Dean-Jett-Fox), Proliferation,
   Apoptosis, Stats Comparison (Mann-Whitney, Wilcoxon, Kruskal-Wallis, Dunn), Kinetic,
-  Cross-Sample and Classifier (PCA + random forest).
+  Cross-Sample, Longitudinal, 3D Scatter and Classifier (PCA + random forest).
+- **Ask a population** — right-click any population: which markers go together, whether a rare group
+  hides inside it, how many cells are positive against a control, which gates a sorter can use to
+  find it again, and what its cells are called in your own marker table.
+- **Assays** — dose-response, titration, bead arrays read off their standard curves, and beads
+  calibrated to MEF.
+- **Repeatable work** — save the whole log or a certificate that ties the results to the files, check
+  one later, and run an earlier analysis again with each answer beside the first.
+- **For people and AI agents alike** — every analysis has its place in the window, and an agent can
+  run the same ones over MCP.
 - **FMO and comparison** — FMO reference lines per channel and a compare strip showing the same
   population across every sample on shared axes.
 - **Export** — plots as PDF, SVG or PNG at a chosen DPI; a Layout editor with drag-and-drop
@@ -83,8 +92,6 @@ Notes:
   events as FCS.
 - **Interoperability** — reads FCS files, imports FlowJo `.wsp` workspaces, exports GatingML 2.0,
   and saves its own workspaces as `.sfw`.
-
-**Not built yet:** the Longitudinal, 3D Scatter and Plugins screens are placeholders.
 
 ## Repository layout
 

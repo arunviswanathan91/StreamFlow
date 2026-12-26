@@ -249,6 +249,10 @@ impl App {
                         theme::caption(ui, note);
                     }
                 });
+                let cells = app.session.selected.filter(|(s, _)| *s == si).and_then(|(s, n)| app.session.tree(s).path(n).ok()).unwrap_or_default();
+                for w in [super::sheet::Work::References, super::sheet::Work::Spill] {
+                    app.sheet_button(ui, w, si, &cells);
+                }
                 theme::section(ui, "Method");
                 ui.radio_value(&mut app.comp.non_negative, false, "Standard (matrix inverse)");
                 ui.radio_value(&mut app.comp.non_negative, true, "Non-negative least squares");
