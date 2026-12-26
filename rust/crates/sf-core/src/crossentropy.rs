@@ -265,6 +265,9 @@ pub fn complete_linkage(dist: &[f64], k: usize) -> Result<Vec<Merge>, String> {
     if dist.len() != k * k {
         return Err("distance matrix must be k x k".into());
     }
+    if dist.iter().any(|v| v.is_nan()) {
+        return Err("a distance is not a number".into());
+    }
     // active clusters: (id, member leaves)
     let mut active: Vec<(usize, Vec<usize>)> = (0..k).map(|i| (i, vec![i])).collect();
     let mut merges = Vec::new();
@@ -449,7 +452,7 @@ pub fn permanova(dist: &[f64], n: usize, group: &[usize], permutations: usize, s
         for i in (1..n).rev() {
             perm.swap(i, rng.below(i + 1));
         }
-        if pseudo_f(dist, n, &perm, g).is_some_and(|(f, _)| f >= f_obs * (1.0 - 1e-12)) {
+        if pseudo_f(dist, n, &perm, g).is_some_and(|(f, _)| f >= f_obs - f_obs.abs() * 1e-12) {
             at_least += 1;
         }
     }

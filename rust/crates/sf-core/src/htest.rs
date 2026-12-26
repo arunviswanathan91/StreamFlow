@@ -142,19 +142,24 @@ pub fn stars(p: f64) -> &'static str {
 /// the coefficients of the Gaussian binomial `prod_{i=1..m} (1 - q^(n+i)) / (1 - q^i)`.
 pub(crate) fn mwu_counts(m: usize, n: usize) -> Vec<f64> {
     let deg = m * n;
-    let mut p = vec![0.0; deg + 1];
-    p[0] = 1.0;
+    // whole numbers: in floating point the subtractions lose every digit once one sample is much the larger, and gave
+    // negative counts. They wrap, so an intermediate may pass 2^128; the counts themselves stay far below it.
+    let mut p = vec![0i128; deg + 1];
+    p[0] = 1;
     for i in 1..=m {
         let s = n + i;
         for k in (s..=deg).rev() {
-            p[k] -= p[k - s];
+            p[k] = p[k].wrapping_sub(p[k - s]);
         }
         for k in i..=deg {
-            p[k] += p[k - i];
+            p[k] = p[k].wrapping_add(p[k - i]);
         }
     }
-    p
+    p.into_iter().map(|c| c as f64).collect()
 }
+
+/// The larger sample up to which the exact Mann-Whitney distribution is used.
+const MWU_EXACT_MAX: usize = 20_000;
 
 /// Two-sided Mann-Whitney U test (`scipy.stats.mannwhitneyu(x, y, alternative="two-sided")`, method auto).
 pub fn mann_whitney_u(x: &[f64], y: &[f64]) -> Result<TestResult, String> {
@@ -171,7 +176,7 @@ pub fn mann_whitney_u(x: &[f64], y: &[f64]) -> Result<TestResult, String> {
     let u1 = r1 - n1 * (n1 + 1.0) / 2.0;
     let u2 = n1 * n2 - u1;
     let has_ties = ties.iter().any(|&t| t > 1.0);
-    let exact = !(x.len() > 8 && y.len() > 8) && !has_ties;
+    let exact = !(x.len() > 8 && y.len() > 8) && !has_ties && x.len().max(y.len()) <= MWU_EXACT_MAX;
     if exact {
         let (m, n) = (x.len().min(y.len()), x.len().max(y.len()));
         let counts = mwu_counts(m, n);

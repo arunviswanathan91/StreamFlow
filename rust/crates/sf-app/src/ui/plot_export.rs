@@ -196,7 +196,7 @@ impl Settings {
 
     /// The figure changes with these only (not with the file format or resolution).
     fn figure_key(&self) -> String {
-        format!("{:?}|{:?}|{:?}|{}{}{}{}|{:?}", self.width_pt.to_bits(), self.height_pt.to_bits(), self.style, self.gates, self.fmo, self.titles, self.footer, ())
+        format!("{:?}|{:?}|{:?}|{}{}{}{}|{:?}", self.width_pt.to_bits(), self.height_pt.to_bits(), self.style, self.gates, self.fmo, self.titles, self.footer, self.text)
     }
 }
 

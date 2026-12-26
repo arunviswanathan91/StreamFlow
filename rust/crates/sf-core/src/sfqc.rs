@@ -429,7 +429,8 @@ pub fn clean(time: Option<&[f64]>, channels: &[Channel], opt: &Options) -> Resul
     let scl: Vec<f64> = channels.iter().map(|c| (1.4826 * stats::mad(c.values)).max(s_floor)).collect();
     let row = |i: usize, out: &mut [f64]| {
         for (j, c) in channels.iter().enumerate() {
-            out[j] = (c.values[i] - loc[j]) / scl[j];
+            let z = (c.values[i] - loc[j]) / scl[j];
+            out[j] = if z.is_finite() { z } else { 0.0 }; // a missing value counts as typical
         }
     };
     let mut rng = Rng::new(opt.seed);
@@ -718,6 +719,9 @@ pub fn clean(time: Option<&[f64]>, channels: &[Channel], opt: &Options) -> Resul
             .map(|i| {
                 sc.iter().zip(&cuts).fold(0, |acc, (&c, q)| {
                     let v = channels[c].values[i];
+                    if acc == usize::MAX || !v.is_finite() {
+                        return usize::MAX; // no scatter value: in no stratum
+                    }
                     acc * 3 + if v < q[0] { 0 } else if v < q[1] { 1 } else { 2 }
                 })
             })
@@ -734,7 +738,7 @@ pub fn clean(time: Option<&[f64]>, channels: &[Channel], opt: &Options) -> Resul
                 buf.iter_mut().for_each(|v| v.clear());
                 for i in start[b]..start[b + 1] {
                     let v = ch.values[i];
-                    if v.is_finite() && (ok(c, v)) {
+                    if stratum[i] != usize::MAX && v.is_finite() && (ok(c, v)) {
                         buf[stratum[i]].push(v.sinh());
                     }
                 }

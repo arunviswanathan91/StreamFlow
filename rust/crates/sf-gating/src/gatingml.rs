@@ -43,25 +43,52 @@ fn dim(out: &mut String, chan: &str, bounds: Option<(f64, f64)>) {
     let _ = writeln!(out, "<data-type:fcs-dimension data-type:name=\"{}\"/></gating:dimension>", escape(chan));
 }
 
+/// `name` as an XML id (letters, digits, `-`, `_`, `.`, not starting with a digit), which is what GatingML asks of one:
+/// `CD3+` becomes `CD3pos`, `Single cells` `Single_cells`.
+fn xml_id(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        match c {
+            '+' => out.push_str("pos"),
+            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') => out.push(c),
+            _ => out.push('_'),
+        }
+    }
+    if !out.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// The population's own name, for a gate whose id cannot hold it.
+fn name_xml(out: &mut String, id: &str, name: &str) {
+    if id != name {
+        let _ = writeln!(out, "  <data-type:custom_info><streamflow:population xmlns:streamflow=\"https://arunviswanathan91.github.io/streamflow/\" name=\"{}\"/></data-type:custom_info>", escape(name));
+    }
+}
+
 fn rng(v: &[f64]) -> (f64, f64) {
     (v.iter().cloned().fold(f64::INFINITY, f64::min), v.iter().cloned().fold(f64::NEG_INFINITY, f64::max))
 }
 
-fn gate_xml(out: &mut String, id: &str, parent: Option<&str>, g: &Gate) -> Result<(), String> {
+fn gate_xml(out: &mut String, id: &str, name: &str, parent: Option<&str>, g: &Gate) -> Result<(), String> {
     let pa = parent.map(|p| format!(" gating:parent_id=\"{}\"", escape(p))).unwrap_or_default();
     let y = || g.y_chan.as_deref().ok_or_else(|| "two-parameter gate without a y channel".to_string());
     match &g.kind {
         GateKind::Rectangle => {
             let _ = writeln!(out, "<gating:RectangleGate gating:id=\"{}\"{pa}>", escape(id));
+            name_xml(out, id, name);
             dim(out, &g.x_chan, Some(rng(&g.xs)));
             dim(out, y()?, Some(rng(&g.ys)));
         }
         GateKind::Interval => {
             let _ = writeln!(out, "<gating:RectangleGate gating:id=\"{}\"{pa}>", escape(id));
+            name_xml(out, id, name);
             dim(out, &g.x_chan, Some(rng(&g.xs)));
         }
         GateKind::Polygon => {
             let _ = writeln!(out, "<gating:PolygonGate gating:id=\"{}\"{pa}>", escape(id));
+            name_xml(out, id, name);
             dim(out, &g.x_chan, None);
             dim(out, y()?, None);
             for (x, yv) in g.xs.iter().zip(&g.ys) {
@@ -72,11 +99,15 @@ fn gate_xml(out: &mut String, id: &str, parent: Option<&str>, g: &Gate) -> Resul
         }
         GateKind::Ellipse => {
             let _ = writeln!(out, "<gating:EllipsoidGate gating:id=\"{}\"{pa}>", escape(id));
+            name_xml(out, id, name);
             dim(out, &g.x_chan, None);
             dim(out, y()?, None);
             let (x0, x1) = rng(&g.xs);
             let (y0, y1) = rng(&g.ys);
             let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0);
+            if !(rx > 0.0 && ry > 0.0) {
+                return Err("the ellipse has no width or no height".into());
+            }
             // Sigma = R diag(rx^2, ry^2) R^T with R the CCW rotation by `angle`; Mahalanobis distance <= 1
             let (c, s) = (g.angle.cos(), g.angle.sin());
             let (a, b, d) = (c * c * rx * rx + s * s * ry * ry, c * s * (rx * rx - ry * ry), s * s * rx * rx + c * c * ry * ry);
@@ -117,7 +148,10 @@ fn bool_xml(out: &mut String, e: &BoolExpr, ids: &HashMap<NodeId, String>) -> Re
     match e {
         BoolExpr::And(v) | BoolExpr::Or(v) => {
             let tag = if matches!(e, BoolExpr::And(_)) { "and" } else { "or" };
-            let ops: Vec<String> = v.iter().map(|x| operand(x, ids)).collect::<Result<_, _>>()?;
+            let mut ops: Vec<String> = v.iter().map(|x| operand(x, ids)).collect::<Result<_, _>>()?;
+            if let [one] = ops.as_slice() {
+                ops.push(one.clone()); // GatingML asks for two operands; the same one twice changes nothing
+            }
             let _ = writeln!(out, " <gating:{tag}>\n{}</gating:{tag}>", ops.concat());
         }
         BoolExpr::Not(x) => match &**x {
@@ -133,19 +167,24 @@ fn bool_xml(out: &mut String, e: &BoolExpr, ids: &HashMap<NodeId, String>) -> Re
 
 pub fn to_gatingml(tree: &GateTree, meta: &HashMap<NodeId, NodeMeta>) -> Export {
     let order = tree.self_and_descendants(GateTree::ROOT).expect("root exists");
-    // file ids: the population name when it is unique in the whole tree, else name + node number
-    let mut seen: HashMap<&str, usize> = HashMap::new();
+    // file ids: the population name as an XML id when that is unique in the whole tree, else with the node number
+    let mut seen: HashMap<String, usize> = HashMap::new();
     for &n in order.iter().skip(1) {
-        *seen.entry(tree.name(n).unwrap()).or_default() += 1;
+        *seen.entry(xml_id(tree.name(n).unwrap())).or_default() += 1;
     }
-    let file_id = |n: NodeId| {
-        let name = tree.name(n).unwrap();
-        if seen[name] == 1 {
-            name.to_string()
-        } else {
-            format!("{name} [{n}]")
+    let mut file_ids: HashMap<NodeId, String> = HashMap::new();
+    for &n in order.iter().skip(1) {
+        let mut id = xml_id(tree.name(n).unwrap());
+        if seen[&id] > 1 {
+            id = format!("{id}-{n}");
+            while seen.contains_key(&id) {
+                id.push('_');
+            }
+            seen.insert(id.clone(), 1);
         }
-    };
+        file_ids.insert(n, id);
+    }
+    let file_id = |n: NodeId| file_ids[&n].clone();
 
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gating:Gating-ML xmlns:gating=\"http://www.isac-net.org/std/Gating-ML/v2.0/gating\" xmlns:data-type=\"http://www.isac-net.org/std/Gating-ML/v2.0/datatypes\">\n",
@@ -202,7 +241,7 @@ pub fn to_gatingml(tree: &GateTree, meta: &HashMap<NodeId, NodeMeta>) -> Export 
                 let id = file_id(n);
                 let pid = if parent == GateTree::ROOT { None } else { ids.get(&parent).cloned() };
                 let mut block = String::new();
-                match gate_xml(&mut block, &id, pid.as_deref(), g) {
+                match gate_xml(&mut block, &id, tree.name(n).unwrap(), pid.as_deref(), g) {
                     Ok(()) => {
                         if matches!(g.kind, GateKind::Rectangle | GateKind::Interval) && g.edges == EdgeRule::Inclusive {
                             warnings.push(format!("'{label}': inclusive upper edge — GatingML readers treat rectangle edges as half-open, so events exactly on the maximum may differ"));
@@ -219,24 +258,40 @@ pub fn to_gatingml(tree: &GateTree, meta: &HashMap<NodeId, NodeMeta>) -> Export 
             }
         }
     }
-    for n in pending_bool {
-        let label = tree.path(n).unwrap().join(" > ");
-        let NodeKind::Boolean(expr) = tree.kind(n).unwrap() else { unreachable!() };
-        if tree.parent(n).unwrap() != Some(GateTree::ROOT) {
-            warnings.push(format!("'{label}': not exported — GatingML Boolean gates cannot sit under a parent population"));
-            continue;
+    pending_bool.retain(|&n| {
+        let top = tree.parent(n).unwrap() == Some(GateTree::ROOT);
+        if !top {
+            warnings.push(format!("'{}': not exported — GatingML Boolean gates cannot sit under a parent population", tree.path(n).unwrap().join(" > ")));
         }
-        let id = file_id(n);
-        let mut block = format!("<gating:BooleanGate gating:id=\"{}\">\n", escape(&id));
-        match bool_xml(&mut block, expr, &ids) {
-            Ok(()) => {
-                // a top-level Not/Ref is not a valid BooleanGate body in GatingML (needs and/or/not as the operator)
-                block.push_str("</gating:BooleanGate>\n");
-                out.push_str(&block);
-                ids.insert(n, id.clone());
-                exported.push((id, tree.path(n).unwrap()));
+        top
+    });
+    // a Boolean may combine another one that comes later in the tree: go round until nothing more can be written
+    while !pending_bool.is_empty() {
+        let before = pending_bool.len();
+        let mut why = Vec::new();
+        pending_bool.retain(|&n| {
+            let NodeKind::Boolean(expr) = tree.kind(n).unwrap() else { unreachable!() };
+            let id = file_id(n);
+            let mut block = format!("<gating:BooleanGate gating:id=\"{}\">\n", escape(&id));
+            name_xml(&mut block, &id, tree.name(n).unwrap());
+            match bool_xml(&mut block, expr, &ids) {
+                Ok(()) => {
+                    // a top-level Not/Ref is not a valid BooleanGate body in GatingML (needs and/or/not as the operator)
+                    block.push_str("</gating:BooleanGate>\n");
+                    out.push_str(&block);
+                    ids.insert(n, id.clone());
+                    exported.push((id, tree.path(n).unwrap()));
+                    false
+                }
+                Err(e) => {
+                    why.push(format!("'{}': not exported — {e}", tree.path(n).unwrap().join(" > ")));
+                    true
+                }
             }
-            Err(e) => warnings.push(format!("'{label}': not exported — {e}")),
+        });
+        if pending_bool.len() == before {
+            warnings.extend(why);
+            break;
         }
     }
     out.push_str("</gating:Gating-ML>\n");

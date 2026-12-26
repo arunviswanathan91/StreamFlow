@@ -105,8 +105,9 @@ pub fn trimap(data: &[f64], n: usize, d: usize, p: &TrimapParams) -> Result<Trim
     if data.iter().any(|v| !v.is_finite()) {
         return Err("TriMap input contains non-finite values".into());
     }
-    if p.n_inliers + 2 >= n {
-        return Err(format!("TriMap needs more than {} events ({n} given)", p.n_inliers + 2));
+    // the distances are scaled by the 4th to 6th nearest events, so there must be that many
+    if p.n_inliers + 2 >= n || n < 7 {
+        return Err(format!("TriMap needs more than {} events ({n} given)", (p.n_inliers + 2).max(6)));
     }
     // the reference's scaling: shift to 0, divide by the largest value, centre each column
     let mut x = data.to_vec();
@@ -133,7 +134,7 @@ pub fn trimap(data: &[f64], n: usize, d: usize, p: &TrimapParams) -> Result<Trim
     for i in 0..n {
         order.clear();
         order.extend((0..extra).map(|t| (scaled(i, nb[i * extra + t] as usize, dist[i * extra + t].powi(2)), nb[i * extra + t])));
-        order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)));
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         for j in 0..p.n_inliers {
             let (dij, sim) = order[j];
             for _ in 0..p.n_outliers {

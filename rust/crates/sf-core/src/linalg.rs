@@ -34,6 +34,9 @@ pub fn invert(a: &[f64], n: usize) -> Result<Vec<f64>, LinAlgError> {
     if a.len() != n * n {
         return Err(LinAlgError::Shape(format!("expected {n}x{n} = {} values, got {}", n * n, a.len())));
     }
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(LinAlgError::Singular { pivot: f64::NAN, scale: f64::NAN });
+    }
     let scale = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let mut m = a.to_vec();
     let mut inv = vec![0.0; n * n];
@@ -84,6 +87,9 @@ pub fn invert(a: &[f64], n: usize) -> Result<Vec<f64>, LinAlgError> {
 pub fn solve(a: &[f64], n: usize, b: &[f64], k: usize) -> Result<Vec<f64>, LinAlgError> {
     if a.len() != n * n || b.len() != n * k {
         return Err(LinAlgError::Shape(format!("solve needs A {n}x{n} and B {n}x{k}")));
+    }
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(LinAlgError::Singular { pivot: f64::NAN, scale: f64::NAN });
     }
     let scale = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let tol = scale * n as f64 * f64::EPSILON;
@@ -280,6 +286,9 @@ pub fn lstsq(a: &[f64], m: usize, n: usize, b: &[f64]) -> Result<Vec<f64>, LinAl
     if a.len() != m * n || b.len() != m || m < n {
         return Err(LinAlgError::Shape(format!("lstsq needs A {m}x{n} with m >= n and b of length {m}")));
     }
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(LinAlgError::Singular { pivot: f64::NAN, scale: f64::NAN });
+    }
     let mut r = a.to_vec();
     let mut qtb = b.to_vec();
     let scale = a.iter().fold(0.0f64, |s, v| s.max(v.abs()));
@@ -326,6 +335,19 @@ pub fn nnls(a: &[f64], m: usize, n: usize, b: &[f64]) -> Result<Vec<f64>, LinAlg
     if a.len() != m * n || b.len() != m {
         return Err(LinAlgError::Shape(format!("nnls needs A {m}x{n} and b of length {m}")));
     }
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(LinAlgError::Singular { pivot: f64::NAN, scale: f64::NAN });
+    }
+    if b.iter().any(|v| !v.is_finite()) {
+        return Ok(vec![f64::NAN; n]); // no answer for a right side that holds no number
+    }
+    // solved for b scaled to 1 and scaled back, so the stopping tolerance fits any size of signal
+    let size = b.iter().fold(0.0f64, |s, v| s.max(v.abs()));
+    if size == 0.0 {
+        return Ok(vec![0.0; n]);
+    }
+    let scaled: Vec<f64> = b.iter().map(|v| v / size).collect();
+    let b = &scaled[..];
     let at = transpose(a, m, n);
     let col_norm1 = (0..n).map(|j| (0..m).map(|i| a[i * n + j].abs()).sum::<f64>()).fold(0.0f64, f64::max);
     let tol = 10.0 * f64::EPSILON * m.max(n) as f64 * col_norm1;
@@ -345,35 +367,52 @@ pub fn nnls(a: &[f64], m: usize, n: usize, b: &[f64]) -> Result<Vec<f64>, LinAlg
         }
         Ok(full)
     };
+    // variables whose own solution came out at or below 0 the moment they were let in (rounding): left out until the
+    // fit moves
+    let mut blocked = vec![false; n];
     for _ in 0..(3 * n + 10) {
+        if passive.iter().filter(|p| **p).count() >= m {
+            break; // as many variables as equations: the fit is exact
+        }
         let w = gradient(&x);
-        let cand = (0..n).filter(|&j| !passive[j]).max_by(|&p, &q| w[p].total_cmp(&w[q]));
+        let cand = (0..n).filter(|&j| !passive[j] && !blocked[j]).max_by(|&p, &q| w[p].total_cmp(&w[q]));
         match cand {
-            Some(t) if w[t] > tol => passive[t] = true,
+            Some(t) if w[t] > tol => {
+                passive[t] = true;
+                if solve_passive(&passive)?[t] <= 0.0 {
+                    passive[t] = false;
+                    blocked[t] = true;
+                    continue;
+                }
+                blocked.fill(false);
+            }
             _ => break,
         }
-        loop {
+        // every round takes at least one variable out, so this ends
+        while passive.iter().any(|p| *p) {
             let s = solve_passive(&passive)?;
             if (0..n).filter(|&j| passive[j]).all(|j| s[j] > 0.0) {
                 x = s;
                 break;
             }
-            let mut alpha = f64::INFINITY;
-            for j in (0..n).filter(|&j| passive[j] && s[j] <= 0.0) {
-                alpha = alpha.min(x[j] / (x[j] - s[j]));
+            // the first variable to reach 0 on the way from x to s (x = s = 0: there already)
+            let step = |j: usize| if x[j] > 0.0 { x[j] / (x[j] - s[j]) } else { 0.0 };
+            let (first, alpha) = (0..n).filter(|&j| passive[j] && s[j] <= 0.0).map(|j| (j, step(j))).fold((usize::MAX, f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+            if first == usize::MAX {
+                return Err(LinAlgError::Singular { pivot: f64::NAN, scale: size });
             }
             for j in 0..n {
                 x[j] += alpha * (s[j] - x[j]);
             }
             for j in 0..n {
-                if passive[j] && x[j].abs() <= tol {
+                if passive[j] && (j == first || x[j].abs() <= tol) {
                     passive[j] = false;
                     x[j] = 0.0;
                 }
             }
         }
     }
-    Ok(x)
+    Ok(x.into_iter().map(|v| v * size).collect())
 }
 
 #[cfg(test)]

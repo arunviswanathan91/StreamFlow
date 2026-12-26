@@ -47,8 +47,29 @@ pub fn new_token() -> String {
 
 /// Write the file whole or not at all: a temporary file beside it, renamed over it.
 pub(crate) fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    write_by_rename(path, text, false)
+}
+
+/// [`write_atomic`] for a file that holds a key: only this user may read it (Mac and Linux; on Windows the user folder
+/// already sees to that).
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    write_by_rename(path, text, true)
+}
+
+fn write_by_rename(path: &std::path::Path, text: &str, private: bool) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, text)?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    std::io::Write::write_all(&mut o.open(&tmp)?, text.as_bytes()).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -93,7 +114,7 @@ impl Server {
         if let Some(dir) = &dir {
             let _ = std::fs::create_dir_all(dir);
             let doc = Json::obj().with("port", Json::num(port as f64)).with("token", Json::Str(token.clone())).with("pid", Json::num(std::process::id() as f64));
-            write_atomic(&dir.join(FILE), &doc.write()).map_err(|e| format!("cannot write {}: {e}", dir.join(FILE).display()))?;
+            write_private(&dir.join(FILE), &doc.write()).map_err(|e| format!("cannot write {}: {e}", dir.join(FILE).display()))?;
         }
         let stop = Arc::new(AtomicBool::new(false));
         let (st, tok) = (stop.clone(), token.clone());
@@ -153,7 +174,7 @@ impl Server {
             if mine {
                 match &self.previous {
                     Some(prev) if still_listening(prev) => {
-                        let _ = write_atomic(&p, prev);
+                        let _ = write_private(&p, prev);
                     }
                     _ => {
                         let _ = std::fs::remove_file(p);
@@ -321,7 +342,7 @@ impl Client {
     fn published(&self) -> Result<Link, LinkError> {
         let text = std::fs::read_to_string(self.dir.join(FILE)).map_err(|_| LinkError::NotReached(NOT_OPEN.into()))?;
         let doc = Json::parse(&text).map_err(|e| LinkError::NotReached(format!("bad {FILE}: {e}")))?;
-        let port = doc.get("port").and_then(Json::as_f64).ok_or(LinkError::NotReached(format!("bad {FILE}")))? as u16;
+        let port = doc.get("port").and_then(Json::as_f64).filter(|p| (1.0..=65535.0).contains(p)).ok_or(LinkError::NotReached(format!("bad {FILE}")))? as u16;
         let token = doc.get("token").and_then(Json::as_str).ok_or(LinkError::NotReached(format!("bad {FILE}")))?.to_string();
         let pid = doc.get("pid").and_then(Json::as_f64).unwrap_or(0.0) as u32;
         Ok(Link { port, token, pid })

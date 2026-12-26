@@ -120,12 +120,11 @@ pub fn fit_binomial_glmm(y: &[f64], n: &[f64], x: &[f64], p: usize, group_of: &[
     if (0..m).any(|i| !(n[i] > 0.0) || y[i] < 0.0 || y[i] > n[i] || !y[i].is_finite()) {
         return Err("every count must be between 0 and its total, and every total positive".into());
     }
-    let ng = group_of.iter().copied().max().map_or(0, |g| g + 1);
-    let mut groups = vec![Vec::new(); ng];
+    let mut by: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
     for (i, &g) in group_of.iter().enumerate() {
-        groups[g].push(i);
+        by.entry(g).or_default().push(i);
     }
-    groups.retain(|g| !g.is_empty());
+    let groups: Vec<Vec<usize>> = by.into_values().collect();
     let consts: f64 = (0..m).map(|i| ln_choose(n[i], y[i])).sum();
     let prob = Problem { y, n, x, p, groups, nodes: gauss_hermite(25), consts };
     // start: intercept at the pooled log odds, the rest 0, sigma 0.5
@@ -150,6 +149,8 @@ pub fn fit_binomial_glmm(y: &[f64], n: &[f64], x: &[f64], p: usize, group_of: &[
     let mut g: Vec<f64> = prob.grad(&theta).iter().map(|v| -v).collect();
     let mut hinv: Vec<f64> = (0..k * k).map(|i| if i % (k + 1) == 0 { 1.0 } else { 0.0 }).collect();
     let mut converged = false;
+    // the largest slope that still counts: at its floor, ln sigma is held against a likelihood that wants it lower
+    let slope_left = |t: &[f64], g: &[f64]| (0..k).filter(|&j| !(j == p && t[p] <= LN_SIGMA_MIN && g[p] > 0.0)).map(|j| g[j].abs()).fold(0.0, f64::max);
     for _ in 0..300 {
         let dir: Vec<f64> = (0..k).map(|a| -(0..k).map(|b| hinv[a * k + b] * g[b]).sum::<f64>()).collect();
         let slope: f64 = dir.iter().zip(&g).map(|(d, gg)| d * gg).sum();
@@ -168,7 +169,7 @@ pub fn fit_binomial_glmm(y: &[f64], n: &[f64], x: &[f64], p: usize, group_of: &[
             step *= 0.5;
         }
         if !(fn_ <= fx) {
-            converged = g.iter().map(|v| v.abs()).fold(0.0, f64::max) < 1e-3;
+            converged = slope_left(&theta, &g) < 1e-3;
             break;
         }
         let gn: Vec<f64> = prob.grad(&next).iter().map(|v| -v).collect();
@@ -179,7 +180,7 @@ pub fn fit_binomial_glmm(y: &[f64], n: &[f64], x: &[f64], p: usize, group_of: &[
         theta = next;
         fx = fn_;
         g = gn;
-        if small || g.iter().map(|v| v.abs()).fold(0.0, f64::max) < 1e-6 {
+        if small || slope_left(&theta, &g) < 1e-6 {
             converged = true;
             break;
         }
@@ -193,10 +194,12 @@ pub fn fit_binomial_glmm(y: &[f64], n: &[f64], x: &[f64], p: usize, group_of: &[
             }
         }
     }
-    // Wald SEs of beta from the numerical Hessian (sigma at its estimate, or at the floor)
-    let mut hess = vec![0.0; p * p];
-    for a in 0..p {
-        for b in a..p {
+    // Wald SEs of beta from the numerical Hessian over beta and ln sigma together, so the uncertainty of sigma is in them
+    // (with sigma at its floor, over beta alone)
+    let q = if theta[p] > LN_SIGMA_MIN + 1.0 { p + 1 } else { p };
+    let mut hess = vec![0.0; q * q];
+    for a in 0..q {
+        for b in a..q {
             let (ha, hb) = (1e-4 * theta[a].abs().max(1.0), 1e-4 * theta[b].abs().max(1.0));
             let at = |da: f64, db: f64| {
                 let mut t = theta.clone();
@@ -205,19 +208,22 @@ pub fn fit_binomial_glmm(y: &[f64], n: &[f64], x: &[f64], p: usize, group_of: &[
                 prob.loglik(&t)
             };
             let v = (at(ha, hb) - at(ha, -hb) - at(-ha, hb) + at(-ha, -hb)) / (4.0 * ha * hb);
-            hess[a * p + b] = -v;
-            hess[b * p + a] = -v;
+            hess[a * q + b] = -v;
+            hess[b * q + a] = -v;
         }
     }
-    let cov = invert(&hess, p).map_err(|_| "the information matrix is singular (a coefficient is not identifiable)".to_string())?;
+    let cov = invert(&hess, q).map_err(|_| "the information matrix is singular (a coefficient is not identifiable)".to_string())?;
     // a variance at or below 0 is no variance: the coefficient cannot be told from these data (not "known exactly")
-    let se: Vec<f64> = (0..p).map(|j| if cov[j * p + j] > 0.0 { cov[j * p + j].sqrt() } else { f64::NAN }).collect();
+    let se: Vec<f64> = (0..p).map(|j| if cov[j * q + j] > 0.0 { cov[j * q + j].sqrt() } else { f64::NAN }).collect();
     let converged = converged && se.iter().all(|v| v.is_finite());
     Ok(GlmmFit { beta: theta[..p].to_vec(), se, sigma: theta[p].max(LN_SIGMA_MIN).exp(), loglik: -fx, converged })
 }
 
 /// Likelihood-ratio test of dropping column `drop` from `x`: `(statistic, p)` on 1 df, and the full fit.
 pub fn glmm_lrt(y: &[f64], n: &[f64], x: &[f64], p: usize, group_of: &[usize], drop: usize) -> Result<(f64, f64, GlmmFit), String> {
+    if drop >= p || p < 2 {
+        return Err(format!("there is no column {drop} to drop from {p} (one must stay)"));
+    }
     let mut full = fit_binomial_glmm(y, n, x, p, group_of)?;
     let xr: Vec<f64> = (0..y.len()).flat_map(|i| (0..p).filter(|&j| j != drop).map(move |j| x[i * p + j])).collect();
     let red = fit_binomial_glmm(y, n, &xr, p - 1, group_of)?;

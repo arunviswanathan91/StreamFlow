@@ -62,18 +62,25 @@ fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
 
 /// `(I_x(a, b), 1 - I_x(a, b))`, each computed without cancellation.
 fn beta_inc_pair(a: f64, b: f64, x: f64) -> (f64, f64) {
+    beta_inc_xy(a, b, x, 1.0 - x)
+}
+
+/// [`beta_inc_pair`] with `y = 1 - x` given, for callers that know it more exactly than `1 - x` can say.
+fn beta_inc_xy(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
     if x <= 0.0 {
         return (0.0, 1.0);
     }
-    if x >= 1.0 {
+    if y <= 0.0 {
         return (1.0, 0.0);
     }
-    let ln_front = a * x.ln() + b * (1.0 - x).ln() - ln_beta(a, b);
+    let ln_x = if y < 0.5 { (-y).ln_1p() } else { x.ln() };
+    let ln_y = if x < 0.5 { (-x).ln_1p() } else { y.ln() };
+    let ln_front = a * ln_x + b * ln_y - ln_beta(a, b);
     if x < (a + 1.0) / (a + b + 2.0) {
         let lo = (ln_front.exp() * beta_cf(a, b, x) / a).clamp(0.0, 1.0);
         (lo, 1.0 - lo)
     } else {
-        let hi = (ln_front.exp() * beta_cf(b, a, 1.0 - x) / b).clamp(0.0, 1.0);
+        let hi = (ln_front.exp() * beta_cf(b, a, y) / b).clamp(0.0, 1.0);
         (1.0 - hi, hi)
     }
 }
@@ -92,6 +99,9 @@ pub fn beta_inc_c(a: f64, b: f64, x: f64) -> f64 {
 pub fn gamma_pq(a: f64, x: f64) -> (f64, f64) {
     if x <= 0.0 {
         return (0.0, 1.0);
+    }
+    if x == f64::INFINITY {
+        return (1.0, 0.0);
     }
     let ln_pref = -x + a * x.ln() - ln_gamma(a);
     if x < a + 1.0 {
@@ -146,8 +156,15 @@ pub fn t_sf(t: f64, df: f64) -> f64 {
     if t.is_infinite() {
         return if t > 0.0 { 0.0 } else { 1.0 };
     }
-    let x = df / (df + t * t);
-    let tail = 0.5 * beta_inc(df / 2.0, 0.5, x); // P(|T| > |t|) / 2
+    let tail = if df > 1e6 {
+        // practically normal: t is moved to its normal score (off by about 1/df^2), where the beta function would lose
+        // its digits
+        let z = t * (1.0 - 0.25 / df) / (1.0 + t * t / (2.0 * df)).sqrt();
+        0.5 * chi2_sf(z * z, 1.0)
+    } else {
+        let den = df + t * t;
+        0.5 * beta_inc_xy(df / 2.0, 0.5, df / den, t * t / den).0 // P(|T| > |t|) / 2
+    };
     if t >= 0.0 {
         tail
     } else {
@@ -176,8 +193,14 @@ pub fn t_ppf(p: f64, df: f64) -> f64 {
     }
     // |t| solves I_{df/(df+t^2)}(df/2, 1/2) = 2 min(p, 1-p)
     let tail = 2.0 * p.min(1.0 - p);
-    let x = beta_inv(tail, df / 2.0, 0.5);
-    let t = (df * (1.0 - x) / x).sqrt();
+    let t = if tail > 0.5 {
+        // near the middle x is close to 1: solve for 1 - x instead
+        let y = beta_inv((1.0 - 2.0 * p).abs(), 0.5, df / 2.0);
+        (df * y / (1.0 - y)).sqrt()
+    } else {
+        let x = beta_inv(tail, df / 2.0, 0.5);
+        (df * (1.0 - x) / x).sqrt()
+    };
     if p < 0.5 {
         -t
     } else {
@@ -206,7 +229,11 @@ pub fn f_sf(f: f64, d1: f64, d2: f64) -> f64 {
     if f.is_infinite() {
         return 0.0;
     }
-    beta_inc(d2 / 2.0, d1 / 2.0, d2 / (d2 + d1 * f))
+    if d2 > 1e9 {
+        return chi2_sf(d1 * f, d1); // its limit
+    }
+    let den = d2 + d1 * f;
+    beta_inc_xy(d2 / 2.0, d1 / 2.0, d2 / den, d1 * f / den).0
 }
 
 /// `P(X <= x)` for chi-square with `k` degrees of freedom.
@@ -245,7 +272,7 @@ pub fn chi2_ppf(p: f64, k: f64) -> f64 {
 
 /// Inverse of the regularised incomplete beta: the `x` with `I_x(a, b) = p`.
 pub fn beta_inv(p: f64, a: f64, b: f64) -> f64 {
-    if !(0.0..=1.0).contains(&p) {
+    if !(0.0..=1.0).contains(&p) || !(a > 0.0 && b > 0.0) {
         return f64::NAN;
     }
     if p == 0.0 {
@@ -292,8 +319,8 @@ pub fn norm_ppf(p: f64) -> f64 {
         return 0.0;
     }
     let tail = 2.0 * p.min(1.0 - p);
-    let z = chi2_ppf(1.0 - tail, 1.0).sqrt();
-    let z = if tail < 0.5 { z } else { gamma_inv_upper_sqrt(tail) };
+    // a small tail is solved on the tail itself: 1 - tail would round to 1
+    let z = if tail < 0.5 { gamma_inv_upper_sqrt(tail) } else { chi2_ppf(1.0 - tail, 1.0).sqrt() };
     if p < 0.5 {
         -z
     } else {

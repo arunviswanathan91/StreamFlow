@@ -112,7 +112,7 @@ impl Fcs {
     /// - `FCS-R3` the file ends inside the DATA segment (an interrupted write): the complete events are kept.
     /// - `FCS-R4` two parameters share a `$PnN` name: the later ones get `_2`, `_3`.
     /// - `FCS-R5` `$TOT` is missing or not a number: the event count is the DATA length over the bytes per event.
-    /// - `FCS-R6` a `$PnR` is missing or not a number: an integer channel gets the range of its bits, any other 262144.
+    /// - `FCS-R6` a `$PnR` is missing, 0 or not a number: an integer channel gets the range of its bits, any other 262144.
     ///
     /// A `$TOT` that contradicts a DATA segment lying wholly inside the file is never repaired: nothing says which
     /// of the two is right.
@@ -160,12 +160,13 @@ impl Fcs {
             let key = |s: &str| format!("$P{i}{s}");
             let bits = kw_usize(&text, &key("B")).unwrap_or(0) as u32;
             let range = match text.get(&key("R")).and_then(|s| s.trim().parse::<f64>().ok()) {
-                Some(r) => r,
-                None => {
+                // (0 or less is no range either: it is as good as missing)
+                Some(r) if r > 0.0 || !r.is_finite() => r,
+                given => {
                     // FCS-R6: an axis needs an end; integers can only fill their own bits
                     let kind = text.get(&key("DATATYPE")).map_or(dtype.clone(), |s| s.trim().to_uppercase());
                     let r = if kind == "I" && (1..=32).contains(&bits) { 2f64.powi(bits as i32) } else { 262_144.0 };
-                    repairs.push(Repair { code: "FCS-R6", message: format!("$P{i}R is {}: {r} is used as the channel's range", text.get(&key("R")).map_or("missing".to_string(), |s| format!("'{}', not a number", s.trim()))) });
+                    repairs.push(Repair { code: "FCS-R6", message: format!("$P{i}R is {}: {r} is used as the channel's range", text.get(&key("R")).map_or("missing".to_string(), |s| format!("'{}', {}", s.trim(), if given.is_some() { "no range" } else { "not a number" }))) });
                     r
                 }
             };
@@ -232,7 +233,8 @@ impl Fcs {
         }
         .filter(|&r| r > 0);
         let flen = b.len();
-        let inside = |a: usize, z: usize| a > 0 && z >= a && z < flen;
+        // (nothing starts inside the 58-byte HEADER)
+        let inside = |a: usize, z: usize| a >= 58 && z >= a && z < flen;
         // FCS-R2: the HEADER's offsets point nowhere usable; TEXT's own pair does
         if !inside(d0, d1) && (d0, d1) != (0, 0) {
             if let (Some(a), Some(z)) = (kw_usize(&text, "$BEGINDATA"), kw_usize(&text, "$ENDDATA")) {
@@ -263,7 +265,8 @@ impl Fcs {
                         repairs.push(Repair { code: "FCS-R1", message: format!("the DATA segment is said to end at byte {d1}, past the end of the {flen}-byte file; all {n_events} events are there") });
                         d1 = d0 + need - 1;
                     }
-                    _ if have >= r => {
+                    // (a $TOT too large to multiply is damage, not an interrupted write)
+                    Some(_) if have >= r => {
                         let kept = have / r;
                         repairs.push(Repair { code: "FCS-R3", message: format!("the file ends inside the DATA segment (an interrupted write?): {kept} of the {n_events} events in $TOT are complete and were read") });
                         n_events = kept;
@@ -276,7 +279,7 @@ impl Fcs {
 
         // a file with no events has no DATA segment: its offsets (commonly 0, 0) point at nothing
         let empty = n_events == 0 || n_params == 0;
-        if !empty && (d1 < d0 || d1 >= b.len()) {
+        if !empty && (d0 < 58 || d1 < d0 || d1 >= b.len()) {
             return bad(format!("bad DATA offsets {d0}..{d1} for a {}-byte file", b.len()));
         }
         let data: &[u8] = if empty { &[] } else { &b[d0..=d1] };
@@ -303,6 +306,7 @@ impl Fcs {
                 let np = params.len();
                 // multiplied in double precision, then stored: the same value FlowKit has, rounded once
                 events.iter_mut().skip(t).step_by(np).for_each(|v| *v = (*v as f64 * step) as f32);
+                params[t].range *= step; // the range is in the same unit as the values
             }
         }
         // log-amplified integer channels back to linear values
@@ -323,7 +327,7 @@ impl Fcs {
                             return bad(format!("$P{}E '{}' decodes to a range too large to hold ({decoded:e})", j + 1, p.exponent.trim()));
                         }
                         let r = p.range;
-                        events.iter_mut().skip(j).step_by(np).for_each(|v| *v = (10f64.powf(decades * *v as f64 / r) * log0) as f32);
+                        events.iter_mut().skip(j).step_by(np).for_each(|v| *v = (10f64.powf(decades * *v as f64 / r) * log0).min(f32::MAX as f64) as f32);
                         p.range = 10f64.powf(decades) * log0;
                         p.exponent = "0,0".into();
                     }
@@ -364,6 +368,7 @@ fn read_mixed(data: &[u8], params: &[Param], kinds: &[String], widths: &[usize],
         return bad(format!("DATA segment holds {} bytes, need {}", data.len(), row * n_events));
     }
     let masks: Vec<u64> = params.iter().map(|p| if p.range as u64 > 1 { (p.range as u64).checked_next_power_of_two().map_or(u64::MAX, |p2| p2 - 1) } else { u64::MAX }).collect();
+    let packed = packed(params);
     let mut pos = 0;
     for _ in 0..n_events {
         for j in 0..params.len() {
@@ -377,11 +382,23 @@ fn read_mixed(data: &[u8], params: &[Param], kinds: &[String], widths: &[usize],
             out.push(match kinds[j].as_str() {
                 "F" => f32::from_le_bytes([le[0], le[1], le[2], le[3]]),
                 "D" => f64::from_le_bytes(le) as f32,
-                _ => (u64::from_le_bytes(le) & masks[j]) as f32,
+                _ => as_f32(u64::from_le_bytes(le) & masks[j], packed[j]),
             });
         }
     }
     Ok(())
+}
+
+/// A whole number as `f32`. A MoFlo Astrios packs the plate column and row into the top bits of its 32-bit "Sort
+/// Classifier": rounded to the nearest, the bits below them can carry over into the column, so there it is rounded down.
+fn as_f32(v: u64, packed: bool) -> f32 {
+    let bits = 64 - v.leading_zeros();
+    if packed && bits > 24 { (v >> (bits - 24) << (bits - 24)) as f32 } else { v as f32 }
+}
+
+/// Per parameter, whether it is such a packed plate position.
+fn packed(params: &[Param]) -> Vec<bool> {
+    params.iter().map(|p| p.name.to_ascii_lowercase().contains("classifier")).collect()
 }
 
 fn read_ints(data: &[u8], params: &[Param], n_events: usize, big: bool, out: &mut Vec<f32>) -> Result<(), FcsError> {
@@ -406,16 +423,17 @@ fn read_ints(data: &[u8], params: &[Param], n_events: usize, big: bool, out: &mu
             }
         })
         .collect();
+    let packed = packed(params);
     let mut pos = 0;
     for _ in 0..n_events {
-        for (w, m) in widths.iter().zip(&masks) {
+        for ((w, m), p) in widths.iter().zip(&masks).zip(&packed) {
             let mut v: u64 = 0;
             for k in 0..*w {
                 let byte = data[pos + if big { k } else { w - 1 - k }] as u64;
                 v = (v << 8) | byte;
             }
             pos += w;
-            out.push((v & m) as f32);
+            out.push(as_f32(v & m, *p));
         }
     }
     Ok(())
@@ -481,6 +499,18 @@ fn parse_text(seg: &[u8]) -> Result<HashMap<String, String>, FcsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packed_plate_position_never_rounds_up_into_the_next_column() {
+        let p = |n: &str| Param { name: n.into(), stain: String::new(), range: 4294967296.0, bits: 32, exponent: "0,0".into() };
+        assert_eq!(packed(&[p("Sort Classifier"), p("FITC-A")]), [true, false]);
+        for v in [1u64 << 26 | 5 << 20 | 0xFFFFF, 16 << 26 | 24 << 20 | 0xFFFFF, 12345] {
+            let got = as_f32(v, true) as u64;
+            assert_eq!(got >> 20, v >> 20);
+            assert_eq!(as_f32(v, false), v as f32);
+        }
+        assert_eq!(as_f32(12345, true), 12345.0);
+    }
 
     /// A minimal valid FCS 3.1 file in memory.
     fn make(dtype: &str, byteord: &str, bits: u32, range: u64, data: Vec<u8>, par: usize, tot: usize) -> Vec<u8> {

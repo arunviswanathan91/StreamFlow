@@ -315,7 +315,7 @@ impl App {
         self.qc.runs_kept.rate_pass = pass;
         let v = crate::fcs_diag::flow_rate(self.session.sample(si), 60).map_or(Vec::new(), |r| {
             // the first and last slice are partial
-            let inner = &r.counts[1..r.counts.len() - 1];
+            let inner = r.counts.get(1..r.counts.len().saturating_sub(1)).unwrap_or(&[]);
             let top = inner.iter().copied().max().unwrap_or(1).max(1) as f32;
             inner.iter().map(|&c| c as f32 / top).collect()
         });

@@ -188,6 +188,9 @@ pub const MIN_NEGATIVES: usize = 20;
 pub fn logicle_width_from_negatives(values: &[f64], t: f64, m: f64, default_w: f64) -> WidthEstimate {
     let mut neg: Vec<f64> = values.iter().copied().filter(|v| v.is_finite() && *v < 0.0).collect();
     let n_negative = neg.len();
+    if !(t > 0.0 && t.is_finite()) {
+        return WidthEstimate { w: default_w.clamp(0.0, m / 2.0), r: None, n_negative, note: Some(format!("the top of the scale is {t}: the default width {default_w} was kept")) };
+    }
     if n_negative < MIN_NEGATIVES {
         return WidthEstimate { w: default_w.clamp(0.0, m / 2.0), r: None, n_negative, note: Some(format!("only {n_negative} negative value(s) (needs {MIN_NEGATIVES}): the default width {default_w} was kept")) };
     }

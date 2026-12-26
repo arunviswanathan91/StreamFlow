@@ -77,6 +77,17 @@ fn num(e: &Element, key: &str) -> Option<f64> {
     e.attr(key).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
 }
 
+/// A rectangle bound: absent, or infinite outwards, is open; one that is there but is no number is an error, not an
+/// open side.
+fn bound(e: &Element, key: &str, open: f64) -> Result<Option<f64>, String> {
+    let Some(text) = e.attr(key) else { return Ok(None) };
+    match text.trim().parse::<f64>() {
+        Ok(v) if v == open => Ok(None),
+        Ok(v) if v.is_finite() => Ok(Some(v)),
+        _ => Err(format!("a dimension's {key} is '{text}', not a number")),
+    }
+}
+
 fn transform_of(e: &Element) -> Result<Tf, String> {
     let need = |k: &str| num(e, k).ok_or_else(|| format!("{} transformation without a numeric {k}", e.name));
     let tf = match e.name.as_str() {
@@ -89,12 +100,12 @@ fn transform_of(e: &Element) -> Result<Tf, String> {
     };
     // the inverses divide by these
     let ok = match tf {
-        Tf::Flin { t, a } => t + a != 0.0,
+        Tf::Flin { t, a } => t + a > 0.0,
         Tf::Flog { t, m } => t > 0.0 && m > 0.0,
         Tf::Fasinh { t, m, a } => t > 0.0 && m > 0.0 && m + a > 0.0,
-        Tf::Logicle { .. } | Tf::Hyperlog { .. } => tf.scale().0.build().is_ok(),
+        Tf::Logicle { .. } | Tf::Hyperlog { .. } => true,
     };
-    if !ok {
+    if !ok || tf.scale().0.build().is_err() {
         return Err(format!("{} transformation with parameters out of range", e.name));
     }
     Ok(tf)
@@ -128,7 +139,7 @@ fn dims(g: &Element, transforms: &HashMap<String, Result<Tf, String>>, comp_pref
                 None => return Err(format!("the transformation '{r}' is not defined in the file")),
             },
         };
-        out.push(Dim { chan, tf, min: num(d, "min"), max: num(d, "max") });
+        out.push(Dim { chan, tf, min: bound(d, "min", f64::NEG_INFINITY)?, max: bound(d, "max", f64::INFINITY)? });
     }
     Ok(out)
 }
@@ -164,8 +175,9 @@ fn axis(d: &Dim) -> (ScaleSpec, Box<dyn Fn(f64) -> f64>, f64) {
     }
 }
 
+/// Every coordinate in its place: one that is no number stays as NaN, which no gate accepts.
 fn coords(e: &Element) -> Vec<f64> {
-    e.children.iter().filter(|c| c.name == "coordinate").filter_map(|c| num(c, "value")).collect()
+    e.children.iter().filter(|c| c.name == "coordinate").map(|c| num(c, "value").unwrap_or(f64::NAN)).collect()
 }
 
 /// The geometric gate an element describes.
@@ -198,7 +210,7 @@ fn gate_of(g: &Element, transforms: &HashMap<String, Result<Tf, String>>, comp_p
         "EllipsoidGate" => {
             let [x, y] = ds.as_slice() else { return Err(format!("an ellipsoid gate of {} dimensions is not supported", ds.len())) };
             let mean = g.child("mean").map(coords).unwrap_or_default();
-            let rows: Vec<Vec<f64>> = g.child("covarianceMatrix").map(|m| m.children.iter().filter(|r| r.name == "row").map(|r| r.children.iter().filter(|e| e.name == "entry").filter_map(|e| num(e, "value")).collect()).collect()).unwrap_or_default();
+            let rows: Vec<Vec<f64>> = g.child("covarianceMatrix").map(|m| m.children.iter().filter(|r| r.name == "row").map(|r| r.children.iter().filter(|e| e.name == "entry").map(|e| num(e, "value").unwrap_or(f64::NAN)).collect()).collect()).unwrap_or_default();
             let d2 = g.child("distanceSquare").and_then(|d| num(d, "value")).ok_or("an ellipsoid gate without distanceSquare")?;
             let ([mx, my], [r0, r1]) = (mean.as_slice(), rows.as_slice()) else { return Err("an ellipsoid gate needs a 2-D mean and a 2x2 covariance matrix".into()) };
             let ([a, b], [b2, dd]) = (r0.as_slice(), r1.as_slice()) else { return Err("an ellipsoid gate needs a 2x2 covariance matrix".into()) };
@@ -225,7 +237,7 @@ fn gate_of(g: &Element, transforms: &HashMap<String, Result<Tf, String>>, comp_p
     }
 }
 
-/// Read a GatingML 2.0 document. Gates are named by their ids; `comp_prefix` names compensated channels.
+/// Read a GatingML 2.0 document. Gates are named by their ids (or the name StreamFLOW stored); `comp_prefix` names compensated channels.
 pub fn from_gatingml(text: &str, comp_prefix: &str) -> Result<Import, String> {
     let doc = sf_core::xml::parse(text).map_err(|e| format!("not readable XML: {e:?}"))?;
     if doc.name != "Gating-ML" {
@@ -277,12 +289,14 @@ pub fn from_gatingml(text: &str, comp_prefix: &str) -> Result<Import, String> {
                     }
                 },
             };
+            // a file StreamFLOW wrote keeps the population's name beside an id that cannot hold it
+            let name = g.child("custom_info").and_then(|c| c.child("population")).and_then(|n| n.attr("name")).unwrap_or(&id).to_string();
             let made: Result<NodeId, String> = if g.name == "BooleanGate" {
                 let Some(op) = g.children.iter().find(|c| matches!(c.name.as_str(), "and" | "or" | "not")) else {
                     failed.insert(id.clone(), "a Boolean gate without and/or/not".into());
                     continue;
                 };
-                let refs: Vec<(&str, bool)> = op.children.iter().filter(|c| c.name == "gateReference").map(|r| (r.attr("ref").unwrap_or(""), r.attr("use-as-complement").is_some_and(|v| v.trim() == "true"))).collect();
+                let refs: Vec<(&str, bool)> = op.children.iter().filter(|c| c.name == "gateReference").map(|r| (r.attr("ref").unwrap_or(""), r.attr("use-as-complement").is_some_and(|v| matches!(v.trim(), "true" | "1")))).collect();
                 if let Some((r, _)) = refs.iter().find(|(r, _)| failed.contains_key(*r)) {
                     failed.insert(id.clone(), format!("it combines '{r}', which was left out"));
                     continue;
@@ -303,9 +317,9 @@ pub fn from_gatingml(text: &str, comp_prefix: &str) -> Result<Import, String> {
                     ("not", [one]) => Ok(BoolExpr::Not(Box::new(term(one)))),
                     (o, rs) => Err(format!("a Boolean '{o}' of {} operand(s) is not valid GatingML", rs.len())),
                 };
-                expr.and_then(|e| tree.add_boolean(parent_node, &id, e).map_err(|e| e.to_string()))
+                expr.and_then(|e| tree.add_boolean(parent_node, &name, e).map_err(|e| e.to_string()))
             } else {
-                gate_of(g, &transforms, comp_prefix).and_then(|gate| tree.add_gate(parent_node, &id, gate).map_err(|e| e.to_string()))
+                gate_of(g, &transforms, comp_prefix).and_then(|gate| tree.add_gate(parent_node, &name, gate).map_err(|e| e.to_string()))
             };
             match made {
                 Ok(n) => {

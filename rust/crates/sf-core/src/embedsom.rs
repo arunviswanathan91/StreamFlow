@@ -51,10 +51,10 @@ pub fn project(high: &[f64], low: &[f64], nodes: usize, d: usize, data: &[f64], 
     if high.len() != nodes * d || low.len() != nodes * 2 || data.len() != n * d {
         return Err("EmbedSOM: landmark and data shapes do not match".into());
     }
-    let k = p.k.clamp(3, nodes);
     if nodes < 3 {
         return Err("EmbedSOM needs at least 3 landmarks".into());
     }
+    let k = p.k.clamp(3, nodes);
     let mut out = vec![0.0; n * 2];
     let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 16);
     let chunk = n.div_ceil(threads).max(1);
@@ -68,8 +68,8 @@ pub fn project(high: &[f64], low: &[f64], nodes: usize, d: usize, data: &[f64], 
                     let xr = &data[i * d..(i + 1) * d];
                     c.clear();
                     c.extend((0..nodes).map(|v| (high[v * d..(v + 1) * d].iter().zip(xr).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt(), v)));
-                    c.select_nth_unstable_by(k - 1, |a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)));
-                    c[..k].sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)));
+                    c.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    c[..k].sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                     let near = &c[..k];
                     let mu = near.iter().map(|e| e.0).sum::<f64>() / k as f64;
                     let sigma = (near.iter().map(|e| (e.0 - mu).powi(2)).sum::<f64>() / k as f64).sqrt();

@@ -95,6 +95,13 @@ fn reply_of(out: crate::assist::ToolOutput) -> Reply {
     Reply { text: out.text, png_b64: out.png.as_deref().map(base64), is_error: out.is_error, data: out.data }
 }
 
+/// Print; a reader that stops early (`streamflow commands | head`) ends the output, not the program with an error.
+fn say(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
+}
+
 /// `streamflow commands`: the registry as text or JSON.
 pub fn commands_text(json: bool) -> String {
     if json {
@@ -265,13 +272,17 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                         return Some(2);
                     }
                     let (text, code) = run_commands(&mut app, &cmds, out.as_ref(), plots.as_ref());
-                    print!("{text}");
+                    say(&text);
                     Some(code)
                 }
             }
         }
         "verify" => {
             attach_console();
+            if rest.last().is_some_and(|a| a == "--data" || a == "--data=") {
+                eprintln!("--data needs the folder that holds the FCS files\n\n{USAGE}");
+                return Some(2);
+            }
             let data = rest.iter().position(|a| a == "--data").and_then(|i| rest.get(i + 1)).map(PathBuf::from).or_else(|| rest.iter().find_map(|a| a.strip_prefix("--data=")).map(PathBuf::from));
             let cert = rest.iter().enumerate().find(|&(i, a)| !a.starts_with("--") && (i == 0 || rest[i - 1] != "--data")).map(|(_, a)| PathBuf::from(a));
             let Some(cert) = cert else {
@@ -286,7 +297,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             app.ai.script = true;
             match app.verify_certificate(&cert, data.as_deref()) {
                 Ok(v) => {
-                    print!("{}", v.report);
+                    say(&v.report);
                     Some(if v.ok { 0 } else { 1 })
                 }
                 Err(e) => {
@@ -297,12 +308,12 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         }
         "commands" => {
             attach_console();
-            print!("{}", commands_text(rest.iter().any(|a| a == "--json")));
+            say(&commands_text(rest.iter().any(|a| a == "--json")));
             Some(0)
         }
         "help" | "--help" | "-h" => {
             attach_console();
-            println!("{USAGE}");
+            say(&format!("{USAGE}\n"));
             Some(0)
         }
         _ => None,

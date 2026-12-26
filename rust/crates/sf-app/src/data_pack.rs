@@ -87,6 +87,9 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         let s = |k: &str| f.get(k).and_then(Json::as_str).map(str::to_string).ok_or(format!("a file in the data list has no {k}"));
         let e = Entry { file: s("file")?, install: s("install")?, bytes: f.get("bytes").and_then(Json::as_f64).ok_or("a file in the data list has no size")? as usize, sha256: s("sha256")?.to_ascii_lowercase() };
         safe_install_path(&e.install)?;
+        if e.sha256.len() != 64 || !e.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("{} has no usable checksum in the data list", e.file));
+        }
         if e.file.contains(['/', '\\']) || e.file.contains("..") || e.file.is_empty() {
             return Err(format!("the data list names an unsafe file: {}", e.file));
         }
@@ -196,15 +199,16 @@ pub fn install(m: &Manifest, base: &Path, roots: &Roots, fetch: &dyn Fn(&str) ->
         }
     }
     let rec = Json::obj().with("version", Json::Str(m.version.clone())).with("files", Json::Arr(m.files.iter().map(|e| Json::Str(e.install.clone())).collect()));
-    std::fs::write(base.join(INSTALLED), rec.write()).map_err(|e| format!("cannot write {}: {e}", base.join(INSTALLED).display()))?;
+    crate::assist::bridge::write_atomic(&base.join(INSTALLED), &rec.write()).map_err(|e| format!("cannot write {}: {e}", base.join(INSTALLED).display()))?;
     Ok(())
 }
 
 /// One file from the pack's release, through the system's own `curl`.
 fn curl(name: &str) -> Result<Vec<u8>, String> {
-    let tmp = std::env::temp_dir().join(format!("sf-data-{}-{name}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("sf-data-{}", crate::assist::bridge::new_token()));
     let mut cmd = std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-    cmd.args(["--fail", "--silent", "--show-error", "--location", "--max-time", "600", "--max-filesize"]).arg(MAX_BYTES.to_string()).arg("--output").arg(&tmp).arg(format!("{BASE_URL}{name}"));
+    // https only, also where the release sends us on; and the name is taken as it is, not as a pattern
+    cmd.args(["--proto", "=https", "--proto-redir", "=https", "--globoff", "--fail", "--silent", "--show-error", "--location", "--max-time", "600", "--max-filesize"]).arg(MAX_BYTES.to_string()).arg("--output").arg(&tmp).arg(format!("{BASE_URL}{name}"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -366,7 +370,9 @@ mod tests {
     /// The data list cannot write outside the two data folders, nor name a file with a path.
     #[test]
     fn the_data_list_cannot_write_elsewhere() {
-        let list = |install: &str, file: &str| format!("{{\"format\":1,\"version\":\"v\",\"files\":[{{\"file\":\"{file}\",\"install\":\"{install}\",\"bytes\":2,\"sha256\":\"00\"}}]}}");
+        let sum = "0".repeat(64);
+        let list = |install: &str, file: &str| format!("{{\"format\":1,\"version\":\"v\",\"files\":[{{\"file\":\"{file}\",\"install\":\"{install}\",\"bytes\":2,\"sha256\":\"{sum}\"}}]}}");
+        assert!(parse_manifest(&list("dye library/x.json", "x.json.z").replace(&sum, "00")).unwrap_err().contains("checksum"));
         assert!(parse_manifest(&list("dye library/x.json", "x.json.z")).is_ok());
         for bad in ["../x.json", "dye library/../../x.json", "C:/x.json", "/x.json", "settings/x.json", "dye library/x.exe"] {
             assert!(parse_manifest(&list(bad, "x.json.z")).is_err(), "{bad}");
@@ -374,10 +380,10 @@ mod tests {
         assert!(parse_manifest(&list("dye library/x.json", "../x.z")).is_err());
         assert!(parse_manifest("{\"format\":2,\"version\":\"v\",\"files\":[]}").unwrap_err().contains("newer"));
         // the same place twice, too many files
-        let two = |a: &str, b: &str| format!("{{\"format\":1,\"version\":\"v\",\"files\":[{{\"file\":\"a.z\",\"install\":\"{a}\",\"bytes\":2,\"sha256\":\"00\"}},{{\"file\":\"b.z\",\"install\":\"{b}\",\"bytes\":2,\"sha256\":\"00\"}}]}}");
+        let two = |a: &str, b: &str| format!("{{\"format\":1,\"version\":\"v\",\"files\":[{{\"file\":\"a.z\",\"install\":\"{a}\",\"bytes\":2,\"sha256\":\"{sum}\"}},{{\"file\":\"b.z\",\"install\":\"{b}\",\"bytes\":2,\"sha256\":\"{sum}\"}}]}}");
         assert!(parse_manifest(&two("dye library/x.json", "dye library/X.json")).unwrap_err().contains("twice"));
         assert!(parse_manifest(&two("dye library/x.json", "dye library/y.json")).is_ok());
-        let many: Vec<String> = (0..=MAX_FILES).map(|k| format!("{{\"file\":\"{k}.z\",\"install\":\"dye library/{k}.json\",\"bytes\":2,\"sha256\":\"00\"}}")).collect();
+        let many: Vec<String> = (0..=MAX_FILES).map(|k| format!("{{\"file\":\"{k}.z\",\"install\":\"dye library/{k}.json\",\"bytes\":2,\"sha256\":\"{sum}\"}}")).collect();
         assert!(parse_manifest(&format!("{{\"format\":1,\"version\":\"v\",\"files\":[{}]}}", many.join(","))).unwrap_err().contains("larger"));
     }
 

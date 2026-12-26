@@ -32,10 +32,14 @@ pub fn current_origin() -> Option<usize> {
 
 /// Run `f` with every job it spawns marked as started by agent step `step`.
 pub fn with_origin<R>(step: Option<usize>, f: impl FnOnce() -> R) -> R {
-    let before = ORIGIN.with(|o| o.replace(step));
-    let r = f();
-    ORIGIN.with(|o| o.set(before));
-    r
+    struct Back(Option<usize>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ORIGIN.with(|o| o.set(self.0));
+        }
+    }
+    let _back = Back(ORIGIN.with(|o| o.replace(step))); // also when `f` panics
+    f()
 }
 
 /// Start `f` on a new thread. A panic in `f` is reported as an error, never as a hang.

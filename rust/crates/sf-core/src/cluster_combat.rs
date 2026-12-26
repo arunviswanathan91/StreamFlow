@@ -270,7 +270,10 @@ pub fn combat_within_groups(data: &[f64], n: usize, d: usize, batch: &[usize], c
         return Err("a batch needs at least 2 cells in a group to estimate its spread; min_cells must be at least 2".into());
     }
     let mut corrected = data.to_vec();
-    let ngroups = groups.iter().max().map_or(0, |m| m + 1);
+    let ngroups = groups.iter().max().map_or(0, |m| m.saturating_add(1));
+    if ngroups > n {
+        return Err(format!("group labels must be numbered from 0 without large gaps (the highest is {} for {n} cells)", ngroups - 1));
+    }
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); ngroups];
     for (r, &g) in groups.iter().enumerate() {
         members[g].push(r);

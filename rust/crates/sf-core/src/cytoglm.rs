@@ -103,6 +103,9 @@ pub fn cytoglm(x: &[f64], n: usize, p: usize, y: &[f64], subject: &[usize], boot
     if p == 0 {
         return Err("give at least one marker".into());
     }
+    if y.iter().any(|v| *v != 0.0 && *v != 1.0) {
+        return Err("the condition of a cell must be 0 or 1".into());
+    }
     let ones = y.iter().filter(|v| **v == 1.0).count();
     if ones == 0 || ones == n {
         return Err("both conditions need cells".into());
@@ -164,7 +167,7 @@ pub fn cytoglm(x: &[f64], n: usize, p: usize, y: &[f64], subject: &[usize], boot
         }
     }
     let ok = boots - failed;
-    if ok < 20.min(boots) {
+    if ok < 20.min(boots).max(2) {
         return Err(format!("only {ok} of {boots} bootstrap refits converged"));
     }
     let mut effects = Vec::with_capacity(p);

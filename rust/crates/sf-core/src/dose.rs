@@ -61,7 +61,7 @@ pub struct DoseFit {
 pub fn predict(model: DoseModel, p: &[f64], x: f64) -> f64 {
     let (b, c, d, e) = (p[0], p[1], p[2], p[3]);
     let g = if model == DoseModel::Ll5 { p[4] } else { 1.0 };
-    let r = if x <= 0.0 { if b > 0.0 { 0.0 } else { f64::INFINITY } } else { (x / e).powf(b) };
+    let r = if x <= 0.0 { if b > 0.0 { 0.0 } else if b < 0.0 { f64::INFINITY } else { 1.0 } } else { (x / e).powf(b) };
     c + (d - c) / (1.0 + r).powf(g)
 }
 
@@ -78,6 +78,9 @@ pub fn fit_dose_response(x: &[f64], y: &[f64], model: DoseModel, level: f64) -> 
     let k = model.n_params();
     if y.len() != n {
         return Err("one response per dose".into());
+    }
+    if !(level > 0.0 && level < 1.0) {
+        return Err(format!("the confidence level must be between 0 and 1 (got {level})"));
     }
     if x.iter().chain(y).any(|v| !v.is_finite()) || x.iter().any(|&v| v < 0.0) {
         return Err("doses must be 0 or more and every value finite".into());
@@ -128,6 +131,9 @@ pub fn fit_dose_response(x: &[f64], y: &[f64], model: DoseModel, level: f64) -> 
     let q = fit.params.clone();
     let mut p = q.clone();
     p[3] = q[3].exp();
+    if p[0].abs() < 1e-4 {
+        return Err("the response does not change with the dose (the fitted slope is 0), so there is no EC50".into());
+    }
     // LL.4 describes the same curve with (b, c, d) and (-b, d, c): report it with b > 0, so d is the zero-dose plateau
     if model == DoseModel::Ll4 && p[0] < 0.0 {
         p[0] = -p[0];

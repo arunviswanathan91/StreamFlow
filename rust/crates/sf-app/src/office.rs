@@ -97,7 +97,7 @@ pub fn zip_store(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
 
 pub fn xml_escape(s: &str) -> String {
     s.chars()
-        .filter(|c| (*c as u32) >= 32 || matches!(c, '\t' | '\n' | '\r'))
+        .filter(|c| ((*c as u32) >= 32 && !matches!(c, '\u{FFFE}' | '\u{FFFF}')) || matches!(c, '\t' | '\n' | '\r'))
         .map(|c| match c {
             '&' => "&amp;".to_string(),
             '<' => "&lt;".to_string(),
@@ -250,7 +250,7 @@ pub fn pptx(slides: &[Slide]) -> Result<Vec<u8>, String> {
     for (i, s) in slides.iter().enumerate() {
         let n = i + 1;
         let (bw, bh) = (W - 2 * 457_200, H - TITLE_H - 2 * 228_600);
-        let scale = (bw as f64 / (s.width_pt as f64 * EMU_PER_PT)).min(bh as f64 / (s.height_pt as f64 * EMU_PER_PT));
+        let scale = (bw as f64 / (s.width_pt.max(1.0) as f64 * EMU_PER_PT)).min(bh as f64 / (s.height_pt.max(1.0) as f64 * EMU_PER_PT));
         let (pw, ph) = ((s.width_pt as f64 * EMU_PER_PT * scale) as i64, (s.height_pt as f64 * EMU_PER_PT * scale) as i64);
         let (px, py) = ((W - pw) / 2, TITLE_H + 228_600 + (bh - ph) / 2);
         let title = xml_escape(&s.title);

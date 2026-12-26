@@ -318,7 +318,14 @@ fn refine(g: &Level, comm: &[usize], r: f64, eps: f64, rng: &mut Rng, greedy: bo
 
 /// Dense renumbering in order of first appearance; returns (labels, count).
 fn renumber(labels: &[usize]) -> (Vec<usize>, usize) {
-    let mut map = vec![usize::MAX; labels.iter().max().map_or(0, |m| m + 1)];
+    let top = labels.iter().max().map_or(0, |m| m + 1);
+    if top > 4 * labels.len() + 1024 {
+        // labels from elsewhere can be any number: no table as long as the largest one
+        let mut map = std::collections::HashMap::new();
+        let out = labels.iter().map(|&c| { let n = map.len(); *map.entry(c).or_insert(n) }).collect();
+        return (out, map.len());
+    }
+    let mut map = vec![usize::MAX; top];
     let mut next = 0;
     let out = labels
         .iter()

@@ -123,7 +123,7 @@ impl NormSetup {
                 notes.push(format!("{}: {} events of {ch} left unchanged ({})", s.name, a.unchanged_events, a.notes.join("; ")));
             }
             names.push(format!("{NORM_PREFIX}{ch}"));
-            cols.push(a.values.iter().map(|&v| if v.is_finite() { back(v, self.cofactor) as f32 } else { f32::NAN }).collect());
+            cols.push(a.values.iter().map(|&v| if v.is_finite() { back(v, self.cofactor).clamp(f32::MIN as f64, f32::MAX as f64) as f32 } else { f32::NAN }).collect());
         }
         Ok(Some((names, cols, notes)))
     }
@@ -198,7 +198,7 @@ impl NormSetup {
         let place: BTreeMap<usize, usize> = used.iter().enumerate().map(|(k, &i)| (i, k)).collect();
         for (e, &(i, r)) in rows.iter().enumerate() {
             for c in 0..p {
-                out[place[&i]].1[c][r] = back(fixed[e * p + c], self.cofactor) as f32;
+                out[place[&i]].1[c][r] = back(fixed[e * p + c], self.cofactor).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
             }
         }
         Ok((out, notes))

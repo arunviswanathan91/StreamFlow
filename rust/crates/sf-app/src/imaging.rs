@@ -773,7 +773,7 @@ fn decode_tiff(bytes: &[u8]) -> Result<Vec<(Option<String>, Plane)>, String> {
             DecodingResult::F32(v) => v,
             DecodingResult::F64(v) => v.into_iter().map(|x| x as f32).collect(),
         };
-        if vals.len() < w * h * spp {
+        if w.checked_mul(h).and_then(|n| n.checked_mul(spp)).is_none_or(|n| vals.len() < n) {
             return Err(format!("a page of {w} x {h} pixels with {spp} sample(s) holds only {} values", vals.len()));
         }
         for k in 0..spp {
@@ -977,6 +977,9 @@ pub fn event_strip(img: &EventImage, disp: &[ChannelDisplay], ranges: &[Range], 
 pub fn draw_image(out: &mut [u8], stride: usize, ox: usize, oy: usize, size: usize, img: &EventImage, disp: &[ChannelDisplay], ranges: &[Range], only: Option<usize>) {
     let Some(p0) = img.planes.first() else { return };
     let (w, h) = (p0.w, p0.h);
+    if w == 0 || h == 0 {
+        return;
+    }
     let scale = size as f32 / w.max(h) as f32;
     let (dw, dh) = (((w as f32 * scale) as usize).max(1).min(size), ((h as f32 * scale) as usize).max(1).min(size));
     let (x0, y0) = (ox + (size - dw) / 2, oy + (size - dh) / 2);

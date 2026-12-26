@@ -100,14 +100,14 @@ pub fn clip_unit(p: &Plane) -> Plane {
     }
     v.sort_by(f32::total_cmp);
     // type-7 percentile, as everywhere in StreamFLOW
-    let q = |f: f64| -> f32 {
+    let q = |f: f64| -> f64 {
         let h = (v.len() - 1) as f64 * f;
         let lo = h.floor() as usize;
         let hi = (lo + 1).min(v.len() - 1);
-        (v[lo] as f64 + (h - lo as f64) * (v[hi] as f64 - v[lo] as f64)) as f32
+        v[lo] as f64 + (h - lo as f64) * (v[hi] as f64 - v[lo] as f64)
     };
     let (lo, hi) = (q(0.005), q(0.995));
-    let px = if hi > lo { p.px.iter().map(|&x| if x.is_finite() { (x.clamp(lo, hi) - lo) / (hi - lo) } else { 0.0 }).collect() } else { vec![0.0; p.w * p.h] };
+    let px = if hi > lo { p.px.iter().map(|&x| if x.is_finite() { (((x as f64).clamp(lo, hi) - lo) / (hi - lo)) as f32 } else { 0.0 }).collect() } else { vec![0.0; p.w * p.h] };
     Plane { w: p.w, h: p.h, px }
 }
 

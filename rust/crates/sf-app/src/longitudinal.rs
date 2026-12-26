@@ -80,12 +80,19 @@ pub fn series(session: &mut Session, assigns: &[Assign], path: &[String], metric
     (out, notes)
 }
 
+/// A name as one cell of a table: no tab or line break to split it, and no first character a spreadsheet would run as
+/// a formula.
+fn cell(name: &str) -> String {
+    let t = name.replace(['\t', '\n', '\r'], " ");
+    if t.starts_with(['=', '+', '-', '@']) && t.parse::<f64>().is_err() { format!("'{t}") } else { t }
+}
+
 /// The series as tab-separated text.
 pub fn series_text(series: &[Series], what: &str) -> String {
-    let mut t = format!("subject\ttimepoint\tsample\t{what}\n");
+    let mut t = format!("subject\ttimepoint\tsample\t{}\n", cell(what));
     for s in series {
         for p in &s.points {
-            t += &format!("{}\t{}\t{}\t{}\n", s.subject, p.time, p.sample, p.value);
+            t += &format!("{}\t{}\t{}\t{}\n", cell(&s.subject), p.time, cell(&p.sample), p.value);
         }
     }
     t
@@ -94,6 +101,11 @@ pub fn series_text(series: &[Series], what: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_stays_in_its_cell_and_is_never_a_formula() {
+        assert_eq!((cell("a\tb\nc").as_str(), cell("=1+1").as_str(), cell("-7").as_str(), cell("P01").as_str()), ("a b c", "'=1+1", "-7", "P01"));
+    }
     use crate::drawing::Shape;
     use crate::sample::LoadedSample;
 

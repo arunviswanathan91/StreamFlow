@@ -146,6 +146,9 @@ pub fn cell_cycle(values: &[f64], model: CycleModel, opt: &CycleOptions) -> Resu
         return Err("The DNA signal is constant, so there is no histogram to fit.".into());
     }
     let nbins = opt.bins.unwrap_or(256);
+    if nbins < 8 {
+        return Err(format!("{nbins} histogram bins are too few to fit; use 64 or more"));
+    }
     let (y, edges) = histogram(&vals, nbins, None);
     let x: Vec<f64> = (0..nbins).map(|i| 0.5 * (edges[i] + edges[i + 1])).collect();
     let dx = x[1] - x[0];
@@ -343,6 +346,9 @@ pub fn proliferation(values: &[f64], max_generations: usize, bins: Option<usize>
     vals.retain(|&v| v >= lo && v <= hi);
     let xv: Vec<f64> = vals.iter().map(|v| v.log10()).collect(); // generations are evenly spaced in log10
     let nbins = bins.unwrap_or(256);
+    if nbins < 8 {
+        return Err(format!("{nbins} histogram bins are too few to fit; use 64 or more"));
+    }
     let (y, edges) = histogram(&xv, nbins, None);
     let x: Vec<f64> = (0..nbins).map(|i| 0.5 * (edges[i] + edges[i + 1])).collect();
     let dx = x[1] - x[0];

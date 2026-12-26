@@ -192,14 +192,15 @@ pub fn library_json(model: &SpectralModel, instrument: &str) -> sf_core::json::J
     let d = model.d();
     let mut dyes = Json::obj();
     for (f, name) in model.fluors.iter().enumerate() {
-        let info = &model.infos[f];
+        // (a model made from a matrix has no controls to name)
+        let info = model.infos.get(f);
         dyes = dyes.with(
             name,
             Json::obj()
                 .with("signature", Json::Arr((0..d).map(|j| Json::num(model.m[f * d + j])).collect()))
-                .with("control", Json::Str(info.sample.clone()))
-                .with("method", Json::Str(info.method.to_string()))
-                .with("peak_detector", Json::Str(info.peak_detector.clone())),
+                .with("control", Json::Str(info.map_or(String::new(), |i| i.sample.clone())))
+                .with("method", Json::Str(info.map_or(String::new(), |i| i.method.to_string())))
+                .with("peak_detector", Json::Str(info.map_or(String::new(), |i| i.peak_detector.clone()))),
         );
     }
     Json::obj()

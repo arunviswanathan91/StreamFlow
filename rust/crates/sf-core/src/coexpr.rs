@@ -119,7 +119,7 @@ pub fn coexpression(calls: &[u32], m: usize) -> Result<Coexpression, String> {
     }
     let expect = |pat: u32| nf * (0..m).map(|i| if pat >> i & 1 == 1 { positive[i] } else { 1.0 - positive[i] }).product::<f64>();
     let mut combos: Vec<Combo> = seen.iter().map(|(&pattern, &observed)| Combo { pattern, observed, expected: expect(pattern), p: 1.0, q: 1.0 }).collect();
-    if m <= 16 {
+    if m <= 20 {
         for pattern in 0..(1u32 << m) {
             if !seen.contains_key(&pattern) {
                 let e = expect(pattern);

@@ -104,6 +104,9 @@ pub fn skip_reason(st: &Step, o: &Options) -> Option<String> {
     if matches!(st.tool.as_str(), "open_files" | "open_workspace" | "new_workspace") {
         return Some("it opened or closed data; the replay runs on the data open now".into());
     }
+    if st.tool == "replay_analysis" {
+        return Some("it replayed another log; replay that log itself (one that named itself would never end)".into());
+    }
     if !super::tools::names().contains(&st.tool) {
         return Some(format!("'{}' is not a command of this StreamFLOW", st.tool));
     }
@@ -311,6 +314,14 @@ pub fn replay_tool(args: &Json, call: &mut super::mcp::CallFn, ctx: &mut super::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replay_never_starts_another_one() {
+        for mode in [Mode::Exploratory, Mode::Reproducible] {
+            let o = Options { include_reads: true, mode, keep_going: false };
+            assert!(skip_reason(&step("replay_analysis", r#"{"path":"C:/log.md"}"#, true), &o).unwrap().contains("never end"));
+        }
+    }
 
     fn step(tool: &str, args: &str, ok: bool) -> Step {
         Step { tool: tool.into(), args: Json::parse(args).unwrap(), ok, first: format!("{tool} then"), time: "10:00:00".into() }

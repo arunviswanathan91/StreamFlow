@@ -499,7 +499,7 @@ fn layout(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<(Vec<
     let (a, b) = find_ab(params.min_dist, params.spread)?;
     let graph = fuzzy_graph(data, n, d, params.n_neighbors)?;
     // densMAP gets 200 more epochs by default, as in umap-learn: the density term needs time to settle
-    let n_epochs = params.n_epochs.unwrap_or((if n <= 10_000 { 500 } else { 200 }) + (if densmap { 200 } else { 0 }));
+    let n_epochs = params.n_epochs.unwrap_or((if n <= 10_000 { 500 } else { 200 }) + (if densmap { 200 } else { 0 })).max(1);
     let mut rng = Rng::new(params.seed);
     let mut y = spectral_init(data, d, &graph, &mut rng).unwrap_or_else(|| (0..n * 2).map(|_| (rng.next_f64() - 0.5) * 20.0).collect());
 

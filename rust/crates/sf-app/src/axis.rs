@@ -105,7 +105,7 @@ pub fn ticks(scale: &ScaleSpec, d0: f64, d1: f64) -> Vec<Tick> {
         _ => {
             let (r0, r1) = (xf.inverse(d0), xf.inverse(d1));
             let hi = r0.abs().max(r1.abs()).max(1.0);
-            let top = hi.log10().ceil() as i32 + 1;
+            let top = hi.min(1e300).log10().ceil() as i32 + 1; // (an inverse past the largest number is infinite)
             let mut out = Vec::new();
             let mut push = |raw: f64, major: bool| {
                 let pos = xf.forward(raw);
@@ -137,6 +137,12 @@ pub fn ticks(scale: &ScaleSpec, d0: f64, d1: f64) -> Vec<Tick> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scale_whose_ends_are_out_of_range_still_gives_its_ticks_at_once() {
+        let t = ticks(&ScaleSpec::Arcsinh { cofactor: 150.0 }, 0.0, 1000.0);
+        assert!(t.len() > 100 && t.iter().all(|k| k.pos <= 1000.0));
+    }
 
     #[test]
     fn labels_are_compact() {

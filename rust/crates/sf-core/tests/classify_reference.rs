@@ -3,7 +3,7 @@
 //! out-of-bag accuracy and which features the permutation importance picks. Reference file written by
 //! `rust/tools/gen_classify_reference.py`.
 
-use sf_core::classify::{classify, pca};
+use sf_core::classify::{classify, pca, Forest};
 
 fn nums(s: &str) -> Vec<f64> {
     s.split_whitespace().map(|t| t.parse().unwrap()).collect()
@@ -51,13 +51,17 @@ fn pca_matches_scikit_learn_exactly_and_the_forest_agrees_on_average() {
                 let samples: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
                 let feats: Vec<String> = (0..p).map(|j| format!("f{j}")).collect();
                 let groups: Vec<Option<String>> = y.iter().map(|v| Some(format!("g{}", *v as usize))).collect();
-                let (mut oob_sum, mut imp_sum) = (0.0, vec![0.0; p]);
+                let labels: Vec<usize> = y.iter().map(|v| *v as usize).collect();
+                // the report's importance is out of bag; scikit-learn's `permutation_importance` is on the rows trained on
+                let (mut oob_sum, mut imp_sum, mut in_bag) = (0.0, vec![0.0; p], vec![0.0; p]);
                 for seed in 0..20u64 {
                     let r = classify(&samples, &feats, &x, &groups, seed).unwrap();
                     oob_sum += r.oob_accuracy.unwrap();
                     for (name, v) in &r.importance {
                         imp_sum[name[1..].parse::<usize>().unwrap()] += v / 20.0;
                     }
+                    let forest = Forest::fit(&x, n, p, &labels, labels.iter().max().unwrap() + 1, 200, seed);
+                    forest.permutation_importance(&x, &labels, 30, seed + 1).iter().zip(&mut in_bag).for_each(|(v, s)| *s += v / 20.0);
                 }
                 let oob = oob_sum / 20.0;
                 assert!((oob - oob_ref).abs() < 0.08, "{tag}: mean OOB accuracy {oob:.3} vs scikit-learn {oob_ref:.3}");
@@ -71,11 +75,11 @@ fn pca_matches_scikit_learn_exactly_and_the_forest_agrees_on_average() {
                 match tag {
                     "one-informative" => {
                         assert_eq!(top(&imp_sum, 1), top(&imp_ref, 1), "{tag}: {imp_sum:?} vs {imp_ref:?}");
-                        assert!(corr(&imp_sum, &imp_ref) > 0.9, "{tag}: importance correlation {}", corr(&imp_sum, &imp_ref));
+                        assert!(corr(&in_bag, &imp_ref) > 0.9, "{tag}: importance correlation {}", corr(&in_bag, &imp_ref));
                     }
                     "two-informative" => {
                         assert_eq!(top(&imp_sum, 2), top(&imp_ref, 2), "{tag}: {imp_sum:?} vs {imp_ref:?}");
-                        assert!(corr(&imp_sum, &imp_ref) > 0.9, "{tag}: importance correlation {}", corr(&imp_sum, &imp_ref));
+                        assert!(corr(&in_bag, &imp_ref) > 0.9, "{tag}: importance correlation {}", corr(&in_bag, &imp_ref));
                     }
                     _ => {}
                 }

@@ -48,16 +48,18 @@ pub fn to_bytes(params: &[Param], events: &[f32], extra: &[(String, String)]) ->
             let i = i + 1;
             kv.push((format!("$P{i}B"), "32".into()));
             kv.push((format!("$P{i}E"), "0,0".into()));
-            kv.push((format!("$P{i}N"), pa.name.clone()));
+            // an empty value does not survive in TEXT (two delimiters read as one), and would take the next keyword along
+            kv.push((format!("$P{i}N"), if pa.name.trim().is_empty() { format!("P{i}") } else { pa.name.clone() }));
             kv.push((format!("$P{i}R"), format!("{}", if pa.range.is_finite() { pa.range.clamp(1.0, 1e15).round() as u64 } else { 262_144 })));
             if !pa.stain.is_empty() {
                 kv.push((format!("$P{i}S"), pa.stain.clone()));
             }
         }
+        let mut taken = std::collections::HashSet::new();
         for (k, v) in extra {
             let k = k.trim().to_uppercase();
             let per_param = k.starts_with("$P") && k[2..].chars().next().map_or(false, |c| c.is_ascii_digit());
-            if !k.is_empty() && !OWN.contains(&k.as_str()) && !per_param && !v.is_empty() {
+            if !k.is_empty() && !OWN.contains(&k.as_str()) && !per_param && !v.is_empty() && taken.insert(k.clone()) {
                 kv.push((k, v.clone()));
             }
         }
@@ -85,9 +87,12 @@ pub fn to_bytes(params: &[Param], events: &[f32], extra: &[(String, String)]) ->
     let text_end = text_start + len - 1;
     let data_start = text_end + 1;
     let text = mk_text(data_start)?;
-    debug_assert_eq!(text.len(), len);
     let (data_start_kw, data_end) = offsets(data_start);
+    if text_end > 99_999_999 || data_end > 9_999_999_999 {
+        return Err("The file is too large for the FCS format".into());
+    }
     let header_data = if data_end > 99_999_999 { (0, 0) } else { (data_start_kw, data_end) };
+    debug_assert_eq!(text.len(), len);
     let mut out = format!("FCS3.1    {text_start:>8}{text_end:>8}{:>8}{:>8}{:>8}{:>8}", header_data.0, header_data.1, 0, 0).into_bytes();
     out.resize(text_start, b' ');
     out.extend_from_slice(text.as_bytes());
@@ -156,6 +161,17 @@ mod tests {
         assert!(f.map_or(true, |f| f.n_events == 0));
         assert!(to_bytes(&params(), &[1.0, 2.0], &[]).is_err());
         assert!(to_bytes(&[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn a_channel_without_a_name_keeps_its_place_and_the_next_keywords() {
+        let mut ps = params();
+        ps[1].name = String::new();
+        ps[1].range = 1024.0;
+        let extra = vec![("$CYT".to_string(), "A".to_string()), ("$cyt".to_string(), "B".to_string())];
+        let f = Fcs::parse(&to_bytes(&ps, &[1.0, 2.0, 3.0], &extra).unwrap()).unwrap();
+        assert_eq!(f.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["FSC-A", "P2", "SSC-A"]);
+        assert_eq!((f.params[1].range, f.params[2].range, f.text["$CYT"].as_str()), (1024.0, 262144.0, "A"));
     }
 
     #[test]

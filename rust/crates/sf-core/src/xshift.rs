@@ -314,9 +314,11 @@ pub fn xshift(data: &[f64], n: usize, d: usize, p: &Params) -> Result<XShift, St
         for &r in &roots {
             mom[r] = Some(Moments { n: 0.0, s: vec![0.0; d], ss: vec![0.0; d * d] });
         }
+        // about the overall mean, so a large offset does not eat the digits of the covariances
+        let centre: Vec<f64> = (0..d).map(|a| (0..n).map(|i| x[i * d + a]).sum::<f64>() / n as f64).collect();
         for i in 0..n {
             let m = mom[group[i]].as_mut().unwrap();
-            let row = &x[i * d..(i + 1) * d];
+            let row: Vec<f64> = x[i * d..(i + 1) * d].iter().zip(&centre).map(|(v, c)| v - c).collect();
             m.n += 1.0;
             for a in 0..d {
                 m.s[a] += row[a];

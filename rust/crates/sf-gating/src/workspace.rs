@@ -260,6 +260,14 @@ fn opt_str(j: &Json, k: &str) -> Option<String> {
     j.get(k).and_then(Json::as_str).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+/// `"invert"`: absent is false; anything but true or false would silently select the other events.
+fn invert_of(j: &Json, name: &str) -> Result<bool, String> {
+    match j.get("invert") {
+        None | Some(Json::Null) => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| format!("'{name}': its \"invert\" is neither true nor false")),
+    }
+}
+
 fn parse_record(j: &Json) -> Result<Rec, String> {
     let id = j.get("id").and_then(Json::as_str).ok_or("record has no id")?.to_string();
     let name = j.get("name").and_then(Json::as_str).ok_or_else(|| format!("{id}: no name"))?.to_string();
@@ -300,7 +308,7 @@ fn parse_record(j: &Json) -> Result<Rec, String> {
             }
             meta.type_hint = Some(ty.to_string());
             let mut g = Gate::indexed(rows);
-            g.invert = j.get("invert").and_then(Json::as_bool).unwrap_or(false);
+            g.invert = invert_of(j, &name)?;
             Body::Gate(g)
         }
         _ => {
@@ -335,18 +343,23 @@ fn parse_record(j: &Json) -> Result<Rec, String> {
                     None => 0.0,
                 },
             };
-            g.invert = j.get("invert").and_then(Json::as_bool).unwrap_or(false);
+            g.invert = invert_of(j, &name)?;
             // Java workspaces store raw-unit coordinates and no gate scale (identity); a scale key means the coordinates
             // are in that display space
             for (key, slot) in [("x_scale", &mut g.x_scale), ("y_scale", &mut g.y_scale)] {
-                if let Some(s) = j.get(key).and_then(Json::as_str) {
+                if let Some(v) = j.get(key).filter(|v| **v != Json::Null) {
+                    let s = v.as_str().ok_or_else(|| format!("'{name}': its {key} is not a scale"))?;
                     *slot = ScaleSpec::parse(s).map_err(|e| format!("'{name}': {e}"))?.0;
                 }
             }
             // a workspace written by the Java app has no "edges" key and was inclusive; keep its meaning
-            g.edges = match j.get("edges").and_then(Json::as_str) {
-                Some("half_open") => EdgeRule::HalfOpen,
-                _ => EdgeRule::Inclusive,
+            g.edges = match j.get("edges") {
+                None | Some(Json::Null) => EdgeRule::Inclusive,
+                Some(v) => match v.as_str() {
+                    Some("half_open") => EdgeRule::HalfOpen,
+                    Some("inclusive") => EdgeRule::Inclusive,
+                    _ => return Err(format!("'{name}': its edge rule is not one this version knows")),
+                },
             };
             Body::Gate(g)
         }
@@ -363,19 +376,24 @@ pub fn gates_from_json(arr: &Json, root_name: &str) -> Result<(SampleGates, Vec<
     };
     let mut warnings = Vec::new();
     let mut recs: Vec<Rec> = Vec::new();
+    let mut unread: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for item in items {
         match parse_record(item) {
             Ok(r) if !seen.insert(r.id.clone()) => warnings.push(format!("dropped '{}': duplicate id {}", r.name, r.id)),
             Ok(r) => recs.push(r),
-            Err(e) => warnings.push(format!("dropped record: {e}")),
+            Err(e) => {
+                warnings.push(format!("dropped record: {e}"));
+                unread.extend(item.get("id").and_then(Json::as_str).map(str::to_string));
+            }
         }
     }
     let known: HashSet<String> = recs.iter().map(|r| r.id.clone()).collect();
 
     let mut sg = SampleGates { tree: GateTree::new(root_name), meta: HashMap::new() };
     let mut made: HashMap<String, NodeId> = HashMap::new();
-    let mut dead: HashSet<String> = HashSet::new(); // dropped records; their subtrees go with them
+    // dropped records; their subtrees go with them (a gate moved to the root would hold other events)
+    let mut dead: HashSet<String> = unread.into_iter().filter(|id| !known.contains(id)).collect();
 
     // Records are built in document order; one whose parent (or Boolean operand) is not built yet
     // waits on that id and is retried the moment it is resolved. Each record is attempted once plus

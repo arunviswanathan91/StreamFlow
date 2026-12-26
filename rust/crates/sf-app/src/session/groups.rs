@@ -119,10 +119,15 @@ impl Session {
         if members.is_empty() {
             return Err("Select at least one sample for the group".into());
         }
-        let mut names: Vec<String> = members.iter().filter_map(|&i| self.samples.get(i).map(|s| s.name.clone())).collect();
-        names.dedup();
+        let names = self.names_once(members);
         self.groups.push(Group { name: name.trim().to_string(), members: names, color: [0x1F, 0x6F, 0xEB], synced: self.all_synced });
         Ok(())
+    }
+
+    /// The samples' names, each once, in the order given.
+    fn names_once(&self, members: &[usize]) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        members.iter().filter(|i| seen.insert(**i)).filter_map(|&i| self.samples.get(i).map(|s| s.name.clone())).collect()
     }
 
     /// One group per distinct value of an FCS keyword ("Create group from keyword value"), named after the value.
@@ -165,7 +170,7 @@ impl Session {
         if members.is_empty() {
             return Err("A group needs at least one sample".into());
         }
-        let names: Vec<String> = members.iter().filter_map(|&i| self.samples.get(i).map(|s| s.name.clone())).collect();
+        let names = self.names_once(members);
         let g = self.groups.iter_mut().find(|g| g.name == old).ok_or("No such group")?;
         *g = Group { name: new_name.trim().to_string(), members: names, color, synced };
         let new_name = new_name.trim().to_string();
@@ -421,12 +426,12 @@ impl Session {
         let i = self.applied_index(sample, &path).ok_or("This gate is not owned by a group")?;
         let g = self.applied[i].gate.clone();
         self.snapshot(sample);
-        let name = &self.samples[sample].name;
-        self.applied[i].own.retain(|o| o != name);
         if let Err(e) = self.states[sample].tree.reset_gate(node, g) {
             self.discard_snapshot(sample);
             return Err(e.to_string());
         }
+        let name = &self.samples[sample].name;
+        self.applied[i].own.retain(|o| o != name);
         self.touch(sample);
         Ok(self.count(sample, node))
     }
@@ -543,7 +548,8 @@ impl Session {
         let path = self.states[sample].tree.path(node).map_err(|e| e.to_string())?;
         let i = self.applied_index(sample, &path).ok_or("not group owned")?;
         let group = self.applied[i].group.clone();
-        if new_name.trim().is_empty() {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
             return Err("a population needs a name".into());
         }
         let members = self.member_indices(&group);
@@ -655,6 +661,10 @@ impl Session {
                     notes.push("a saved group without a usable name was ignored".into());
                     continue;
                 };
+                if self.group(name).is_some() {
+                    notes.push(format!("a second saved group named '{name}' was ignored"));
+                    continue;
+                }
                 let c: Vec<u8> = g.get("color").and_then(Json::as_arr).map(|a| a.iter().filter_map(Json::as_f64).map(|v| v.clamp(0.0, 255.0) as u8).collect()).unwrap_or_default();
                 let members = g.get("members").map(strs).unwrap_or_default();
                 for m in &members {

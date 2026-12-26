@@ -57,6 +57,12 @@ fn half_sample_mode(sorted: &[f64]) -> f64 {
 /// k-th spilling channel, with `coeffs[k]` its spreading coefficient into the target (SD per sqrt intensity).
 /// `percentile` in (50, 100), e.g. 99.5.
 pub fn virtual_fmo(target: &[f64], spillers: &[Vec<f64>], coeffs: &[f64], percentile: f64) -> Result<VirtualFmo, String> {
+    // an event without a number in one of the channels says nothing here
+    if target.iter().chain(spillers.iter().flatten()).any(|v| !v.is_finite()) && spillers.iter().all(|s| s.len() == target.len()) {
+        let keep: Vec<usize> = (0..target.len()).filter(|&i| target[i].is_finite() && spillers.iter().all(|s| s[i].is_finite())).collect();
+        let pick = |v: &[f64]| -> Vec<f64> { keep.iter().map(|&i| v[i]).collect() };
+        return virtual_fmo(&pick(target), &spillers.iter().map(|s| pick(s)).collect::<Vec<_>>(), coeffs, percentile);
+    }
     let n = target.len();
     if n < 200 {
         return Err(format!("{n} events; a virtual FMO needs at least 200"));

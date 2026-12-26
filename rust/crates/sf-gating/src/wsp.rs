@@ -351,7 +351,11 @@ fn convert_gate(g: &Element, ctx: &mut Ctx) -> Result<Gate, String> {
                     Some(v) => t.map_or(v, |t| t.forward(v)),
                     None => default,
                 };
-                let (lo, hi) = (tf(d.attr("min").and_then(num), -open), tf(d.attr("max").and_then(num), open));
+                let edge = |key: &str| match d.attr(key) {
+                    None => Ok(None),
+                    Some(v) => num(v).map(Some).ok_or_else(|| format!("a rectangle's {key} is '{v}', not a number")),
+                };
+                let (lo, hi) = (tf(edge("min")?, -open), tf(edge("max")?, open));
                 axes.push((name, lo, hi));
             }
             let mut gate = match axes.len() {
@@ -514,16 +518,19 @@ pub fn parse_wsp(text: &str) -> Result<Vec<WspSample>, WspError> {
     let mut out = Vec::new();
     for sample in list.children_named("Sample") {
         let mut warnings = Vec::new();
-        let Some(node) = sample.child("SampleNode") else {
-            warnings.push("sample has no SampleNode".to_string());
-            continue;
-        };
-        let name = node.attr("name").unwrap_or("").to_string();
         let file_name = sample
             .child("DataSet")
             .and_then(|d| d.attr("uri"))
             .and_then(|u| bare_file_name(&url_decode(u.rsplit('/').next().unwrap_or(u))));
         let uri_path = sample.child("DataSet").and_then(|d| d.attr("uri")).and_then(local_uri_path);
+        let Some(node) = sample.child("SampleNode") else {
+            // kept as a sample without gates, so its warning is seen
+            warnings.push("the sample has no gates in the file (no SampleNode)".to_string());
+            let name = file_name.clone().unwrap_or_default();
+            out.push(WspSample { name, file_name, uri_path, comp: None, transforms: HashMap::new(), tree: GateTree::new("All Events"), flowjo_counts: HashMap::new(), auto_gates: BTreeSet::new(), warnings });
+            continue;
+        };
+        let name = node.attr("name").unwrap_or("").to_string();
         let (transforms, unusable) = sample.child("Transformations").map(|t| parse_transforms(t, &mut warnings)).unwrap_or_default();
         let comp = match sample.child("spilloverMatrix") {
             Some(m) => match parse_comp(m) {

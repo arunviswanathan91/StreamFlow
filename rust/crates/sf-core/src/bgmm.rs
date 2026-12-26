@@ -272,6 +272,9 @@ pub fn bgmm_from_labels(x: &[f64], n: usize, d: usize, start: &[usize], p: &Bgmm
     if x.iter().any(|v| !v.is_finite()) {
         return Err("the Bayesian mixture needs finite values".into());
     }
+    if p.weight_concentration_prior.is_some_and(|w| !(w > 0.0 && w.is_finite())) {
+        return Err("the weight concentration prior must be a positive number".into());
+    }
     // priors (scikit-learn's defaults): mean = data mean, covariance = data covariance (ddof 1), dof = d
     let mean: Vec<f64> = (0..d).map(|j| (0..n).map(|i| x[i * d + j]).sum::<f64>() / n as f64).collect();
     let mut cov = vec![0.0; d * d];

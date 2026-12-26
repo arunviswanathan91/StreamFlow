@@ -92,7 +92,8 @@ pub fn detector_from_signal(s: &LoadedSample, detectors: &[String]) -> Option<St
             let col: Vec<f64> = (0..s.n_events).map(|r| s.events[r * d + c] as f64).collect();
             Some((det.clone(), stats::percentile(&col, 99.0) - stats::median(&col)))
         })
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        .filter(|(_, spread)| spread.is_finite())
+        .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(d, _)| d)
 }
 
@@ -101,12 +102,12 @@ pub fn detector_from_signal(s: &LoadedSample, detectors: &[String]) -> Option<St
 /// slopes between bin medians, each pair weighted by how far apart its two bins are in `x` (Sievers' weighted
 /// form of the Theil–Sen estimator).
 pub fn binned_slope(x: &[f64], y: &[f64], bins: usize) -> Option<f64> {
-    let n = x.len();
+    let mut idx: Vec<usize> = (0..x.len()).filter(|&i| x[i].is_finite() && y[i].is_finite()).collect();
+    let n = idx.len();
     if n < bins * 5 || bins < 3 {
         return None;
     }
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&a, &b| x[a].partial_cmp(&x[b]).unwrap());
+    idx.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
     let mut pts = Vec::with_capacity(bins);
     for b in 0..bins {
         let (lo, hi) = (b * n / bins, (b + 1) * n / bins);

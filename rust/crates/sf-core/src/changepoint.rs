@@ -41,7 +41,9 @@ impl Sums {
     fn new(x: &[f64]) -> Self {
         let mut s = vec![0.0; x.len() + 1];
         let mut q = vec![0.0; x.len() + 1];
-        for (i, v) in x.iter().enumerate() {
+        // about the series' own mean: a large offset would leave no digits for the differences
+        let mean = x.iter().sum::<f64>() / x.len().max(1) as f64;
+        for (i, v) in x.iter().map(|v| v - mean).enumerate() {
             s[i + 1] = s[i] + v;
             q[i + 1] = q[i] + v * v;
         }
@@ -66,7 +68,8 @@ struct SegCost {
 impl SegCost {
     fn new(x: &[f64], cost: Cost) -> Self {
         let s = diff_sigma(x);
-        // a variance floor for MeanVar: a segment of identical values would otherwise cost -infinity
+        // a variance floor for MeanVar: a segment of identical values would otherwise cost -infinity.
+        // It is added, not taken as a minimum: then splitting a segment never costs more, which PELT's pruning needs
         Self { sums: Sums::new(x), cost, sigma2: s * s, var_floor: (s * s * 1e-4).max(1e-12) }
     }
     fn c(&self, a: usize, b: usize) -> f64 {
@@ -74,7 +77,7 @@ impl SegCost {
         match self.cost {
             Cost::Mean => self.sums.ss(a, b) / self.sigma2,
             Cost::MeanSigma(sd) => self.sums.ss(a, b) / (sd * sd),
-            Cost::MeanVar => m * ((self.sums.ss(a, b) / m).max(self.var_floor)).ln(),
+            Cost::MeanVar => m * (self.sums.ss(a, b) / m + self.var_floor).ln(),
         }
     }
 }

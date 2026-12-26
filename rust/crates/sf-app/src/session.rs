@@ -550,7 +550,7 @@ impl Session {
             let nums = |k: &str| -> Vec<f64> { m.get(k).and_then(Json::as_arr).map(|a| a.iter().filter_map(Json::as_f64).collect()).unwrap_or_default() };
             let (rows, x, y) = (nums("rows"), nums("x"), nums("y"));
             let ne = self.samples[i].n_events;
-            if rows.len() != x.len() || rows.len() != y.len() || rows.iter().any(|&r| r < 0.0 || r as usize >= ne) {
+            if rows.len() != x.len() || rows.len() != y.len() || rows.iter().any(|&r| !(r >= 0.0) || r as usize >= ne) {
                 notes.push(format!("{name}: the saved map does not fit this file and was ignored; gates on Map-1 / Map-2 will be empty"));
                 return;
             }
@@ -2058,6 +2058,16 @@ impl Session {
         }
         for i in 0..self.samples.len() {
             let name = self.samples[i].name.clone();
+            // a sample the workspace holds without compensation or unmixing was gated without them
+            let had = |section: &str| doc.get(section).is_some_and(|s| s.get(&name).is_some());
+            if had("gates") {
+                if self.samples[i].comp.is_some() && !had("compensation") {
+                    self.samples[i].clear_compensation();
+                }
+                if self.samples[i].unmixed && !had("unmixed") {
+                    self.samples[i].clear_unmixed();
+                }
+            }
             let mut d = Json::obj();
             for (section, key) in PER_SAMPLE {
                 if let Some(v) = doc.get(section).and_then(|s| s.get(&name)).filter(|_| key != "gates") {
@@ -2326,7 +2336,7 @@ impl Session {
                     let found: Vec<std::path::PathBuf> = folders.iter().filter_map(|f| [f.join(&label), f.join(&spaced)].into_iter().find(|c| c.is_file())).collect();
                     // which rule found it is said in the report (VAL-M1): beside the workspace, a folder inside its
                     // folder, or the full path FlowJo recorded (a plain local path only; the agent-folder rules apply)
-                    let from_uri = ws.uri_path.as_ref().map(std::path::PathBuf::from).filter(|u| u.is_file() && u.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(&label) || f.to_string_lossy().eq_ignore_ascii_case(&spaced)));
+                    let from_uri = ws.uri_path.as_ref().map(std::path::PathBuf::from).filter(|u| is_plain_local_path(u) && u.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(&label) || f.to_string_lossy().eq_ignore_ascii_case(&spaced)) && (self.guard_load(u).is_err() || u.is_file()));
                     let (p, rule) = match (found.first(), found.len()) {
                         (Some(first), _) if first.parent() == Some(dir) => (first.clone(), "beside the workspace".to_string()),
                         (Some(only), 1) => (only.clone(), format!("in {}", only.parent().map(|f| f.display().to_string()).unwrap_or_default())),
@@ -2363,6 +2373,15 @@ impl Session {
             for w in &ws.warnings {
                 rep.warnings.push(format!("{label}: {w}"));
             }
+            // rebuild FlowJo's tree with each gate's axes tagged with their scales (first: a tree that cannot be rebuilt
+            // leaves the sample as it was, and the other samples are still imported)
+            let (tree, map, notes) = match rebuild_wsp_tree(&ws.tree, &ws.transforms) {
+                Ok(t) => t,
+                Err(e) => {
+                    rep.skipped.push(format!("{label}: {e}"));
+                    continue;
+                }
+            };
             // one undo step per sample: the tree and the compensation it is gated on
             self.snapshot_with_comp(idx);
             if let Some(c) = &ws.comp {
@@ -2371,8 +2390,6 @@ impl Session {
                     rep.warnings.push(format!("{label}: compensation not applied: {e}"));
                 }
             }
-            // rebuild FlowJo's tree with each gate's axes tagged with their scales
-            let (tree, map, notes) = rebuild_wsp_tree(&ws.tree, &ws.transforms)?;
             for n in notes {
                 rep.warnings.push(format!("{label}: {n}"));
             }

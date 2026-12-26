@@ -2459,12 +2459,12 @@ fn draw_gate(p: &egui::Painter, map: &Mapper, g: &Gate, stroke: Stroke, hist: bo
                 p.add(egui::Shape::convex_polygon(pts.clone(), tint, Stroke::NONE));
             }
             p.add(egui::Shape::closed_line(pts.clone(), stroke));
-            pts.iter().min_by(|a, b| a.y.partial_cmp(&b.y).unwrap()).copied()
+            pts.iter().min_by(|a, b| a.y.total_cmp(&b.y)).copied()
         }
         GateKind::Polygon => {
             let pts: Vec<Pos2> = g.xs.iter().zip(&g.ys).map(|(&x, &y)| map.to_screen((x, y))).collect();
             p.add(egui::Shape::closed_line(pts.clone(), stroke));
-            pts.iter().min_by(|a, b| a.y.partial_cmp(&b.y).unwrap()).copied()
+            pts.iter().min_by(|a, b| a.y.total_cmp(&b.y)).copied()
         }
         GateKind::Quadrant(q) => {
             let c = map.to_screen((g.xs[0], g.ys[0]));

@@ -465,6 +465,9 @@ impl Hotspots {
     /// `inv_jj - inv_jq^2 / inv_qq` (Schur complement), so nothing is solved again.
     pub fn without(&self, j: usize, q: usize) -> f64 {
         let f = self.sif.len();
+        if !self.sif[j].is_finite() || !self.sif[q].is_finite() {
+            return f64::INFINITY; // the set cannot be unmixed, so its inverse says nothing about the smaller one
+        }
         (self.sif[j].powi(2) - self.matrix[j * f + q].powi(4) / self.sif[q].powi(2)).max(1.0).sqrt()
     }
 }
@@ -547,7 +550,7 @@ pub fn predict_spread(m: &[f64], d: usize, f: usize, estimator: Estimator, backg
     let mut spreading = vec![0.0; f * f];
     for k in 0..f {
         for i in 0..f {
-            spreading[k * f + i] = (gain * (0..d).map(|j| unmixing[i * d + j].powi(2) * m[j * f + k]).sum::<f64>()).sqrt();
+            spreading[k * f + i] = (gain * (0..d).map(|j| unmixing[i * d + j].powi(2) * m[j * f + k]).sum::<f64>()).max(0.0).sqrt();
         }
     }
     Ok(SpreadPrediction { unmixing, sd: variance.iter().map(|v| v.sqrt()).collect(), variance, spreading })

@@ -244,7 +244,8 @@ fn eval(n: &Node, col: &dyn Fn(&str) -> f64) -> f64 {
 impl Formula {
     /// Parse `expression` as the formula of channel `name` (without the `Fx-` prefix).
     pub fn parse(name: &str, expression: &str) -> Result<Formula, String> {
-        let name = name.trim().trim_start_matches(FX_PREFIX).trim();
+        let name = name.trim();
+        let name = name.strip_prefix(FX_PREFIX).unwrap_or(name).trim();
         if name.is_empty() {
             return Err("a formula channel needs a name".into());
         }

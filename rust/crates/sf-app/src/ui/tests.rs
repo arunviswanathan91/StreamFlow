@@ -7844,6 +7844,27 @@ fn a_certificate_verifies_on_the_same_files_and_fails_on_any_change() {
     let v = app.run_tool("verify_certificate", &j(&format!(r#"{{"path":{}}}"#, Json::Str(cert.display().to_string()).write())));
     assert!(v.text.contains("all 4 population counts reproduce exactly") && v.text.trim_end().ends_with("VERIFIED") && !v.text.contains("NOT VERIFIED"), "{}", v.text);
     assert_eq!(app.session.samples().len(), 2, "the open analysis is untouched");
+    // a result left out of the list is a difference too
+    let mut less = Json::parse(&std::fs::read_to_string(&cert).unwrap()).unwrap();
+    let mut results = less.get("results").and_then(Json::as_arr).unwrap().to_vec();
+    let pops = results[1].get("populations").and_then(Json::as_arr).unwrap()[1..].to_vec();
+    results[1] = results[1].clone().with("populations", Json::Arr(pops));
+    less = less.with("results", Json::Arr(results));
+    let short = dir.join("short.json");
+    std::fs::write(&short, less.write()).unwrap();
+    let mut fresh = App::new();
+    fresh.set_headless();
+    let bad = fresh.verify_certificate(&short, None).unwrap();
+    assert!(!bad.ok && bad.report.contains("not among the certified results"), "{}", bad.report);
+    // a file that changed while it was open: its hash would be of other events than were counted
+    let kept = std::fs::read(&files[0]).unwrap();
+    let mut other = kept.clone();
+    let last = other.len() - 10;
+    other[last] ^= 0x55;
+    std::fs::write(&files[0], other).unwrap();
+    let e = app.certificate().unwrap_err();
+    assert!(e.contains("a.fcs") && e.contains("no longer holds the events"), "{e}");
+    std::fs::write(&files[0], kept).unwrap();
     // moved data: found with data_folder
     let moved = dir.join("moved");
     std::fs::create_dir_all(&moved).unwrap();

@@ -111,7 +111,7 @@ pub fn min(v: &[f64]) -> f64 {
     if v.is_empty() {
         0.0
     } else {
-        v.iter().cloned().fold(f64::MAX, f64::min)
+        v.iter().cloned().fold(f64::NAN, f64::min) // NaN only when no value is a number
     }
 }
 
@@ -119,7 +119,7 @@ pub fn max(v: &[f64]) -> f64 {
     if v.is_empty() {
         0.0
     } else {
-        v.iter().cloned().fold(f64::MIN, f64::max)
+        v.iter().cloned().fold(f64::NAN, f64::max)
     }
 }
 

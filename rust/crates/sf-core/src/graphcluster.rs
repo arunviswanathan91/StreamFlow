@@ -158,13 +158,15 @@ fn local_moving(w: &Work, rng: &mut Rng, min_gain: f64) -> (Vec<usize>, bool) {
     let n = w.adj.len();
     let deg: Vec<f64> = w.adj.iter().map(|a| a.iter().map(|e| e.1).sum()).collect();
     let m2: f64 = deg.iter().sum();
+    // a gain is measured in edge weight: with large weights its rounding error alone would pass a fixed threshold
+    let min_gain = min_gain * deg.iter().fold(1.0f64, |a, b| a.max(*b));
     let mut comm: Vec<usize> = (0..n).collect();
     let mut tot = deg.clone();
     let mut order: Vec<usize> = (0..n).collect();
     let mut improved_any = false;
     let mut link = vec![0.0f64; n]; // weight from the current node into each community
     let mut touched: Vec<usize> = Vec::new();
-    loop {
+    for _ in 0..10_000 {
         crate::cancel::here();
         for i in (1..n).rev() {
             order.swap(i, rng.below(i + 1));

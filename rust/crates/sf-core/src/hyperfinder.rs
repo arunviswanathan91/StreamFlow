@@ -95,6 +95,11 @@ impl Settings {
             s.mode = Mode::parse(m)?;
         }
         let num = |k: &str| j.get(k).and_then(Json::as_f64);
+        for k in ["max_gates", "seed", "max_events"] {
+            if let Some(v) = num(k).filter(|v| !(*v >= 0.0 && v.fract() == 0.0 && *v <= 9e15)) {
+                return Err(format!("{k} must be a whole number of 0 or more (got {v})"));
+            }
+        }
         if let Some(v) = num("max_gates") {
             s.max_gates = v as usize;
         }
@@ -613,6 +618,14 @@ pub fn hyperfinder(x: &[f64], n: usize, d: usize, target: &[bool], markers: &[us
     }
     if s.mode == Mode::Rectangle {
         polish(&mut shapes, x, d, &train, target, total_t, s.beta);
+        // an interval open on both sides holds every event: it is no gate
+        if shapes.len() > 1 {
+            let all = shapes.clone();
+            shapes.retain(|g| !matches!(g, Shape::Interval { lo, hi, .. } if *lo == f64::NEG_INFINITY && *hi == f64::INFINITY));
+            if shapes.is_empty() {
+                shapes = all;
+            }
+        }
         train_scores = eval(&shapes, x, d, &train, target, s.beta);
     }
     let val_scores = if val.is_empty() { vec![] } else { eval(&shapes, x, d, &val, target, s.beta) };
