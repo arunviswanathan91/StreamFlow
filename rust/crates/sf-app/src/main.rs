@@ -369,6 +369,10 @@ fn main() -> eframe::Result<()> {
     if let Some(t) = flag("theme") {
         app.theme_for_this_run(&t);
     }
+    // `--look=classic|streamflow`: this run only as well
+    if let Some(l) = flag("look") {
+        app.look_for_this_run(&l);
+    }
     // `--images=<folder>`: link the first sample's per-event images and open its Image Wall beside its plot, the first
     // event picked; `--image-features` measures them first (Img- parameters) (screenshots)
     if let Some(dir) = flag("images") {

@@ -276,7 +276,7 @@ impl App {
     }
 
     /// Events of a population in a sample; the outer `None`: not counted yet, the inner: the sample has none by that name.
-    fn known_count(&mut self, ctx: &egui::Context, s: usize, path: &[String]) -> Option<Option<usize>> {
+    pub(super) fn known_count(&mut self, ctx: &egui::Context, s: usize, path: &[String]) -> Option<Option<usize>> {
         let (of, key) = (self.sample_stamp(s), (s, path.to_vec()));
         if let Some(c) = self.tells.counts.get(&key).filter(|c| c.0 == of) {
             return Some(c.1);

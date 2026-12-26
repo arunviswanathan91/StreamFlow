@@ -702,6 +702,23 @@ impl Session {
         seen.into_iter().find(|s| s.1 == most).map(|s| s.0)
     }
 
+    /// Show another population in a window that is open, on the axes it would open on. Returns the window that shows it:
+    /// another one when it is open there already.
+    pub fn window_to(&mut self, id: u64, sample: usize, node: NodeId) -> Result<u64, String> {
+        if self.window(id).is_none() {
+            return Err("no such window".into());
+        }
+        if let Some(w) = self.windows.iter().find(|w| w.sample == sample && w.node == node) {
+            return Ok(w.id);
+        }
+        self.remember_view(id);
+        let made = self.open_population(sample, node)?;
+        let k = self.windows.iter().position(|w| w.id == made).unwrap();
+        let view = self.windows.remove(k);
+        *self.window_mut(id).unwrap() = GraphWindow { id, ..view };
+        Ok(id)
+    }
+
     pub fn close_window(&mut self, id: u64) {
         self.windows.retain(|w| w.id != id);
     }

@@ -11,6 +11,9 @@ use workstation::Tab;
 use crate::embed;
 use crate::layout_doc::LayerRole;
 
+#[path = "classic_tests.rs"]
+mod classic;
+
 fn app_with_sample() -> App {
     let mut app = App::new();
     let mut rng = Rng::new(3);

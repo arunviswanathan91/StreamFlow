@@ -114,6 +114,8 @@ pub struct GraphUi {
     pub bg_shown: usize,
     /// The lit cells as last drawn.
     pub(super) lit: Option<(u64, Lit)>,
+    /// The window around it names the axes (the Classic look), so the drawing leaves the names out.
+    pub bare: bool,
 }
 
 /// The cells of a population pointed at in the tree, ready to draw over a plot.
@@ -152,7 +154,7 @@ pub struct EditDrag {
 
 impl GraphUi {
     pub fn new() -> GraphUi {
-        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, intercept: None, intercept_drag: None, label_drag: None, quality: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0, lit: None }
+        GraphUi { tex: None, key: 0, range: None, shown: 0, refit: true, plot_rect: None, last_click: None, style: GateStyle::default(), pts: None, summary: None, edit: None, fmo_drag: None, intercept: None, intercept_drag: None, label_drag: None, quality: None, quad_drag: None, strip_open: false, strip: HashMap::new(), strip_rects: Vec::new(), canvas_rect: None, plot: PlotStyle::default(), menu: None, curve: None, label_rects: Vec::new(), last_2d: None, backgate: None, backgate_colour: [0xD0, 0x00, 0xD0], bg_tex: None, bg_shown: 0, lit: None, bare: false }
     }
 
     /// The population's points as last worked out, in the order of its events.
@@ -254,6 +256,11 @@ pub(super) struct ParamMenu {
 }
 
 impl ParamMenu {
+    /// The highest value the detector of a channel can give.
+    pub(super) fn range(&self, chan: &str) -> f64 {
+        self.channels.iter().position(|c| c == chan).and_then(|i| self.ranges.get(i).copied()).unwrap_or(262_144.0)
+    }
+
     /// The scale a channel opens on: the workspace's (scaling rules), else the built-in default.
     pub fn default_scale(&self, chan: &str) -> ScaleSpec {
         if let Some(s) = self.defaults.get(chan) {
@@ -269,6 +276,79 @@ impl App {
     pub(super) fn param_menu(&self, si: usize) -> ParamMenu {
         let s = self.session.sample(si);
         ParamMenu { labels: s.channels.iter().map(|c| self.session.channel_label(c)).collect(), channels: s.channels.clone(), ranges: s.ranges.clone(), defaults: self.session.scale_defaults.clone() }
+    }
+}
+
+/// Every kind of scale an axis can have; a click changes to it with its usual settings.
+pub(super) fn scale_choices(ui: &mut egui::Ui, scale: &mut ScaleSpec, range: f64) {
+    if ui.selectable_label(matches!(scale, ScaleSpec::Identity), "Linear").clicked() {
+        *scale = ScaleSpec::Identity;
+    }
+    if ui.selectable_label(matches!(scale, ScaleSpec::Arcsinh { .. }), "Arcsinh").clicked() {
+        *scale = ScaleSpec::Arcsinh { cofactor: 150.0 };
+    }
+    if ui.selectable_label(matches!(scale, ScaleSpec::Logicle { .. }), "Logicle").clicked() {
+        *scale = ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 };
+    }
+    if ui.selectable_label(matches!(scale, ScaleSpec::Hyperlog { .. }), "Hyperlog").on_hover_text("Bagwell's hyperlog (Gating-ML 2.0): linear near zero, logarithmic at the top, like Logicle with a linear instead of an exponential term near zero").clicked() {
+        *scale = ScaleSpec::Hyperlog { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 };
+    }
+    if ui.selectable_label(matches!(scale, ScaleSpec::Biex { .. }), "Biex").on_hover_text("FlowJo's biexponential (width basis -10, 4.42 positive decades)").clicked() {
+        *scale = ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: range.max(262_144.0) };
+    }
+    if ui.selectable_label(matches!(scale, ScaleSpec::Log { .. }), "Log").on_hover_text("Logarithmic, 4.5 decades below the top of the range; values below the lowest one pile up at the bottom of the axis (as in FlowJo)").clicked() {
+        *scale = ScaleSpec::Log { offset: range.max(262_144.0) / 10f64.powf(4.5), decades: 4.5 };
+    }
+}
+
+/// The settings of the scale an axis has.
+pub(super) fn scale_params(ui: &mut egui::Ui, scale: &mut ScaleSpec) {
+    match scale {
+        ScaleSpec::Arcsinh { cofactor } => {
+            ui.label("Cofactor");
+            ui.add(egui::DragValue::new(cofactor).speed(1.0).range(0.1..=100_000.0));
+            ui.horizontal(|ui| {
+                for c in [5.0, 150.0, 6000.0] {
+                    if ui.small_button(format!("{c}")).clicked() {
+                        *cofactor = c;
+                    }
+                }
+            });
+        }
+        ScaleSpec::Biex { neg, width, pos, max } => {
+            ui.label("Width basis");
+            ui.add(egui::DragValue::new(width).speed(1.0).range(-1000.0..=-1.0));
+            ui.label("Positive decades");
+            ui.add(egui::DragValue::new(pos).speed(0.05).range(2.0..=7.0));
+            ui.label("Extra negative decades");
+            ui.add(egui::DragValue::new(neg).speed(0.05).range(0.0..=1.0));
+            ui.label("Top of scale");
+            ui.add(egui::DragValue::new(max).speed(100.0).range(1.0..=1.0e9));
+        }
+        ScaleSpec::Log { offset, decades } => {
+            ui.label("Decades");
+            ui.add(egui::DragValue::new(decades).speed(0.05).range(1.0..=8.0));
+            ui.label("Lowest value shown");
+            ui.add(egui::DragValue::new(offset).speed(0.1).range(1e-6..=1.0e6));
+        }
+        ScaleSpec::Hyperlog { t, w, m, a } => hyperlog_params(ui, t, w, m, a),
+        ScaleSpec::Logicle { t, w, m, a } => {
+            ui.label("Top of scale (T)");
+            ui.add(egui::DragValue::new(t).speed(100.0).range(1.0..=1.0e9));
+            ui.label("Linear width (W, decades)");
+            ui.add(egui::DragValue::new(w).speed(0.01).range(0.0..=2.0));
+            ui.label("Decades (M)");
+            ui.add(egui::DragValue::new(m).speed(0.05).range(1.0..=8.0));
+            ui.label("Extra negative (A)");
+            ui.add(egui::DragValue::new(a).speed(0.05).range(0.0..=3.0));
+            // Logicle needs 2W <= M
+            if 2.0 * *w > *m {
+                *w = *m / 2.0;
+            }
+        }
+        _ => {
+            ui.label(RichText::new("Linear axes have no parameters.").color(theme::muted()));
+        }
     }
 }
 
@@ -298,74 +378,11 @@ pub(super) fn axis_controls(ui: &mut egui::Ui, id: (&str, u64), menu: &ParamMenu
     let range = channels.iter().position(|c| c == chan).map_or(262_144.0, |i| ranges[i]);
     ui.horizontal(|ui| {
         super::theme::combo((id, "scale")).width(width - 34.0).selected_text(scale_name(scale)).show_ui(ui, |ui| {
-            if ui.selectable_label(matches!(scale, ScaleSpec::Identity), "Linear").clicked() {
-                *scale = ScaleSpec::Identity;
-            }
-            if ui.selectable_label(matches!(scale, ScaleSpec::Arcsinh { .. }), "Arcsinh").clicked() {
-                *scale = ScaleSpec::Arcsinh { cofactor: 150.0 };
-            }
-            if ui.selectable_label(matches!(scale, ScaleSpec::Logicle { .. }), "Logicle").clicked() {
-                *scale = ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 };
-                }
-                if ui.selectable_label(matches!(scale, ScaleSpec::Hyperlog { .. }), "Hyperlog").on_hover_text("Bagwell's hyperlog (Gating-ML 2.0): linear near zero, logarithmic at the top, like Logicle with a linear instead of an exponential term near zero").clicked() {
-                    *scale = ScaleSpec::Hyperlog { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 };
-            }
-            if ui.selectable_label(matches!(scale, ScaleSpec::Biex { .. }), "Biex").on_hover_text("FlowJo's biexponential (width basis -10, 4.42 positive decades)").clicked() {
-                *scale = ScaleSpec::Biex { neg: 0.0, width: -10.0, pos: 4.42, max: range.max(262_144.0) };
-            }
-            if ui.selectable_label(matches!(scale, ScaleSpec::Log { .. }), "Log").on_hover_text("Logarithmic, 4.5 decades below the top of the range; values below the lowest one pile up at the bottom of the axis (as in FlowJo)").clicked() {
-                *scale = ScaleSpec::Log { offset: range.max(262_144.0) / 10f64.powf(4.5), decades: 4.5 };
-            }
+            scale_choices(ui, scale, range);
         });
         ui.menu_button("⚙", |ui| {
             ui.set_min_width(190.0);
-            match scale {
-                ScaleSpec::Arcsinh { cofactor } => {
-                    ui.label("Cofactor");
-                    ui.add(egui::DragValue::new(cofactor).speed(1.0).range(0.1..=100_000.0));
-                    ui.horizontal(|ui| {
-                        for c in [5.0, 150.0, 6000.0] {
-                            if ui.small_button(format!("{c}")).clicked() {
-                                *cofactor = c;
-                            }
-                        }
-                    });
-                }
-                ScaleSpec::Biex { neg, width, pos, max } => {
-                    ui.label("Width basis");
-                    ui.add(egui::DragValue::new(width).speed(1.0).range(-1000.0..=-1.0));
-                    ui.label("Positive decades");
-                    ui.add(egui::DragValue::new(pos).speed(0.05).range(2.0..=7.0));
-                    ui.label("Extra negative decades");
-                    ui.add(egui::DragValue::new(neg).speed(0.05).range(0.0..=1.0));
-                    ui.label("Top of scale");
-                    ui.add(egui::DragValue::new(max).speed(100.0).range(1.0..=1.0e9));
-                }
-                ScaleSpec::Log { offset, decades } => {
-                    ui.label("Decades");
-                    ui.add(egui::DragValue::new(decades).speed(0.05).range(1.0..=8.0));
-                    ui.label("Lowest value shown");
-                    ui.add(egui::DragValue::new(offset).speed(0.1).range(1e-6..=1.0e6));
-                }
-                ScaleSpec::Hyperlog { t, w, m, a } => hyperlog_params(ui, t, w, m, a),
-                ScaleSpec::Logicle { t, w, m, a } => {
-                    ui.label("Top of scale (T)");
-                    ui.add(egui::DragValue::new(t).speed(100.0).range(1.0..=1.0e9));
-                    ui.label("Linear width (W, decades)");
-                    ui.add(egui::DragValue::new(w).speed(0.01).range(0.0..=2.0));
-                    ui.label("Decades (M)");
-                    ui.add(egui::DragValue::new(m).speed(0.05).range(1.0..=8.0));
-                    ui.label("Extra negative (A)");
-                    ui.add(egui::DragValue::new(a).speed(0.05).range(0.0..=3.0));
-                    // Logicle needs 2W <= M
-                    if 2.0 * *w > *m {
-                        *w = *m / 2.0;
-                    }
-                }
-                _ => {
-                    ui.label(RichText::new("Linear axes have no parameters.").color(theme::muted()));
-                }
-            }
+            scale_params(ui, scale);
         })
         .response
         .on_hover_text("Scale parameters");
@@ -380,6 +397,9 @@ impl App {
         let Some(w) = self.session.window(id).cloned() else { return };
         self.graph_shortcuts(ctx, id, &w);
         let w = self.session.window(id).cloned().unwrap_or(w);
+        if let Some(g) = self.ws.graphs.get_mut(&id) {
+            g.bare = false;
+        }
         // egui's panels set their clip to their own rectangle, dropping the clip of the Ui they sit in: inside a
         // scrolled or partly hidden graph tile the plot then painted over the toolbar, the tabs and the side docks.
         // Every panel below starts by putting the outer clip back.
@@ -407,7 +427,7 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::same(8.0))).show_inside(ui, |ui| { clip_fill(ui, outer, theme::bg(), egui::vec2(8.0, 8.0)); self.graph_canvas(ui, ctx, id) });
     }
 
-    fn graph_shortcuts(&mut self, ctx: &egui::Context, id: u64, w: &GraphWindow) {
+    pub(super) fn graph_shortcuts(&mut self, ctx: &egui::Context, id: u64, w: &GraphWindow) {
         if ctx.wants_keyboard_input() || self.ws.tab != Tab::Graph(id) {
             return;
         }
@@ -908,7 +928,7 @@ impl App {
         }
     }
 
-    fn graph_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64) {
+    pub(super) fn graph_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64) {
         let Some(w) = self.session.window(id).cloned() else { return };
         let hist = w.kind == PlotKind::Histogram;
         if !hist {
@@ -939,7 +959,11 @@ impl App {
         let avail = ui.available_rect_before_wrap();
         // The plot's size follows the window height only (square), never the width left over by side panels, so
         // opening or closing the options, populations or any other pane never stretches or shrinks the graph.
-        let full = Rect::from_min_max(Pos2::new(avail.left() + 52.0, avail.top() + 8.0), Pos2::new(avail.right() - 12.0, avail.bottom() - 34.0));
+        let bare = self.ws.graphs[&id].bare;
+        // a picture taken of the graph has to name its axes itself
+        let named = !bare || self.capture.as_ref().is_some_and(|c| self.ws.graphs[&id].canvas_rect == Some(c.rect));
+        let (left, below) = if bare { (46.0, if named { 34.0 } else { 21.0 }) } else { (52.0, 34.0) };
+        let full = Rect::from_min_max(Pos2::new(avail.left() + left, avail.top() + 8.0), Pos2::new(avail.right() - 12.0, avail.bottom() - below));
         let side = full.height().min(full.width());
         let plot = Rect::from_min_size(full.min, egui::vec2(side, side));
         if plot.width() < 80.0 || plot.height() < 80.0 {
@@ -956,7 +980,7 @@ impl App {
         self.paint_population(ctx, id, &w, &map, &painter);
         let curve = self.ws.graphs.get(&id).and_then(|g| g.curve.clone());
         let st = self.ws.graphs.get(&id).map(|g| g.plot.clone()).unwrap_or_default();
-        let titles = draw_axes(&painter, &map, &w, hist, curve.as_ref(), &st, &self.session.channel_label(&w.x_chan), &self.session.channel_label(&w.y_chan));
+        let titles = draw_axes(&painter, &map, &w, hist, curve.as_ref(), &st, &if named { self.session.channel_label(&w.x_chan) } else { String::new() }, &if named { self.session.channel_label(&w.y_chan) } else { String::new() });
         let style = self.ws.graphs[&id].style.clone();
         if style.snap || style.confidence {
             self.ensure_quality(id, &map);
@@ -979,7 +1003,7 @@ impl App {
         self.gate_edit_input(ctx, id, &w, &resp, &map, hist);
         self.draw_moving(ctx, id, &w);
         self.draw_child_gates(&painter, &map, &w, &style, id, &std::iter::once(titles.0).chain(titles.1).collect::<Vec<_>>());
-        if let Some(room) = Self::beside_plot(plot, avail) {
+        if let Some(room) = Self::beside_plot(plot, avail).filter(|_| !bare) {
             if self.gate_lines(ui, id, &w, room) || self.channel_sheet(ui, id, &w, room) {
                 // a picture of the graph is the graph, without the lines beside it
                 let own = if room.top() > plot.bottom() { Rect::from_min_max(avail.min, Pos2::new(avail.right(), room.top() - 4.0)) } else { Rect::from_min_max(avail.min, Pos2::new(room.left() - 10.0, avail.bottom())) };
@@ -1239,10 +1263,10 @@ impl App {
             self.draw_near(&painter, &seen, &w, &marks);
         }
         self.draw_cell(&painter, &seen, &w);
-        if w.tool == Tool::Pointer {
-            self.axis_name(ui, id, true, titles.0, &w);
+        if w.tool == Tool::Pointer && !bare {
+            self.axis_name(ui, id, true, titles.0);
             if let Some(r) = titles.1 {
-                self.axis_name(ui, id, false, r, &w);
+                self.axis_name(ui, id, false, r);
             }
         }
         // the in-progress hint under the cursor
@@ -2179,6 +2203,7 @@ impl App {
         let parent_count = self.session.count(w.sample, w.node).max(1);
         let painter = painter.with_clip_rect(map.rect.expand(2.0));
         let mut label_rects: Vec<(NodeId, Rect)> = Vec::new();
+        let bare = self.ws.graphs.get(&id).is_some_and(|g| g.bare);
         for k in kids {
             let (name, mut gate) = match (self.session.tree(w.sample).name(k), self.session.tree(w.sample).kind(k)) {
                 (Ok(n), Ok(NodeKind::Gate(g))) => (n.to_string(), g.clone()),
@@ -2202,8 +2227,16 @@ impl App {
             let selected = self.session.selected == Some((w.sample, k));
             let owner = self.session.gate_owner(w.sample, k);
             let own_tint = owner.as_ref().and_then(|o| o.color).map(|c| Color32::from_rgb(c[0], c[1], c[2]));
-            let stroke = Stroke::new(if selected { style.width + 1.2 } else { style.width }, if selected { Color32::from_rgb(255, 214, 10) } else { self.ws.gate_colors.get(&(w.sample, k)).map_or(own_tint.unwrap_or(style.color), |c| Color32::from_rgb(c[0], c[1], c[2])) });
+            let stroke = if bare {
+                // thin and dark unless a colour was chosen; the chosen gate is thicker and has its handles
+                let own = self.ws.gate_colors.get(&(w.sample, k)).map(|c| Color32::from_rgb(c[0], c[1], c[2])).or(own_tint);
+                let ink = own.unwrap_or(if style.color == theme::GATE_RED { Color32::from_rgb(0x17, 0x19, 0x1C) } else { style.color });
+                Stroke::new(if selected { style.width + 0.6 } else { style.width - 0.6 }, ink)
+            } else {
+                Stroke::new(if selected { style.width + 1.2 } else { style.width }, if selected { Color32::from_rgb(255, 214, 10) } else { self.ws.gate_colors.get(&(w.sample, k)).map_or(own_tint.unwrap_or(style.color), |c| Color32::from_rgb(c[0], c[1], c[2])) })
+            };
             let anchor = draw_gate(&painter, map, &gate, stroke, w.kind == PlotKind::Histogram, style.fill);
+            let middle = if bare { middle_of(map, &gate) } else { None };
             if selected && w.tool == Tool::Pointer {
                 let y_mid = (map.range.y0 + map.range.y1) / 2.0;
                 for (_, at) in gate_edit::handles(&gate, y_mid) {
@@ -2242,7 +2275,8 @@ impl App {
                         if !text.is_empty() {
                             text.push('\n');
                         }
-                        text.push_str(&format!("{:.1}%  ({count})", 100.0 * count as f64 / parent_count as f64));
+                        let pct = 100.0 * count as f64 / parent_count as f64;
+                        text.push_str(&if bare { format!("{pct:.1} %") } else { format!("{pct:.1}%  ({count})") });
                     }
                     if style.medians {
                         let mut chans = vec![w.x_chan.clone()];
@@ -2257,12 +2291,31 @@ impl App {
                             text.push_str(&format!("Median {ch}: {}", m.map_or("–".to_string(), |v| format!("{v:.0}"))));
                         }
                     }
-                    for line in self.gate_stat_lines(w.sample, k) {
+                    // in the Classic look they are rows of the samples table, and here they would hide the cells
+                    for line in if bare { Vec::new() } else { self.gate_stat_lines(w.sample, k) } {
                         text.push('\n');
                         text.push_str(&line);
                     }
                     let off = self.session.tree(w.sample).path(k).ok().and_then(|p| self.session.label_offsets.get(&p).copied()).unwrap_or((0.0, 0.0));
                     let mut at = a + egui::vec2(3.0 + off.0 * map.rect.width(), -3.0 + off.1 * map.rect.height());
+                    if bare {
+                        // inside its gate, on a clear ground, so the outline stays free
+                        let ink = Color32::from_rgb(0x17, 0x19, 0x1C);
+                        let g = painter.layout_job({
+                            let mut job = egui::text::LayoutJob::simple(text, FontId::proportional(11.0), ink, f32::INFINITY);
+                            job.halign = egui::Align::Center;
+                            job
+                        });
+                        let size = g.size();
+                        let c = middle.unwrap_or(a + egui::vec2(size.x / 2.0 + 4.0, -size.y / 2.0)) + egui::vec2(off.0 * map.rect.width(), off.1 * map.rect.height());
+                        let half = (size / 2.0 + egui::vec2(5.0, 3.0)).min(map.rect.size() / 2.0);
+                        let c = Pos2::new(c.x.clamp(map.rect.left() + half.x, map.rect.right() - half.x), c.y.clamp(map.rect.top() + half.y, map.rect.bottom() - half.y));
+                        let r = Rect::from_center_size(c, size);
+                        painter.rect_filled(r.expand2(egui::vec2(3.0, 1.0)), 1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 196));
+                        painter.galley(Pos2::new(c.x, r.top()), g, ink);
+                        label_rects.push((k, r.expand(2.0)));
+                        continue;
+                    }
                     // never over an axis name; where the user put the label it stays
                     if off == (0.0, 0.0) {
                         let size = painter.layout_no_wrap(text.clone(), FontId::proportional(11.0), Color32::BLACK).size();
@@ -2399,6 +2452,23 @@ fn draw_axes(p: &egui::Painter, map: &Mapper, w: &GraphWindow, hist: bool, curve
     let x = p.text(Pos2::new(r.center().x, r.bottom() + 20.0), Align2::CENTER_TOP, x_title, FontId::proportional(11.5), text);
     let y = (!hist).then(|| p.text(Pos2::new(r.left() + 4.0, r.top() + 3.0), Align2::LEFT_TOP, y_title, FontId::proportional(11.5), Color32::from_gray(60)));
     (x, y)
+}
+
+/// The middle of the part of a gate that is in view. A range's label stands high, off the bulk of its cells.
+fn middle_of(map: &Mapper, g: &Gate) -> Option<Pos2> {
+    let ends = |v: &[f64]| (v.iter().cloned().fold(f64::INFINITY, f64::min), v.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+    let (x, y) = (ends(&g.xs), ends(&g.ys));
+    match &g.kind {
+        GateKind::Interval | GateKind::Percentile { .. } | GateKind::Tethered { .. } => {
+            let r = Rect::from_x_y_ranges(map.to_screen((x.0, map.range.y0)).x..=map.to_screen((x.1, map.range.y0)).x, map.rect.y_range()).intersect(map.rect);
+            (r.width() > 0.0).then(|| Pos2::new(r.center().x, r.top() + r.height() * 0.14))
+        }
+        GateKind::Rectangle | GateKind::Polygon | GateKind::Ellipse => {
+            let r = Rect::from_two_pos(map.to_screen((x.0, y.0)), map.to_screen((x.1, y.1))).intersect(map.rect);
+            r.is_positive().then(|| r.center())
+        }
+        _ => None,
+    }
 }
 
 /// Draw a gate; returns a good anchor for its label.

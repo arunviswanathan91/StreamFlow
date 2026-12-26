@@ -52,6 +52,15 @@ pub struct CarryDlg {
     pub result: Option<String>,
 }
 
+/// A statistic as the graphs and the tables write it.
+pub(super) fn stat_text(m: Metric, v: Option<f64>) -> String {
+    match (m, v) {
+        (_, None) => "–".to_string(),
+        (Metric::Count, Some(v)) => format!("{v:.0}"),
+        (_, Some(v)) => format!("{v:.1}"),
+    }
+}
+
 pub const STAT_CHOICES: [Metric; 14] = [
     Metric::Count,
     Metric::PctParent,
@@ -217,27 +226,23 @@ impl App {
         }
     }
 
+    /// A chosen statistic when it is worked out already for the sample as it is now.
+    pub(super) fn known_stat(&self, si: usize, node: NodeId, st: &GateStat) -> Option<Option<f64>> {
+        self.ws.stat_cache.get(&(si, node, format!("{:?}|{}", st.metric, st.channel))).filter(|c| c.0 == self.session.version(si)).map(|c| c.1)
+    }
+
     /// The text lines of the statistics chosen for a gate, computed once per edit of the sample.
     pub fn gate_stat_lines(&mut self, si: usize, node: NodeId) -> Vec<String> {
         let Some(list) = self.session.tree(si).path(node).ok().and_then(|p| self.session.gate_stats.get(&p).cloned()) else { return Vec::new() };
         let version = self.session.version(si);
         list.iter()
             .map(|st| {
-                let key = (si, node, format!("{:?}|{}", st.metric, st.channel));
-                let v = match self.ws.stat_cache.get(&key) {
-                    Some((ver, v)) if *ver == version => *v,
-                    _ => {
-                        let v = node_stat(&mut self.session, si, node, st.metric, &st.channel);
-                        self.ws.stat_cache.insert(key, (version, v));
-                        v
-                    }
-                };
-                let text = match (st.metric, v) {
-                    (_, None) => "–".to_string(),
-                    (Metric::Count, Some(v)) => format!("{v:.0}"),
-                    (Metric::PctParent | Metric::PctTotal | Metric::Cv | Metric::RobustCv, Some(v)) => format!("{v:.1}"),
-                    (_, Some(v)) => format!("{v:.1}"),
-                };
+                let v = self.known_stat(si, node, st).unwrap_or_else(|| {
+                    let v = node_stat(&mut self.session, si, node, st.metric, &st.channel);
+                    self.ws.stat_cache.insert((si, node, format!("{:?}|{}", st.metric, st.channel)), (version, v));
+                    v
+                });
+                let text = stat_text(st.metric, v);
                 format!("{}: {text}", st.label())
             })
             .collect()

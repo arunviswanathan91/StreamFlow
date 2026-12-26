@@ -228,7 +228,8 @@ impl App {
             self.log_agent(&req.tool, &req.input.write(), &out, seq);
             let _ = req.reply.send(out);
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2)) && !ctx.wants_keyboard_input() {
+        // in the Classic look F2 on a row of its table renames, as people expect there
+        if !self.table_takes_f2() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2)) && !ctx.wants_keyboard_input() {
             self.ai.open = !self.ai.open;
         }
     }
