@@ -1040,6 +1040,9 @@ impl App {
             let tx = w.x_scale.build().map(|t| t.inverse(d.0)).unwrap_or(f64::NAN);
             let ty = w.y_scale.build().map(|t| t.inverse(d.1)).unwrap_or(f64::NAN);
             let text = if hist { format!("{}: {:.0}", w.x_chan, tx) } else { format!("{}: {:.0}    {}: {:.0}", w.x_chan, tx, w.y_chan, ty) };
+            // the axes carry the names already: only the numbers when the names would run into the axis title at the left
+            let wide = painter.layout_no_wrap(text.clone(), FontId::proportional(11.0), Color32::PLACEHOLDER).size().x;
+            let text = if hist || wide < plot.width() * 0.45 { text } else { format!("{tx:.0}, {ty:.0}") };
             painter.text(Pos2::new(plot.right() - 6.0, plot.top() + 4.0), Align2::RIGHT_TOP, text, FontId::proportional(11.0), Color32::from_gray(70));
             if w.tool == Tool::Quadrant {
                 let s = Stroke::new(1.2_f32, theme::accent());
