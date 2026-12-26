@@ -9,6 +9,8 @@ name: build-rust
 
 on:
   push:
+    # branches only: a version tag is built and tested by release.yml, and Mac machines are scarce
+    branches: ['**']
     paths:
       - 'rust/**'
       - 'build/icon.ico'

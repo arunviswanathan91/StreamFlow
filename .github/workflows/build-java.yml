@@ -21,6 +21,8 @@ name: build-java
 
 on:
   push:
+    # branches only: a version tag is built and tested by release.yml, and Mac machines are scarce
+    branches: ['**']
     paths:
       - 'app/**'
       - 'engine/**'
