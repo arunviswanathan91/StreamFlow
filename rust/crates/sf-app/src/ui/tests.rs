@@ -5035,12 +5035,14 @@ fn a_script_runs_commands_headless_and_saves_a_workspace_the_window_can_open() {
 fn an_agent_cannot_open_another_workspace_over_unsaved_work() {
     let mut app = app_with_sample();
     app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":100000}"#));
-    let r = app.run_tool("open_workspace", &j(r#"{"path":"C:/nowhere/x.sfw"}"#));
+    // full paths on every system
+    let nowhere = |f: &str| sf_core::json::Json::Str(std::env::temp_dir().join("sf-nowhere").join(f).display().to_string()).write();
+    let r = app.run_tool("open_workspace", &j(&format!(r#"{{"path":{}}}"#, nowhere("x.sfw"))));
     assert!(r.is_error && r.text.contains("unsaved changes"), "{}", r.text);
     let r = app.run_tool("save_workspace", &j("{}"));
     assert!(r.is_error && r.text.contains("never been saved"), "{}", r.text);
-    let r = app.run_tool("open_files", &j(r#"{"paths":["C:/nowhere/a.fcs"]}"#));
-    assert!(r.is_error && r.text.contains("no such file"));
+    let r = app.run_tool("open_files", &j(&format!(r#"{{"paths":[{}]}}"#, nowhere("a.fcs"))));
+    assert!(r.is_error && r.text.contains("no such file"), "{}", r.text);
 }
 
 /// Two single-stain controls and a stained sample with known spillover: FITC puts 15 % into PE, PE 4 % into FITC.
@@ -7800,7 +7802,8 @@ fn a_workspace_finds_its_files_one_folder_down() {
     let elsewhere = std::env::temp_dir().join(format!("sf-wsp-other-{}", crate::assist::bridge::new_token()));
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::fs::copy(sub.join("x1.fcs"), elsewhere.join("x2.fcs")).unwrap();
-    let uri = format!("file:/{}", elsewhere.join("x2.fcs").display().to_string().replace('\\', "/").replace(' ', "%20"));
+    // "file:/C:/..." on Windows, "file:/Users/..." elsewhere: one slash, or the first folder would read as a server
+    let uri = format!("file:/{}", elsewhere.join("x2.fcs").display().to_string().replace('\\', "/").replace(' ', "%20").trim_start_matches('/'));
     let ws2 = format!(r#"<Workspace><SampleList><Sample><DataSet uri="{uri}"/><SampleNode name="x2.fcs" count="200"/></Sample></SampleList></Workspace>"#);
     let mut s3 = crate::session::Session::new();
     let rep3 = s3.import_wsp(&ws2, &root).unwrap();

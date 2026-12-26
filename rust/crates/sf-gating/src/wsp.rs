@@ -634,6 +634,10 @@ mod tests {
     fn only_a_plain_local_path_in_a_uri_is_kept() {
         assert_eq!(local_uri_path("file:/C:/data/run%201/x.fcs").as_deref(), Some("C:/data/run 1/x.fcs"));
         assert_eq!(local_uri_path("file:///D:/x.fcs").as_deref(), Some("D:/x.fcs"));
+        // a Mac's or Linux's path is a path only there
+        for uri in ["file:/Users/me/run%201/x.fcs", "file:///Users/me/run%201/x.fcs"] {
+            assert_eq!(local_uri_path(uri).as_deref(), if cfg!(windows) { None } else { Some("/Users/me/run 1/x.fcs") }, "{uri}");
+        }
         for bad in ["file://server/share/x.fcs", "file:%5C%5Cserver%5Cshare%5Cx.fcs", "file:/C:/a/../b/x.fcs", "file:x.fcs", "http://h/x.fcs", "file:/C:/x.fcs:stream", "file:%2F%2Fserver/x.fcs"] {
             assert_eq!(local_uri_path(bad), None, "{bad}");
         }
