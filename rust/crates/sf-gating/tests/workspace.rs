@@ -44,7 +44,7 @@ fn a_java_written_workspace_loads_with_its_five_level_chain_and_view_state() {
     let cd3 = s.tree.find(&["Lymphocytes", "CD3+"]).unwrap();
     assert_eq!((s.meta[&cd3].lbl_dx, s.meta[&cd3].count, s.meta[&cd3].parent_pct), (Some(3.0), Some(20), None));
     match s.tree.kind(s.tree.find(&["UMAP pop"]).unwrap()).unwrap() {
-        NodeKind::Gate(Gate { kind: GateKind::Indexed(rows), .. }) => assert_eq!(rows, &[0u32, 5, 7][..]),
+        NodeKind::Gate(Gate { kind: GateKind::Indexed(rows), .. }) => assert_eq!(rows[..], [0u32, 5, 7]),
         k => panic!("{k:?}"),
     }
     let ell = s.tree.find(&["Lymphocytes", "CD3+", "CD4+", "CD25+"]).unwrap();
