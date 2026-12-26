@@ -114,6 +114,7 @@ mod sheet;
 mod sheet_forms;
 mod sheet_full;
 mod sheet_more;
+mod tells;
 
 #[cfg(test)]
 mod tests;
@@ -297,6 +298,7 @@ pub struct App {
     pub(crate) range_dlg: Option<range_gate::Dlg>,
     /// The open sheet and the settings and answers of the others.
     pub(crate) sheets: sheet::State,
+    pub(crate) tells: tells::State,
     pub(crate) about: about_samples::State,
     /// The standard curves of the last bead array, one per analyte.
     pub(crate) bead_curves: Vec<BeadCurve>,
@@ -374,6 +376,7 @@ impl App {
             bool_dlg: boolean_view::State::default(),
             range_dlg: None,
             sheets: Default::default(),
+            tells: Default::default(),
             about: Default::default(),
             bead_curves: Vec::new(),
             img: image_wall::State::default(),

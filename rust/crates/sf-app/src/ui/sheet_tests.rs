@@ -862,3 +862,145 @@ fn every_full_window_opens_and_shows_every_setting_3() {
 fn every_full_window_opens_and_shows_every_setting_4() {
     full_drawn(3, 4);
 }
+
+// ---- what a number does, under its field (tells.rs) -----------------------------------------------------------
+
+/// Four tubes with a negative and a positive half in CD3 and CD4; the third has only 400 cells, the last is the FMO CD4.
+fn tubes_told() -> Desk {
+    let mut app = App::new();
+    app.set_headless();
+    for (k, (name, n)) in [("a.fcs", 4000), ("b.fcs", 3000), ("c.fcs", 400), ("FMO CD4.fcs", 3000)].iter().enumerate() {
+        let mut rng = Rng::new(90 + k as u64);
+        let mut two = |i: usize, off: bool| if i % 2 == 0 || off { (rng.next_f64() * 400.0 - 200.0) as f32 } else { (8000.0 + rng.next_f64() * 9000.0) as f32 };
+        let events = (0..*n).flat_map(|i| [i as f32, 60_000.0 + (i % 977) as f32 * 40.0, two(i, false), two(i / 2, k == 3)]).collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["Time", "FSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    }
+    Desk::new(app)
+}
+
+fn said_under(d: &mut Desk, w: Work, set: &[(&'static str, Json)]) -> String {
+    d.tall = 2400.0;
+    let s = d.app.sheets.kept.get_mut(&w).unwrap();
+    s.on.insert("more open");
+    for (k, v) in set {
+        s.extra.insert(k, v.clone());
+    }
+    for _ in 0..12 {
+        d.frame();
+    }
+    d.words().replace('\n', " ")
+}
+
+#[test]
+fn the_count_under_a_gate_is_the_gate_the_button_makes() {
+    let mut d = tubes_told();
+    for c in ["CD3-A", "CD4-A"] {
+        d.app.session.set_marker(c, Some(c.trim_end_matches("-A")));
+    }
+    let w = Work::full("create_gate").unwrap();
+    d.app.open_sheet(w, 0, vec![]);
+    let t = |s: &str| Json::Str(s.into());
+    let said = said_under(&mut d, w, &[("type", t("rectangle")), ("name", t("Both")), ("x_channel", t("CD3-A")), ("y_channel", t("CD4-A")), ("x_min", t("9000")), ("x_max", t("15000")), ("y_min", t("8500")), ("y_max", t("16000"))]);
+    let out = d.press(w);
+    assert!(!out.is_error, "{}", out.text);
+    let n = d.app.session.tree(0).find(&["Both"]).unwrap();
+    let k = d.app.session.count(0, n);
+    assert!(k > 100, "{k}");
+    assert!(said.contains(&format!("The gate so far: {k} cells, {}% of all events.", super::tells::pct(k as f64 / 40.0))), "{k}: {said}");
+    assert!(said.contains("In its control tubes: 0 in FMO CD4"), "{said}");
+    // one edge alone: the cells above it, as statistics count them
+    let above = d.app.session.population_values(0, sf_gating::GateTree::ROOT, "CD4-A").unwrap().iter().filter(|v| **v >= 8500.0).count();
+    let below = d.app.session.population_values(0, sf_gating::GateTree::ROOT, "CD4-A").unwrap().iter().filter(|v| **v < 16_000.0).count();
+    assert!(said.contains(&format!("{} of 4,000 cells below", super::shell::thousands(below))), "{below}: {said}");
+    assert!(said.contains(&format!("{} of 4,000 cells above", super::shell::thousands(above))), "{above}: {said}");
+}
+
+#[test]
+fn a_window_says_what_the_samples_can_give() {
+    let mut d = tubes_told();
+    let map = Work::full("run_dim_reduction").unwrap();
+    d.app.open_sheet(map, 0, vec![]);
+    let said = said_under(&mut d, map, &[("events_per_sample", Json::num(1000.0))]);
+    assert!(said.contains("3,400 cells in all.") && said.contains("1 of 4 samples have fewer: c (400)."), "{said}");
+
+    // two groups of three: the exact test cannot go below 0.1
+    let mut d = tubes_told();
+    for k in 0..2 {
+        d.app.session.add_sample(LoadedSample::synthetic(&format!("x{k}.fcs"), &["Time", "FSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], vec![1.0; 400]));
+    }
+    d.app.run_tool("create_sample_group", &j(r#"{"name":"rested","samples":[0,1,2]}"#));
+    d.app.run_tool("create_sample_group", &j(r#"{"name":"active","samples":[3,4,5]}"#));
+    let w = Work::full("compare_groups").unwrap();
+    d.app.open_sheet(w, 0, vec![]);
+    let said = said_under(&mut d, w, &[("groups", j(r#"{"by":"","on":["rested","active"]}"#))]);
+    let few = "a test by ranks cannot go below p";
+    assert!(said.contains(&format!("With 3 against 3 samples {few} = 0.1 (unless values are equal): too few samples for 0.05.")), "{said}");
+    let said = said_under(&mut d, w, &[("test", Json::Str("parametric".into()))]);
+    assert!(!said.contains(few), "{said}");
+    let w = Work::full("compare_composition").unwrap();
+    d.app.open_sheet(w, 0, vec![]);
+    let said = said_under(&mut d, w, &[("groups", j(r#"{"by":"","on":["rested","active"]}"#))]);
+    assert!(said.contains("can be split in only 10 different ways: p stays near 0.1 or above"), "{said}");
+}
+
+#[test]
+fn doses_an_event_and_the_sample_list_say_what_is_there() {
+    let mut d = Desk::new(told());
+    let w = Work::full("fit_dose_response").unwrap();
+    d.app.open_sheet(w, 0, path(&["T cells"]));
+    let said = said_under(&mut d, w, &[("doses", j(r#"{"column":"dose"}"#))]);
+    assert!(said.contains("3 doses and untreated samples, 1 to 100.") && !said.contains("Nothing between"), "{said}");
+    for v in d.app.session.about.iter_mut().filter(|c| c.0 == "dose").flat_map(|c| c.1.values_mut()).filter(|v| *v == "10") {
+        *v = "2".into();
+    }
+    let said = said_under(&mut d, w, &[]);
+    assert!(said.contains("Nothing between 2 and 100"), "{said}");
+    let w = Work::full("get_event_image").unwrap();
+    d.app.open_sheet(w, 0, vec![]);
+    let said = said_under(&mut d, w, &[("event", Json::Str("99999999".into()))]);
+    assert!(said.contains("The events of this file are numbered from 0 to"), "{said}");
+    assert!(said_under(&mut d, w, &[("event", Json::Str("3".into()))]).contains("This event has no picture."));
+    // the bars beside the samples are the shares the statistics give
+    d.app.tells.pop = path(&["T cells"]);
+    let ctx = d.ctx.clone();
+    let mut v = vec![];
+    for _ in 0..20 {
+        let _ = ctx.run(Default::default(), |c| v = d.app.sample_shares(c));
+    }
+    for (s, v) in v.iter().enumerate() {
+        let n = d.app.session.tree(s).find(&["T cells"]).unwrap();
+        let share = 100.0 * d.app.session.count(s, n) as f64 / d.app.session.sample(s).n_events as f64;
+        assert!(v.0.map_or(true, |x| (x - share).abs() < 0.01), "sample {s}: {v:?} against {share}");
+    }
+    assert!(v.iter().all(|x| x.0.is_some()), "{v:?}");
+}
+
+#[test]
+fn the_cleaning_shown_is_the_cleaning_done() {
+    let mut app = App::new();
+    app.set_headless();
+    let mut rng = Rng::new(5);
+    // the signal moves for 6% of the run
+    let mut bell = || (0..12).map(|_| rng.next_f64()).sum::<f64>() - 6.0;
+    let events = (0..100_000).flat_map(|i| [i as f32, (50_000.0 + 5000.0 * bell()) as f32, (150.0 * (2.5 + 0.35 * bell() + if (40_000..46_000).contains(&i) { 1.5 } else { 0.0 }).sinh()) as f32]).collect();
+    app.session.add_sample(LoadedSample::synthetic("run.fcs", &["Time", "FSC-A", "CD3-A"], vec![262_144.0; 3], events));
+    let mut d = Desk::new(app);
+    let w = Work::full("run_qc").unwrap();
+    d.app.open_sheet(w, 0, vec![]);
+    let start = std::time::Instant::now();
+    let said = loop {
+        let said = said_under(&mut d, w, &[("method", Json::Str("peacoqc".into())), ("mad", Json::num(5.0))]);
+        if said.contains("would go") && !said.contains("Working out") || start.elapsed().as_secs() > 60 {
+            break said;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    };
+    if let Some(p) = std::env::var_os("SF_SHEETS") {
+        d.tall = 900.0;
+        d.picture(&std::path::PathBuf::from(p), "cleaning");
+    }
+    let vals: Vec<Vec<f64>> = super::assistant_qc::peacoqc_channels(d.app.session.sample(0)).into_iter().map(|c| c.1).collect();
+    let r = sf_core::peacoqc::clean(&vals, &sf_core::peacoqc::Options { mad: 5.0, ..Default::default() }).unwrap();
+    assert!(r.removed_pct() > 5.0);
+    assert!(said.contains(&format!("run: {}% of the events would go", super::tells::pct(r.removed_pct()))), "{} : {said}", r.removed_pct());
+}

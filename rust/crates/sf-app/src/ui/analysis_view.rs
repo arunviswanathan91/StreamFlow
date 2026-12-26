@@ -139,6 +139,14 @@ pub fn guess_channel(channels: &[String], hints: &[&str]) -> Option<String> {
 }
 
 impl App {
+    /// A peak's place on the DNA channel, on its picture: the cells, with a line where the number falls.
+    fn peak_told(&mut self, ui: &mut egui::Ui, si: usize, v: f64) -> f64 {
+        let (path, chan) = (self.ana.restrict.clone(), self.ana.cycle_channel.clone());
+        let Some(mut t) = self.tell_cut(&ui.ctx().clone(), si, &path, &chan, Some(v), false) else { return v };
+        t.say = vec![("Put the line on the peak.".into(), false)];
+        super::tells::show(ui, &t, 0.0).unwrap_or(v)
+    }
+
     fn ana_sync(&mut self) {
         let n = self.session.samples().len();
         if self.ana.sample >= n {
@@ -827,6 +835,7 @@ impl App {
                 ui.checkbox(&mut self.ana.use_hint, "Start from a G0/G1 peak position");
                 if self.ana.use_hint {
                     ui.add(egui::DragValue::new(&mut self.ana.mu_hint).speed(100.0).range(0.0..=1e9));
+                    self.ana.mu_hint = self.peak_told(ui, si, self.ana.mu_hint);
                 }
                 if ui.checkbox(&mut self.ana.use_g2_hint, "Start from a G2/M peak position").on_hover_text("When the G0/G1 peak is small (G2/M arrest), give where G2/M sits; G0/G1 is taken as half of it").changed() && self.ana.use_g2_hint {
                     self.ana.use_hint = false;
@@ -834,6 +843,7 @@ impl App {
                 if self.ana.use_g2_hint {
                     self.ana.use_hint = false;
                     ui.add(egui::DragValue::new(&mut self.ana.g2_hint).speed(100.0).range(0.0..=1e9));
+                    self.ana.g2_hint = self.peak_told(ui, si, self.ana.g2_hint);
                 }
                 ui.horizontal(|ui| {
                     ui.label("Histogram bins");
@@ -869,6 +879,14 @@ impl App {
                         ui.label("Control percentile");
                         ui.add(egui::DragValue::new(&mut self.ana.control_percentile).range(90.0..=99.9).speed(0.1));
                     });
+                    let ctl = self.session.samples().iter().position(|x| Some(&x.name) == self.ana.control.as_ref());
+                    let (path, chan, v) = (self.ana.restrict.clone(), self.ana.annexin_channel.clone(), self.ana.control_percentile);
+                    if let Some(c) = ctl {
+                        if let Some(t) = self.tell_percentile(&ui.ctx().clone(), &[c], &path, Some(si), &path, &chan, v) {
+                            theme::caption(ui, "On Annexin V:");
+                            super::tells::show(ui, &t, 0.0);
+                        }
+                    }
                     theme::caption(ui, "The threshold on each axis is this percentile of the control (an unstained or untreated tube, same population). At 99, 1 % of the control is positive by construction.");
                 } else {
                     theme::caption(ui, "Without a control the thresholds are a guess from this sample's own shape. No automatic rule is reliable on real data: an unstained tube can be split at 90 % \"positive\". Use a control for numbers you will report.");

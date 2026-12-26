@@ -650,6 +650,14 @@ impl App {
             ui.label("Events per sample");
             ui.add(egui::DragValue::new(&mut self.disc.per_sample).range(100..=200_000).speed(100.0));
         });
+        {
+            let (ctx, samples, path) = (ui.ctx().clone(), self.ticked_samples(), self.disc.restrict.clone());
+            if let Some(t) = self.tell_cells(&ctx, &samples, &path, Some(self.disc.per_sample as f64)) {
+                if let Some(v) = super::tells::show(ui, &t, 0.0) {
+                    self.disc.per_sample = ((v / 100.0).round() as usize * 100).clamp(100, 200_000);
+                }
+            }
+        }
         // restrict to a population (by path) present in the first selected sample
         let first = self.disc.features_for;
         if let Some(si) = first {
@@ -667,6 +675,7 @@ impl App {
             });
         }
         self.setup_section(ui, "Clean-up (technical noise)");
+        let mut dead = None;
         {
             let c = &mut self.disc.clean;
             ui.checkbox(&mut c.margins, "Margin / saturated events").on_hover_text("Events pinned at the top of a channel's range, or at zero on scatter");
@@ -702,6 +711,15 @@ impl App {
                     }
                 });
                 theme::caption(ui, "Events at or above the limit are dead; automatic finds the edge of the live population.");
+                dead = Some((d.channel.clone(), d.threshold));
+            }
+        }
+        if let (Some((chan, Some(v))), Some(si)) = (dead, self.disc.features_for) {
+            let path = self.disc.restrict.clone();
+            if let Some(t) = self.tell_cut(&ui.ctx().clone(), si, &path, &chan, Some(v), false) {
+                if let (Some(v), Some(d)) = (super::tells::show(ui, &t, 0.0), self.disc.clean.dead.as_mut()) {
+                    d.threshold = Some(v);
+                }
             }
         }
         self.setup_section(ui, "Markers");
@@ -720,6 +738,12 @@ impl App {
                 }
             });
             theme::caption(ui, "0 = no transform");
+            let (first, path, v) = (self.disc.features.iter().find(|f| f.1).map(|f| f.0.clone()), self.disc.restrict.clone(), self.disc.cofactor);
+            if let (Some(si), Some(chan)) = (self.disc.features_for, first) {
+                if let Some(t) = self.tell_cofactor(&ui.ctx().clone(), si, &path, &chan, v) {
+                    super::tells::show(ui, &t, 0.0);
+                }
+            }
         }
         if with_embedding {
             self.setup_section(ui, "Method");
@@ -750,6 +774,17 @@ impl App {
                     ui.add(egui::DragValue::new(&mut self.disc.perplexity).range(2.0..=200.0).speed(0.5));
                 });
                 ui.checkbox(&mut self.disc.opt_sne, "opt-SNE stopping").on_hover_text("Belkina et al. 2019: early exaggeration ends when the KL divergence stops falling faster, and the run ends when it stops improving (up to 3000 iterations), instead of a fixed 250 + 500. Better for large maps.");
+            }
+        }
+        let near = match (self.disc.umap, self.disc.variant) {
+            (true, MapVariant::Standard | MapVariant::Densmap) => Some(self.disc.n_neighbors as f64),
+            (false, _) => Some(self.disc.perplexity),
+            _ => None,
+        };
+        if let (true, Some(v)) = (with_embedding, near) {
+            let (samples, path) = (self.ticked_samples(), self.disc.restrict.clone());
+            if let Some(t) = self.tell_near(&ui.ctx().clone(), &samples, &path, self.disc.per_sample as f64, v) {
+                super::tells::show(ui, &t, 0.0);
             }
         }
         ui.horizontal(|ui| {

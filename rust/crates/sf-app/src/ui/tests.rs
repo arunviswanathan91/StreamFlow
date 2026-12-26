@@ -10943,6 +10943,7 @@ fn pictures_of_open_files() {
     // what the hand does: events for the next frame, and whether Shift is down
     let hand = std::cell::RefCell::new((Vec::<egui::Event>::new(), false));
     let seen = std::cell::RefCell::new(Vec::<(String, Pos2)>::new());
+    let quiet = std::cell::Cell::new(false); // frames only, no picture
     let mut draw = |app: &mut App, dark: bool, n: usize| {
         let mut last = None;
         for k in 0..n {
@@ -10957,7 +10958,7 @@ fn pictures_of_open_files() {
             last = Some(o);
         }
         let (w, h) = ((pw * scale) as usize, (ph * scale) as usize);
-        (w, h, snap.render(&ctx, &last.unwrap(), w, h))
+        (w, h, if quiet.get() { vec![] } else { snap.render(&ctx, &last.unwrap(), w, h) })
     };
     for step in spec.get("steps").and_then(Json::as_arr).unwrap() {
         if let Some(tool) = text(step, "tool") {
@@ -10988,6 +10989,29 @@ fn pictures_of_open_files() {
             let at = map.to_screen((w.x_scale.build().unwrap().forward(v[1]), w.y_scale.build().unwrap().forward(v[2])));
             hand.borrow_mut().0.push(egui::Event::PointerMoved(at));
             let _ = draw(&mut app, false, 2);
+        } else if let Some(tool) = text(step, "sheet") {
+            // a command's window with these settings: {"sheet": tool, "on": [path], "sample": n, "set": {setting: value}}
+            let w = super::sheet::Work::full(&tool).unwrap_or_else(|| super::sheet::Work::ALL.into_iter().find(|w| w.about().tool == tool).unwrap());
+            let on = step.get("on").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).map(str::to_string).collect();
+            app.open_sheet(w, step.get("sample").and_then(Json::as_f64).unwrap_or(0.0) as usize, on);
+            for x in super::sheet_more::more_of(w, false) {
+                if let Some(v) = step.get("set").and_then(|s| s.get(x.key)) {
+                    app.sheets.kept.get_mut(&w).unwrap().extra.insert(x.key, v.clone());
+                }
+            }
+            app.sheets.kept.get_mut(&w).unwrap().on.insert("more open");
+            quiet.set(true);
+            let mut slowest = std::time::Duration::ZERO;
+            for k in 0..60 {
+                let t = std::time::Instant::now();
+                let _ = draw(&mut app, false, 2);
+                if k > 2 {
+                    slowest = slowest.max(t.elapsed()); // the first frames lay the text out
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            quiet.set(false);
+            println!("PIC {tool}: the slowest two frames took {} ms", slowest.as_millis());
         } else if let Some(k) = text(step, "hold") {
             // a key held until {"hold": ""}
             hand.borrow_mut().1 = k == "Shift";

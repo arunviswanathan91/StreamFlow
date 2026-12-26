@@ -433,12 +433,21 @@ impl App {
         }
     }
 
-    pub(super) fn sheet_sample(&self, ui: &mut egui::Ui, id: &str, label: &str, cur: &mut usize) {
+    pub(super) fn sheet_sample(&mut self, ui: &mut egui::Ui, id: &str, label: &str, cur: &mut usize) {
         let names = theme::distinct_names(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
         Self::field(ui, label, |ui| {
             theme::combo(("sheet_si", id)).width(300.0).truncate().selected_text(names.get(*cur).cloned().unwrap_or_default()).show_ui(ui, |ui| {
+                // each with its share of the population the window is about: an odd sample shows before it is chosen
+                let shares = self.sample_shares(&ui.ctx().clone());
+                let most = shares.iter().filter_map(|s| s.0).fold(0.0, f64::max);
                 for (i, n) in names.iter().enumerate() {
-                    ui.selectable_value(cur, i, n);
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(*cur == i, n).clicked() {
+                            *cur = i;
+                            ui.close_menu();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| super::tells::share_bar(ui, shares[i].0, shares[i].1, most));
+                    });
                 }
             });
         });
@@ -787,6 +796,10 @@ impl App {
                 self.sheet_pop(ui, "p", "Look in", si, &mut s.pop);
                 self.sheet_marks(ui, "m", "By these markers", si, &path, &mut s.marks);
                 Self::drag(ui, s, "Rare is below", "below", 0.001..=20.0, 3, " %", "Of the cells looked at");
+                let most = s.extra.get("max_events").and_then(Json::as_f64).unwrap_or(20_000.0);
+                if let Some(t) = self.tell_rare(&ui.ctx().clone(), si, &s.pop, most, s.n("below"), s.n("least")) {
+                    super::tells::show(ui, &t, 100.0);
+                }
                 Self::drag(ui, s, "At least", "least", 3.0..=1000.0, 0, " cells", "A smaller group is not reported");
                 Self::drag(ui, s, "Compared with", "k", 5.0..=100.0, 0, " nearest cells", "Fewer finds smaller groups, and more that are chance");
             }
@@ -811,11 +824,18 @@ impl App {
                     self.sheet_marks(ui, "m", "Markers", si, &path, &mut s.marks);
                     Self::drag(ui, s, "At most", "depth", 1.0..=6.0, 0, " markers together", "Longer combinations take longer and hold fewer cells");
                 } else {
+                    let sizes: Vec<usize> = s.groups.iter().map(|g| self.session.member_indices(g).len()).collect();
                     let cur = s.txt.entry("test").or_insert_with(|| "rank".into());
                     Self::field(ui, "Test", |ui| {
                         ui.radio_value(cur, "rank".into(), "by ranks").on_hover_text("Mann-Whitney; Wilcoxon when paired");
                         ui.radio_value(cur, "parametric".into(), "by means").on_hover_text("Welch t; paired t when paired");
                     });
+                    if cur == "rank" {
+                        let below = s.extra.get("alpha").and_then(Json::as_f64).unwrap_or(0.05);
+                        if let Some(t) = self.tell_ranks(&sizes, s.on.contains("paired"), below) {
+                            super::tells::show(ui, &t, 100.0);
+                        }
+                    }
                     let cur = s.txt.entry("adjust").or_insert_with(|| "bh".into());
                     let all = [("bh", "Benjamini-Hochberg"), ("by", "Benjamini-Yekutieli"), ("holm", "Holm"), ("bonferroni", "Bonferroni"), ("none", "none")];
                     Self::field(ui, "Correction", |ui| {
@@ -894,7 +914,7 @@ impl App {
                 Self::drag(ui, s, "Cut at", "pct", 50.0..=99.99, 2, "th percentile of the negatives", "Higher calls fewer cells positive");
             }
             Work::AgainstControl => {
-                let mut c = s.n("control") as usize;
+                let mut c = (s.n("control") as usize).min(self.session.samples().len().saturating_sub(1));
                 self.sheet_sample(ui, "ctl", "Control tube", &mut c);
                 s.num.insert("control", c as f64);
                 self.sheet_pop(ui, "p", "Cells", si, &mut s.pop);
@@ -909,6 +929,13 @@ impl App {
                 self.sheet_pop(ui, "p", "Cells", si, &mut s.pop);
                 self.sheet_chan(ui, "c", "Marker", si, &path, &mut s.chan);
                 Self::drag(ui, s, "Cut at", "pct", 50.0..=99.99, 2, "th percentile", "Of the pooled control cells");
+                let tubes = self.session.member_indices(&s.groups[0]);
+                if !tubes.is_empty() && !s.chan.is_empty() {
+                    let stained = (0..self.session.samples().len()).find(|i| !tubes.contains(i));
+                    if let Some(t) = self.tell_percentile(&ui.ctx().clone(), &tubes, &s.pop, stained, &s.pop, &s.chan, s.n("pct")) {
+                        super::tells::show(ui, &t, 100.0);
+                    }
+                }
             }
             Work::HowMany => {
                 Self::drag(ui, s, "Population is", "freq", 0.0001..=100.0, 4, " % of its parent", "What you expect to find");
