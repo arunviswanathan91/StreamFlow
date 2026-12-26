@@ -6,6 +6,7 @@
 
 use crate::sample::LoadedSample;
 use crate::session::Session;
+use sf_core::json::Json;
 use sf_core::spectral::{self, Method, Qc};
 use sf_core::stats;
 
@@ -415,6 +416,46 @@ pub struct UnmixReport {
     pub residuals: Option<spectral::ResidualSummary>,
 }
 
+/// What the workspace file keeps of an unmixing: the signatures and the settings, from which the same channels are
+/// worked out again on opening (the channels themselves would be as large as the FCS file).
+fn recipe(model: &SpectralModel, how: &str) -> Json {
+    let nums = |v: &[f64]| Json::Arr(v.iter().map(|x| Json::num(*x)).collect());
+    let strs = |v: &[String]| Json::Arr(v.iter().map(|x| Json::Str(x.clone())).collect());
+    Json::obj().with("detectors", strs(&model.detectors)).with("fluors", strs(&model.fluors)).with("m", nums(&model.m)).with("how", Json::Str(how.into()))
+}
+
+/// Unmix a sample again from what [`recipe`] kept.
+pub fn unmix_again(session: &mut Session, sample: usize, r: &Json) -> Result<(), String> {
+    let strs = |k: &str| -> Vec<String> { r.get(k).and_then(Json::as_arr).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+    let nums = |k: &str| -> Vec<f64> { r.get(k).and_then(Json::as_arr).map(|a| a.iter().filter_map(Json::as_f64).collect()).unwrap_or_default() };
+    let (detectors, fluors, m) = (strs("detectors"), strs("fluors"), nums("m"));
+    let (d, f) = (detectors.len(), fluors.len());
+    if d == 0 || f == 0 || m.len() != f * d {
+        return Err("the saved signatures are damaged".into());
+    }
+    let (lib, sizes) = (nums("af"), nums("af_sizes"));
+    if lib.len() != sizes.len() * d {
+        return Err("the saved autofluorescence signatures are damaged".into());
+    }
+    let use_af = !sizes.is_empty();
+    let qc = spectral::signature_qc(&m, f, d);
+    let model = SpectralModel { detectors, fluors, m, qc, infos: vec![], rejected: vec![], af_library: use_af.then(|| (lib, sizes.iter().map(|v| *v as usize).collect())) };
+    match r.get("how").and_then(Json::as_str).unwrap_or("") {
+        "truols" => {
+            let cutoff = nums("cutoff");
+            if cutoff.len() != f {
+                return Err("the saved cutoffs are damaged".into());
+            }
+            let cut = sf_core::truols::Cutoffs { cutoff, percentile: 99.5, n_reference: 0, reference_below: vec![vec![]; f] };
+            unmix_sample_truols(session, sample, &model, &cut).map(|_| ())
+        }
+        how => {
+            let method = Method::parse(how).map_err(|e| e.to_string())?;
+            unmix_sample(session, sample, &model, method, use_af).map(|_| ())
+        }
+    }
+}
+
 /// Unmix one sample and attach the results as `Unmix-` channels (replacing earlier ones).
 pub fn unmix_sample(session: &mut Session, sample: usize, model: &SpectralModel, method: Method, use_af: bool) -> Result<UnmixReport, String> {
     let (d, f) = (model.d(), model.f());
@@ -465,6 +506,11 @@ pub fn unmix_sample(session: &mut Session, sample: usize, model: &SpectralModel,
     cols.push(resid.iter().map(|&v| v as f32).collect());
     let median_residual = stats::median(&resid);
     session.set_unmixed(sample, names, cols, range)?;
+    let mut kept = recipe(model, match method { Method::Ols => "ols", Method::Wls => "wls", Method::Nnls => "nnls" });
+    if let Some((lib, counts)) = af {
+        kept = kept.with("af", Json::Arr(lib.iter().map(|x| Json::num(*x)).collect())).with("af_sizes", Json::Arr(counts.iter().map(|x| Json::num(*x as f64)).collect()));
+    }
+    session.keep_unmix_recipe(sample, kept);
     Ok(UnmixReport { sample: name, n_events: n, median_residual, used_af: width > f, residuals })
 }
 
@@ -498,6 +544,7 @@ pub fn unmix_sample_truols(session: &mut Session, sample: usize, model: &Spectra
     cols.push(resid.iter().map(|&v| v as f32).collect());
     let median_residual = stats::median(&resid);
     session.set_unmixed(sample, names, cols, range)?;
+    session.keep_unmix_recipe(sample, recipe(model, "truols").with("cutoff", Json::Arr(cutoffs.cutoff.iter().map(|x| Json::num(*x)).collect())));
     Ok((UnmixReport { sample: name, n_events: n, median_residual, used_af: false, residuals: None }, r.summary))
 }
 

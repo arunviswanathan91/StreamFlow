@@ -100,7 +100,7 @@ pub fn labels(session: &mut Session, input: &EmbedInput, by: Partition, clusters
                 return Err("the clusters belong to an earlier map; cluster again".into());
             }
             let names = (0..res.n_clusters).map(|c| cluster_names.get(c).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Cluster {}", c + 1))).collect();
-            (names, res.labels.clone())
+            (names, res.labels.to_vec())
         }
         Partition::MapGate => {
             let mut pooled = input.request.restrict.clone();
@@ -316,8 +316,8 @@ pub fn test_inside_clusters(input: &EmbedInput, cluster_of: &[Option<usize>], na
             continue;
         }
         let sub = EmbedInput {
-            rows: idx.iter().map(|&i| input.rows[i]).collect(),
-            feats: idx.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].iter().copied()).collect(),
+            rows: idx.iter().map(|&i| input.rows[i]).collect::<Vec<_>>().into(),
+            feats: idx.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].iter().copied()).collect::<Vec<_>>().into(),
             request: input.request.clone(),
             notes: Vec::new(),
         };
@@ -332,7 +332,7 @@ pub fn test_inside_clusters(input: &EmbedInput, cluster_of: &[Option<usize>], na
                 return Err("only one group has events in this cluster".to_string());
             }
             let xy = crate::embed::run_embedding(&sub)?;
-            let emb = Embedding { input: sub.clone(), xy, quality: None };
+            let emb = Embedding { input: sub.clone(), xy: xy.into(), quality: None };
             let values = point_cross_entropy(&emb)?;
             compare(&sub, &values, &sub_labels, Partition::Group)
         })();
@@ -433,7 +433,7 @@ mod tests {
             }
         }
         let request = EmbedRequest { samples: vec![0, 1, 2, 3], restrict: vec![], per_sample: 200, features: (0..5).map(|j| format!("M{j}")).collect(), transform: FeatureTransform::None, method, seed: 4, clean: Default::default() };
-        EmbedInput { rows, feats, request, notes: vec![] }
+        EmbedInput { rows: rows.into(), feats: feats.into(), request, notes: vec![] }
     }
 
     fn by_pairs_of_samples(input: &EmbedInput) -> Labels {
@@ -445,7 +445,7 @@ mod tests {
         for method in [Method::Tsne { perplexity: 20.0, opt_sne: false }, Method::Umap { n_neighbors: 15, min_dist: 0.1 }] {
             let input = pooled(method.clone());
             let xy = crate::embed::run_embedding(&input).unwrap();
-            let emb = Embedding { input: input.clone(), xy, quality: None };
+            let emb = Embedding { input: input.clone(), xy: xy.into(), quality: None };
             let values = point_cross_entropy(&emb).unwrap();
             assert_eq!(values.ce.len(), 800);
             assert!(values.ce.iter().all(|v| v.is_finite()), "{method:?}");

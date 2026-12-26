@@ -470,7 +470,7 @@ pub(super) const FULL: &[Full] = &[
         verb: "Cluster",
         on: &[Module::Clustering],
         lead: 5,
-        need: &["method", "scale"],
+        need: &["method", "k", "transform", "scale"],
         then: &[],
         rows: || {
             with(
@@ -975,9 +975,9 @@ pub(super) const FULL: &[Full] = &[
         verb: "Delete",
         on: &[Module::Workstation],
         lead: 4,
-        need: &[],
+        need: &["group"],
         then: &[],
-        rows: || vec![S, P, m("all_samples", "From every sample that has it", "", Flag(false)), m("group", "When a group owns it", "", Pick(&[("delete", "Delete it in the whole group"), ("release", "Leave the others their own copy")]))],
+        rows: || vec![S, P, m("all_samples", "From every sample that has it", "", Flag(false)), m("group", "When a group owns it", "", Pick(&[("delete", "Delete it in the whole group"), ("release", "Keep it, each sample with its own copy")]))],
     },
     Full {
         tool: "export_events",
@@ -993,7 +993,7 @@ pub(super) const FULL: &[Full] = &[
                 P,
                 m("folder", "Into the folder", "", Folder),
                 m("deidentify", "Without names, dates and serial numbers", "The files are called sample_001, sample_002, …; the answer holds the key", Flag(false)),
-                m("format", "As", "", Pick(&[("fcs", "FCS"), ("csv", "CSV, measured values"), ("csv_channel", "CSV, channel values")])),
+                m("format", "As", "", Pick(&[("fcs", "FCS"), ("csv_channel", "CSV, measured values"), ("csv", "CSV, positions on the plots (0 to 1)")])),
                 m("concatenate", "All in one file", "", Flag(false)),
                 m("group", "Only the group", "", One(Groups, "every sample")),
             ]

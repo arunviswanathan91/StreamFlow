@@ -39,6 +39,9 @@ fn main() -> eframe::Result<()> {
     if let Some(w) = &sfw {
         app.open_workspace_fresh(w);
     }
+    if sfw.is_none() && fcs.is_empty() && wsp.is_empty() {
+        app.offer_left_behind();
+    }
     if !fcs.is_empty() {
         app.load_files(&fcs);
     }

@@ -35,13 +35,58 @@ pub struct FileState {
     last_autosave: f64,
     /// Where the last recovery copy went.
     pub recovery: Option<PathBuf>,
+    /// The recovery copy of a workspace that has no file yet, and the lock that says this window is still open.
+    unsaved: Option<(PathBuf, std::fs::File)>,
+    /// Recovery copies of work that was not saved, waiting for the user's answer.
+    pub offers: Vec<Offer>,
     /// The workspace to open next, when it was dropped on the window or named at the start (else a dialog asks).
     pub(super) opening: Option<PathBuf>,
 }
 
+/// A recovery copy found when the program started or a workspace was opened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offer {
+    pub copy: PathBuf,
+    /// The workspace file it is a copy of; `None` for a workspace that was never saved.
+    pub of: Option<PathBuf>,
+}
+
+impl Offer {
+    fn age(&self) -> String {
+        let secs = std::fs::metadata(&self.copy).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
+        let say = |n: u64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+        match secs {
+            0..=119 => "just now".into(),
+            120..=7199 => say(secs / 60, "minute"),
+            7200..=172_799 => say(secs / 3600, "hour"),
+            _ => say(secs / 86_400, "day"),
+        }
+    }
+}
+
+const UNSAVED: &str = "unsaved-";
+const COPY_EXT: &str = ".autosave.sfw";
+
+/// Recovery copies in `dir` of never-saved workspaces whose window is gone (one still open holds its lock).
+fn left_behind(dir: &Path) -> Vec<Offer> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| (n.starts_with(UNSAVED) || n == "unsaved.autosave.sfw") && n.ends_with(COPY_EXT)))
+        .filter(|p| match std::fs::File::open(p.with_extension("lock")) {
+            Ok(f) => f.try_lock().is_ok(),
+            Err(_) => true,
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|copy| Offer { copy, of: None }).collect()
+}
+
 impl Default for FileState {
     fn default() -> Self {
-        FileState { path: None, saved_hash: hash_doc(&Json::obj()), pending: None, allow_close: false, autosave: true, last_autosave: 0.0, recovery: None, opening: None }
+        FileState { path: None, saved_hash: hash_doc(&Json::obj()), pending: None, allow_close: false, autosave: true, last_autosave: 0.0, recovery: None, unsaved: None, offers: Vec::new(), opening: None }
     }
 }
 
@@ -51,12 +96,35 @@ fn hash_doc(doc: &Json) -> u64 {
     h.finish()
 }
 
-/// The recovery copy for a workspace: `name.autosave.sfw` beside it, or `%APPDATA%/StreamFLOW/unsaved.autosave.sfw`
-/// for a workspace that has never been saved.
-pub fn recovery_path(path: Option<&Path>) -> PathBuf {
-    match path {
-        Some(p) => p.with_extension("autosave.sfw"),
-        None => crate::assist::user_dir().unwrap_or_else(|| std::env::temp_dir().join("StreamFLOW")).join("unsaved.autosave.sfw"),
+/// The text of a workspace file, or why it is not one.
+pub(crate) fn readable_workspace(text: &str) -> Result<Json, String> {
+    let j = Json::parse(text).map_err(|e| format!("it is not a StreamFLOW workspace ({e})"))?;
+    j.get("gates").and_then(Json::as_obj).ok_or("it is not a StreamFLOW workspace (no gates section)")?;
+    Ok(j)
+}
+
+/// The recovery copy for a workspace that has a file: `name.autosave.sfw` beside it. One that was never saved has a
+/// copy of its own in the user's folder (see [`FileState::copy_path`]).
+pub fn recovery_path(path: &Path) -> PathBuf {
+    path.with_extension("autosave.sfw")
+}
+
+impl FileState {
+    fn copy_path(&mut self) -> PathBuf {
+        if let Some(p) = &self.path {
+            return recovery_path(p);
+        }
+        if self.unsaved.is_none() {
+            let dir = crate::assist::user_dir().unwrap_or_else(|| std::env::temp_dir().join("StreamFLOW"));
+            let _ = std::fs::create_dir_all(&dir);
+            let copy = dir.join(format!("{UNSAVED}{}{COPY_EXT}", &crate::assist::bridge::new_token()[..12]));
+            if let Ok(f) = std::fs::File::create(copy.with_extension("lock")) {
+                let _ = f.try_lock();
+                self.unsaved = Some((copy.clone(), f));
+            }
+            return copy;
+        }
+        self.unsaved.as_ref().map(|u| u.0.clone()).unwrap_or_default()
     }
 }
 
@@ -79,14 +147,94 @@ impl App {
     /// Write the workspace to `path`; on success it becomes the workspace's file and the recovery copy is removed.
     pub fn write_workspace(&mut self, path: &Path) -> Result<(), String> {
         let doc = self.workspace_document();
-        std::fs::write(path, doc.write()).map_err(|e| format!("could not save {}: {e}", path.display()))?;
+        // whole or not at all: a full disk or a crash half-way leaves the file as it was
+        crate::assist::bridge::write_atomic(path, &doc.write()).map_err(|e| format!("could not save {}: {e}", path.display()))?;
         self.mark_saved();
-        if let Some(r) = self.file.recovery.take() {
-            let _ = std::fs::remove_file(r);
-        }
+        self.drop_recovery();
         self.file.path = Some(path.to_path_buf());
         self.status = format!("Saved {}", path.display());
         Ok(())
+    }
+
+    fn drop_recovery(&mut self) {
+        if let Some(r) = self.file.recovery.take() {
+            let _ = std::fs::remove_file(r);
+        }
+        if let Some((copy, lock)) = self.file.unsaved.take() {
+            drop(lock);
+            let _ = std::fs::remove_file(copy.with_extension("lock"));
+        }
+    }
+
+    /// At the start: work of an earlier window that ended without saving is offered.
+    pub fn offer_left_behind(&mut self) {
+        if let Some(d) = crate::assist::user_dir() {
+            self.file.offers = left_behind(&d);
+        }
+    }
+
+    /// Bring back a recovery copy: its content, under the name of the workspace it is a copy of, and not yet saved.
+    pub fn open_recovery(&mut self, o: &Offer) -> Result<(), String> {
+        let text = std::fs::read_to_string(&o.copy).map_err(|e| e.to_string())?;
+        readable_workspace(&text)?;
+        self.new_workspace_now();
+        let notes = self.open_workspace_path(&o.copy)?;
+        self.file.path = o.of.clone();
+        self.file.saved_hash = 0; // not in the workspace's own file until the user saves it
+        self.file.recovery = Some(o.copy.clone());
+        self.status = format!("The unsaved work is back. Save it to keep it.{}", if notes.is_empty() { String::new() } else { format!(" {} note(s): {}", notes.len(), notes.join(" | ")) });
+        Ok(())
+    }
+
+    /// Put a recovery copy aside under a name of its own, so the next one does not write over it.
+    fn keep_recovery(&mut self, o: &Offer) {
+        let stem = o.copy.to_string_lossy().trim_end_matches(COPY_EXT).to_string();
+        let to = (1..).map(|n| PathBuf::from(format!("{stem}.recovered-{n}.sfw"))).find(|p| !p.exists()).expect("a free name");
+        self.status = match std::fs::rename(&o.copy, &to) {
+            Ok(()) => format!("Kept as {}", to.display()),
+            Err(e) => format!("Could not rename {}: {e}", o.copy.display()),
+        };
+        let _ = std::fs::remove_file(o.copy.with_extension("lock"));
+    }
+
+    fn offer_dialog(&mut self, ctx: &egui::Context) {
+        let Some(o) = self.file.offers.first().cloned() else { return };
+        let what = o.of.as_ref().and_then(|p| p.file_name()).map_or("a workspace that was never saved".to_string(), |n| n.to_string_lossy().into_owned());
+        let mut choice = None;
+        egui::Window::new("Unsaved work found").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label(format!("StreamFLOW closed before the last changes to {what} were saved. A copy from {} has them.", o.age()));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Bring it back").strong()).fill(theme::accent_dim())).clicked() {
+                    choice = Some(0);
+                }
+                if ui.button("Keep the copy for later").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Delete the copy").clicked() {
+                    choice = Some(2);
+                }
+            });
+        });
+        let Some(c) = choice else { return };
+        self.file.offers.remove(0);
+        let rest = std::mem::take(&mut self.file.offers);
+        match c {
+            0 => {
+                if let Err(e) = self.open_recovery(&o) {
+                    self.fail(format!("Could not open {}: {e}", o.copy.display()));
+                }
+                let _ = std::fs::remove_file(o.copy.with_extension("lock"));
+                // one can be open at a time: the others are offered again at the next start
+                return;
+            }
+            1 => self.keep_recovery(&o),
+            _ => {
+                let _ = std::fs::remove_file(&o.copy);
+                let _ = std::fs::remove_file(o.copy.with_extension("lock"));
+            }
+        }
+        self.file.offers = rest;
     }
 
     /// Save to the workspace's own file, or ask where when it has none. Returns false when nothing was saved.
@@ -116,10 +264,11 @@ impl App {
     /// Open a workspace file: its FCS files are loaded first, then its gates, compensation, FMO levels and layout.
     pub fn open_workspace_path(&mut self, path: &Path) -> Result<Vec<String>, String> {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let j = Json::parse(&text).map_err(|e| e.to_string())?;
+        let j = readable_workspace(&text)?;
         let mut notes = self.load_workspace_samples(&j, path.parent());
-        notes.extend(self.apply_workspace_document(&j)?);
         self.ws.reset();
+        notes.extend(self.apply_workspace_document(&j)?);
+        self.reopen_graphs(&j);
         self.file.path = Some(path.to_path_buf());
         self.mark_saved();
         Ok(notes)
@@ -133,6 +282,11 @@ impl App {
 
     /// A workspace in place of what is open now.
     pub fn open_workspace_fresh(&mut self, path: &Path) {
+        // read before anything is closed: a file that is not a workspace leaves the open one as it is
+        if let Err(e) = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| readable_workspace(&t).map(|_| ())) {
+            self.status = format!("Could not open {}: {e}", path.display());
+            return;
+        }
         // a workspace replaces the session: start from a clean one so samples of the old workspace do not linger
         self.new_workspace_now();
         self.status = match self.open_workspace_path(path) {
@@ -140,6 +294,12 @@ impl App {
             Ok(w) => format!("Opened {} with {} note(s): {}", path.display(), w.len(), w.join(" | ")),
             Err(e) => format!("Could not open {}: {e}", path.display()),
         };
+        // changes made after the last save, when the program ended before they were saved
+        let copy = recovery_path(path);
+        let when = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if copy != path && when(&copy).zip(when(path)).is_some_and(|(c, s)| c > s) {
+            self.file.offers = vec![Offer { copy, of: Some(path.to_path_buf()) }];
+        }
     }
 
     /// An empty session (all samples, gates and screens cleared); the interface settings and the AI agent link
@@ -148,8 +308,19 @@ impl App {
         let nav = self.nav_expanded;
         let autosave = self.file.autosave;
         let ai = std::mem::take(&mut self.ai);
+        // the panel being designed is not part of the workspace: it stays, and goes on being kept as it changes
+        let pb = std::mem::take(&mut self.pb);
+        let theme = self.theme_choice;
+        let export = self.pexp.defaults.take();
+        self.drop_recovery(); // the work it held was saved or given up
         *self = App::new();
         self.ai = ai;
+        self.pb = pb;
+        self.theme_choice = theme;
+        if let Some(p) = export {
+            self.pexp.set = p.clone();
+            self.pexp.defaults = Some(p);
+        }
         self.nav_expanded = nav;
         self.file.autosave = autosave;
     }
@@ -169,6 +340,7 @@ impl App {
         match what {
             Pending::Close => {
                 self.file.allow_close = true;
+                self.drop_recovery();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Pending::Open => self.open_workspace_now(),
@@ -222,24 +394,27 @@ impl App {
             self.open_dropped(dropped, ctx);
         }
         self.save_changes_dialog(ctx);
+        if self.file.pending.is_none() {
+            self.offer_dialog(ctx);
+        }
         self.autosave_tick(ctx.input(|i| i.time));
     }
 
     /// Write a recovery copy when it is due and there is something unsaved. `now` is seconds (egui's clock).
     pub fn autosave_tick(&mut self, now: f64) {
-        if !self.file.autosave || now - self.file.last_autosave < AUTOSAVE_MINUTES * 60.0 {
+        if !self.file.autosave || !self.file.offers.is_empty() || now - self.file.last_autosave < AUTOSAVE_MINUTES * 60.0 {
             return;
         }
         self.file.last_autosave = now;
         if !self.has_unsaved_changes() {
             return;
         }
-        let path = recovery_path(self.file.path.as_deref());
+        let path = self.file.copy_path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let doc = self.workspace_document();
-        match std::fs::write(&path, doc.write()) {
+        match crate::assist::bridge::write_atomic(&path, &doc.write()) {
             Ok(()) => {
                 self.session.log.push(format!("Recovery copy of the unsaved workspace written to {}", path.display()));
                 self.file.recovery = Some(path);
@@ -279,10 +454,14 @@ impl App {
                     self.run_pending(what, ctx);
                 } else {
                     self.file.pending = None;
+                    self.file.opening = None;
                 }
             }
             Some(1) => self.run_pending(what, ctx),
-            Some(2) => self.file.pending = None,
+            Some(2) => {
+                self.file.pending = None;
+                self.file.opening = None;
+            }
             _ => {}
         }
     }
@@ -391,5 +570,179 @@ mod agent_open_tests {
         if cfg!(windows) {
             assert!(local(Path::new(r"C:\data\a.fcs")) && local(Path::new("D:/x/a.fcs")));
         }
+    }
+
+    #[test]
+    fn saving_with_a_file_missing_keeps_its_gates_and_they_come_back_with_the_file() {
+        let dir = scratch();
+        write_fcs(&dir.join("a.fcs"), 1);
+        write_fcs(&dir.join("b.fcs"), 2);
+        let mut src = App::new();
+        src.load_files(&[dir.join("a.fcs"), dir.join("b.fcs")]);
+        for s in 0..2 {
+            let g = src.run_tool("create_gate", &j(&format!(r#"{{"sample":{s},"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":50000}}"#)));
+            assert!(!g.is_error, "{}", g.text);
+        }
+        let node = src.session.tree(1).find(&["Cells"]).unwrap();
+        let want = src.session.count(1, node);
+        let w = dir.join("w.sfw");
+        src.write_workspace(&w).unwrap();
+        std::fs::rename(dir.join("b.fcs"), dir.join("away.bin")).unwrap();
+        let mut app = App::new();
+        let notes = app.open_workspace_path(&w).unwrap();
+        assert!(notes.iter().any(|n| n.contains("b.fcs")), "{notes:?}");
+        assert!(!app.has_unsaved_changes());
+        app.write_workspace(&w).unwrap(); // saved over: this used to erase b's gates
+        std::fs::rename(dir.join("away.bin"), dir.join("b.fcs")).unwrap();
+        // the file opened into the window that had missed it
+        app.load_files(&[dir.join("b.fcs")]);
+        let n = app.session.tree(1).find(&["Cells"]).expect("the gate is back");
+        assert_eq!(app.session.count(1, n), want);
+        assert!(app.session.waiting_samples().is_empty());
+        // and the workspace opened again with every file there
+        let mut again = App::new();
+        assert!(again.open_workspace_path(&w).unwrap().is_empty());
+        let n = again.session.tree(1).find(&["Cells"]).unwrap();
+        assert_eq!(again.session.count(1, n), want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recovery_copy_is_offered_and_brings_the_work_back_unsaved() {
+        let dir = scratch();
+        write_fcs(&dir.join("a.fcs"), 1);
+        let w = dir.join("w.sfw");
+        let mut app = App::new();
+        app.load_files(&[dir.join("a.fcs")]);
+        app.write_workspace(&w).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Late","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":50000}"#));
+        app.autosave_tick(AUTOSAVE_MINUTES * 60.0 + 1.0);
+        assert!(recovery_path(&w).is_file());
+        drop(app); // the program ended here
+        let mut next = App::new();
+        next.open_workspace_fresh(&w);
+        assert!(next.session.tree(0).find(&["Late"]).is_none());
+        let o = next.file.offers[0].clone();
+        assert_eq!(o.of.as_deref(), Some(w.as_path()));
+        next.open_recovery(&o).unwrap();
+        assert!(next.session.tree(0).find(&["Late"]).is_some() && next.has_unsaved_changes());
+        assert_eq!(next.file.path.as_deref(), Some(w.as_path()));
+        next.write_workspace(&w).unwrap();
+        assert!(!recovery_path(&w).exists());
+        // never-saved work: only of a window that is gone
+        let copy = dir.join("unsaved-1.autosave.sfw");
+        std::fs::write(&copy, "{}").unwrap();
+        let lock = std::fs::File::create(copy.with_extension("lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert!(left_behind(&dir).is_empty(), "its window is still open");
+        drop(lock);
+        assert_eq!(left_behind(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_is_no_workspace_and_a_cancelled_drop_change_nothing() {
+        let dir = scratch();
+        write_fcs(&dir.join("a.fcs"), 1);
+        let mut app = App::new();
+        app.load_files(&[dir.join("a.fcs")]);
+        std::fs::write(dir.join("junk.sfw"), "{}").unwrap();
+        app.open_workspace_fresh(&dir.join("junk.sfw"));
+        assert!(app.status.contains("Could not open") && app.session.samples().len() == 1, "{}", app.status);
+        assert!(app.write_workspace(&dir.join("no").join("such").join("w.sfw")).is_err());
+        // the panel being designed is not part of the workspace
+        app.pb.autosave = true;
+        app.new_workspace_now();
+        assert!(app.pb.autosave);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two clear populations on CD3 and CD4.
+    fn write_two_kinds(path: &Path, seed: usize) {
+        let params: Vec<sf_fcs::Param> = ["FSC-A", "SSC-A", "CD3-A", "CD4-A"].iter().map(|n| sf_fcs::Param { name: n.to_string(), stain: String::new(), range: 262_144.0, bits: 32, exponent: "0,0".into() }).collect();
+        let ev: Vec<f32> = (0..900)
+            .flat_map(|i| {
+                let hi = i % 3 == 0;
+                let w = |k: usize| ((i * 7919 + seed * 31 + k * 613) % 997) as f32 / 997.0;
+                let (a, b) = if hi { (9000.0, 7000.0) } else { (300.0, 200.0) };
+                [50_000.0 + 9000.0 * w(1), 20_000.0 + 5000.0 * w(2), a * (0.8 + 0.4 * w(3)), b * (0.8 + 0.4 * w(4))]
+            })
+            .collect();
+        std::fs::write(path, sf_fcs::write_fcs(&params, &ev, &[]).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_saved_workspace_brings_back_the_map_the_clusters_the_colours_the_doses_and_the_open_graphs() {
+        let dir = scratch();
+        let files = [dir.join("a.fcs"), dir.join("b.fcs")];
+        write_two_kinds(&files[0], 1);
+        write_two_kinds(&files[1], 2);
+        let mut app = App::new();
+        app.set_headless();
+        app.load_files(&files);
+        let run = |app: &mut App, name: &str, input: &str| {
+            let out = app.run_tool(name, &j(input));
+            assert!(!out.is_error, "{name}: {}", out.text);
+            out.text
+        };
+        run(&mut app, "create_gate", r#"{"sample":1,"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":55000}"#);
+        run(&mut app, "run_dim_reduction", r#"{"markers":["CD3-A","CD4-A"],"events_per_sample":300,"method":"umap","n_neighbors":12,"seed":5}"#);
+        run(&mut app, "wait_for_job", "{}");
+        run(&mut app, "run_clustering", r#"{"method":"flowsom","k":2,"seed":3}"#);
+        run(&mut app, "wait_for_job", "{}");
+        app.put_names(&[0], "Bright ones");
+        app.approve_now(&[0], crate::embed::Scope::FullFile);
+        app.disc.thresholds.insert("CD3-A".into(), 2.5);
+        let node = app.session.tree(1).find(&["Cells"]).unwrap();
+        app.ws.gate_colors.insert((1, node), [10, 200, 30]);
+        app.assays.doses = vec!["0.5".into(), String::new()];
+        app.assays.neg = vec![false, true];
+        app.assays.channel = "CD4-A".into();
+        app.open_tab(1, node).unwrap();
+        app.session.windows.last_mut().unwrap().kind = crate::density::PlotKind::Contour;
+        assert!(app.has_unsaved_changes());
+        let w = dir.join("w.sfw");
+        app.write_workspace(&w).unwrap();
+        assert!(!app.has_unsaved_changes());
+
+        let mut back = App::new();
+        back.set_headless();
+        let notes = back.open_workspace_path(&w).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(!back.has_unsaved_changes(), "opening changes nothing");
+        let (a, b) = (&app.disc, &back.disc);
+        let (ia, ib) = (a.input.as_ref().unwrap(), b.input.as_ref().unwrap());
+        assert_eq!(ia.rows, ib.rows);
+        assert_eq!(ia.feats, ib.feats, "the marker values are read again from the files");
+        assert_eq!(ia.request, ib.request);
+        let (xa, xb) = (&a.emb.as_ref().unwrap().xy, &b.emb.as_ref().unwrap().xy);
+        assert!(xa.len() == xb.len() && xa.iter().zip(xb.iter()).all(|(p, q)| (p - q).abs() < 1e-3));
+        let (ca, cb) = (a.clus.as_ref().unwrap(), b.clus.as_ref().unwrap());
+        assert_eq!((&ca.labels, &ca.counts, ca.actual, &ca.request.k), (&cb.labels, &cb.counts, cb.actual, &cb.request.k));
+        assert_eq!(a.names, b.names);
+        assert_eq!(b.look.given[&0], "Bright ones");
+        assert_eq!(a.look.placed[0].as_ref().unwrap().nodes, b.look.placed[0].as_ref().unwrap().nodes);
+        assert_eq!(a.thresholds, b.thresholds);
+        assert_eq!((b.per_sample, b.n_neighbors, b.seed), (300, 12, a.seed));
+        // the model that places every event is made again, and is the same
+        assert!(cb.model.is_none() && b.remodel);
+        back.remodel_now();
+        let again = back.disc.clus.as_ref().unwrap();
+        assert_eq!(again.model.as_ref().expect("the same clusters came out").predict(&ia.feats, ia.n()).unwrap(), ca.model.as_ref().unwrap().predict(&ia.feats, ia.n()).unwrap());
+
+        let node = back.session.tree(1).find(&["Cells"]).unwrap();
+        assert_eq!(back.ws.gate_colors.get(&(1, node)), Some(&[10, 200, 30]));
+        assert_eq!((back.assays.doses.clone(), back.assays.neg.clone(), back.assays.channel.as_str()), (vec!["0.5".to_string(), String::new()], vec![false, true], "CD4-A"));
+        let g = back.session.windows.last().unwrap();
+        assert_eq!((g.sample, g.node, g.kind), (1, node, crate::density::PlotKind::Contour));
+
+        // without one of the files the map cannot be shown; everything else opens, and it says so
+        std::fs::remove_file(&files[1]).unwrap();
+        let mut part = App::new();
+        let notes = part.open_workspace_path(&w).unwrap();
+        assert!(notes.iter().any(|n| n.contains("saved map and clusters")), "{notes:?}");
+        assert!(part.disc.clus.is_none() && part.session.samples().len() == 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

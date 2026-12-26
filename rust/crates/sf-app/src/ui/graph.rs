@@ -675,10 +675,11 @@ impl App {
                 for (chan, idx) in [(&w.x_chan, xi), (&w.y_chan, yi)] {
                     if idx.is_some() && !(chan == &w.y_chan && w.kind == PlotKind::Histogram) {
                         if let Ok(vals) = self.session.population_values(w.sample, w.node, chan) {
+                            let vals = stats::finite(&vals);
                             if !vals.is_empty() {
                                 rows.push((format!("{chan} median"), format!("{:.1}", stats::median(&vals))));
                                 rows.push((format!("{chan} mean"), format!("{:.1}", stats::mean(&vals))));
-                                rows.push((format!("{chan} CV %"), format!("{:.1}", stats::cv(&vals))));
+                                rows.push((format!("{chan} CV %"), if stats::mean(&vals) == 0.0 { "-".to_string() } else { format!("{:.1}", stats::cv(&vals)) }));
                                 if let Some(frac) = self.session.fraction_above_fmo(w.sample, w.node, chan) {
                                     rows.push((format!("{chan} ≥ FMO"), format!("{:.2} %", 100.0 * frac)));
                                 }

@@ -1583,7 +1583,7 @@ fn unsaved_work_is_never_lost_silently() {
     assert!(cmds.contains(&egui::ViewportCommand::CancelClose), "{cmds:?}");
 
     // the recovery copy is written when it is due and there are unsaved changes, beside the workspace file
-    let rec = super::workspace_file::recovery_path(Some(&path));
+    let rec = super::workspace_file::recovery_path(&path);
     let _ = std::fs::remove_file(&rec);
     app.autosave_tick(super::workspace_file::AUTOSAVE_MINUTES * 60.0 + 1.0);
     assert!(rec.is_file(), "recovery copy at {}", rec.display());
@@ -3944,9 +3944,9 @@ fn measure_what_the_cross_entropy_test_detects() {
             for g in 0..2 {
                 let idx: Vec<usize> = (0..emb.input.n()).filter(|&i| labels.label[i] == Some(g)).collect();
                 let d = emb.input.d();
-                let sub = embed::EmbedInput { rows: idx.iter().map(|&i| emb.input.rows[i]).collect(), feats: idx.iter().flat_map(|&i| emb.input.feats[i * d..(i + 1) * d].iter().copied()).collect(), request: emb.input.request.clone(), notes: vec![] };
+                let sub = embed::EmbedInput { rows: idx.iter().map(|&i| emb.input.rows[i]).collect::<Vec<_>>().into(), feats: idx.iter().flat_map(|&i| emb.input.feats[i * d..(i + 1) * d].iter().copied()).collect::<Vec<_>>().into(), request: emb.input.request.clone(), notes: vec![] };
                 let xy = embed::run_embedding(&sub).unwrap();
-                per_group.push(crate::map_compare::point_cross_entropy(&embed::Embedding { input: sub, xy, quality: None }).unwrap().ce);
+                per_group.push(crate::map_compare::point_cross_entropy(&embed::Embedding { input: sub, xy: xy.into(), quality: None }).unwrap().ce);
             }
             let ks = sf_core::crossentropy::ks_two_sample(&per_group[0], &per_group[1]).unwrap();
             eprintln!("        separate maps per group: D {:.3} p {:.2e}", ks.d, ks.p);
@@ -7071,7 +7071,7 @@ fn an_agent_adds_a_sample_to_a_finished_map_and_hears_when_it_holds_new_cells() 
     run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":3}"#);
     run(&mut app, "wait_for_job", "{}");
     run(&mut app, "map_to_gating", "{}");
-    let before: Vec<f64> = app.disc.emb.as_ref().unwrap().xy.clone();
+    let before: Vec<f64> = app.disc.emb.as_ref().unwrap().xy.to_vec();
     let add = run(&mut app, "add_to_map", r#"{"samples":[2]}"#);
     assert!(add.text.contains("Placed 300 events of 1 sample(s)") && add.text.contains("now holds 900 events"), "{}", add.text);
     assert!(add.text.contains("That is a lot"), "a third of c is new: {}", add.text);
@@ -12432,7 +12432,7 @@ fn two_single_stains_are_rehearsed_as_a_double_stain() {
     let mark = |ctx: &egui::Context| -> Vec<Rect> { ctx.viewport(|v| v.this_pass.widgets.layers().flat_map(|(_, w)| w.iter()).filter(|w| w.sense.click && w.sense.drag && w.rect.width() == 22.0 && w.rect.height() == 22.0).map(|w| w.rect).collect()) };
     let m = mark(&ctx);
     assert_eq!(m.len(), 2, "{m:?}");
-    let run = |app: &mut App, events: Vec<egui::Event>| { ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), events, ..Default::default() }, |c| app.show(c)); };
+    let run = |app: &mut App, events: Vec<egui::Event>| { let _ = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), events, ..Default::default() }, |c| app.show(c)); };
     let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     let p = m[0].center();
     run(&mut app, vec![egui::Event::PointerMoved(p)]);

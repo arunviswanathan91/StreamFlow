@@ -196,8 +196,12 @@ fn camera_off(xml: &str, n: u32) -> bool {
 
 /// Decode a 30817 greyscale stream into `w x h` values (wrapping 16-bit), raster order.
 pub fn decode_grey(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>, String> {
-    let mut out = vec![0u16; w * h];
     let total = data.len() * 2;
+    // a pixel takes at least half a byte: a larger size is a damaged file, and must not be given memory
+    if w.checked_mul(h).is_none_or(|n| n > total) {
+        return Err(format!("the image data ends after {total} of {} pixels", w.saturating_mul(h)));
+    }
+    let mut out = vec![0u16; w * h];
     let mut i = 0usize; // nibble index
     let nib = |i: usize| -> u8 { let b = data[i >> 1]; if i & 1 == 0 { b & 15 } else { b >> 4 } };
     for y in 0..h {
@@ -486,6 +490,8 @@ pub(crate) mod tests {
         // a byte holds two numbers (3, then 0: the same as its left neighbour); a third is missing
         assert_eq!(decode_grey(&[0x03], 2, 1).unwrap(), vec![3, 3]);
         assert!(decode_grey(&[0x03], 3, 1).unwrap_err().contains("ends after 2 of 3"));
+        // a damaged size is refused before memory is taken for it
+        assert!(decode_grey(&[0x03], 1 << 31, 1 << 31).unwrap_err().contains("ends after 2 of"));
         assert_eq!(decode_mask(&[0, 2, 1, 0], 2, 2).unwrap(), vec![0, 0, 0, 1]);
         assert!(decode_mask(&[0, 0], 2, 2).is_err());
     }

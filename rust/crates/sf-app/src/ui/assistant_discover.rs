@@ -308,8 +308,20 @@ impl App {
             Some(s) => return Err(format!("scale must be none, zscore or minmax, not '{s}'")),
             None => {}
         }
+        // the same cells and markers as the map shown: cluster that map's events, and keep the map
+        let mut pooling = pooling;
         if pooling || self.disc.input.is_none() {
             self.d_pool_settings(input)?;
+            pooling = match (&self.disc.input, self.disc_request()) {
+                (Some(now), Ok(want)) => {
+                    let mut now = now.request.clone();
+                    now.method = want.method.clone();
+                    now != want
+                }
+                _ => true,
+            };
+        }
+        if pooling || self.disc.input.is_none() {
             self.status.clear();
             if !self.disc_pool_only() {
                 return Err(self.status.clone());

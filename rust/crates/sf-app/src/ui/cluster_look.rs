@@ -423,6 +423,9 @@ impl App {
 
     /// Approve `which` (clusters already in the tree under one of their names stay in that population).
     pub(super) fn approve_now(&mut self, which: &[usize], scope: Scope) -> bool {
+        if scope == Scope::FullFile {
+            self.remodel_now();
+        }
         let (Some(input), Some(res)) = (self.disc.input.clone(), self.disc.clus.clone()) else { return false };
         let names: Vec<String> = which.iter().map(|&c| self.cluster_name(c)).collect();
         let on: Vec<bool> = (0..res.n_clusters).map(|c| which.contains(&c) || (self.disc_placed(c).is_some() && names.contains(&self.cluster_name(c)))).collect();
@@ -568,7 +571,7 @@ impl App {
         let (Some(input), Some(clus)) = (self.disc.input.as_ref(), self.disc.clus.as_ref()) else { return vec![] };
         let mut on_map: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         if scope == Scope::Embedded {
-            for (r, l) in input.rows.iter().zip(&clus.labels) {
+            for (r, l) in input.rows.iter().zip(clus.labels.iter()) {
                 let e = on_map.entry(r.0).or_default();
                 e.0 += usize::from(l.is_some_and(|l| ks.contains(&l)));
                 e.1 += 1;
@@ -786,7 +789,7 @@ impl App {
         let (a, b) = (stats::percentile(&col, 0.5), stats::percentile(&col, 99.5));
         let (lo, hi) = if b > a { (a - 0.12 * (b - a), b + 0.12 * (b - a)) } else { (a - 0.5, a + 0.5) };
         let mut h = vec![0.0f32; B];
-        for (v, lab) in col.iter().zip(&clus.labels).filter(|(v, _)| v.is_finite()) {
+        for (v, lab) in col.iter().zip(clus.labels.iter()).filter(|(v, _)| v.is_finite()) {
             if ks.is_empty() || lab.is_some_and(|c| ks.contains(&c)) {
                 h[(((v - lo) / (hi - lo) * B as f64).max(0.0) as usize).min(B - 1)] += 1.0;
             }
@@ -911,7 +914,7 @@ impl App {
 
     /// Whole files unless the user chose otherwise, or the clusters cannot place other events.
     pub(crate) fn disc_scope(&self) -> Scope {
-        if self.disc.look.map_only || self.disc.clus.as_ref().map_or(true, |c| c.model.is_none()) { Scope::Embedded } else { Scope::FullFile }
+        if self.disc.look.map_only || (!self.disc.remodel && self.disc.clus.as_ref().map_or(true, |c| c.model.is_none())) { Scope::Embedded } else { Scope::FullFile }
     }
 
     fn look_foot(&mut self, ui: &mut egui::Ui) {

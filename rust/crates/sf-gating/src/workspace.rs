@@ -286,7 +286,9 @@ fn parse_record(j: &Json) -> Result<Rec, String> {
                 }
             }
             meta.type_hint = Some(ty.to_string());
-            Body::Gate(Gate::indexed(rows))
+            let mut g = Gate::indexed(rows);
+            g.invert = j.get("invert").and_then(Json::as_bool).unwrap_or(false);
+            Body::Gate(g)
         }
         _ => {
             let kind = match ty {
@@ -311,7 +313,15 @@ fn parse_record(j: &Json) -> Result<Rec, String> {
             let x = j.get("x_channel").and_then(Json::as_str).unwrap_or("");
             let y = j.get("y_channel").and_then(Json::as_str).filter(|s| !s.is_empty());
             let mut g = Gate::new(kind, x, y, xs, ys).map_err(|e| format!("'{name}': {e}"))?;
-            g.angle = j.get("angle").and_then(Json::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0);
+            // no angle is an upright ellipse; one that is there but is no number would silently draw another gate
+            g.angle = match j.get("angle") {
+                None | Some(Json::Null) => 0.0,
+                Some(a) => match a.as_f64().filter(|a| a.is_finite()) {
+                    Some(a) => a,
+                    None if ty == "ellipse" => return Err(format!("'{name}': its angle is not a number")),
+                    None => 0.0,
+                },
+            };
             g.invert = j.get("invert").and_then(Json::as_bool).unwrap_or(false);
             // Java workspaces store raw-unit coordinates and no gate scale (identity); a scale key means the coordinates
             // are in that display space
@@ -445,4 +455,30 @@ pub fn workspace_from_json(gates: &Json, root_name: &str) -> Result<(BTreeMap<St
         out.insert(sample.clone(), sg);
     }
     Ok((out, warnings))
+}
+
+#[cfg(test)]
+mod reopening_tests {
+    use super::*;
+
+    #[test]
+    fn an_event_list_turned_round_is_still_turned_round_after_reopening() {
+        let mut t = GateTree::new("All Events");
+        let mut g = Gate::indexed(vec![1, 2]);
+        g.invert = true;
+        t.add_gate(GateTree::ROOT, "Not these", g).unwrap();
+        let doc = gates_to_json(&t, &HashMap::new());
+        let (sg, w) = gates_from_json(&doc, "All Events").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let n = sg.tree.find(&["Not these"]).unwrap();
+        assert!(matches!(sg.tree.kind(n), Ok(NodeKind::Gate(g)) if g.invert));
+    }
+
+    #[test]
+    fn an_ellipse_with_a_damaged_angle_is_named_not_drawn_upright() {
+        let doc = |a: &str| Json::parse(&format!(r#"[{{"id":"G1","name":"E","type":"ellipse","x_channel":"A","y_channel":"B","xs":[1,2],"ys":[1,2]{a}}}]"#)).unwrap();
+        let (sg, w) = gates_from_json(&doc(r#","angle":"abc""#), "All Events").unwrap();
+        assert!(sg.tree.find(&["E"]).is_none() && w[0].contains("angle"), "{w:?}");
+        assert!(gates_from_json(&doc(""), "All Events").unwrap().0.tree.find(&["E"]).is_some());
+    }
 }

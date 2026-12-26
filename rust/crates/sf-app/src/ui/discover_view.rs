@@ -107,6 +107,9 @@ pub struct State {
     /// Earlier maps and clusterings, to go back to: a new one does not cost the last.
     pub(crate) shelf: Vec<Earlier>,
     pub color: ColorBy,
+    /// The clusters came from a workspace file and their trained model is still to be made again.
+    pub(super) remodel: bool,
+    pub(super) remodel_job: Option<Job<ClusterResult>>,
     embed_job: Option<Job<Embedding>>,
     cluster_job: Option<Job<ClusterResult>>,
     pub(super) range: Option<Range>,
@@ -191,6 +194,8 @@ impl Default for State {
             look: Default::default(),
             shelf: vec![],
             color: ColorBy::Density,
+            remodel: false,
+            remodel_job: None,
             embed_job: None,
             cluster_job: None,
             range: None,
@@ -224,6 +229,23 @@ impl Default for State {
 }
 
 impl State {
+    /// The controls say what the map shown was made with.
+    pub(super) fn show_method(&mut self, m: &Method) {
+        (self.umap, self.variant) = match m {
+            Method::Tsne { perplexity, opt_sne } => {
+                (self.perplexity, self.opt_sne) = (*perplexity, *opt_sne);
+                (false, MapVariant::Standard)
+            }
+            Method::Umap { n_neighbors, min_dist } | Method::Densmap { n_neighbors, min_dist } => {
+                (self.n_neighbors, self.min_dist) = (*n_neighbors, *min_dist);
+                (true, if matches!(m, Method::Umap { .. }) { MapVariant::Standard } else { MapVariant::Densmap })
+            }
+            Method::Pacmap { local } => (true, if *local { MapVariant::Localmap } else { MapVariant::Pacmap }),
+            Method::Trimap => (true, MapVariant::Trimap),
+            Method::EmbedSom => (true, MapVariant::EmbedSom),
+            Method::Phate => (true, MapVariant::Phate),
+        };
+    }
     pub fn is_busy(&self) -> bool {
         self.embed_job.is_some() || self.cluster_job.is_some()
     }
@@ -351,6 +373,7 @@ impl App {
             return;
         }
         let e = self.disc.shelf.remove(i);
+        self.remodel_now();
         self.disc_put_aside();
         if let Some(now) = self.disc.shelf.pop() {
             self.disc.shelf.insert(i.min(self.disc.shelf.len()), now);
@@ -398,6 +421,9 @@ impl App {
     }
 
     fn disc_sync(&mut self) {
+        if matches!(self.module, super::Module::DimReduction | super::Module::Clustering) {
+            self.remodel_step();
+        }
         let n = self.session.samples().len();
         // a newly loaded sample is ticked unless its name says it is a control tube (unstained, FMO, single stain...)
         for i in self.disc.sel.len()..n {
@@ -434,6 +460,7 @@ impl App {
                         self.disc.range = None;
                         self.disc.tex = None;
                         self.disc.clus = None;
+                        (self.disc.remodel, self.disc.remodel_job) = (false, None);
                         self.disc.cmp.reset();
                         if self.disc.color == ColorBy::Changed {
                             self.disc.color = ColorBy::Density;
@@ -466,6 +493,7 @@ impl App {
                             self.disc.color = ColorBy::Cluster;
                         }
                         self.disc.clus = Some(c);
+                        (self.disc.remodel, self.disc.remodel_job) = (false, None);
                         self.disc.cmp.inside = None; // tested on the previous clusters
                         self.disc_rename();
                         self.disc.tex = None;

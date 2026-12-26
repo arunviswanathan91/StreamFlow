@@ -72,6 +72,7 @@ mod rehearse_view;
 mod panel_view;
 mod batches_view;
 mod discover_view;
+mod discover_save;
 mod cluster_look;
 mod discover_panels;
 mod map_compare_view;
@@ -508,7 +509,7 @@ impl App {
     /// Everything a workspace file holds: samples, gates, compensation, FMO levels and the layout.
     pub fn workspace_document(&mut self) -> Json {
         let journal = Json::Arr(self.journal.iter().map(|(t, m)| Json::Arr(vec![Json::Str(t.clone()), Json::Str(m.clone())])).collect());
-        self.workspace_content().with("journal", journal).with("agent_steps", self.steps_json())
+        self.workspace_content().with("journal", journal).with("agent_steps", self.steps_json()).with("open_graphs", self.open_graphs_json())
     }
 
     /// The workspace without its analysis log: what "unsaved changes" compares (saving is itself logged, so the log
@@ -529,7 +530,7 @@ impl App {
         if !named.is_empty() {
             doc = doc.with("layouts", crate::layout_doc::layouts_to_json(&named));
         }
-        doc
+        self.screens_json(doc)
     }
 
     /// Load the FCS files a workspace lists that are not loaded yet: from beside the workspace file (`base`), by
@@ -574,7 +575,7 @@ impl App {
                     }
                 }
                 None if !refused.is_empty() => notes.push(format!("{name}: not opened: {}", refused.join("; "))),
-                None => notes.push(format!("{name}: file not found{} — load it and open the workspace again to restore its gates", saved.map_or(String::new(), |p| format!(" at {}", p.display())))),
+                None => notes.push(format!("{name}: file not found{} — its gates are kept; open the file and they come back", saved.map_or(String::new(), |p| format!(" at {}", p.display())))),
             }
         }
         notes
@@ -593,6 +594,7 @@ impl App {
         let (named, bad) = crate::layout_doc::layouts_from_json(j.get("layouts"));
         self.lay.ed.named = named;
         notes.extend(bad);
+        notes.extend(self.read_screens(j));
         // the analysis log of the saved workspace (the methods text is built from it)
         if let Some(entries) = j.get("journal").and_then(Json::as_arr) {
             self.journal = entries

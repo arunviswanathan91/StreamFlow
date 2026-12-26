@@ -185,7 +185,13 @@ pub struct Session {
     pub robust_range: bool,
     /// What the user wrote about the samples: columns such as donor or day, each value by sample name.
     pub about: Vec<(String, BTreeMap<String, String>)>,
+    /// What the opened workspace holds for samples whose files could not be opened, by sample name and exactly as
+    /// saved: written back on saving, and given to the sample when its file is loaded.
+    waiting: BTreeMap<String, Json>,
 }
+
+/// The parts of a workspace file kept per sample, as (section, name inside [`Session::waiting`]).
+const PER_SAMPLE: [(&str, &str); 4] = [("gates", "gates"), ("compensation", "compensation"), ("maps", "map"), ("unmixed", "unmixed")];
 
 /// Spillover spreading coefficients: `values[k * d + j]` is the noise SD detector `k`'s dye adds to detector `j`
 /// per square root of its intensity, after compensation (Nguyen et al. 2013).
@@ -232,7 +238,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, expected: BTreeMap::new(), spans: Default::default(), load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, actions: Default::default(), images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: true, about: vec![] }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, expected: BTreeMap::new(), spans: Default::default(), load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, actions: Default::default(), images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: true, about: vec![], waiting: BTreeMap::new() }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -369,6 +375,11 @@ impl Session {
             let list: Vec<Json> = cols.iter().map(|&c| Json::obj().with("name", Json::Str(s.channels[c].clone())).with("f32le", Json::Str(crate::imaging::encode_f32((0..s.n_events).map(|r| s.events[r * d + c]))))).collect();
             feats = feats.with(&s.name, Json::Arr(list));
         }
+        for (name, w) in &self.waiting {
+            if let Some(f) = w.get("features") {
+                feats = feats.with(name, f.clone());
+            }
+        }
         self.images.to_json().with("features", feats)
     }
 
@@ -386,21 +397,7 @@ impl Session {
             self.samples[i].clear_image_features();
             let name = self.samples[i].name.clone();
             let Some(list) = doc.get("features").and_then(|f| f.get(&name)).and_then(Json::as_arr) else { continue };
-            let (mut names, mut cols) = (Vec::new(), Vec::new());
-            for c in list {
-                let col = c.get("f32le").and_then(Json::as_str).and_then(crate::imaging::decode_f32);
-                match (c.get("name").and_then(Json::as_str), col) {
-                    (Some(n), Some(v)) if v.len() == self.samples[i].n_events => {
-                        names.push(n.to_string());
-                        cols.push(v);
-                    }
-                    _ => notes.push(format!("{name}: a saved image-feature channel does not fit this file and was left out")),
-                }
-            }
-            if let Err(e) = self.samples[i].set_image_features(names, cols) {
-                notes.push(format!("{name}: {e}"));
-            }
-            self.touch(i);
+            self.image_features_from_json(i, list, &mut notes);
         }
         notes
     }
@@ -427,6 +424,7 @@ impl Session {
         let name = is.sample.name.clone();
         let i = self.add_sample(is.sample);
         self.images.links.insert(name, is.link);
+        self.give_waiting(i);
         Ok(i)
     }
 
@@ -439,7 +437,111 @@ impl Session {
         for r in &s.repairs {
             self.log.push(format!("{}: {r}", s.name));
         }
-        Ok(self.add_sample(s))
+        let i = self.add_sample(s);
+        self.give_waiting(i);
+        Ok(i)
+    }
+
+    /// Samples of the opened workspace whose files are missing: their gates are kept and saved again.
+    pub fn waiting_samples(&self) -> Vec<&str> {
+        self.waiting.keys().map(String::as_str).collect()
+    }
+
+    /// A file the workspace had been missing is now loaded: it gets the compensation, map and gates kept for it.
+    fn give_waiting(&mut self, i: usize) {
+        let name = self.samples[i].name.clone();
+        let Some(w) = self.waiting.remove(&name) else { return };
+        let mut notes = Vec::new();
+        self.sample_data_from_json(i, &w, &mut notes);
+        let list = w.get("features").and_then(Json::as_arr).map(<[Json]>::to_vec);
+        if let Some(list) = list {
+            self.image_features_from_json(i, &list, &mut notes);
+        }
+        if let Some(n) = self.norm.clone() {
+            notes.extend(self.set_normalization(n));
+        }
+        if !self.formulas.is_empty() {
+            let _ = self.refresh_formulas(i);
+        }
+        if let Some(g) = w.get("gates") {
+            match sf_gating::workspace::gates_from_json(g, "All Events") {
+                Ok((sg, warn)) => {
+                    notes.extend(warn.into_iter().map(|m| format!("{name}: {m}")));
+                    self.states[i].tree = sg.tree;
+                    self.states[i].meta = sg.meta;
+                    self.touch(i);
+                    if w.get("legacy_log").and_then(Json::as_bool) == Some(true) {
+                        notes.extend(self.convert_legacy_log_gates(i));
+                    }
+                }
+                Err(e) => notes.push(format!("{name}: {e}")),
+            }
+        }
+        self.log.push(format!("{name}: the gates the workspace kept for it are back"));
+        self.log.extend(notes);
+    }
+
+    fn image_features_from_json(&mut self, i: usize, list: &[Json], notes: &mut Vec<String>) {
+        let name = self.samples[i].name.clone();
+        let (mut names, mut cols) = (Vec::new(), Vec::new());
+        for c in list {
+            let col = c.get("f32le").and_then(Json::as_str).and_then(crate::imaging::decode_f32);
+            match (c.get("name").and_then(Json::as_str), col) {
+                (Some(n), Some(v)) if v.len() == self.samples[i].n_events => {
+                    names.push(n.to_string());
+                    cols.push(v);
+                }
+                _ => notes.push(format!("{name}: a saved image-feature channel does not fit this file and was left out")),
+            }
+        }
+        if let Err(e) = self.samples[i].set_image_features(names, cols) {
+            notes.push(format!("{name}: {e}"));
+        }
+        self.touch(i);
+    }
+
+    /// A sample's saved compensation, unmixing and map (`{"compensation", "unmixed", "map"}`), in the order they build on
+    /// each other.
+    fn sample_data_from_json(&mut self, i: usize, d: &Json, notes: &mut Vec<String>) {
+        let name = self.samples[i].name.clone();
+        if let Some(c) = d.get("compensation") {
+            let detectors: Option<Vec<String>> = c.get("detectors").and_then(Json::as_arr).map(|a| a.iter().filter_map(|d| d.as_str().map(str::to_string)).collect());
+            let spill: Option<Vec<f64>> = c.get("spill").and_then(Json::as_arr).map(|a| a.iter().filter_map(Json::as_f64).collect());
+            match (detectors, spill) {
+                (Some(detectors), Some(spill)) if spill.len() == detectors.len() * detectors.len() => {
+                    let info = CompInfo { detectors, spill, source: c.get("source").and_then(Json::as_str).unwrap_or("workspace").to_string() };
+                    // the mode it was saved with (older workspaces did not say: standard)
+                    let mode = if c.get("mode").and_then(Json::as_str) == Some("non_negative") { Mode::NonNegative } else { Mode::Standard };
+                    if let Err(e) = self.set_compensation(i, &info, mode) {
+                        notes.push(format!("{name}: could not re-apply the saved compensation: {e}"));
+                    }
+                }
+                _ => notes.push(format!("{name}: the saved compensation matrix is malformed and was ignored")),
+            }
+        }
+        if let Some(u) = d.get("unmixed") {
+            if let Err(e) = crate::spectral_app::unmix_again(self, i, u) {
+                notes.push(format!("{name}: could not unmix it again: {e}; gates on Unmix- channels will be empty"));
+            }
+        }
+        if let Some(m) = d.get("map") {
+            let nums = |k: &str| -> Vec<f64> { m.get(k).and_then(Json::as_arr).map(|a| a.iter().filter_map(Json::as_f64).collect()).unwrap_or_default() };
+            let (rows, x, y) = (nums("rows"), nums("x"), nums("y"));
+            let ne = self.samples[i].n_events;
+            if rows.len() != x.len() || rows.len() != y.len() || rows.iter().any(|&r| r < 0.0 || r as usize >= ne) {
+                notes.push(format!("{name}: the saved map does not fit this file and was ignored; gates on Map-1 / Map-2 will be empty"));
+                return;
+            }
+            let (mut cx, mut cy) = (vec![f32::NAN; ne], vec![f32::NAN; ne]);
+            for (k, &r) in rows.iter().enumerate() {
+                cx[r as usize] = x[k] as f32;
+                cy[r as usize] = y[k] as f32;
+            }
+            let range = m.get("range").and_then(Json::as_f64).unwrap_or(1.0);
+            if let Err(e) = self.set_map(i, cx, cy, range) {
+                notes.push(format!("{name}: could not restore the saved map: {e}"));
+            }
+        }
     }
 
     /// Bumped by every change to a sample's gating tree; UI caches key on it.
@@ -773,8 +875,25 @@ impl Session {
         self.as_one_step(|s| s.delete_unchecked_step(sample, node))
     }
 
+    /// A Boolean population that stays needs the populations it was built from: without them it would be empty now and
+    /// gone from the saved workspace.
+    pub(crate) fn not_used_elsewhere(&self, sample: usize, doomed: &[NodeId]) -> Result<(), String> {
+        let t = &self.states[sample].tree;
+        for n in (0..t.id_bound()).filter(|&n| t.is_alive(n) && !doomed.contains(&n)) {
+            let Ok(NodeKind::Boolean(e)) = t.kind(n) else { continue };
+            let mut refs = Vec::new();
+            e.refs(&mut refs);
+            if let Some(&r) = refs.iter().find(|r| doomed.contains(r)) {
+                let name = |n: NodeId| t.name(n).unwrap_or("?").to_string();
+                return Err(format!("'{}' is built from '{}' ({}). Delete '{}' first.", name(n), name(r), self.samples[sample].name, name(n)));
+            }
+        }
+        Ok(())
+    }
+
     fn delete_unchecked_step(&mut self, sample: usize, node: NodeId) -> Result<usize, String> {
         let doomed = self.states[sample].tree.self_and_descendants(node).map_err(|e| e.to_string())?;
+        self.not_used_elsewhere(sample, &doomed)?;
         self.snapshot(sample);
         let n = match self.states[sample].tree.remove(node) {
             Ok(n) => n,
@@ -915,6 +1034,7 @@ impl Session {
     }
 
     fn restore(&mut self, sample: usize, snap: Snap) {
+        let comp_changes = snap.comp.is_some();
         match snap.comp {
             Some(Some((info, mode))) => {
                 // the matrix applied before; it was valid on this sample then, so it is now
@@ -922,6 +1042,9 @@ impl Session {
             }
             Some(None) => self.samples[sample].clear_compensation(),
             None => {}
+        }
+        if comp_changes {
+            self.norm_follows(sample);
         }
         if !self.formulas.is_empty() {
             let _ = self.refresh_formulas(sample);
@@ -1455,8 +1578,72 @@ impl Session {
     /// Apply a spillover matrix to one sample. Gates and windows that use `Comp-` channels follow.
     pub fn set_compensation(&mut self, sample: usize, info: &CompInfo, mode: Mode) -> Result<(), String> {
         self.samples[sample].set_compensation(info, mode)?;
+        self.norm_follows(sample);
         self.columns_changed(sample);
         Ok(())
+    }
+
+    /// The user's (or an agent's) own act of compensating: one undo step, on every sample it reached. Returns the
+    /// samples it could not be done on, with why.
+    pub fn compensate(&mut self, samples: &[usize], info: &CompInfo, mode: Mode) -> Vec<String> {
+        self.as_one_step(|s| {
+            let mut failed = Vec::new();
+            for &i in samples {
+                s.snapshot_with_comp(i);
+                if let Err(e) = s.set_compensation(i, info, mode) {
+                    s.discard_snapshot(i);
+                    failed.push(format!("{}: {e}", s.samples[i].name));
+                }
+            }
+            failed
+        })
+    }
+
+    /// Take the compensation off, as one undo step.
+    pub fn uncompensate(&mut self, samples: &[usize]) {
+        self.as_one_step(|s| {
+            for &i in samples.iter().filter(|&&i| s.samples[i].comp.is_some()).copied().collect::<Vec<_>>().iter() {
+                s.snapshot_with_comp(i);
+                s.clear_compensation(i);
+            }
+        })
+    }
+
+    /// The `Norm-` channels made from `Comp-` channels follow a change of the compensation.
+    fn norm_follows(&mut self, i: usize) {
+        let Some(n) = self.norm.clone().filter(|n| n.channels.iter().any(|c| c.starts_with(crate::sample::COMP_PREFIX))) else { return };
+        if let crate::batch_norm::How::Combat { .. } = n.how {
+            // it corrects every file from all of them together: one changed file makes the whole of it old
+            self.clear_normalization();
+            self.log.push("The batch correction was worked out on the compensation before this change, so its Norm- channels were removed. Run it again.".into());
+            return;
+        }
+        match n.columns_for(&self.samples[i]) {
+            Ok(Some((names, cols, _))) => {
+                let ranges: Vec<f64> = n.channels.iter().map(|c| self.samples[i].channel_index(c).map_or(262_144.0, |k| self.samples[i].ranges[k])).collect();
+                let _ = self.samples[i].set_normalized(names, cols, ranges);
+                self.log.push(format!("{}: its Norm- channels were worked out again from the new compensation; the batch correction itself was learned before it, so run it again for final numbers", self.samples[i].name));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.samples[i].clear_normalized();
+                self.log.push(format!("Its Norm- channels were removed: {e}"));
+            }
+        }
+    }
+
+    /// Drop the undo and redo steps of a sample whose gates are drawn on channels starting with `prefix` (and the steps
+    /// beyond them), when those channels are about to mean something else.
+    pub(crate) fn forget_steps_on(&mut self, sample: usize, prefix: &str) {
+        let drawn_on = |t: &GateTree| {
+            (0..t.id_bound()).any(|n| t.is_alive(n) && matches!(t.kind(n), Ok(NodeKind::Gate(g)) if !matches!(g.kind, GateKind::Indexed(_)) && (g.x_chan.starts_with(prefix) || g.y_chan.as_deref().is_some_and(|y| y.starts_with(prefix)))))
+        };
+        let st = &mut self.states[sample];
+        for list in [&mut st.undo, &mut st.redo] {
+            if let Some(k) = list.iter().rposition(|s| drawn_on(&s.tree)) {
+                list.drain(..=k);
+            }
+        }
     }
 
     /// Attach `Unmix-` channels (`data[c][event]`) to a sample, replacing earlier ones. Gates and axes on them follow.
@@ -1506,6 +1693,11 @@ impl Session {
         self.samples[sample].set_map(x, y, range)?;
         self.columns_changed(sample);
         Ok(())
+    }
+
+    /// What the sample was unmixed with, for the workspace file (see `spectral_app::unmix_again`).
+    pub(crate) fn keep_unmix_recipe(&mut self, sample: usize, r: Json) {
+        self.samples[sample].unmix_recipe = Some(std::sync::Arc::new(r));
     }
 
     pub fn clear_map(&mut self, sample: usize) {
@@ -1570,19 +1762,14 @@ impl Session {
 
     pub fn clear_compensation(&mut self, sample: usize) {
         self.samples[sample].clear_compensation();
+        self.norm_follows(sample);
         self.columns_changed(sample);
     }
 
     /// Apply the same matrix to every sample that has all its detectors; returns the names of the samples
     /// it could not be applied to.
     pub fn set_compensation_all(&mut self, info: &CompInfo, mode: Mode) -> Vec<String> {
-        let mut failed = Vec::new();
-        for i in 0..self.samples.len() {
-            if let Err(e) = self.set_compensation(i, info, mode) {
-                failed.push(format!("{}: {e}", self.samples[i].name));
-            }
-        }
-        failed
+        self.compensate(&(0..self.samples.len()).collect::<Vec<_>>(), info, mode)
     }
 
     /// Mutable access to the raw samples is deliberately not offered; modules read through this.
@@ -1728,7 +1915,14 @@ impl Session {
             .samples
             .iter()
             .map(|s| Json::obj().with("name", Json::Str(s.name.clone())).with("file", s.path.as_ref().map_or(Json::Null, |p| Json::Str(p.display().to_string()))))
+            .chain(self.waiting.iter().map(|(n, w)| w.get("sample").cloned().unwrap_or_else(|| Json::obj().with("name", Json::Str(n.clone())).with("file", Json::Null))))
             .collect();
+        let mut unmixed = Json::obj();
+        for s in &self.samples {
+            if let Some(u) = &s.unmix_recipe {
+                unmixed = unmixed.with(&s.name, (**u).clone());
+            }
+        }
         let mut comp = Json::obj();
         for s in &self.samples {
             if let Some(c) = &s.comp {
@@ -1761,7 +1955,26 @@ impl Session {
                 .map(|(p, (dx, dy))| Json::obj().with("population", Json::Arr(p.iter().map(|n| Json::Str(n.clone())).collect())).with("dx", Json::num(*dx as f64)).with("dy", Json::num(*dy as f64)))
                 .collect(),
         );
-        Json::obj().with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", workspace_to_json(&gates)).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json())).with("formulas", Json::Arr(self.formulas.iter().map(|f| Json::obj().with("name", Json::Str(f.name.clone())).with("expression", Json::Str(f.expression.clone()))).collect())).with("images", self.images_json())
+        let mut gates = workspace_to_json(&gates);
+        let mut old_kind = Vec::new();
+        for (name, w) in &self.waiting {
+            for (section, key) in PER_SAMPLE {
+                let Some(v) = w.get(key) else { continue };
+                let slot = match section {
+                    "gates" => &mut gates,
+                    "compensation" => &mut comp,
+                    "maps" => &mut maps,
+                    _ => &mut unmixed,
+                };
+                *slot = std::mem::replace(slot, Json::Null).with(name, v.clone());
+            }
+            if w.get("legacy_log").is_some() {
+                old_kind.push(Json::Str(name.clone()));
+            }
+        }
+        let doc = Json::obj();
+        let doc = if old_kind.is_empty() { doc } else { doc.with("legacy_log_samples", Json::Arr(old_kind)) };
+        doc.with("unmixed", unmixed).with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", gates).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json())).with("formulas", Json::Arr(self.formulas.iter().map(|f| Json::obj().with("name", Json::Str(f.name.clone())).with("expression", Json::Str(f.expression.clone()))).collect())).with("images", self.images_json())
             .with("scale_defaults", Json::Obj(self.scale_defaults.iter().map(|(c, s)| (c.clone(), Json::Str(s.to_text()))).collect()))
             .with("expected", self.expected_json(|_| true))
             .with("auto_range", Json::Str(if self.robust_range { "robust" } else { "all" }.into()))
@@ -1804,24 +2017,6 @@ impl Session {
         // saved before log-amplified channels were decoded: its gates there hold channel numbers (converted below)
         let legacy_log = doc.get("format").and_then(Json::as_str) == Some(legacy_log::LEGACY_FORMAT);
         let mut notes = Vec::new();
-        if let Some(Json::Obj(comp)) = doc.get("compensation") {
-            for (name, c) in comp {
-                let Some(i) = self.samples.iter().position(|s| &s.name == name) else { continue };
-                let detectors: Option<Vec<String>> = c.get("detectors").and_then(Json::as_arr).map(|a| a.iter().filter_map(|d| d.as_str().map(str::to_string)).collect());
-                let spill: Option<Vec<f64>> = c.get("spill").and_then(Json::as_arr).map(|a| a.iter().filter_map(Json::as_f64).collect());
-                match (detectors, spill) {
-                    (Some(detectors), Some(spill)) if spill.len() == detectors.len() * detectors.len() => {
-                        let info = CompInfo { detectors, spill, source: c.get("source").and_then(Json::as_str).unwrap_or("workspace").to_string() };
-                        // the mode it was saved with (older workspaces did not say: standard)
-                        let mode = if c.get("mode").and_then(Json::as_str) == Some("non_negative") { Mode::NonNegative } else { Mode::Standard };
-                        if let Err(e) = self.set_compensation(i, &info, mode) {
-                            notes.push(format!("{name}: could not re-apply the saved compensation: {e}"));
-                        }
-                    }
-                    _ => notes.push(format!("{name}: the saved compensation matrix is malformed and was ignored")),
-                }
-            }
-        }
         // the pooled map goes back on first, so the gates drawn on Map-1 / Map-2 find their channels
         self.map_info = doc.get("map_info").and_then(Json::as_str).map(str::to_string);
         self.map_features = doc.get("map_features").and_then(Json::as_arr).map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -1829,26 +2024,15 @@ impl Session {
         for i in 0..self.samples.len() {
             self.samples[i].clear_map();
         }
-        if let Some(Json::Obj(maps)) = doc.get("maps") {
-            for (name, m) in maps {
-                let Some(i) = self.samples.iter().position(|s| &s.name == name) else { continue };
-                let nums = |k: &str| -> Vec<f64> { m.get(k).and_then(Json::as_arr).map(|a| a.iter().filter_map(Json::as_f64).collect()).unwrap_or_default() };
-                let (rows, x, y) = (nums("rows"), nums("x"), nums("y"));
-                let ne = self.samples[i].n_events;
-                if rows.len() != x.len() || rows.len() != y.len() || rows.iter().any(|&r| r < 0.0 || r as usize >= ne) {
-                    notes.push(format!("{name}: the saved map does not fit this file and was ignored; gates on Map-1 / Map-2 will be empty"));
-                    continue;
-                }
-                let (mut cx, mut cy) = (vec![f32::NAN; ne], vec![f32::NAN; ne]);
-                for (k, &r) in rows.iter().enumerate() {
-                    cx[r as usize] = x[k] as f32;
-                    cy[r as usize] = y[k] as f32;
-                }
-                let range = m.get("range").and_then(Json::as_f64).unwrap_or(1.0);
-                if let Err(e) = self.set_map(i, cx, cy, range) {
-                    notes.push(format!("{name}: could not restore the saved map: {e}"));
+        for i in 0..self.samples.len() {
+            let name = self.samples[i].name.clone();
+            let mut d = Json::obj();
+            for (section, key) in PER_SAMPLE {
+                if let Some(v) = doc.get(section).and_then(|s| s.get(&name)).filter(|_| key != "gates") {
+                    d = d.with(key, v.clone());
                 }
             }
+            self.sample_data_from_json(i, &d, &mut notes);
         }
         // batch normalisation after compensation (it may be computed on Comp- channels), before the gates on Norm- channels
         match doc.get("normalization") {
@@ -1933,8 +2117,31 @@ impl Session {
                 from_doc.push(i);
             }
         }
-        for orphan in loaded.keys() {
-            warnings.push(format!("the workspace has gates for '{orphan}', which is not loaded"));
+        // what belongs to files that are not loaded is kept as it was saved, so saving again does not lose it
+        self.waiting.clear();
+        let old_kind: Vec<&str> = doc.get("legacy_log_samples").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).collect();
+        let mut away: std::collections::BTreeSet<String> = loaded.keys().cloned().collect();
+        away.extend(doc.get("samples").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(|s| s.get("name").and_then(Json::as_str)).filter(|n| !self.samples.iter().any(|s| s.name == *n)).map(str::to_string));
+        for name in away {
+            let mut w = Json::obj();
+            for (section, key) in PER_SAMPLE {
+                if let Some(v) = doc.get(section).and_then(|s| s.get(&name)) {
+                    w = w.with(key, v.clone());
+                }
+            }
+            if let Some(f) = doc.get("images").and_then(|i| i.get("features")).and_then(|f| f.get(&name)) {
+                w = w.with("features", f.clone());
+            }
+            if let Some(s) = doc.get("samples").and_then(Json::as_arr).unwrap_or(&[]).iter().find(|s| s.get("name").and_then(Json::as_str) == Some(name.as_str())) {
+                w = w.with("sample", s.clone());
+            }
+            if legacy_log || old_kind.contains(&name.as_str()) {
+                w = w.with("legacy_log", Json::Bool(true));
+            }
+            if loaded.contains_key(&name) {
+                warnings.push(format!("the workspace has gates for '{name}', which is not loaded: they are kept, saved with the workspace, and come back when its file is opened"));
+            }
+            self.waiting.insert(name, w);
         }
         let sharing = doc.get("groups").cloned().unwrap_or_else(Json::obj);
         warnings.extend(self.groups_from_json(&sharing));
@@ -2779,5 +2986,74 @@ mod gate_op_tests {
         assert!(s.subsample(si, r, total, 1, "x").unwrap_err().contains("only"));
         assert!(s.undo(si));
         assert!(!s.tree(si).is_alive(c));
+    }
+
+    fn two_dyes(name: &str) -> LoadedSample {
+        let ev: Vec<f32> = (0..200).flat_map(|i| [i as f32 * 10.0, 50.0 + i as f32]).collect();
+        LoadedSample::synthetic(name, &["FITC-A", "PE-A"], vec![262_144.0; 2], ev)
+    }
+
+    #[test]
+    fn compensating_is_one_undo_step_on_every_sample_and_the_batch_corrected_channels_follow() {
+        let mut s = Session::new();
+        s.add_sample(two_dyes("a.fcs"));
+        s.add_sample(two_dyes("b.fcs"));
+        let m = |v: f64| CompInfo { detectors: vec!["FITC-A".into(), "PE-A".into()], spill: vec![1.0, v, 0.0, 1.0], source: "x".into() };
+        let pe = |s: &mut Session| s.population_values(1, GateTree::ROOT, "Comp-PE-A").unwrap()[100];
+        assert!(s.set_compensation_all(&m(0.1), Mode::Standard).is_empty());
+        let first = pe(&mut s);
+        s.set_compensation_all(&m(0.02), Mode::Standard);
+        assert!((pe(&mut s) - first).abs() > 1.0);
+        let at = s.undo_seq();
+        assert_eq!(s.undo_since(at - 2), 2, "both samples go back together");
+        assert!((pe(&mut s) - first).abs() < 1e-6);
+        s.uncompensate(&[0, 1]);
+        assert!(s.sample(1).comp.is_none());
+        s.undo(1);
+        assert!((pe(&mut s) - first).abs() < 1e-6, "undo brings the matrix back");
+        // a matrix that does not fit leaves no step behind
+        let seq = (s.can_undo(0), s.undo_steps_after(0, 0));
+        assert_eq!(s.compensate(&[0], &CompInfo { detectors: vec!["BV421-A".into()], spill: vec![1.0], source: "x".into() }, Mode::Standard).len(), 1);
+        assert_eq!(seq, (s.can_undo(0), s.undo_steps_after(0, 0)));
+    }
+
+    #[test]
+    fn a_renamed_population_keeps_what_is_written_on_its_gate() {
+        let mut s = Session::new();
+        s.add_sample(two_dyes("a.fcs"));
+        let n = s.states[0].tree.add_gate(GateTree::ROOT, "Old", Gate::interval("FITC-A", 0.0, 500.0).unwrap()).unwrap();
+        s.label_offsets.insert(vec!["Old".into()], (0.1, 0.2));
+        s.label_offsets.insert(vec!["Old".into(), "Below".into()], (0.3, 0.4));
+        s.rename(0, n, "New").unwrap();
+        assert_eq!(s.label_offsets.get(&vec!["New".to_string()]), Some(&(0.1, 0.2)));
+        assert_eq!(s.label_offsets.get(&vec!["New".to_string(), "Below".to_string()]), Some(&(0.3, 0.4)));
+    }
+
+    #[test]
+    fn a_population_a_boolean_is_built_from_is_not_deleted_under_it() {
+        let mut s = Session::new();
+        s.add_sample(two_dyes("a.fcs"));
+        let t = &mut s.states[0].tree;
+        let a = t.add_gate(GateTree::ROOT, "A", Gate::interval("FITC-A", 0.0, 500.0).unwrap()).unwrap();
+        let b = t.add_gate(GateTree::ROOT, "B", Gate::interval("PE-A", 0.0, 100.0).unwrap()).unwrap();
+        let both = t.add_boolean(GateTree::ROOT, "Both", sf_gating::BoolExpr::And(vec![sf_gating::BoolExpr::Ref(a), sf_gating::BoolExpr::Ref(b)])).unwrap();
+        let e = s.delete(0, a).unwrap_err();
+        assert!(e.contains("'Both' is built from 'A'"), "{e}");
+        assert!(s.tree(0).is_alive(a) && !s.can_undo(0));
+        s.delete(0, both).unwrap();
+        s.delete(0, a).unwrap();
+    }
+
+    #[test]
+    fn undo_does_not_bring_back_gates_drawn_on_an_earlier_map() {
+        let mut s = Session::new();
+        s.add_sample(two_dyes("a.fcs"));
+        s.snapshot(0);
+        let g = s.states[0].tree.add_gate(GateTree::ROOT, "Island", Gate::interval(&format!("{}1", crate::sample::MAP_PREFIX), 0.0, 5.0).unwrap()).unwrap();
+        s.snapshot(0);
+        let _ = s.states[0].tree.remove(g);
+        assert_eq!(s.undo_steps_after(0, 0), 2);
+        s.forget_steps_on(0, crate::sample::MAP_PREFIX);
+        assert_eq!(s.undo_steps_after(0, 0), 0);
     }
 }

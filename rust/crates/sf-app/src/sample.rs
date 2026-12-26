@@ -116,6 +116,8 @@ pub struct LoadedSample {
     pub comp_mode: Mode,
     /// True while `Unmix-` channels from spectral unmixing are present.
     pub unmixed: bool,
+    /// What those channels were worked out from, kept in the workspace file so they are there again on opening.
+    pub unmix_recipe: Option<std::sync::Arc<sf_core::json::Json>>,
     /// Defects the FCS reader repaired to read the file, as "FCS-Rn: what" (plan E3); empty for a sound file.
     pub repairs: Vec<String>,
 }
@@ -142,6 +144,7 @@ impl LoadedSample {
             comp: None,
             comp_mode: Mode::Standard,
             unmixed: false,
+            unmix_recipe: None,
             repairs,
         })
     }
@@ -162,6 +165,7 @@ impl LoadedSample {
             comp: None,
             comp_mode: Mode::Standard,
             unmixed: false,
+            unmix_recipe: None,
             repairs: Vec::new(),
         }
     }
@@ -356,6 +360,7 @@ impl LoadedSample {
         let k = names.len();
         self.append_derived(names, vec![String::new(); k], vec![range; k], &data);
         self.unmixed = true;
+        self.unmix_recipe = None;
         Ok(())
     }
 
@@ -443,6 +448,7 @@ impl LoadedSample {
 
     pub fn clear_unmixed(&mut self) {
         self.drop_derived(UNMIX_PREFIX);
+        self.unmix_recipe = None;
         self.unmixed = false;
     }
 }

@@ -285,7 +285,7 @@ impl App {
             return None;
         }
         let inside = |v: f64, lo: Option<f64>, hi: Option<f64>| lo.map_or(true, |l| v >= l) && hi.map_or(true, |h| v < h);
-        let mut count = |app: &mut App, s: usize| -> Option<(usize, usize)> {
+        let count = |app: &mut App, s: usize| -> Option<(usize, usize)> {
             let xs = app.told_column(ctx, s, path, x)?.0;
             let ys = if y.is_empty() { None } else { Some(app.told_column(ctx, s, path, y)?.0) };
             let k = (0..xs.len()).filter(|&i| inside(xs[i], edges[0], edges[1]) && ys.as_ref().map_or(true, |y| inside(y[i], edges[2], edges[3]))).count();
