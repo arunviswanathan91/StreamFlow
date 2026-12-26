@@ -38,9 +38,10 @@ pub fn approve_all(tree: &mut GateTree, parent: NodeId, names: &[String], rows: 
             continue;
         }
         let mut name = names[c].clone();
-        if !used.insert(name.clone()) {
-            name = format!("{} ({})", names[c], c + 1);
-            used.insert(name.clone());
+        let mut k = c + 1;
+        while !used.insert(name.clone()) {
+            name = format!("{} ({k})", names[c]);
+            k += 1;
         }
         out.push(approve_cluster(tree, parent, &name, r)?);
     }

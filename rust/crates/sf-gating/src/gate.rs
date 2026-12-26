@@ -263,7 +263,8 @@ impl Gate {
                 // display coordinates back to raw data, where the arms are defined
                 let (Ok(tx), Ok(ty)) = (self.x_scale.build(), self.y_scale.build()) else { return false };
                 let (rcx, rcy) = (tx.inverse(self.xs[0]), ty.inverse(self.ys[0]));
-                quad_of(*q, curly_sides(tx.inverse(x), ty.inverse(y), rcx, rcy, self.xs[1], self.ys[1]))
+                let (rx, ry) = (tx.inverse(x), ty.inverse(y));
+                rx.is_finite() && ry.is_finite() && quad_of(*q, curly_sides(rx, ry, rcx, rcy, self.xs[1], self.ys[1]))
             }
             GateKind::Indexed(_) => false,
         }
@@ -485,6 +486,9 @@ fn in_quadrant(q: Quad, xs: &[f64], ys: &[f64], x: f64, y: f64) -> bool {
             Quad::Q3 => x < cx && y < cy,
             Quad::Q4 => x >= cx && y < cy,
         };
+    }
+    if !(x.is_finite() && y.is_finite()) {
+        return false; // no side of an arm: every comparison below would fail and put it in Q4
     }
     let (a1x, a1y) = (xs[1] - cx, ys[1] - cy);
     let (a2x, a2y) = (xs[3] - cx, ys[3] - cy);

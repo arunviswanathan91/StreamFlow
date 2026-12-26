@@ -41,13 +41,13 @@ pub fn gates_on_peaks(values: &[f64], max_peaks: usize, min_share: f64) -> Resul
     }
     // keep the largest peaks, in order along the axis
     let mut keep: Vec<usize> = (0..sh.peaks.len()).collect();
-    keep.sort_by(|&a, &b| sh.peaks[b].share.partial_cmp(&sh.peaks[a].share).unwrap());
+    keep.sort_by(|&a, &b| sh.peaks[b].share.total_cmp(&sh.peaks[a].share));
     keep.truncate(max_peaks.max(2));
     keep.sort_unstable();
     let mut edges = vec![lo];
     for w in keep.windows(2) {
         // valleys w[0]..w[1]-1 lie between these two kept peaks: the deepest one
-        let best = (w[0]..w[1]).max_by(|&a, &b| sh.valleys[a].depth.partial_cmp(&sh.valleys[b].depth).unwrap()).unwrap();
+        let best = (w[0]..w[1]).max_by(|&a, &b| sh.valleys[a].depth.total_cmp(&sh.valleys[b].depth)).unwrap();
         edges.push(sh.valleys[best].at);
     }
     // just above the largest value, so the last half-open gate holds it

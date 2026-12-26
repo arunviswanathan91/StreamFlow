@@ -197,8 +197,12 @@ fn li(v: &[f64]) -> f64 {
     u.dedup();
     let tol = u.windows(2).map(|w| w[1] - w[0]).fold(f64::INFINITY, f64::min) / 2.0;
     let mut t_next = img.iter().sum::<f64>() / img.len() as f64;
+    // two values a rounding error apart would ask for a precision the mean cannot reach
+    let tol = tol.max(u.last().copied().unwrap_or(0.0) * 1e-12);
     let mut t_curr = -2.0 * tol;
-    while (t_next - t_curr).abs() > tol {
+    let mut rounds = 0;
+    while (t_next - t_curr).abs() > tol && rounds < 10_000 {
+        rounds += 1;
         t_curr = t_next;
         let (mut sf, mut nf, mut sb, mut nb) = (0.0, 0usize, 0.0, 0usize);
         for &x in &img {

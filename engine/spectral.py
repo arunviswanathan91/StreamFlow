@@ -53,13 +53,13 @@ def saturation_mask(events, ceiling=None, frac=0.999):
 def peak_detector(events):
     """Index of the detector that best characterises a single-stain control.
 
-    First principal component of the (uncentred) events, argmax of its absolute loading - robust
+    First principal component of the events around their median, argmax of its absolute loading - robust
     to a dim control whose brightest *median* detector is dominated by autofluorescence.
     """
     e = np.asarray(events, dtype=float)
     if e.shape[0] < 2:
         return int(np.argmax(np.median(e, axis=0)))
-    # uncentred covariance: the dominant direction is the control's spectrum itself
+    # centred on the median: the direction the control's events spread in is its dye's spectrum
     _, _, vt = np.linalg.svd(e - np.median(e, axis=0), full_matrices=False)
     return int(np.argmax(np.abs(vt[0])))
 
@@ -231,18 +231,24 @@ def unmix_with_af(events, M, af_library, method="wls", weights=None, chunk=50000
     out = np.zeros((n, f + 1))
     best_idx = np.zeros(n, dtype=np.int32)
     best_res = np.full(n, np.inf)
+    # the candidates are compared by the same (weighted) misfit the fit itself minimises
+    use_w = str(method).lower() != "ols" and w is not None
+    iw = 1.0 / np.maximum(np.asarray(w, dtype=float), _EPS) if use_w else 1.0
+    best_fit = np.full(n, np.inf)
     for k in range(lib.shape[0]):
         Mk = np.vstack([M, lib[k]])
         Wk = unmixing_matrix(Mk, None if str(method).lower() == "ols" else w)
         for s in range(0, n, chunk):
             blk = e[s:s + chunk]
             ab = blk @ Wk.T
-            res = np.sum((blk - ab @ Mk) ** 2, axis=1)
-            better = res < best_res[s:s + chunk]
+            sq = (blk - ab @ Mk) ** 2
+            res, fit = np.sum(sq, axis=1), np.sum(sq * iw, axis=1)
+            better = fit < best_fit[s:s + chunk]
             sl = slice(s, s + blk.shape[0])
             out[sl][better] = ab[better]
             best_idx[sl][better] = k
             best_res[sl][better] = res[better]
+            best_fit[sl][better] = fit[better]
     return out, best_idx, best_res
 
 

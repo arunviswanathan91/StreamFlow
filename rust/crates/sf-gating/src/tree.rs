@@ -41,6 +41,15 @@ impl BoolExpr {
         }
     }
 
+    /// Whether an And or Or anywhere in it has no operand (it would hold everything, or nothing).
+    fn has_empty(&self) -> bool {
+        match self {
+            BoolExpr::Ref(_) => false,
+            BoolExpr::Not(e) => e.has_empty(),
+            BoolExpr::And(v) | BoolExpr::Or(v) => v.is_empty() || v.iter().any(|e| e.has_empty()),
+        }
+    }
+
     pub fn refs(&self, out: &mut Vec<NodeId>) {
         match self {
             BoolExpr::Ref(id) => out.push(*id),
@@ -253,10 +262,8 @@ impl GateTree {
         if d > MAX_EXPR_DEPTH {
             return Err(TreeError::BadExpression(format!("expression nests {d} levels deep (limit {MAX_EXPR_DEPTH})")));
         }
-        if let BoolExpr::And(v) | BoolExpr::Or(v) = &expr {
-            if v.is_empty() {
-                return Err(TreeError::BadExpression("AND/OR needs at least one operand".into()));
-            }
+        if expr.has_empty() {
+            return Err(TreeError::BadExpression("AND/OR needs at least one operand".into()));
         }
         let mut refs = Vec::new();
         expr.refs(&mut refs);
@@ -330,7 +337,11 @@ impl GateTree {
             NodeKind::Gate(g) => g.clone(),
             _ => return Err(TreeError::BadExpression("only a gate has geometry to edit".into())),
         };
-        if std::mem::discriminant(&old.kind) != std::mem::discriminant(&gate.kind) || old.x_chan != gate.x_chan || old.y_chan != gate.y_chan || old.x_scale != gate.x_scale || old.y_scale != gate.y_scale {
+        let other_quadrant = match (&old.kind, &gate.kind) {
+            (GateKind::Quadrant(a), GateKind::Quadrant(b)) | (GateKind::CurlyQuad(a), GateKind::CurlyQuad(b)) => a != b,
+            _ => false,
+        };
+        if other_quadrant || std::mem::discriminant(&old.kind) != std::mem::discriminant(&gate.kind) || old.x_chan != gate.x_chan || old.y_chan != gate.y_chan || old.x_scale != gate.x_scale || old.y_scale != gate.y_scale {
             return Err(TreeError::BadExpression("an edit may move or resize a gate, not change its type, channels or scales".into()));
         }
         if !matches!(gate.kind, GateKind::Indexed(_)) {
@@ -366,6 +377,9 @@ impl GateTree {
         }
         if !matches!(gate.kind, GateKind::Indexed(_)) {
             Gate::new(gate.kind.clone(), &gate.x_chan, gate.y_chan.as_deref(), gate.xs.clone(), gate.ys.clone()).map_err(TreeError::Gate)?;
+        }
+        if !gate.angle.is_finite() {
+            return Err(TreeError::Gate(GateError::Invalid("ellipse angle must be finite".into())));
         }
         self.nodes[id].kind = NodeKind::Gate(gate);
         Ok(())

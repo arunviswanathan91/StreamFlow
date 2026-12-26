@@ -79,6 +79,10 @@ pub fn review(gate: &Gate, xs: &[f64], ys: Option<&[f64]>, span: (f64, f64), mar
     if n == 0 {
         return Err("the parent population has no events".into());
     }
+    if margins.iter().any(|m| !m.is_finite()) {
+        return Err("a margin is not a number".into());
+    }
+    let max_events = max_events.max(100);
     // a seeded sample keeps a review of a million-event parent quick; counts are scaled back to the whole parent
     let rows: Vec<usize> = if n > max_events {
         let mut rng = sf_core::rng::Rng::new(seed);

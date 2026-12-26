@@ -81,7 +81,7 @@ pub fn flow_rate(time: &[f64], timestep: f64, opt: &RateOptions) -> Result<RateR
         _ => return Err("no events".into()),
     };
     let width = opt.second_fraction / timestep;
-    let n_bins = (((t1 - t0) / width).floor() as usize + 1).max(1);
+    let n_bins = bin_count(t0, t1, width)?;
     let bin_of: Vec<usize> = time.iter().map(|t| (((t - t0) / width).floor() as usize).min(n_bins - 1)).collect();
     let mut rate = vec![0.0; n_bins];
     for &b in &bin_of {
@@ -91,6 +91,9 @@ pub fn flow_rate(time: &[f64], timestep: f64, opt: &RateOptions) -> Result<RateR
     if n_bins < 8 {
         // "0 % removed" would read as "looked at and found clean"
         return Err(format!("the run is too short: {n_bins} time bin(s), and at least 8 are needed"));
+    }
+    if !(opt.cf_low > 0.0 && opt.cf_high > opt.cf_low) {
+        return Err("the pass band needs 0 < shortest period < longest period".into());
     }
     let cycle = cf_filter(&rate, opt.cf_low, opt.cf_high);
     let trend: Vec<f64> = rate.iter().zip(&cycle).map(|(y, c)| y - c).collect();
@@ -124,6 +127,18 @@ pub fn flow_rate(time: &[f64], timestep: f64, opt: &RateOptions) -> Result<RateR
     }
     let keep = bin_of.iter().map(|&b| !flagged_bins[b]).collect();
     Ok(RateResult { keep, rate, trend, flagged_bins })
+}
+
+/// The most time bins a run is looked at in (at a tenth of a second: almost three hours).
+const MAX_BINS: usize = 100_000;
+
+/// Time bins of `width` from `t0` to `t1`. A damaged Time channel or `$TIMESTEP` can ask for billions.
+fn bin_count(t0: f64, t1: f64, width: f64) -> Result<usize, String> {
+    let bins = ((t1 - t0) / width).floor() + 1.0;
+    if !(bins <= MAX_BINS as f64) {
+        return Err(format!("the Time channel spans {bins:.0} time bins, more than {MAX_BINS}: the times or $TIMESTEP look damaged"));
+    }
+    Ok((bins as usize).max(1))
 }
 
 /// The cycle component of the Christiano-Fitzgerald band-pass filter (random-walk, asymmetric, full sample) for
@@ -332,7 +347,7 @@ pub fn flow_rate_steps(time: &[f64], timestep: f64, opt: &StepOptions) -> Result
         _ => return Err("no events".into()),
     };
     let width = opt.second_fraction / timestep;
-    let n_bins = (((t1 - t0) / width).floor() as usize + 1).max(1);
+    let n_bins = bin_count(t0, t1, width)?;
     let bin_of: Vec<usize> = time.iter().map(|t| (((t - t0) / width).floor() as usize).min(n_bins - 1)).collect();
     let mut rate = vec![0.0; n_bins];
     for &b in &bin_of {

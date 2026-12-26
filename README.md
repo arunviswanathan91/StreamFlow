@@ -4,7 +4,7 @@
 
 # StreamFLOW
 
-**Flow-cytometry analysis as one native Windows program.**
+**Flow-cytometry analysis as one native program for Windows, Mac and Linux.**
 FlowJo-class gating, compensation, spectral unmixing and analysis — open, fast and reproducible.
 
 </div>
@@ -14,7 +14,7 @@ FlowJo-class gating, compensation, spectral unmixing and analysis — open, fast
 ## What it is
 
 StreamFLOW is a desktop flow-cytometry analysis application written in **Rust**. It ships as a
-single executable: no installer, no Java, no Python, no Visual C++ redistributable. The reader,
+single executable: no Java, no Python, no Visual C++ redistributable. The reader,
 the statistics, the transforms, compensation, gating, clustering and embeddings are all native
 code in this repository, and each is pinned by tests to an established reference implementation
 (FlowKit, FlowUtils, SciPy, scikit-learn, umap-learn, openTSNE, PhenoGraph, FlowSOM).
@@ -28,16 +28,21 @@ that are interactive rather than static images.
 
 ## Download and run
 
-1. Get `StreamFLOW-<version>-win-x64.exe` from the repository's
-   [Releases](https://github.com/arunviswanathan91/StreamFlow/releases) page.
-2. Double-click it. Nothing else needs to be installed.
+From the repository's [Releases](https://github.com/arunviswanathan91/StreamFlow/releases) page:
 
-Notes:
+| Your computer | File | Then |
+|---|---|---|
+| Windows 10 / 11, 64-bit | `StreamFLOW-<version>-windows-setup.exe` | Double-click. Installs for your account, no administrator rights. |
+| Windows, without installing | `StreamFLOW-<version>-win-x64.exe` | Double-click it from any folder. |
+| macOS 11 or newer, Apple Silicon or Intel | `StreamFLOW-<version>-mac.dmg` | Open it and drag StreamFLOW to Applications. |
+| Ubuntu 22.04+, Debian 12+ | `StreamFLOW-<version>-linux-x64.deb` | `sudo apt install ./StreamFLOW-<version>-linux-x64.deb` |
+| Other 64-bit Linux, glibc 2.35+ | `StreamFLOW-<version>-linux-x64.tar.gz` | Unpack and run `streamflow`. |
 
-- **Windows 10 / 11, 64-bit.**
-- The file is not code-signed, so SmartScreen may show "Windows protected your PC". Choose
-  **More info**, then **Run anyway**.
-- The window is drawn with OpenGL, so the PC needs a working graphics driver (OpenGL 2.0 or
+Nothing else needs to be installed. Notes:
+
+- The first time, Windows may show "Windows protected your PC": choose **More info**, then **Run anyway**.
+  On a Mac, open it once, then go to System Settings ▸ Privacy & Security and choose **Open Anyway**.
+- The window is drawn with OpenGL, so the computer needs a working graphics driver (OpenGL 2.0 or
   newer). On a machine without one — some virtual machines and remote-desktop sessions — the
   program exits at start without showing a window.
 - `SHA256SUMS.txt` next to the download holds its checksum.

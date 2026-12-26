@@ -36,7 +36,7 @@ fn select_by_distance(peaks: &[usize], priority: &[f64], distance: usize) -> Vec
     let n = peaks.len();
     let mut keep = vec![true; n];
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| priority[a].partial_cmp(&priority[b]).unwrap()); // stable: ties keep position order
+    order.sort_by(|&a, &b| priority[a].total_cmp(&priority[b])); // stable: ties keep position order
     for &i in order.iter().rev() {
         if !keep[i] {
             continue;

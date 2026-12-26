@@ -52,6 +52,8 @@ pub fn silverman(v: &[f64]) -> f64 {
 /// Gaussian kernel density of `v` on `grid` (values outside the grid count, their kernels reach in), normalised to
 /// integrate to 1 over the grid. Events are binned 8 to a grid step first.
 pub fn kde(v: &[f64], grid: &Grid) -> Result<Vec<f64>, String> {
+    let finite: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+    let v = &finite[..];
     if v.len() < 2 {
         return Err("a density needs at least 2 events".into());
     }
@@ -63,7 +65,8 @@ pub fn kde(v: &[f64], grid: &Grid) -> Result<Vec<f64>, String> {
     let nb = (grid.m - 1) * fine + 1;
     let h = grid.step() / fine as f64;
     // bins reach 4 bandwidths beyond the grid so events just outside still add their tails
-    let pad = ((4.0 * bw) / h).ceil() as usize;
+    // (a kernel wider than four grids is flat over the grid anyway)
+    let pad = (((4.0 * bw) / h).ceil() as usize).min(4 * nb);
     let mut bins = vec![0.0; nb + 2 * pad];
     for &x in v.iter().filter(|x| x.is_finite()) {
         let b = ((x - grid.lo) / h).round() + pad as f64;
@@ -71,7 +74,7 @@ pub fn kde(v: &[f64], grid: &Grid) -> Result<Vec<f64>, String> {
             bins[b as usize] += 1.0;
         }
     }
-    let reach = ((4.0 * bw) / h).ceil() as isize;
+    let reach = pad as isize;
     let kern: Vec<f64> = (-reach..=reach).map(|t| (-0.5 * (t as f64 * h / bw).powi(2)).exp()).collect();
     let mut out = vec![0.0; grid.m];
     for (g, o) in out.iter_mut().enumerate() {
@@ -166,6 +169,9 @@ pub fn ddtw_path(proto: &[f64], target: &[f64]) -> Result<Vec<(usize, usize)>, S
     let n = proto.len();
     if n != target.len() || n < 3 {
         return Err("the two densities must be on the same grid".into());
+    }
+    if proto.iter().chain(target).any(|v| !v.is_finite()) {
+        return Err("a density holds a value that is not a finite number".into());
     }
     let (dp, dt) = (derivative(proto), derivative(target));
     let mut c = vec![f64::INFINITY; n * n];

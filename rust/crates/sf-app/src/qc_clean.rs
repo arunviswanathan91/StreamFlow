@@ -141,14 +141,14 @@ pub fn keep_mask(s: &LoadedSample, spec: &CleanSpec) -> (Vec<bool>, Vec<(&'stati
                 let nbins = (n / 200).clamp(10, 100);
                 let mut counts = vec![0.0f64; nbins];
                 let bin = |v: f64| (((v - tmin) / (tmax - tmin)) * nbins as f64).floor().clamp(0.0, nbins as f64 - 1.0) as usize;
-                for &v in &tv {
+                for &v in tv.iter().filter(|v| v.is_finite()) {
                     counts[bin(v)] += 1.0;
                 }
                 let med = stats::median(&counts);
                 let mad = stats::mad(&counts).max(1.0);
                 let bad: Vec<bool> = counts.iter().map(|c| (c - med).abs() > 3.0 * 1.4826 * mad).collect();
                 for i in 0..n {
-                    drop[i] = bad[bin(tv[i])];
+                    drop[i] = tv[i].is_finite() && bad[bin(tv[i])];
                 }
             }
         }

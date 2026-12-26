@@ -53,6 +53,14 @@ impl App {
         for s in self.session.samples() {
             let p = s.path.as_ref().ok_or_else(|| format!("{} was not read from a file, so it cannot be certified", s.name))?;
             let h = crate::methods_refs::file_sha256(p).ok_or_else(|| format!("{} cannot be read now ({}), so its hash cannot be taken", s.name, p.display()))?;
+            // the hash is of the file as it is now; the counts are of what was read when it was opened
+            let same = crate::sample::LoadedSample::from_fcs(p).is_ok_and(|now| {
+                let (a, b) = (now.channels.len(), s.channels.len());
+                now.n_events == s.n_events && now.n_base == s.n_base && now.events.chunks_exact(a.max(1)).zip(s.events.chunks_exact(b.max(1))).all(|(x, y)| x[..now.n_base].iter().zip(&y[..s.n_base]).all(|(u, v)| u.to_bits() == v.to_bits()))
+            });
+            if !same {
+                return Err(format!("{} no longer holds the events that were opened from it ({}): open it again before certifying", s.name, p.display()));
+            }
             inputs.push(Json::obj().with("name", Json::Str(s.name.clone())).with("file", Json::Str(p.display().to_string())).with("sha256", Json::Str(h)).with("events", Json::Num(s.n_events as f64)));
         }
         let results = counts(self)
@@ -78,7 +86,7 @@ impl App {
     /// Write the certificate; returns what it holds, in one line.
     pub fn write_certificate(&mut self, path: &Path) -> Result<String, String> {
         let cert = self.certificate()?;
-        std::fs::write(path, cert.write()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        crate::assist::bridge::write_atomic(path, &cert.write()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
         let n_pops: usize = cert.get("results").and_then(Json::as_arr).map_or(0, |r| r.iter().map(|s| s.get("populations").and_then(Json::as_arr).map_or(0, |p| p.len())).sum());
         Ok(format!(
             "Saved a certificate of {} sample(s) and {n_pops} population count(s) to {}. Anyone with the same FCS files can check it: streamflow verify \"{}\".",
@@ -122,7 +130,10 @@ impl App {
         // 2. the input files
         let inputs = cert.get("inputs").and_then(Json::as_arr).map(<[Json]>::to_vec).unwrap_or_default();
         let here = cert_path.parent().map(Path::to_path_buf);
-        let mut inputs_ok = true;
+        let mut inputs_ok = !inputs.is_empty();
+        if inputs.is_empty() {
+            r.push_str("  FAIL  the certificate names no input file\n");
+        }
         for i in &inputs {
             let name = i.get("name").and_then(Json::as_str).unwrap_or("?");
             let want = i.get("sha256").and_then(Json::as_str).unwrap_or("");
@@ -162,6 +173,9 @@ impl App {
                     if let Err(e) = self.session.load_fcs(&p) {
                         inputs_ok = false;
                         r.push_str(&format!("  FAIL  {name}: the file matches but could not be read ({e})\n"));
+                    } else if crate::methods_refs::file_sha256(&p).as_deref() != Some(want) {
+                        inputs_ok = false;
+                        r.push_str(&format!("  FAIL  {name}: {} changed while it was read\n", p.display()));
                     } else {
                         r.push_str(&format!("  PASS  {name}: SHA-256 matches ({})\n", p.display()));
                     }
@@ -188,12 +202,15 @@ impl App {
         }
         let now = counts(self);
         let (mut same, mut diff) = (0usize, Vec::new());
+        let mut listed = std::collections::HashSet::new();
         for s in cert.get("results").and_then(Json::as_arr).map(<[Json]>::to_vec).unwrap_or_default() {
             let sname = s.get("sample").and_then(Json::as_str).unwrap_or("?").to_string();
             let mine = now.iter().find(|(n, _)| *n == sname).map(|(_, p)| p.clone());
             for p in s.get("populations").and_then(Json::as_arr).map(<[Json]>::to_vec).unwrap_or_default() {
                 let path: Vec<String> = p.get("population").and_then(Json::as_arr).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                let want = p.get("count").and_then(Json::as_f64).unwrap_or(-1.0) as i64;
+                // a count is a whole number; anything else matches nothing
+                let want = p.get("count").and_then(Json::as_f64).filter(|c| *c >= 0.0 && c.fract() == 0.0).unwrap_or(-1.0) as i64;
+                listed.insert((sname.clone(), path.clone()));
                 let got = mine.as_ref().and_then(|m| m.iter().find(|(q, _)| *q == path)).map(|(_, c)| *c as i64);
                 match got {
                     Some(g) if g == want => same += 1,
@@ -201,6 +218,16 @@ impl App {
                     None => diff.push(format!("{sname} {}: missing now ({want} certified)", path.join("/"))),
                 }
             }
+        }
+        for (sname, pops) in &now {
+            for (path, g) in pops {
+                if !listed.contains(&(sname.clone(), path.clone())) {
+                    diff.push(format!("{sname} {}: {g} now, not among the certified results", path.join("/")));
+                }
+            }
+        }
+        if same + diff.len() == 0 {
+            diff.push("the certificate holds no result to compare".into());
         }
         if diff.is_empty() {
             r.push_str(&format!("  PASS  all {same} population counts reproduce exactly\n"));

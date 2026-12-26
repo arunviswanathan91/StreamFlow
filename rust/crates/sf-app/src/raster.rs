@@ -155,6 +155,7 @@ impl Canvas {
                     let (x0, y0, x1, y1) = (x * s, y * s, (x + w) * s, (y + h) * s);
                     let (ix0, iy0) = ((x0.round() as i32).max(clip.0), (y0.round() as i32).max(clip.1));
                     let (ix1, iy1) = ((x1.round() as i32).min(clip.2), (y1.round() as i32).min(clip.3));
+                    let iy1 = if *px_w == 0 || *px_h == 0 { iy0 } else { iy1 }; // no pixels: nothing to draw
                     for py in iy0..iy1 {
                         let v = ((py as f32 + 0.5 - y0) / (y1 - y0) * *px_h as f32).floor().clamp(0.0, *px_h as f32 - 1.0) as usize;
                         for px in ix0..ix1 {
@@ -220,6 +221,8 @@ impl Canvas {
             let (ux, uy) = ((b.0 - a.0) / len, (b.1 - a.1) / len);
             let spans: Vec<(f32, f32)> = match st.dash {
                 None => vec![(0.0, len)],
+                // more dashes than a page has dots: a line that runs far off it
+                Some((on, off)) if len / ((on + off) * self.scale).max(2.0) > 1e5 => vec![(0.0, len)],
                 Some((on, off)) => {
                     // dash k covers [k period, k period + on) of the path's length, so each pass moves to the next
                     // dash by index. Accumulating t in f32 stalled: t % period came out a hair below `on`, the step

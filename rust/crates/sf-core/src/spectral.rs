@@ -140,7 +140,7 @@ pub fn saturation_mask(events: &[f64], n: usize, d: usize, ceiling: Option<&[f64
         Some(c) => c.to_vec(),
         None => (0..d).map(|j| stats::max(&column(events, n, d, j))).collect(),
     };
-    (0..n).map(|i| !(0..d).any(|j| events[i * d + j] >= frac * top[j])).collect()
+    (0..n).map(|i| !(0..d).any(|j| top[j] > 0.0 && events[i * d + j] >= frac * top[j])).collect()
 }
 
 /// The detector that best characterises a single-stain control: argmax |loading| of the first
@@ -427,6 +427,7 @@ pub fn signature_qc(m: &[f64], f: usize, d: usize) -> Qc {
         .collect();
     // 2-norm condition number from the singular values of M (not of the Gram matrix, which squares it)
     let condition = match linalg::singular_values(m, f, d) {
+        _ if f > d => f64::INFINITY, // more dyes than detectors: no unique answer
         Ok(sv) if !sv.is_empty() => {
             let (hi, lo) = (sv[0], sv[sv.len() - 1]);
             if lo <= 0.0 { f64::INFINITY } else { hi / lo }
@@ -438,6 +439,14 @@ pub fn signature_qc(m: &[f64], f: usize, d: usize) -> Qc {
 
 // ---- unmixing -----------------------------------------------------------------------------------
 
+/// A weight is a variance: a missing or negative one would be floored to almost 0 and rule the fit.
+fn check_weights(w: &[f64]) -> Result<(), SpectralError> {
+    match w.iter().position(|v| !(*v >= 0.0)) {
+        Some(j) => msg(format!("the weight of detector {} is {}, not a variance", j + 1, w[j])),
+        None => Ok(()),
+    }
+}
+
 /// `W (f x d)` with `abundances = events @ W^T`. `weights = None` is OLS; `Some(w)` is WLS with
 /// `Omega = diag(w)`, floored so a silent detector cannot dominate.
 pub fn unmixing_matrix(m: &[f64], f: usize, d: usize, weights: Option<&[f64]>) -> Result<Vec<f64>, SpectralError> {
@@ -448,6 +457,7 @@ pub fn unmixing_matrix(m: &[f64], f: usize, d: usize, weights: Option<&[f64]>) -
             if w.len() != d {
                 return msg(format!("{} weights for {d} detectors", w.len()));
             }
+            check_weights(w)?;
             let mw: Vec<f64> = (0..f * d).map(|idx| m[idx] / w[idx % d].max(EPS)).collect();
             Ok(linalg::solve(&linalg::matmul(&mw, &mt, f, d, f), f, &mw, d)?)
         }
@@ -496,6 +506,7 @@ fn nnls_abundances(events: &[f64], n: usize, d: usize, m: &[f64], f: usize, weig
     if weights.len() != d {
         return msg(format!("{} weights for {d} detectors", weights.len()));
     }
+    check_weights(weights)?;
     let sw: Vec<f64> = weights.iter().map(|w| 1.0 / w.max(EPS).sqrt()).collect();
     let mut a = vec![0.0; d * f];
     for j in 0..d {
@@ -583,7 +594,9 @@ pub fn unmix_with_af(events: &[f64], n: usize, d: usize, m: &[f64], f: usize, li
         }
     };
     let (f1, mut abundances) = (f + 1, vec![0.0; n * (f + 1)]);
-    let (mut af_index, mut best) = (vec![0usize; n], vec![f64::INFINITY; n]);
+    let (mut af_index, mut best, mut residual2) = (vec![0usize; n], vec![f64::INFINITY; n], vec![f64::INFINITY; n]);
+    // the candidates are compared by the same (weighted) misfit the fit itself minimises
+    let iw: Vec<f64> = w.map_or_else(|| vec![1.0; d], |w| w.iter().map(|v| 1.0 / v.max(EPS)).collect());
     for c in 0..k {
         let mut mk = m.to_vec();
         mk.extend_from_slice(&lib[c * d..(c + 1) * d]);
@@ -595,15 +608,21 @@ pub fn unmix_with_af(events: &[f64], n: usize, d: usize, m: &[f64], f: usize, li
                 Some(c) => c[i * f1..(i + 1) * f1].to_vec(),
                 None => (0..f1).map(|a| (0..d).map(|j| wk[a * d + j] * ev[j]).sum()).collect(),
             };
-            let res: f64 = (0..d).map(|j| (ev[j] - (0..f1).map(|a| ab[a] * mk[a * d + j]).sum::<f64>()).powi(2)).sum();
+            let (mut res, mut plain) = (0.0, 0.0);
+            for j in 0..d {
+                let e = (ev[j] - (0..f1).map(|a| ab[a] * mk[a * d + j]).sum::<f64>()).powi(2);
+                res += e * iw[j];
+                plain += e;
+            }
             if res < best[i] {
                 best[i] = res;
+                residual2[i] = plain;
                 af_index[i] = c;
                 abundances[i * f1..(i + 1) * f1].copy_from_slice(&ab);
             }
         }
     }
-    Ok(AfResult { abundances, af_index, residual2: best })
+    Ok(AfResult { abundances, af_index, residual2 })
 }
 
 /// Cluster an unstained sample into up to `k` autofluorescence signatures (shape-based: spectra are
@@ -628,12 +647,15 @@ pub fn extract_af_library(unstained: &[f64], n: usize, d: usize, k: usize, seed:
     let mut counts = Vec::new();
     for c in 0..k {
         let members: Vec<usize> = (0..nn).filter(|&i| km.labels[i] == c).collect();
+        if members.is_empty() {
+            continue;
+        }
         let sig: Vec<f64> = (0..d).map(|j| stats::median(&members.iter().map(|&i| e[i * d + j]).collect::<Vec<_>>())).collect();
         let mx = sig.iter().cloned().fold(f64::MIN, f64::max).max(EPS);
         lib.push(sig.iter().map(|v| v / mx).collect::<Vec<f64>>());
         counts.push(members.len());
     }
-    let mut order: Vec<usize> = (0..k).collect();
+    let mut order: Vec<usize> = (0..lib.len()).collect();
     order.sort_by_key(|&i| counts[i]); // stable ascending ...
     order.reverse(); // ... then largest first
     Ok((order.iter().flat_map(|&i| lib[i].clone()).collect(), order.iter().map(|&i| counts[i]).collect()))

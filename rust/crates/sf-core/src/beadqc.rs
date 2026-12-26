@@ -99,38 +99,44 @@ pub fn noise_model(peaks: &[(f64, f64)]) -> Result<NoiseModel, String> {
     if pts.len() < 3 {
         return Err("the noise model needs three or more peaks".into());
     }
-    // relative-error least squares: rows [1, S, S^2] / var, target 1; drop any term that comes out negative
-    let mut active = [true; 3];
-    loop {
-        let cols: Vec<usize> = (0..3).filter(|&c| active[c]).collect();
+    // relative-error least squares: rows [1, S, S^2] / var, target 1, no term negative. With three terms every subset
+    // can be tried: the best fit among those without a negative term is the constrained optimum. Columns are scaled to
+    // length 1 and solved by QR (S^2 and 1 differ by many powers of ten).
+    let target = vec![1.0; pts.len()];
+    let mut best: Option<(f64, [f64; 3])> = None;
+    for set in 1u8..8 {
+        let cols: Vec<usize> = (0..3).filter(|c| set >> c & 1 == 1).collect();
         let k = cols.len();
-        let mut ata = vec![0.0; k * k];
-        let mut atb = vec![0.0; k];
-        for &(m, s) in &pts {
-            let var = s * s;
-            let row: Vec<f64> = cols.iter().map(|&c| m.powi(c as i32) / var).collect();
-            for a in 0..k {
-                atb[a] += row[a];
-                for b in 0..k {
-                    ata[a * k + b] += row[a] * row[b];
-                }
-            }
-        }
-        let sol = crate::linalg::solve(&ata, k, &atb, 1).map_err(|e| format!("noise model: {e}"))?;
-        if let Some(bad) = (0..k).find(|&i| sol[i] < 0.0) {
-            active[cols[bad]] = false;
-            if active.iter().all(|a| !a) {
-                return Err("no positive noise term fits these peaks".into());
-            }
+        let col = |c: usize| -> Vec<f64> { pts.iter().map(|&(m, s)| m.powi(c as i32) / (s * s)).collect() };
+        let parts: Vec<(Vec<f64>, f64)> = cols
+            .iter()
+            .map(|&c| {
+                let v = col(c);
+                let size = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+                (v, size)
+            })
+            .collect();
+        if parts.iter().any(|(_, size)| !(*size > 0.0 && size.is_finite())) {
             continue;
         }
-        let mut c = [0.0; 3];
-        for (i, &col) in cols.iter().enumerate() {
-            c[col] = sol[i];
+        let a: Vec<f64> = (0..pts.len()).flat_map(|i| parts.iter().map(move |(v, size)| v[i] / size)).collect();
+        let Ok(sol) = crate::linalg::lstsq(&a, pts.len(), k, &target) else { continue };
+        if sol.iter().any(|v| !(*v >= 0.0)) {
+            continue;
         }
-        let q = (c[1] > 0.0).then(|| 1.0 / c[1]);
-        return Ok(NoiseModel { c0: c[0], c1: c[1], c2: c[2], q, b: q.map(|q| c[0] * q), noise_sd: c[0].sqrt(), cv_floor: c[2].sqrt() });
+        let rss: f64 = (0..pts.len()).map(|i| (1.0 - (0..k).map(|c| a[i * k + c] * sol[c]).sum::<f64>()).powi(2)).sum();
+        // a larger set only wins by fitting better, not by rounding
+        if best.is_none_or(|(b, _)| rss < b * (1.0 - 1e-9) - 1e-24) {
+            let mut c = [0.0; 3];
+            for (i, &at) in cols.iter().enumerate() {
+                c[at] = sol[i] / parts[i].1;
+            }
+            best = Some((rss, c));
+        }
     }
+    let (_, c) = best.ok_or("no positive noise term fits these peaks")?;
+    let q = (c[1] > 0.0).then(|| 1.0 / c[1]);
+    Ok(NoiseModel { c0: c[0], c1: c[1], c2: c[2], q, b: q.map(|q| c[0] * q), noise_sd: c[0].sqrt(), cv_floor: c[2].sqrt() })
 }
 
 /// `log10 MEF = intercept + slope log10 MFI` over the pairs where both are positive.

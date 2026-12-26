@@ -565,6 +565,11 @@ pub fn parse_matrix_csv(text: &str) -> Result<CompInfo, String> {
     if rows.len() < 2 {
         return Err("a matrix file needs a header row and at least one data row".into());
     }
+    // (spreadsheets leave empty cells at the end of a line)
+    let named = rows[0].iter().rposition(|c| !c.is_empty()).map_or(0, |k| k + 1);
+    if let Some(k) = (1..named).find(|&k| rows[0][k].is_empty()) {
+        return Err(format!("column {} of the header row has no detector name", k + 1));
+    }
     let header: Vec<String> = rows[0].iter().filter(|c| !c.is_empty()).cloned().collect();
     let n = header.len();
     if n == 0 || rows.len() - 1 != n {

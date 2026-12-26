@@ -80,9 +80,10 @@ impl Session {
     /// Everything `f` changes is one step: one Undo takes it back in every sample.
     pub fn as_one_step<T>(&mut self, f: impl FnOnce(&mut Session) -> T) -> T {
         self.begin_step();
-        let out = f(self);
+        // the step is closed even when `f` fails badly, or every later change would belong to it
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         self.close_step();
-        out
+        out.unwrap_or_else(|e| std::panic::resume_unwind(e))
     }
 
     /// The two halves of `as_one_step`, for work that also needs the rest of the app. Every begin needs its close.

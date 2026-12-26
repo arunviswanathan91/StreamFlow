@@ -39,6 +39,30 @@ fn class_of(e: char) -> Option<(Vec<(char, char)>, bool)> {
     })
 }
 
+/// Every character outside `r` (the ranges of one escape class, which do not overlap).
+fn all_but(mut r: Vec<(char, char)>) -> Vec<(char, char)> {
+    r.sort_unstable();
+    let mut out = Vec::new();
+    let mut from = 0u32;
+    for (lo, hi) in r {
+        if lo as u32 > from {
+            out.extend(char::from_u32(from).zip(char::from_u32(lo as u32 - 1)));
+        }
+        from = hi as u32 + 1;
+    }
+    out.extend(char::from_u32(from).map(|c| (c, char::MAX)));
+    out
+}
+
+/// Lower case, character by character (one that becomes two, as the Turkish capital I does, is left as it is).
+fn fold_case(c: char) -> char {
+    let mut l = c.to_lowercase();
+    match (l.next(), l.next()) {
+        (Some(x), None) => x,
+        _ => c,
+    }
+}
+
 struct Parser<'a> {
     c: &'a [char],
     i: usize,
@@ -123,17 +147,32 @@ impl Parser<'_> {
             let lo = if ch == '\\' {
                 let e = *self.c.get(self.i).ok_or("a '[' is not closed")?;
                 self.i += 1;
-                if let Some((r, false)) = class_of(e) {
-                    ranges.extend(r);
-                    continue;
+                match class_of(e) {
+                    Some((r, false)) => {
+                        ranges.extend(r);
+                        continue;
+                    }
+                    Some((r, true)) => {
+                        ranges.extend(all_but(r));
+                        continue;
+                    }
+                    None if e.is_ascii_alphanumeric() => return Err(format!("unknown escape '\\{e}'")),
+                    None => {}
                 }
                 e
             } else {
                 ch
             };
             if self.c.get(self.i) == Some(&'-') && self.c.get(self.i + 1).is_some_and(|&n| n != ']') {
-                let hi = self.c[self.i + 1];
+                let mut hi = self.c[self.i + 1];
                 self.i += 2;
+                if hi == '\\' {
+                    hi = *self.c.get(self.i).ok_or("a '[' is not closed")?;
+                    self.i += 1;
+                    if hi.is_ascii_alphanumeric() {
+                        return Err(format!("a range cannot end in '\\{hi}'"));
+                    }
+                }
                 if hi < lo {
                     return Err(format!("range {lo}-{hi} is backwards"));
                 }
@@ -152,19 +191,16 @@ impl Regex {
         if pattern.chars().count() > 256 {
             return Err("the pattern is longer than 256 characters".into());
         }
-        let folded = if case_insensitive { pattern.to_lowercase() } else { pattern.to_string() };
         // escapes are case-sensitive (\d vs \D): fold everything but the character after a backslash
-        let chars: Vec<char> = if case_insensitive {
-            let raw: Vec<char> = pattern.chars().collect();
-            let low: Vec<char> = folded.chars().collect();
-            if raw.len() == low.len() {
-                (0..raw.len()).map(|k| if k > 0 && raw[k - 1] == '\\' && (k < 2 || raw[k - 2] != '\\') { raw[k] } else { low[k] }).collect()
-            } else {
-                low
-            }
-        } else {
-            folded.chars().collect()
-        };
+        let mut escaped = false;
+        let chars: Vec<char> = pattern
+            .chars()
+            .map(|c| {
+                let keep = escaped || !case_insensitive;
+                escaped = c == '\\' && !escaped;
+                if keep { c } else { fold_case(c) }
+            })
+            .collect();
         let mut p = Parser { c: &chars, i: 0 };
         let alts = p.alts(0)?;
         if p.i != chars.len() {
@@ -179,7 +215,7 @@ impl Regex {
 
     /// Does the pattern match anywhere in `text`?
     pub fn is_match(&self, text: &str) -> bool {
-        let t: Vec<char> = if self.ci { text.to_lowercase().chars().collect() } else { text.chars().collect() };
+        let t: Vec<char> = if self.ci { text.chars().map(fold_case).collect() } else { text.chars().collect() };
         let mut steps = 0usize;
         (0..=t.len()).any(|start| self.alts.iter().any(|seq| m_seq(seq, &t, start, &mut steps, &mut |_, _| true)))
     }
@@ -222,6 +258,28 @@ fn m_node(n: &Node, t: &[char], pos: usize, steps: &mut usize, k: &mut dyn FnMut
 fn m_rep(inner: &Node, min: usize, max: Option<usize>, count: usize, t: &[char], pos: usize, steps: &mut usize, k: &mut dyn FnMut(usize, &mut usize) -> bool) -> bool {
     *steps += 1;
     if *steps > MAX_STEPS {
+        return false;
+    }
+    // one character repeated needs no recursion per character: take all it can, then give back one at a time
+    if !matches!(inner, Node::Start | Node::End | Node::Group(_) | Node::Repeat(..)) {
+        let most = max.map_or(usize::MAX, |m| m - count);
+        let mut n = 0;
+        while n < most && pos + n < t.len() && single(inner, t[pos + n]) {
+            n += 1;
+        }
+        *steps += n;
+        loop {
+            if count + n >= min && k(pos + n, steps) {
+                return true;
+            }
+            if n == 0 || *steps > MAX_STEPS {
+                return false;
+            }
+            n -= 1;
+        }
+    }
+    // a repeated group recurses once per repetition: far more of them than any name holds would exhaust the stack
+    if count > 500 {
         return false;
     }
     // greedy: one more first (an empty repetition never counts twice, which would loop)

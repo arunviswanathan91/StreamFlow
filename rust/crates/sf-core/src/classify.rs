@@ -141,7 +141,9 @@ fn best_split_on(x: &[f64], p: usize, y: &[usize], k: usize, rows: &[usize], f: 
         let nl = (w + 1) as f64;
         let imp = (nl * gini(&left, nl) + (n - nl) * gini(&right, n - nl)) / n;
         if best.map_or(true, |(bi, _)| imp < bi - 1e-15) {
-            best = Some((imp, a + (b - a) / 2.0));
+            // between two neighbouring numbers the middle rounds to one of them: it must stay below b
+            let mid = a + (b - a) / 2.0;
+            best = Some((imp, if mid < b { mid } else { a }));
         }
     }
     best
@@ -184,6 +186,10 @@ fn build_tree(x: &[f64], p: usize, y: &[usize], k: usize, boot: &[usize], max_fe
             continue;
         };
         let (l, r): (Vec<usize>, Vec<usize>) = rows.iter().partition(|&&i| x[i * p + f] <= th);
+        if l.is_empty() || r.is_empty() {
+            nodes[slot] = leaf(&counts); // nothing was divided (values that are not numbers)
+            continue;
+        }
         let (li, ri) = (nodes.len(), nodes.len() + 1);
         nodes.push(Node::Leaf(vec![]));
         nodes.push(Node::Leaf(vec![]));
@@ -420,7 +426,7 @@ pub fn classify(sample_names: &[String], feature_names: &[String], features: &[f
             oob_counted = counted;
         }
         rf_samples = rows.len();
-        let imp = forest.permutation_importance(&xr, &y, 30, seed.wrapping_add(1));
+        let imp = forest.oob_permutation_importance(&xr, &y, seed.wrapping_add(1));
         let mut ranked: Vec<(String, f64)> = feature_names.iter().cloned().zip(imp).collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
         ranked.truncate(10);

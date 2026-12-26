@@ -1973,6 +1973,9 @@ impl App {
         let mut fresh = super::App::new();
         fresh.set_headless();
         if !self.ai.script {
+            if let Some(d) = data.as_ref().filter(|d| !crate::session::is_plain_local_path(d)) {
+                return Err(format!("refused: data_folder must be a full path on this computer, not '{}'", d.display()));
+            }
             let folders = self.ai.folders.clone().unwrap_or_else(crate::assist::agent_folders);
             fresh.session.load_guard = Some(Box::new(move |p: &std::path::Path| folders.check(p, false)));
         }

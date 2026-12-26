@@ -92,6 +92,9 @@ fn channel_names_with_markup_characters_are_escaped() {
     let mut t = GateTree::new("All Events");
     t.add_gate(GateTree::ROOT, "a<&>\"", Gate::rectangle("CD3 <&> \"x\"", "Y", 0.0, 1.0, 0.0, 1.0).unwrap()).unwrap();
     let doc = xml::parse(&to_gatingml(&t, &HashMap::new()).xml).unwrap();
-    assert_eq!(doc.children[0].attr("id"), Some("a<&>\""));
-    assert_eq!(doc.children[0].children[0].child("fcs-dimension").unwrap().attr("name"), Some("CD3 <&> \"x\""));
+    // an XML id cannot hold them; the name is kept beside it
+    assert_eq!(doc.children[0].attr("id"), Some("a____"));
+    let back = sf_gating::gatingml_import::from_gatingml(&to_gatingml(&t, &HashMap::new()).xml, "Comp-").unwrap();
+    assert_eq!(back.tree.name(1).unwrap(), "a<&>\"");
+    assert_eq!(doc.children[0].child("dimension").unwrap().child("fcs-dimension").unwrap().attr("name"), Some("CD3 <&> \"x\""));
 }

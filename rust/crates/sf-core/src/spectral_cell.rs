@@ -293,7 +293,11 @@ pub fn unmix_af_joint(events: &[f64], n: usize, d: usize, m: &[f64], f: usize, l
     // per library spectrum: leakage v_j, out-of-panel part r_j
     let v: Vec<Vec<f64>> = (0..k).map(|c| (0..f).map(|a| dot(prow(a), &lib[c * d..(c + 1) * d])).collect()).collect();
     let r: Vec<Vec<f64>> = (0..k).map(|c| (0..d).map(|j| lib[c * d + j] - model(&v[c], j)).collect()).collect();
-    let r2: Vec<f64> = r.iter().map(|x| dot(x, x)).collect();
+    // under weights the out-of-panel part is orthogonal to the dyes in the weighted inner product, not the plain one:
+    // measured with the plain one, a pure dye would read as autofluorescence
+    let iw: Vec<f64> = weights.map_or_else(|| vec![1.0; d], |w| w.iter().map(|v| 1.0 / v.max(1e-12)).collect());
+    let rw: Vec<Vec<f64>> = r.iter().map(|x| x.iter().zip(&iw).map(|(a, b)| a * b).collect()).collect();
+    let r2: Vec<f64> = r.iter().zip(&rw).map(|(x, y)| dot(x, y)).collect();
     let floor = 0.01 * r2.iter().cloned().fold(0.0, f64::max);
     if !(floor > 0.0) {
         return bad("the panel can imitate every autofluorescence spectrum exactly, so autofluorescence cannot be told from the dyes; use fewer fluorochromes or more detectors");
@@ -325,7 +329,7 @@ pub fn unmix_af_joint(events: &[f64], n: usize, d: usize, m: &[f64], f: usize, l
         let xn = (0..f).map(|a| (w[a] * x0[a]).powi(2)).sum::<f64>().sqrt();
         let (mut best, mut best_k, mut best_score) = (0usize, 0.0f64, f64::INFINITY);
         for c in 0..k {
-            let amount = dot(&r[c], y).max(0.0) / r2[c].max(floor);
+            let amount = dot(&rw[c], y).max(0.0) / r2[c].max(floor);
             let left_r = if rn > 0.0 { (0..d).map(|j| (res[j] - amount * r[c][j]).powi(2)).sum::<f64>().sqrt() / rn } else { 1.0 };
             let left_x = if xn > 0.0 { (0..f).map(|a| (w[a] * (x0[a] - amount * v[c][a])).powi(2)).sum::<f64>().sqrt() / xn } else { 1.0 };
             let score = left_r * left_x;

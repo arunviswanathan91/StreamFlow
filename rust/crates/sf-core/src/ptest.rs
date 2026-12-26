@@ -428,6 +428,9 @@ pub fn bootstrap_ci(v: &[f64], stat: impl Fn(&[f64]) -> f64, resamples: usize, l
         })
         .filter(|x| x.is_finite())
         .collect();
+    if out.is_empty() {
+        return (f64::NAN, f64::NAN);
+    }
     out.sort_by(|a, b| a.total_cmp(b));
     let a = (1.0 - level) / 2.0;
     (stats::percentile(&out, 100.0 * a), stats::percentile(&out, 100.0 * (1.0 - a)))

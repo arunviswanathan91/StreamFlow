@@ -40,10 +40,11 @@ pub struct Block {
     down_bn: Option<GroupNorm>,
 }
 
-/// Group normalisation (Wu and He 2018) in groups of 4 channels: the same in training and in use, and independent of
+/// Group normalisation (Wu and He 2018) in groups of 4 channels (or the next size that divides them evenly): the same in training and in use, and independent of
 /// how images are batched, so a cell's class never depends on which other cells share its batch.
 fn norm(c: usize, device: &Device) -> GroupNorm {
-    GroupNormConfig::new((c / 4).max(1), c).init(device)
+    let groups = (1..=(c / 4).max(1)).rev().find(|g| c % g == 0).unwrap_or(1);
+    GroupNormConfig::new(groups, c).init(device)
 }
 
 fn conv3(cin: usize, cout: usize, stride: usize, device: &Device) -> Conv2d {

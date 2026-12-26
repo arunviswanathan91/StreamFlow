@@ -238,14 +238,16 @@ pub fn decode_grey(data: &[u8], w: usize, h: usize) -> Result<Vec<u16>, String> 
 
 /// Decode a 30818 run-length mask into `w x h` bytes.
 pub fn decode_mask(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(w * h);
-    for p in data.chunks(2) {
-        if p.len() < 2 {
-            break;
+    // two bytes give at most 256 pixels: a larger size is a damaged file, and must not be given memory
+    let want = w.checked_mul(h).filter(|n| *n <= (data.len() / 2).saturating_mul(256)).ok_or_else(|| format!("the mask data are too short for a {w} x {h} image"))?;
+    let mut out = Vec::with_capacity(want);
+    for p in data.chunks_exact(2) {
+        if out.len() + p[1] as usize + 1 > want {
+            return Err(format!("a mask of more pixels than a {w} x {h} image has"));
         }
         out.extend(std::iter::repeat(p[0]).take(p[1] as usize + 1));
     }
-    if out.len() != w * h {
+    if out.len() != want {
         return Err(format!("a mask of {} pixels for a {w} x {h} image", out.len()));
     }
     Ok(out)
@@ -334,10 +336,11 @@ impl CifFile {
 
     fn strip_bytes(&self, strips: &[(u64, u64)]) -> Result<Vec<u8>, String> {
         let mut f = self.file.lock().map_err(|_| "the image file is unavailable after an earlier failure")?;
-        let mut out = Vec::new();
+        let (mut out, mut total) = (Vec::new(), 0u64);
         for &(at, n) in strips {
-            if n > 256 << 20 {
-                return Err(format!("a strip of {n} bytes"));
+            total = total.saturating_add(n);
+            if total > 256 << 20 {
+                return Err(format!("an image of {total} bytes or more"));
             }
             let mut b = vec![0u8; n as usize];
             f.seek(SeekFrom::Start(at)).and_then(|_| f.read_exact(&mut b)).map_err(|e| format!("{}: reading at byte {at}: {e}", self.path.display()))?;
@@ -366,6 +369,9 @@ impl CifFile {
         let o = self.objects.get(k).ok_or_else(|| format!("{} has no object at position {k}", self.path.display()))?;
         let Some((w, h, strips)) = &o.mask else { return Ok(None) };
         let nc = self.n_channels.max(1);
+        if w % nc != 0 {
+            return Err(format!("object {}: its mask is {w} pixels wide, which does not split into {nc} channels", o.number));
+        }
         let m = decode_mask(&self.strip_bytes(strips)?, *w, *h)?;
         let cw = w / nc;
         Ok(Some((0..nc).map(|c| (0..*h).flat_map(|y| m[y * w + c * cw..y * w + (c + 1) * cw].to_vec()).collect()).collect()))
@@ -375,6 +381,13 @@ impl CifFile {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_mask_that_unpacks_to_more_than_its_image_is_refused_before_it_grows() {
+        assert_eq!(decode_mask(&[1, 3, 0, 1], 3, 2).unwrap(), [1, 1, 1, 1, 0, 0]);
+        assert!(decode_mask(&[1, 255].repeat(1 << 20), 4, 4).is_err());
+        assert!(decode_mask(&[1, 1], usize::MAX, 2).is_err() && decode_mask(&[1, 1], 1 << 20, 1 << 20).is_err());
+    }
 
     /// Encode `px` (`w x h`, wrapping 16-bit) the way 30817 stores it (the inverse of [`decode_grey`]).
     pub(crate) fn encode_grey(px: &[u16], w: usize, h: usize) -> Vec<u8> {

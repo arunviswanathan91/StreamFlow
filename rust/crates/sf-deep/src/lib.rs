@@ -129,7 +129,8 @@ pub fn split(y: &[usize], k: usize, share: f64, seed: u64) -> (Vec<usize>, Vec<u
 
 /// A seeded split that holds out whole groups (samples, donors): `(train, validation, classes split by group)`.
 /// For each class with images from two or more groups, whole groups are held out, in a seeded order, until at
-/// least `share` of the class's images are; at least one group is held out and at least one kept. A class whose
+/// least `share` of the class's images are; a held-out group is held out for every class, and every class keeps at
+/// least one group to train on. A class for which that leaves no group to hold out, such as one whose
 /// images all come from one group cannot be split this way: it is split by image as [`split`] does, and its index
 /// is left out of the third value. Cells of one sample or donor resemble each other more than cells of another, so a
 /// validation set drawn from the training samples overstates accuracy on new ones (2026-12-20, VCU epithelial
@@ -137,33 +138,48 @@ pub fn split(y: &[usize], k: usize, share: f64, seed: u64) -> (Vec<usize>, Vec<u
 pub fn split_groups(y: &[usize], groups: &[usize], k: usize, share: f64, seed: u64) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     let mut rng = Rng::new(seed ^ 0x6B0F);
     let (mut tr, mut va, mut by_group) = (Vec::new(), Vec::new(), Vec::new());
-    for c in 0..k {
-        let idx: Vec<usize> = (0..y.len()).filter(|&i| y[i] == c).collect();
-        let mut gs: Vec<usize> = idx.iter().map(|&i| groups[i]).collect();
-        gs.sort_unstable();
-        gs.dedup();
+    let of_class: Vec<Vec<usize>> = (0..k).map(|c| (0..y.len()).filter(|&i| y[i] == c).collect()).collect();
+    let groups_of: Vec<Vec<usize>> = of_class
+        .iter()
+        .map(|idx| {
+            let mut gs: Vec<usize> = idx.iter().map(|&i| groups[i]).collect();
+            gs.sort_unstable();
+            gs.dedup();
+            gs
+        })
+        .collect();
+    let mut held: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (idx, gs) in of_class.iter().zip(&groups_of) {
         if share <= 0.0 || gs.len() < 2 {
-            let one: Vec<usize> = idx.iter().map(|_| 0).collect();
-            let (t, v) = split(&one, 1, share, seed.wrapping_add(c as u64));
-            tr.extend(t.into_iter().map(|q| idx[q]));
-            va.extend(v.into_iter().map(|q| idx[q]));
             continue;
         }
+        let mut gs = gs.clone();
         shuffle(&mut gs, &mut rng);
         let want = (idx.len() as f64 * share).round().max(1.0) as usize;
-        let mut held = Vec::new();
-        let mut n = 0;
-        for &g in &gs[..gs.len() - 1] {
+        let mut n = idx.iter().filter(|&&i| held.contains(&groups[i])).count();
+        for g in gs {
             if n >= want {
                 break;
             }
-            held.push(g);
-            n += idx.iter().filter(|&&i| groups[i] == g).count();
+            // holding it out must leave every class a group to train on
+            let spare = groups_of.iter().all(|o| !o.contains(&g) || o.iter().any(|x| *x != g && !held.contains(x)));
+            if spare && held.insert(g) {
+                n += idx.iter().filter(|&&i| groups[i] == g).count();
+            }
         }
-        for &i in &idx {
-            if held.contains(&groups[i]) { va.push(i) } else { tr.push(i) }
+    }
+    for (c, idx) in of_class.iter().enumerate() {
+        if idx.iter().any(|&i| held.contains(&groups[i])) {
+            for &i in idx {
+                if held.contains(&groups[i]) { va.push(i) } else { tr.push(i) }
+            }
+            by_group.push(c);
+        } else {
+            let one = vec![0; idx.len()];
+            let (t, v) = split(&one, 1, share, seed.wrapping_add(c as u64));
+            tr.extend(t.into_iter().map(|q| idx[q]));
+            va.extend(v.into_iter().map(|q| idx[q]));
         }
-        by_group.push(c);
     }
     tr.sort_unstable();
     va.sort_unstable();
@@ -216,6 +232,12 @@ pub fn train_grouped(data: &Prepared, y: &[usize], groups: Option<&[usize]>, cla
     if data.size != spec.size {
         return Err(format!("the images were prepared at {} px, the network is set for {} px", data.size, spec.size));
     }
+    if let Some(v) = y.iter().find(|v| **v >= k) {
+        return Err(format!("label {v} for {k} classes"));
+    }
+    if !(spec.learning_rate > 0.0 && spec.learning_rate.is_finite()) {
+        return Err(format!("the learning rate must be above 0 (got {})", spec.learning_rate));
+    }
     if let Some(c) = (0..k).find(|&c| y.iter().filter(|&&v| v == c).count() < 2) {
         return Err(format!("class {} has fewer than 2 images", classes[c]));
     }
@@ -265,9 +287,6 @@ pub fn train_grouped(data: &Prepared, y: &[usize], groups: Option<&[usize]>, cla
                 cancelled = true;
                 break 'epochs;
             }
-            if chunk.len() < 2 {
-                continue; // batch statistics need two images
-            }
             let aug: Vec<u8> = chunk.iter().map(|_| if spec.augment { rng.below(8) as u8 } else { 0 }).collect();
             let x = input(data, chunk, Some(&aug), &ad);
             let yt = Tensor::<1, Int>::from_data(TensorData::new(chunk.iter().map(|&i| y[i] as i64).collect::<Vec<_>>(), [chunk.len()]), &ad);
@@ -289,9 +308,6 @@ pub fn train_grouped(data: &Prepared, y: &[usize], groups: Option<&[usize]>, cla
             let lr = spec.learning_rate * 0.5 * (1.0 + (std::f64::consts::PI * step as f64 / steps as f64).cos());
             step += 1;
             net = opt.step(lr, net, grads);
-        }
-        if seen == 0 {
-            continue;
         }
         let snapshot = net.valid();
         let (val_acc, val_balanced) = if va.is_empty() {
@@ -410,10 +426,18 @@ impl Model {
         let head = std::str::from_utf8(rest.get(4..4 + n).ok_or("the file is cut short")?).map_err(|_| "the header is not text")?;
         let j = Json::parse(head).map_err(|e| format!("the header: {e}"))?;
         let us = |k: &str| j.get(k).and_then(Json::as_f64).map(|v| v as usize).ok_or(format!("the header has no {k}"));
+        if j.get("version").and_then(Json::as_f64).is_some_and(|v| v > 1.0) {
+            return Err("this classifier was saved by a newer StreamFLOW".into());
+        }
         let strs = |k: &str| j.get(k).and_then(Json::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
         let classes = strs("classes");
         let shape = NetShape { channels: us("image_channels")?, classes: classes.len(), width: us("width")?, blocks: us("blocks")? };
-        let model = Model { shape, size: us("size")?, seed: us("seed")? as u64, classes, weights: rest[4 + n..].to_vec() };
+        let size = us("size")?;
+        // what a damaged header could ask for would not fit in memory
+        if shape.classes < 2 || !(1..=64).contains(&shape.channels) || !(1..=1024).contains(&shape.width) || !(1..=64).contains(&shape.blocks) || !(8..=4096).contains(&size) {
+            return Err("the header describes a network this file cannot hold".into());
+        }
+        let model = Model { shape, size, seed: us("seed")? as u64, classes, weights: rest[4 + n..].to_vec() };
         model.net(&device())?;
         Ok((model, strs("channels"), j.get("summary").and_then(Json::as_str).unwrap_or("").to_string()))
     }
@@ -478,6 +502,14 @@ mod tests {
         // never every group: two groups and a share of 0.9 still keep one
         let (tr2, va2, _) = split_groups(&[0, 0, 0, 0, 1, 1], &[0, 0, 1, 1, 2, 2], 2, 0.9, 1);
         assert!(tr2.iter().any(|&i| i < 4) && va2.iter().any(|&i| i < 4));
+        // classes that share their donors: a donor held out for one class is not trained on for another
+        let y3: Vec<usize> = (0..120).map(|i| i % 3).collect();
+        let g3: Vec<usize> = (0..120).map(|i| i / 20).collect();
+        for seed in 0..20 {
+            let (tr, va, by) = split_groups(&y3, &g3, 3, 0.2, seed);
+            let held: std::collections::BTreeSet<usize> = va.iter().map(|&i| g3[i]).collect();
+            assert!(by.len() == 3 && !held.is_empty() && tr.iter().all(|&i| !held.contains(&g3[i])));
+        }
     }
 
     #[test]

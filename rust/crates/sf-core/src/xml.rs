@@ -102,7 +102,13 @@ pub fn parse(text: &str) -> Result<Element, XmlError> {
             let mut depth = 0i32;
             let mut j = i + 2;
             while j < b.len() {
+                if s[j..].starts_with("<!--") {
+                    j = s[j + 4..].find("-->").map(|p| j + 4 + p + 3).ok_or_else(|| err(i, "unterminated comment"))?;
+                    continue;
+                }
                 match b[j] {
+                    // a quoted name may hold any of the characters below
+                    q @ (b'"' | b'\'') => j = b[j + 1..].iter().position(|c| *c == q).map(|p| j + 1 + p).ok_or_else(|| err(i, "unterminated declaration"))?,
                     b'[' => depth += 1,
                     b']' => depth -= 1,
                     b'>' if depth <= 0 => break,
@@ -234,6 +240,17 @@ fn start_tag(s: &str, start: usize) -> Result<(Element, bool, usize), (usize, St
     }
 }
 
+/// The character of a numeric reference: digits only. One that XML does not allow (a control character) is read as the
+/// replacement character, so a stray one in a keyword does not cost the whole file.
+fn character(digits: &str, radix: u32) -> Option<char> {
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let c = char::from_u32(u32::from_str_radix(digits, radix).ok()?)?;
+    let allowed = matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && !matches!(c, '\u{FFFE}' | '\u{FFFF}'));
+    Some(if allowed { c } else { '\u{FFFD}' })
+}
+
 fn unescape(raw: &str) -> Result<String, String> {
     if !raw.contains('&') {
         return Ok(raw.to_string());
@@ -252,12 +269,10 @@ fn unescape(raw: &str) -> Result<String, String> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                let cp = u32::from_str_radix(&ent[2..], 16).map_err(|_| format!("bad character reference &{ent};"))?;
-                out.push(char::from_u32(cp).ok_or_else(|| format!("invalid code point in &{ent};"))?);
+                out.push(character(&ent[2..], 16).ok_or_else(|| format!("bad character reference &{ent};"))?);
             }
             _ if ent.starts_with('#') => {
-                let cp: u32 = ent[1..].parse().map_err(|_| format!("bad character reference &{ent};"))?;
-                out.push(char::from_u32(cp).ok_or_else(|| format!("invalid code point in &{ent};"))?);
+                out.push(character(&ent[1..], 10).ok_or_else(|| format!("bad character reference &{ent};"))?);
             }
             _ => return Err(format!("unknown entity &{ent}; (custom entities are not supported)")),
         }

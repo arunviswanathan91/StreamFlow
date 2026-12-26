@@ -119,8 +119,9 @@ pub fn clean(markers: &[Vec<f64>], o: &Options) -> Result<Cleaned, String> {
                 return 0.0;
             }
             // zeros become half an event's share; the other parts shrink so the shares still sum to 1
-            let delta = 0.5 / tot;
             let zeros = m.iter().filter(|&&x| x == 0.0).count() as f64;
+            // (a nearly empty bin has more zeros than events: together they never take more than half)
+            let delta = (0.5 / tot).min(0.5 / zeros.max(1.0));
             let x: Vec<f64> = m.iter().map(|&k| if k == 0.0 { delta } else { k / tot * (1.0 - zeros * delta) }).collect();
             let lg: Vec<f64> = x.iter().map(|v| v.ln()).collect();
             let g = stats::mean(&lg);

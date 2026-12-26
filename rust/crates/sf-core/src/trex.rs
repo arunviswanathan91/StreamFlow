@@ -78,7 +78,8 @@ pub fn trex(xy: &[f64], second: &[bool], k: usize, eps: f64, min_region: usize) 
     let (low, high) = (bin.iter().filter(|&&b| b == 0).count(), bin.iter().filter(|&&b| b == 4).count());
     let degree = 100.0 * (low + high) as f64 / n as f64;
     let direction = if low + high > 0 { (high as f64 - low as f64) / (high + low) as f64 } else { 0.0 };
-    // single linkage at eps among the outer-bin events: a grid of eps cells finds the neighbours
+    // single linkage at eps among the outer-bin events, the shrinking (bin 0) and the growing (bin 4) apart, so two
+    // opposite changes that touch stay two regions: a grid of eps cells finds the neighbours
     let pts: Vec<usize> = (0..n).filter(|&i| bin[i] == 0 || bin[i] == 4).collect();
     let mut parent: Vec<usize> = (0..pts.len()).collect();
     fn root(p: &mut [usize], mut i: usize) -> usize {
@@ -100,7 +101,7 @@ pub fn trex(xy: &[f64], second: &[bool], k: usize, eps: f64, min_region: usize) 
                 if let Some(list) = grid.get(&(cx + dx, cy + dy)) {
                     for &r in list {
                         let j = pts[r];
-                        if r > q && (xy[i * 2] - xy[j * 2]).powi(2) + (xy[i * 2 + 1] - xy[j * 2 + 1]).powi(2) <= eps * eps {
+                        if r > q && bin[i] == bin[j] && (xy[i * 2] - xy[j * 2]).powi(2) + (xy[i * 2 + 1] - xy[j * 2 + 1]).powi(2) <= eps * eps {
                             let (a, b) = (root(&mut parent, q), root(&mut parent, r));
                             if a != b {
                                 parent[a.max(b)] = a.min(b);

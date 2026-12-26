@@ -173,7 +173,7 @@ impl Table {
                 })
                 .collect();
             // expand.grid order: the first marker varies fastest
-            let total: usize = choices.iter().map(Vec::len).product();
+            let total: usize = choices.iter().map(Vec::len).try_fold(1usize, |a, b| a.checked_mul(b)).filter(|t| *t <= 1 << 20).ok_or_else(|| format!("{}: too many | and ^ markers in one row (20 at most)", t.name))?;
             for mut idx in 0..total {
                 let mut p = vec![0u8; m];
                 for j in 0..m {

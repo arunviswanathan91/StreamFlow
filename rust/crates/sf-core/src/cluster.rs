@@ -136,6 +136,9 @@ pub fn average_linkage_cut(dist: &[f64], n: usize, k: usize) -> Result<Vec<usize
     if k == 0 || k > n {
         return Err(format!("cannot cut {n} items into {k} clusters"));
     }
+    if dist.iter().any(|v| !v.is_finite()) {
+        return Err("a distance between two items is not a finite number".into());
+    }
     let mut d = dist.to_vec();
     let mut size = vec![1.0f64; n];
     let mut active = vec![true; n];
@@ -204,6 +207,9 @@ fn euclid_matrix(x: &[f64], n: usize, d: usize) -> Vec<f64> {
 pub fn consensus_cluster(x: &[f64], n: usize, d: usize, k: usize, reps: usize, p_item: f64, seed: u64) -> Result<Vec<usize>, String> {
     if k == 0 || k > n {
         return Err(format!("cannot cluster {n} points into {k} groups"));
+    }
+    if x.len() != n * d {
+        return Err("consensus needs an n x d matrix".into());
     }
     if !(p_item > 0.0 && p_item <= 1.0) || reps == 0 {
         return Err("consensus needs reps >= 1 and 0 < p_item <= 1".into());
@@ -301,12 +307,19 @@ pub fn consensus_k(x: &[f64], n: usize, d: usize, weights: Option<&[f64]>, k_max
         let total: f64 = pairs.iter().map(|p| p.1).sum::<f64>().max(1e-300);
         let amb: f64 = pairs.iter().filter(|p| p.0 > 0.1 && p.0 <= 0.9).map(|p| p.1).sum::<f64>() / total + 0.0;
         pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // A = sum over the sorted values of (x_i - x_{i-1}) CDF(x_i) (Monti 2003)
+        // the area under the CDF (Monti 2003), a step function: between two neighbouring values it is what it was at
+        // the lower one. (Taking it at the upper one, as the paper's sum is printed, gives 1 for every k whose pairs are
+        // all at 0 or 1, and then the area says nothing about the clean clusterings it has to choose between.)
         let (mut cum, mut a, mut prev) = (0.0, 0.0, None::<f64>);
-        for &(v, wt) in &pairs {
-            cum += wt / total;
+        let mut at = 0;
+        while at < pairs.len() {
+            let v = pairs[at].0;
             if let Some(p) = prev {
                 a += (v - p) * cum;
+            }
+            while at < pairs.len() && pairs[at].0 == v {
+                cum += pairs[at].1 / total;
+                at += 1;
             }
             prev = Some(v);
         }

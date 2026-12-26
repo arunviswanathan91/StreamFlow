@@ -78,7 +78,7 @@ pub fn limits(blanks: &[f64], low: &[Vec<f64>], cv_target: f64, parent_events: O
         let (m, s) = mean_sd(g);
         (m > 0.0 && 100.0 * s / m <= cv_target).then_some(m)
     }).fold(None, |a: Option<f64>, m| Some(a.map_or(m, |a| a.min(m))));
-    let loq_count = parent_events.filter(|&p| p > 0.0).map(|p| (100.0 / cv_target).powi(2) / p);
+    let loq_count = parent_events.filter(|&p| p > 0.0 && p.is_finite()).map(|p| (100.0 / cv_target).powi(2) / p);
     // a quantitation limit is never below detection
     let floor = lod.unwrap_or(lob);
     let loq = match (loq_rep, loq_count) {

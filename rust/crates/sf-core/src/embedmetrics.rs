@@ -128,7 +128,7 @@ pub fn neighbourhood_scores(x: &[f64], dx: usize, y: &[f64], dy: usize, n: usize
         let dys: Vec<f64> = (0..n).map(|j| if j == i { f64::INFINITY } else { sq(&y[i * dy..(i + 1) * dy], &y[j * dy..(j + 1) * dy]) }).collect();
         let knn_of = |d: &[f64]| -> Vec<usize> {
             let mut idx: Vec<usize> = (0..n).filter(|&j| j != i).collect();
-            let cmp = |a: &usize, b: &usize| d[*a].partial_cmp(&d[*b]).unwrap().then(a.cmp(b));
+            let cmp = |a: &usize, b: &usize| d[*a].total_cmp(&d[*b]).then(a.cmp(b));
             idx.select_nth_unstable_by(k - 1, cmp);
             idx.truncate(k);
             idx
@@ -192,6 +192,9 @@ fn reliability_on(x: &[f64], dx: usize, y: &[f64], dy: usize, idx: &[usize], k: 
 /// of squared label shares).
 fn mean_lisi(v: &[f64], d: usize, labels: &[usize], perplexity: f64) -> Result<f64, String> {
     let m = labels.len();
+    if m < 2 {
+        return Err("neighbours need at least 2 points".into());
+    }
     let kk = ((3.0 * perplexity) as usize).min(m - 1);
     let nn = crate::graphcluster::knn(v, m, d, kk)?;
     let n_labels = labels.iter().max().map_or(0, |&l| l + 1);

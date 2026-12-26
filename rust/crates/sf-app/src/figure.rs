@@ -247,6 +247,9 @@ pub(crate) fn origin(t: &Text) -> (f32, f32) {
 }
 
 fn num(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".into(); // "NaN" in the file would keep the whole figure from opening
+    }
     let s = format!("{v:.2}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s.is_empty() || s == "-" || s == "-0" { "0".to_string() } else { s.to_string() }
@@ -261,7 +264,7 @@ fn xml_escape(s: &str) -> String {
             '<' => "&lt;".to_string(),
             '>' => "&gt;".to_string(),
             '"' => "&quot;".to_string(),
-            c if (c as u32) < 32 && c != '\t' && c != '\n' => " ".to_string(),
+            c if ((c as u32) < 32 && c != '\t' && c != '\n') || matches!(c, '\u{FFFE}' | '\u{FFFF}') => " ".to_string(),
             c => c.to_string(),
         })
         .collect()
@@ -285,6 +288,9 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 fn png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+    if w == 0 || h == 0 {
+        return png_rgb(1, 1, &[255; 3]); // a PNG has at least one pixel
+    }
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w, h);

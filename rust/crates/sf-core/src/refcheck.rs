@@ -218,14 +218,17 @@ pub fn check_pair(primary: &[f64], secondary: &[f64], comp: Option<&[f64]>, pos:
     let k = out.len();
     let (slope_dim, slope_bright, drift_z) = if k >= 3 {
         let m = k / 2;
-        let sl = |a: usize, b: usize| {
-            let dx = out[b].primary - out[a].primary;
-            let v = (out[b].secondary - out[a].secondary) / dx;
-            let s = (se[a].powi(2) + se[b].powi(2)).sqrt() / dx.abs().max(1e-12);
-            (v, s)
-        };
-        let ((lo, slo), (hi, shi)) = (sl(0, m), sl(m, k - 1));
-        (lo, hi, (hi - lo) / (slo.powi(2) + shi.powi(2)).sqrt().max(1e-12))
+        let (d1, d2) = (out[m].primary - out[0].primary, out[k - 1].primary - out[m].primary);
+        if d1.abs() > 1e-9 && d2.abs() > 1e-9 {
+            let lo = (out[m].secondary - out[0].secondary) / d1;
+            let hi = (out[k - 1].secondary - out[m].secondary) / d2;
+            // both slopes use the middle segment, so its error enters their difference twice over
+            let var = (se[0] / d1).powi(2) + (se[m] * (1.0 / d1 + 1.0 / d2)).powi(2) + (se[k - 1] / d2).powi(2);
+            (lo, hi, (hi - lo) / var.sqrt().max(1e-12))
+        } else {
+            // segments on one level (the detector is at its end): there is no slope to compare
+            (f64::NAN, f64::NAN, 0.0)
+        }
     } else {
         (f64::NAN, f64::NAN, 0.0)
     };
@@ -302,6 +305,7 @@ pub fn verdict(pairs: &[PairReport], b: &Brightness, n_segments: usize, p_neg: f
         match p.fault {
             Fault::Curved | Fault::NegativeMismatch if big => v = v.max(Verdict::Bad),
             Fault::Curved | Fault::NegativeMismatch => v = v.max(Verdict::Suspect),
+            // (a matrix that does not fit a consistent control is the matrix's fault, and is said with the matrix)
             Fault::None => {}
         }
     }

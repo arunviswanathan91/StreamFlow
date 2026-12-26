@@ -118,6 +118,9 @@ pub fn run_model(model: Model, events: &[f64], n: usize, d: usize, m: &[f64], f:
         }
         Model::OlsAf | Model::OlsCellAf | Model::NnlsCellAf => {
             let (lib, k) = lib.ok_or_else(|| SpectralError::Msg("this model needs autofluorescence signatures (an unstained tube)".into()))?;
+            if k == 0 || lib.len() < k * d {
+                return Err(SpectralError::Msg("the autofluorescence library does not match the detectors".into()));
+            }
             let (k, method, w) = match model {
                 Model::OlsAf => (1, Method::Ols, None),
                 Model::OlsCellAf => (k, Method::Ols, None),

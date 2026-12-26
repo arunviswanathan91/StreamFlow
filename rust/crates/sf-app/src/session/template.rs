@@ -156,6 +156,7 @@ impl Session {
                         Ok(()) => {
                             comp_changed = true;
                             out.comp_applied += 1;
+                            self.norm_follows(si);
                             // formula channels read the Comp- columns: recompute them before any gate on Fx- is placed
                             self.columns_changed(si);
                         }
@@ -487,6 +488,26 @@ mod tests {
         assert_eq!(s.apply_template(&tpl, &[2], None).added, 5);
         assert!(matches!(s.states[2].tree.kind(s.states[2].tree.find(&["Cells", "CD3+ CD4+"]).unwrap()), Ok(NodeKind::Boolean(_))));
         assert!(template_tree(&Json::obj()).is_err());
+    }
+
+    #[test]
+    fn normalised_channels_do_not_outlive_the_matrix_they_were_made_from() {
+        use crate::sample::CompInfo;
+        let m = |v: f64| CompInfo { detectors: vec!["CD3-A".into(), "CD4-A".into()], spill: vec![1.0, v, 0.0, 1.0], source: "t".into() };
+        let mut s = Session::new();
+        s.add_sample(sample("a.fcs", &["FSC-A", "CD3-A", "CD4-A"]));
+        s.set_compensation(0, &m(0.1), sf_core::compensation::Mode::Standard).unwrap();
+        s.norm = Some(crate::batch_norm::NormSetup {
+            how: crate::batch_norm::How::Combat { by_cluster: false, condition: Default::default(), seed: 1 },
+            channels: vec!["Comp-CD3-A".into()],
+            cofactor: 150.0,
+            batch_of: Default::default(),
+            description: String::new(),
+        });
+        s.samples[0].set_normalized(vec!["Norm-Comp-CD3-A".into()], vec![vec![1.0; 400]], vec![262_144.0]).unwrap();
+        assert!(s.samples[0].channel_index("Norm-Comp-CD3-A").is_some());
+        assert_eq!(s.apply_template(&GateTree::new("All Events"), &[0], Some(&m(0.3))).comp_applied, 1);
+        assert!(s.samples[0].channel_index("Norm-Comp-CD3-A").is_none(), "made from the old matrix");
     }
 
     #[test]

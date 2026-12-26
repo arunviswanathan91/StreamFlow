@@ -221,18 +221,18 @@ fn lexical(p: &Path) -> PathBuf {
 
 fn norm(x: &Path) -> String {
     let s = x.display().to_string();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('/', "\\");
-    let s = s.trim_end_matches('\\');
     if cfg!(windows) {
-        s.to_lowercase()
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('/', "\\");
+        s.trim_end_matches('\\').to_lowercase()
     } else {
-        s.to_string()
+        // here a backslash is a letter like any other: "data\secret" is a file beside the folder "data", not in it
+        s.trim_end_matches('/').to_string()
     }
 }
 
 fn inside(p: &Path, root: &Path) -> bool {
     let (p, r) = (norm(p), norm(root));
-    !r.is_empty() && (p == r || p.starts_with(&format!("{r}\\")))
+    !r.is_empty() && (p == r || p.starts_with(&format!("{r}{}", std::path::MAIN_SEPARATOR)))
 }
 
 /// The identity of a file, for the files agents have written in this session.
@@ -292,7 +292,8 @@ const EXECUTABLE: [&str; 52] = [
 fn has_fcs_magic(p: &Path) -> bool {
     use std::io::Read;
     let mut head = [0u8; 6];
-    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head.starts_with(b"FCS") && head[3].is_ascii_digit() && head[4] == b'.'
+    // (opening a pipe would wait for a writer that never comes)
+    std::fs::metadata(p).is_ok_and(|m| m.is_file()) && std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head.starts_with(b"FCS") && head[3].is_ascii_digit() && head[4] == b'.'
 }
 
 fn extension(p: &Path) -> String {
@@ -540,6 +541,12 @@ pub fn check_generated(folder: &Path, name: &str, created: &HashSet<String>, ove
     if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', ':']) {
         return Err(format!("refused: '{name}' is not a plain file name"));
     }
+    // names Windows gives to devices, or quietly changes
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |d: &str| stem.strip_prefix(d).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit());
+    if name.contains(|c: char| c.is_control() || "<>\"|?*".contains(c)) || name.ends_with(['.', ' ']) || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT") {
+        return Err(format!("refused: '{}' cannot be a file name on every system", name.escape_debug()));
+    }
     let p = folder.join(name);
     if let Some(why) = write_refusal(&p) {
         return Err(why);
@@ -561,6 +568,18 @@ pub fn check_generated(folder: &Path, name: &str, created: &HashSet<String>, ove
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backslash_is_a_letter_outside_windows_and_device_names_are_refused() {
+        let made = HashSet::new();
+        for n in ["CON", "nul.fcs", "com1.csv", "a.", "a ", "a\nb.fcs", "a?.fcs"] {
+            assert!(check_generated(&std::env::temp_dir(), n, &made, false).is_err(), "{n:?}");
+        }
+        if !cfg!(windows) {
+            assert!(!inside(Path::new("/home/u/data\\secret.fcs"), Path::new("/home/u/data")));
+            assert!(inside(Path::new("/home/u/data/a.fcs"), Path::new("/home/u/data")));
+        }
+    }
 
     fn s(p: &Path) -> Json {
         Json::Str(p.display().to_string())

@@ -196,9 +196,10 @@ fn a_cycle_and_a_dropped_parent_are_reported_per_record() {
     )
     .unwrap();
     let (s, w) = gates_from_json(&doc, "All Events").unwrap();
-    // D is not a valid record, so C names a missing parent and hangs from the root.
-    assert_eq!(s.tree.len(), 3, "{w:?}");
-    assert!(s.tree.find(&["e"]).is_some() && s.tree.find(&["c"]).is_some());
+    // D cannot be read, so C goes with it: from the root it would hold cells D had left out
+    assert_eq!(s.tree.len(), 2, "{w:?}");
+    assert!(s.tree.find(&["e"]).is_some() && s.tree.find(&["c"]).is_none());
+    assert!(w.iter().any(|m| m.contains("'c'") && m.contains("parent")), "{w:?}");
     assert_eq!(w.iter().filter(|m| m.contains("cycle")).count(), 2, "{w:?}");
 }
 

@@ -265,7 +265,11 @@ pub fn serve_on(lines: &mpsc::Receiver<String>, send: &mut dyn FnMut(&Json), ses
                     let before = q.len();
                     q.retain(|x| !matches!(x, Ok(r) if r.get("id") == Some(&id)));
                     if q.len() == before {
-                        gone.borrow_mut().push(id);
+                        let mut g = gone.borrow_mut();
+                        if g.len() >= 1000 {
+                            g.remove(0); // cancelled after it was answered: nothing will ask for it
+                        }
+                        g.push(id);
                     }
                 }
                 None => queue.borrow_mut().push_back(Ok(m)),

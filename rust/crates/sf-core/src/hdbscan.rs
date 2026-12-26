@@ -148,7 +148,7 @@ pub fn mutual_reachability_mst(data: &[f64], n: usize, d: usize, core: &[f64]) -
         crate::cancel::here();
         let a = &data[current * d..(current + 1) * d];
         let core_a = core[current];
-        let (mut best, mut best_j) = (f64::MAX, usize::MAX);
+        let (mut best, mut best_j) = (f64::INFINITY, usize::MAX);
         for j in 0..n {
             if in_tree[j] {
                 continue;
@@ -163,6 +163,9 @@ pub fn mutual_reachability_mst(data: &[f64], n: usize, d: usize, core: &[f64]) -
                 best = min_reach[j];
                 best_j = j;
             }
+        }
+        if best_j == usize::MAX {
+            return Err("the distances between the points are too large to compute (or a core distance is not a number)".into());
         }
         mst.push((source[best_j], best_j, best));
         current = best_j;
@@ -315,7 +318,10 @@ pub fn from_single_linkage(slt: &[Merge], params: &HdbscanParams) -> Result<Hdbs
     let mut death = vec![0.0f64; n_cl];
     for r in &tree {
         let p = r.parent - root;
-        stability[p] += (r.lambda - birth[p]) * r.size as f64;
+        // identical events: born and gone at infinite density, which adds nothing (infinity - infinity is no number)
+        if r.lambda > birth[p] {
+            stability[p] += (r.lambda - birth[p]) * r.size as f64;
+        }
         if r.lambda > death[p] {
             death[p] = r.lambda;
         }
@@ -371,6 +377,18 @@ pub fn from_single_linkage(slt: &[Merge], params: &HdbscanParams) -> Result<Hdbs
                 selected.push(leaf);
             }
         }
+        // a cluster born exactly at epsilon can be picked beside the one above it: keep the upper one only
+        let all = selected.clone();
+        selected.retain(|&c| {
+            let mut p = parent_of[c];
+            while p != usize::MAX {
+                if all.contains(&p) {
+                    return false;
+                }
+                p = parent_of[p];
+            }
+            true
+        });
         selected
     };
 

@@ -1,0 +1,21 @@
+## What is new in 0.8.1
+
+More accurate statistics and a stronger check of every file that is opened.
+
+**Results that can differ from 0.8.0 on the same data**
+
+- **T-REX:** a region that shrinks and a region that grows stay two regions when they touch.
+- **Sample classifier:** feature importance is measured on the samples each tree has not seen (out of bag, Breiman 2001).
+- **Autofluorescence per cell, weighted unmixing:** the signature is chosen with the same weights as the unmixing.
+- **Mixed models:** the standard errors include the uncertainty of the random effect.
+- **Mann-Whitney test:** exact p-values for a small group against a very large one (about 1,000 samples or more).
+- **Workspaces:** a population under a gate that cannot be read is left out together with that gate, and named.
+
+**Also in this version**
+
+- Batch-corrected channels follow the compensation a gating template brings.
+- A certificate names every result missing from its list, and is written only while the files still hold the events that were opened.
+- Population names, Boolean gates and complements keep their meaning through a Gating-ML export and import.
+- Sort positions of a MoFlo Astrios are read exactly.
+- Damaged FCS, imaging and workspace files are refused with a reason.
+

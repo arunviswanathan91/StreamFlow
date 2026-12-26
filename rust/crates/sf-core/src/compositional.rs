@@ -358,12 +358,11 @@ fn blocks(strata: Option<&[usize]>, group: &[usize]) -> Result<Option<Vec<Vec<us
     if s.len() != group.len() {
         return Err(format!("There are {} samples but {} strata (block) labels.", group.len(), s.len()));
     }
-    let nb = s.iter().max().map_or(0, |m| m + 1);
-    let mut b: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    let mut by: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
     for (i, &l) in s.iter().enumerate() {
-        b[l].push(i);
+        by.entry(l).or_default().push(i);
     }
-    b.retain(|v| !v.is_empty());
+    let b: Vec<Vec<usize>> = by.into_values().collect();
     if !b.iter().any(|ix| ix.iter().any(|&i| group[i] != group[ix[0]])) {
         return Err("Every block holds samples of one group only, so permuting within blocks cannot change anything; check the strata (for a paired design, the subject of each sample).".into());
     }

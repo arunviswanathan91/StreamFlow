@@ -121,7 +121,8 @@ pub fn nice_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
     if !(lo.is_finite() && hi.is_finite()) {
         return (vec![], 1.0);
     }
-    if hi <= lo {
+    // (closer together than numbers of this size can be told apart: no steps between them either)
+    if hi <= lo || !(hi - lo).is_finite() || hi - lo <= (lo.abs().max(hi.abs()) * 1e-12).max(1e-300) {
         return (vec![lo], 1.0);
     }
     let target = target.max(1) as f64;
@@ -145,7 +146,7 @@ pub fn nice_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
 
 /// A tick value as text: as many decimals as the step needs, thousands separated.
 pub fn fmt_tick(v: f64, step: f64) -> String {
-    let decimals = if step >= 1.0 { 0 } else { (-step.log10()).ceil().max(0.0) as usize };
+    let decimals = if step >= 1.0 { 0 } else { (-step.log10()).ceil().clamp(0.0, 17.0) as usize };
     group_digits(v, decimals)
 }
 
@@ -463,6 +464,16 @@ pub fn caption_cells(fig: &mut Figure, map: &PlateMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticks_end_for_every_pair_of_numbers() {
+        for (lo, hi) in [(1e17, 1e17 + 16.0), (-1e308, 1e308), (0.0, 5e-324), (1.0, 1.0 + 1e-15)] {
+            let (t, step) = nice_ticks(lo, hi, 5);
+            assert!(t.len() <= 6, "{lo} {hi}: {t:?}");
+            assert!(fmt_tick(t[0], step).len() < 450);
+        }
+        assert!(fmt_tick(0.5, 1e-300).len() < 30);
+    }
     use crate::sample::LoadedSample;
     use std::collections::HashMap;
 
