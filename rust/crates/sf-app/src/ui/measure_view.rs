@@ -15,7 +15,7 @@ use sf_core::voltwalk::Walk;
 /// The last `stain_index` on single-stain controls, brightest first.
 #[derive(Debug, Clone)]
 pub struct BrightReport {
-    pub rows: Vec<StainRow>,
+    pub(crate) rows: Vec<StainRow>,
     pub left: Vec<String>,
     /// every tube stains the same marker, so the dyes may be graded
     pub same: bool,

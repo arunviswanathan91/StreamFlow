@@ -279,10 +279,14 @@ pub fn ellipse_polygon(foci: [(f64, f64); 2], edges: &[(f64, f64)], n: usize) ->
     let a = v1.max(v3);
     // which axis (of the rotated frame) the major one lies on: that of the point that gave `a`
     let major = if v1 >= v3 { p1 } else { p3 };
-    let b = (focus.0 * focus.0 - a * a).abs().sqrt();
     if !(a > 0.0) {
         return Err("the ellipse has no size".into());
     }
+    let b2 = a * a - focus.0 * focus.0;
+    if b2 < -1e-6 * a * a {
+        return Err("the ellipse's focus lies outside it".into());
+    }
+    let b = b2.max(0.0).sqrt();
     Ok((0..n)
         .map(|i| {
             let t = std::f64::consts::TAU * i as f64 / n as f64;

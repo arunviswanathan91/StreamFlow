@@ -71,6 +71,7 @@ jobs:
         shell: pwsh
         run: |
           $v = "$((Select-String -Path rust/Cargo.toml -Pattern '^version *= *"(.*)"').Matches[0].Groups[1].Value)"
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y | Out-Null }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$v" "/DExe=$PWD\rust\target\release\streamflow.exe" "/DOut=$PWD\out" rust\package\windows.iss
           if ($LASTEXITCODE -ne 0) { throw "the installer was not built" }
           $setup = Get-Item "out\StreamFLOW-$v-windows-setup.exe"

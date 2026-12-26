@@ -528,6 +528,7 @@ impl App {
         self.sheets.kept.insert(w, s);
         if !open {
             self.sheets.open = None;
+            self.tells.forget();
         }
         if run {
             self.press_sheet(w);

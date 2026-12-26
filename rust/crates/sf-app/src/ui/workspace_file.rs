@@ -325,6 +325,70 @@ impl App {
         self.file.autosave = autosave;
     }
 
+    /// Take a sample out of the workspace: its events leave the memory, and its gates, compensation and notes go with
+    /// it. The others keep all of theirs. Everything on the screens is numbered by sample, so the workspace is put
+    /// back from its own document with the files already in memory, the same way as when it is opened.
+    pub fn take_out(&mut self, si: usize) -> Result<String, String> {
+        let name = self.session.samples().get(si).ok_or("there is no such sample")?.name.clone();
+        if self.is_busy() || !self.qc_idle() || self.session.images.deep_job.is_some() {
+            return Err("Wait until the running computation has finished, or stop it.".into());
+        }
+        let doc = self.workspace_document();
+        let rest = self.session.take_samples_but(si);
+        let mut images = std::mem::take(&mut self.session.images);
+        images.links.remove(&name);
+        images.walls.remove(&name);
+        let (log, spread, guard) = (std::mem::take(&mut self.session.log), self.session.spread.take(), self.session.load_guard.take());
+        let (path, module) = (self.file.path.take(), self.module);
+        self.new_workspace_now();
+        self.file.path = path;
+        self.module = module;
+        for s in rest {
+            self.session.add_sample(s);
+        }
+        self.session.images = images;
+        (self.session.log, self.session.spread, self.session.load_guard) = (log, spread, guard);
+        let notes = self.apply_workspace_document(&doc)?;
+        self.session.forget_waiting(&name);
+        let notes: Vec<String> = notes.into_iter().filter(|n| !n.contains(&name)).collect();
+        self.reopen_graphs(&doc);
+        self.session.log.extend(notes.iter().cloned());
+        let left = self.session.samples().len();
+        Ok(format!("{name} is out of the workspace; {left} sample{} left.{}", if left == 1 { "" } else { "s" }, if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" | ")) }))
+    }
+
+    pub(super) fn take_out_window(&mut self, ctx: &egui::Context) {
+        let Some(si) = self.dlg.take_out.filter(|&s| s < self.session.samples().len()) else {
+            self.dlg.take_out = None;
+            return;
+        };
+        let mut choice = None;
+        egui::Window::new("Take this sample out?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.label(RichText::new(&self.session.sample(si).name).strong());
+            ui.label("Its gates, compensation and notes leave the workspace with it. The file on your disk stays as it is.");
+            theme::caption(ui, "The other samples keep everything. Undo starts afresh from here.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Take it out").clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Keep it").clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    choice = Some(false);
+                }
+            });
+        });
+        if let Some(yes) = choice {
+            self.dlg.take_out = None;
+            if yes {
+                match self.take_out(si) {
+                    Ok(t) => self.status = t,
+                    Err(e) => self.fail(e),
+                }
+            }
+        }
+    }
+
     /// Ask for an action that would discard unsaved work: done at once when nothing is unsaved, otherwise after the
     /// user answers "save changes?".
     pub fn request(&mut self, what: Pending, ctx: &egui::Context) {

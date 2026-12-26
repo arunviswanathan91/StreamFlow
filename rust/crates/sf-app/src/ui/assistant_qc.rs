@@ -186,13 +186,21 @@ pub(crate) fn clean_sample(s: &crate::sample::LoadedSample, method: &str, paper:
             }
             if paper {
                 let v: Vec<Vec<f64>> = fl.iter().map(|f| f.1.clone()).collect();
-                let r = sf_core::flowai::signal(&v, &Default::default())?;
-                parts.push(format!("signal {:.2} %", pct(&r.keep)));
-                keep.iter_mut().zip(&r.keep).for_each(|(k, o)| *k &= o);
+                match sf_core::flowai::signal(&v, &Default::default()) {
+                    Ok(r) => {
+                        parts.push(format!("signal {:.2} %", pct(&r.keep)));
+                        keep.iter_mut().zip(&r.keep).for_each(|(k, o)| *k &= o);
+                    }
+                    Err(e) => parts.push(format!("signal not checked: {e}")),
+                }
             } else {
-                let (sig, _, _) = signal_variant(s, &fl, &keep)?;
-                parts.push(format!("signal {:.2} %", pct(&sig)));
-                keep.iter_mut().zip(&sig).for_each(|(k, o)| *k &= o);
+                match signal_variant(s, &fl, &keep) {
+                    Ok((sig, _, _)) => {
+                        parts.push(format!("signal {:.2} %", pct(&sig)));
+                        keep.iter_mut().zip(&sig).for_each(|(k, o)| *k &= o);
+                    }
+                    Err(e) => parts.push(format!("signal not checked: {e}")),
+                }
             }
             let rc: Vec<sf_core::flowai::RangeChannel> = fl.iter().map(|f| sf_core::flowai::RangeChannel { values: &f.2, scatter: false, upper: Some(f.3) }).collect();
             let r = sf_core::flowai::dynamic_range(&rc)?;

@@ -169,13 +169,13 @@ impl App {
             return Some("Needs two or more single-stain controls (files named like 'FITC alone', or the control table in Spectral Unmixing)");
         }
         if self.pd_markers().is_empty() {
-            return Some("Name the markers on the detectors first (set_panel, or Markers in the Workstation)");
+            return Some("Name the markers on the detectors first (Samples ▸ Channel markers)");
         }
         if self.pd.library && self.pd_library_brightness().is_none() {
             return Some("The dye library rates fewer than two of these dyes");
         }
         if self.pd.measured && !self.pd.library && self.pd_stain_indexes().is_none() {
-            return Some("Compute compensation from the controls first: the stain indexes come from compute_compensation");
+            return Some("Compute compensation from the controls first: the stain indexes come from there");
         }
         None
     }
@@ -225,7 +225,7 @@ impl App {
         self.run_busy("Assigning dyes…", move |app| {
             let out = app.run_tool("assign_panel", &input);
             if out.is_error {
-                app.status = format!("Cannot run assign_panel: {}", out.text.lines().next().unwrap_or_default());
+                app.status = format!("Could not match the dyes to the markers: {}", out.text.lines().next().unwrap_or_default());
                 app.pd.note = Some(out.text);
             } else {
                 app.status = out.text.lines().next().unwrap_or_default().to_string();
@@ -255,7 +255,7 @@ impl App {
         }
         let has_si = self.pd_stain_indexes().is_some();
         let r = ui.add_enabled(has_si, egui::SelectableLabel::new(self.pd.measured && !self.pd.library, "Measured stain index"));
-        let r = if has_si { r.on_hover_text("Each dye's stain index on this instrument, from compute_compensation's controls") } else { r.on_disabled_hover_text("Compute compensation from the controls first: the stain indexes come from compute_compensation") };
+        let r = if has_si { r.on_hover_text("Each dye's stain index on this instrument, from the single-stain controls") } else { r.on_disabled_hover_text("Compute compensation from the controls first: the stain indexes come from there") };
         if r.clicked() {
             self.pd.measured = true;
             self.pd.library = false;
@@ -371,7 +371,7 @@ impl App {
                 theme::section(ui, "Markers");
                 let markers = self.pd_markers();
                 if markers.is_empty() {
-                    theme::caption(ui, "No marker is named on these detectors: name them with set_panel or Markers in the Workstation.");
+                    theme::caption(ui, "No marker is named on these detectors: name them in Samples ▸ Channel markers.");
                 }
                 egui::Grid::new("pd_markers").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
                     for (m, d) in &markers {

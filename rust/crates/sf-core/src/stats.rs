@@ -238,7 +238,7 @@ fn median_sorted(s: &[f64]) -> f64 {
     }
 }
 
-pub(crate) fn percentile_sorted(s: &[f64], p: f64) -> f64 {
+pub fn percentile_sorted(s: &[f64], p: f64) -> f64 {
     let n = s.len();
     if n == 0 {
         return 0.0;

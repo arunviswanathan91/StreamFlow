@@ -1722,7 +1722,7 @@ impl App {
                 if let Some(nd) = node {
                     if let Ok(v) = self.session.population_values(t, nd, &ch) {
                         if !v.is_empty() {
-                            pooled.extend(v);
+                            pooled.extend(v.into_iter().filter(|x| x.is_finite()));
                             used += 1;
                         }
                     }

@@ -172,7 +172,7 @@ impl Module {
             "Analyses",
             &[Module::CellCycle, Module::Proliferation, Module::Apoptosis, Module::StatsComparison, Module::Kinetic, Module::Assays, Module::Classifier, Module::CrossSample, Module::Longitudinal, Module::Scatter3d],
         ),
-        ("Output", &[Module::Export, Module::Layout, Module::Plugins, Module::AnalysisLog]),
+        ("Output", &[Module::Export, Module::Layout, Module::AnalysisLog]),
     ];
 
     pub fn label(self) -> &'static str {
@@ -502,7 +502,7 @@ impl App {
         }
         self.status = if failed.is_empty() { format!("Loaded {ok} file(s).") } else { format!("Loaded {ok}; {} failed: {}", failed.len(), failed.join(" | ")) };
         if !repaired.is_empty() {
-            self.status.push_str(&format!(" Repaired on reading: {}; fcs_diagnostics says what.", repaired.join("; ")));
+            self.status.push_str(&format!(" Repaired on reading: {}; Samples ▸ FCS diagnostics says what.", repaired.join("; ")));
         }
     }
 
@@ -712,7 +712,48 @@ impl App {
         if let Some((rect, dest)) = req.and_then(|r| r.lock().ok().and_then(|mut g| g.take())) {
             self.begin_capture(rect, dest);
         }
+        self.late_keys(ctx);
         self.keep_place();
+    }
+
+    /// Whose last gating step Undo (or Redo) takes: the sample of the graph in front, or elsewhere the sample the
+    /// last step was made on. `None` on a screen that has nothing to do with gates.
+    pub(super) fn undo_sample(&self, redo: bool) -> Option<usize> {
+        if matches!(self.module, Module::PanelDesigner | Module::Layout) {
+            return None;
+        }
+        if self.module == Module::Workstation {
+            if let Some(w) = self.active_graph().and_then(|id| self.session.window(id)) {
+                return Some(w.sample);
+            }
+        }
+        let steps = (0..self.session.samples().len()).filter_map(|s| self.session.next_step(s, redo).map(|q| (q, s)));
+        // the newest step is undone first, and done again last
+        if redo { steps.min().map(|x| x.1) } else { steps.max().map(|x| x.1) }
+    }
+
+    /// Undo, redo and delete on the screens that did not take the keys themselves.
+    fn late_keys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() || self.layout_editor_active() {
+            return;
+        }
+        let (undo, redo, del) = ctx.input_mut(|i| {
+            let z = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+            let y = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+            (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z), y || z, i.key_pressed(egui::Key::Delete))
+        });
+        if undo || redo {
+            if matches!(self.module, Module::DimReduction | Module::Clustering) {
+                self.disc_undo(redo);
+            } else if let Some(s) = self.undo_sample(redo) {
+                if redo { self.do_redo(s) } else { self.do_undo(s) }
+            }
+        }
+        if del && self.module == Module::Workstation && self.active_graph().is_none() {
+            if let Some((s, n)) = self.session.selected.filter(|(_, n)| *n != sf_gating::GateTree::ROOT) {
+                self.gate_delete(s, n);
+            }
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {

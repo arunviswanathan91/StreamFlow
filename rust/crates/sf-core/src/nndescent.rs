@@ -71,6 +71,7 @@ pub fn nn_descent(data: &[f64], n: usize, d: usize, k: usize, seed: u64) -> Resu
     let sample = ((RHO * k as f64).ceil() as usize).max(1);
     let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(16).max(1);
     for _round in 0..MAX_ROUNDS {
+        crate::cancel::here();
         // candidates: sampled new neighbours (marked old once taken) and the old ones, then their reverses
         let mut new_c: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut old_c: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -154,7 +155,7 @@ pub fn nn_descent(data: &[f64], n: usize, d: usize, k: usize, seed: u64) -> Resu
                     })
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            handles.into_iter().map(|h| h.join().expect("a part of the nearest-neighbour search stopped")).collect()
         });
         let mut changed = 0usize;
         for part in &proposals {

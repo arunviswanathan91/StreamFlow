@@ -518,6 +518,62 @@ fn clusters_are_read_as_phenotypes() {
 }
 
 #[test]
+fn a_table_with_several_columns_asks_which_make_groups() {
+    let mut app = ungated();
+    let p = std::env::temp_dir().join(format!("sf-groups2-{}.csv", std::process::id()));
+    std::fs::write(&p, "file,arm,day\nrest0.fcs,rest,1\nrest1.fcs,rest,2\nstim2.fcs,stim,1\nstim3.fcs,stim,2\n").unwrap();
+    app.groups_from_table(&p);
+    assert!(app.session.groups.is_empty(), "nothing is made before the columns are chosen");
+    let cols: Vec<String> = app.dlg.mgr.table.clone().unwrap().1.into_iter().map(|c| c.0).collect();
+    assert_eq!(cols, ["arm", "day"]);
+    app.groups_from_columns(&p, Some(vec!["day".into()]));
+    let _ = std::fs::remove_file(&p);
+    assert_eq!(app.session.groups.iter().map(|g| g.name.clone()).collect::<Vec<_>>(), ["1", "2"], "{}", app.status);
+}
+
+#[test]
+fn a_sample_can_be_taken_out_and_the_others_keep_everything() {
+    let mut app = samples();
+    let names: Vec<String> = app.session.samples().iter().map(|s| s.name.clone()).collect();
+    app.run_tool("create_sample_group", &j(r#"{"name":"pair","samples":[0,2]}"#));
+    let before: Vec<Vec<usize>> = (0..names.len()).map(|s| app.session.evaluation(s).unwrap().counts.clone()).collect();
+    let n = app.session.tree(1).children(sf_gating::GateTree::ROOT).unwrap()[0];
+    app.session.open_population(1, n).unwrap();
+    app.file.path = Some("C:/work/run.sfw".into());
+    let said = app.take_out(0).unwrap();
+    assert!(said.contains(&names[0]) && said.contains(&format!("{} sample", names.len() - 1)), "{said}");
+    assert_eq!(app.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>(), names[1..]);
+    for s in 0..names.len() - 1 {
+        assert_eq!(app.session.evaluation(s).unwrap().counts, before[s + 1], "{}", names[s + 1]);
+    }
+    assert_eq!(app.session.member_indices("pair"), [1], "the third sample is the second now");
+    assert_eq!(app.session.windows.iter().map(|w| w.sample).collect::<Vec<_>>(), [0], "its graph is still open");
+    assert_eq!(app.file.path.as_deref(), Some(std::path::Path::new("C:/work/run.sfw")));
+    let doc = app.workspace_content().write();
+    let at = doc.find(&format!("\"{}\"", names[0]));
+    assert!(at.is_none(), "still saved: …{}…", &doc[at.unwrap().saturating_sub(120)..][..200]);
+    assert!(app.take_out(99).is_err());
+}
+
+#[test]
+fn undo_reaches_the_last_gating_step_from_any_screen() {
+    let mut app = samples();
+    let pops = |a: &App, s: usize| a.session.tree(s).self_and_descendants(sf_gating::GateTree::ROOT).unwrap().len();
+    app.set_module(crate::ui::Module::Statistics);
+    let (a, b) = (pops(&app, 0), pops(&app, 1));
+    let g = sf_gating::Gate::new(sf_gating::GateKind::Interval, &app.session.sample(0).channels[0].clone(), None, vec![0.0, 1.0], vec![]).unwrap();
+    app.session.paste_gate(0, 0, g.clone(), "One").unwrap();
+    app.session.paste_gate(1, 0, g, "Two").unwrap();
+    assert_eq!(app.undo_sample(false), Some(1), "the newest step first");
+    app.do_undo(1);
+    assert_eq!((pops(&app, 0), pops(&app, 1), app.undo_sample(false)), (a + 1, b, Some(0)));
+    app.do_undo(0);
+    assert_eq!((pops(&app, 0), app.undo_sample(true)), (a, Some(0)), "and done again in the order they were made");
+    app.set_module(crate::ui::Module::PanelDesigner);
+    assert_eq!(app.undo_sample(false), None, "the panel has nothing to do with the gates");
+}
+
+#[test]
 fn groups_come_from_a_table_and_bead_values_become_a_channel() {
     let mut app = ungated();
     let p = std::env::temp_dir().join(format!("sf-groups-{}.csv", std::process::id()));
@@ -550,7 +606,7 @@ fn every_sheet_can_be_reached_from_a_screen_or_a_menu() {
         seen += &d.words();
     }
     d.tall = 900.0;
-    d.app.set_module(Module::Workstation);
+    d.app.set_module(crate::ui::Module::Workstation);
     d.app.open_tab(0, sf_gating::GateTree::ROOT).unwrap();
     d.frame();
     let click = |d: &mut Desk, at: Pos2| {
@@ -695,6 +751,19 @@ fn every_command_and_every_option_has_its_place_in_the_window() {
         }
     }
     assert!(missing.is_empty(), "only an agent can reach {missing:#?}");
+    // the places named for the others are places: every step of a path is written somewhere in the window
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+    let source: String = std::fs::read_dir(dir).unwrap().filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "rs") && !p.ends_with("sheet_full.rs") && !p.to_string_lossy().contains("tests")).map(|p| std::fs::read_to_string(p).unwrap()).collect();
+    let names = crate::assist::tools::names();
+    for (tool, place) in ELSEWHERE {
+        assert!(names.iter().any(|n| n == tool), "{tool} is no command");
+        assert!(!place.contains("F2"), "{tool}");
+        if place.contains('▸') {
+            for step in place.split(['▸', ';']).map(str::trim).filter(|s| !s.starts_with("a population's") && !s.starts_with('%')) {
+                assert!(source.contains(step), "{tool}: nothing in the window is called '{step}'");
+            }
+        }
+    }
 }
 
 /// Two groups that alphabetical order would turn round, facts about the samples, and a few cells in each window.
@@ -921,7 +990,8 @@ fn a_window_says_what_the_samples_can_give() {
     let map = Work::full("run_dim_reduction").unwrap();
     d.app.open_sheet(map, 0, vec![]);
     let said = said_under(&mut d, map, &[("events_per_sample", Json::num(1000.0))]);
-    assert!(said.contains("3,400 cells in all.") && said.contains("1 of 4 samples have fewer: c (400)."), "{said}");
+    // the FMO tube is not ticked for a map: it is not counted here either, and the command takes what is said
+    assert!(said.contains("2,400 cells in all.") && said.contains("1 of 3 samples have fewer: c (400)."), "{said}");
 
     // two groups of three: the exact test cannot go below 0.1
     let mut d = tubes_told();

@@ -863,7 +863,7 @@ impl App {
                 // the window shows these as set, so the command is told
                 (Kind::Flag(true), None) => Some(Json::Bool(true)),
                 (Kind::Flag(false), None) if f.need.contains(&x.key) => Some(Json::Bool(false)),
-                (Kind::Pick(p), None) if f.need.contains(&x.key) => Some(Json::Str(p[0].0.into())),
+                (Kind::Pick(p), None) if f.need.contains(&x.key) => Some(p[0].0.parse::<f64>().map_or_else(|_| Json::Str(p[0].0.into()), Json::num)),
                 (Kind::OrAuto(t), None) if f.need.contains(&x.key) => t.parse::<f64>().ok().map(Json::num),
                 (Kind::Num(_, _, _, Some(v)), None) if f.need.contains(&x.key) => Some(Json::num(v)),
                 _ => None,

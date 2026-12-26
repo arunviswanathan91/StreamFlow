@@ -103,7 +103,7 @@ impl App {
                         }
                     }
                     ui.add_space(4.0);
-                    if ui.add_enabled(!busy, egui::Button::new(RichText::new("Compute from the controls").strong()).fill(theme::accent_dim()).min_size(egui::vec2(220.0, 26.0))).on_hover_text("compute_compensation on the samples marked as single-stain controls (Quick compute lists them), on the Compute-on population").clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new(RichText::new("Compute from the controls").strong()).fill(theme::accent_dim()).min_size(egui::vec2(220.0, 26.0))).on_hover_text("Works on the samples marked as single-stain controls (Quick compute lists them), on the Compute-on population").clicked() {
                         self.run_busy("Computing the spillover matrix…", |app| app.comp_compute());
                     }
                     ui.add_space(6.0);

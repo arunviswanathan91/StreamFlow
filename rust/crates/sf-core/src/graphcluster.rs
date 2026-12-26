@@ -165,6 +165,7 @@ fn local_moving(w: &Work, rng: &mut Rng, min_gain: f64) -> (Vec<usize>, bool) {
     let mut link = vec![0.0f64; n]; // weight from the current node into each community
     let mut touched: Vec<usize> = Vec::new();
     loop {
+        crate::cancel::here();
         for i in (1..n).rev() {
             order.swap(i, rng.below(i + 1));
         }

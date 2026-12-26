@@ -108,7 +108,7 @@ impl App {
             "wait_for_job" => Ok(ToolOutput::ok(self.d_wait(input))),
             "cancel_job" if self.session.images.deep_job.is_some() => Ok(ToolOutput::ok(format!("Stopping {} after its current batch; the best epoch so far is kept as the classifier (wait_for_job for the report).", self.deep_cancel().unwrap_or_default()))),
             "cancel_job" => Ok(ToolOutput::ok(match self.disc_cancel_jobs() {
-                Some(j) => format!("Stopped waiting for {j}. Its result will be ignored."),
+                Some(j) => format!("Stopped {j}."),
                 None => "Nothing was running.".into(),
             })),
             "describe_clusters" => self.d_describe(input).map(ToolOutput::ok),

@@ -102,7 +102,7 @@ fn every_module_renders_with_and_without_data() {
     // each module has a unique label and icon-bearing nav entry
     let all: Vec<Module> = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied()).collect();
     let labels: std::collections::HashSet<&str> = all.iter().map(|m| m.label()).collect();
-    assert_eq!((all.len(), labels.len()), (22, 22));
+    assert_eq!((all.len(), labels.len()), (21, 21));
 }
 
 #[test]
@@ -5553,6 +5553,23 @@ fn the_count_inside_a_gate_shows_while_it_is_being_drawn() {
     pointer(&mut app, &ctx, vec![button(mid, false)]);
     settle(&mut app, &ctx);
     assert!(app.live_count(w, &app.session.window(w).unwrap().clone()).is_none(), "nothing being drawn, no count");
+}
+
+#[test]
+fn the_bisector_works_on_a_histogram_too() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    app.session.window_mut(w).unwrap().kind = crate::density::PlotKind::Histogram;
+    settle(&mut app, &ctx);
+    let plot = app.ws.graphs[&w].plot_rect.expect("plot drawn");
+    app.session.window_mut(w).unwrap().tool = Tool::Bisector;
+    let at = plot.center();
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    pointer(&mut app, &ctx, vec![button(at, true)]);
+    pointer(&mut app, &ctx, vec![button(at, false)]);
+    settle(&mut app, &ctx);
+    assert_eq!(children(&app).len(), 2, "status: {}", app.status);
 }
 
 #[test]

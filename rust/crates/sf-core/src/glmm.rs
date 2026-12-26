@@ -210,15 +210,19 @@ pub fn fit_binomial_glmm(y: &[f64], n: &[f64], x: &[f64], p: usize, group_of: &[
         }
     }
     let cov = invert(&hess, p).map_err(|_| "the information matrix is singular (a coefficient is not identifiable)".to_string())?;
-    let se = (0..p).map(|j| cov[j * p + j].max(0.0).sqrt()).collect();
+    // a variance at or below 0 is no variance: the coefficient cannot be told from these data (not "known exactly")
+    let se: Vec<f64> = (0..p).map(|j| if cov[j * p + j] > 0.0 { cov[j * p + j].sqrt() } else { f64::NAN }).collect();
+    let converged = converged && se.iter().all(|v| v.is_finite());
     Ok(GlmmFit { beta: theta[..p].to_vec(), se, sigma: theta[p].max(LN_SIGMA_MIN).exp(), loglik: -fx, converged })
 }
 
 /// Likelihood-ratio test of dropping column `drop` from `x`: `(statistic, p)` on 1 df, and the full fit.
 pub fn glmm_lrt(y: &[f64], n: &[f64], x: &[f64], p: usize, group_of: &[usize], drop: usize) -> Result<(f64, f64, GlmmFit), String> {
-    let full = fit_binomial_glmm(y, n, x, p, group_of)?;
+    let mut full = fit_binomial_glmm(y, n, x, p, group_of)?;
     let xr: Vec<f64> = (0..y.len()).flat_map(|i| (0..p).filter(|&j| j != drop).map(move |j| x[i * p + j])).collect();
     let red = fit_binomial_glmm(y, n, &xr, p - 1, group_of)?;
+    // the p-value rests on both models
+    full.converged &= red.converged;
     let stat = (2.0 * (full.loglik - red.loglik)).max(0.0);
     Ok((stat, crate::distrib::chi2_sf(stat, 1.0), full))
 }

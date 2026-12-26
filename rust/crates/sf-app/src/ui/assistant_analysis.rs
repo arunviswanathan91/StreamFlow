@@ -634,8 +634,7 @@ impl App {
         let text_all = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
         let table = parse_table(&text_all)?;
         let (header, rows) = (&table[0], &table[1..]);
-        let key = |h: &str| h.trim().to_ascii_lowercase().replace(['_', ' '], "");
-        let file_col = header.iter().position(|h| ["file", "filename", "fcs", "fcsfile", "sample", "samplename", "name"].contains(&key(h).as_str())).unwrap_or(0);
+        let file_col = file_column(header);
         let wanted: Vec<usize> = match input.get("columns").and_then(Json::as_arr) {
             Some(list) => list
                 .iter()
@@ -765,6 +764,11 @@ fn binomial(n: usize, k: usize) -> f64 {
 }
 
 /// A CSV / TSV / semicolon table: rows of cells (quotes allowed around a cell), the first row the header.
+pub(crate) fn file_column(header: &[String]) -> usize {
+    let key = |h: &str| h.trim().to_ascii_lowercase().replace(['_', ' '], "");
+    header.iter().position(|h| ["file", "filename", "fcs", "fcsfile", "sample", "samplename", "name"].contains(&key(h).as_str())).unwrap_or(0)
+}
+
 pub(crate) fn parse_table(text: &str) -> Result<Vec<Vec<String>>, String> {
     let lines: Vec<&str> = text.lines().map(|l| l.trim_start_matches('\u{feff}')).filter(|l| !l.trim().is_empty()).collect();
     let first = *lines.first().ok_or("the table is empty")?;

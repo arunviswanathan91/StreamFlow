@@ -930,9 +930,11 @@ impl App {
                 self.sheet_chan(ui, "c", "Marker", si, &path, &mut s.chan);
                 Self::drag(ui, s, "Cut at", "pct", 50.0..=99.99, 2, "th percentile", "Of the pooled control cells");
                 let tubes = self.session.member_indices(&s.groups[0]);
-                if !tubes.is_empty() && !s.chan.is_empty() {
+                if s.extra.get("strata").and_then(Json::as_arr).is_some_and(|a| !a.is_empty()) {
+                    theme::caption(ui, "Each group gets a cut from its own controls.");
+                } else if !tubes.is_empty() && !s.chan.is_empty() {
                     let stained = (0..self.session.samples().len()).find(|i| !tubes.contains(i));
-                    if let Some(t) = self.tell_percentile(&ui.ctx().clone(), &tubes, &s.pop, stained, &s.pop, &s.chan, s.n("pct")) {
+                    if let Some(t) = self.tell_percentile(&ui.ctx().clone(), &tubes, &s.pop, stained, &s.pop, &s.chan, s.n("pct"), 100) {
                         super::tells::show(ui, &t, 100.0);
                     }
                 }

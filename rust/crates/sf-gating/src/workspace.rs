@@ -124,7 +124,12 @@ pub fn gates_to_json(tree: &GateTree, meta: &HashMap<NodeId, NodeMeta>) -> Json 
             NodeKind::Gate(g) => {
                 r = r.with("type", Json::Str(type_name(g, m))).with("angle", Json::num(g.angle)).with("xs", nums(&g.xs)).with("ys", nums(&g.ys));
                 if let GateKind::Indexed(rows) = &g.kind {
-                    r = r.with("plugin_indices", Json::Arr(rows.iter().map(|&v| Json::Num(v as f64)).collect()));
+                    // a large set as runs in one text: a file of 500,000 events otherwise takes 16 MB per population
+                    // to save; a small one stays the plain list every version reads
+                    r = match (rows.len() > 1000).then(|| rows_to_text(rows)).flatten() {
+                        Some(t) => r.with("plugin_rows", Json::Str(t)),
+                        None => r.with("plugin_indices", Json::Arr(rows.iter().map(|&v| Json::Num(v as f64)).collect())),
+                    };
                 } else {
                     r = r.with("x_channel", Json::Str(g.x_chan.clone()));
                     if let Some(y) = &g.y_chan {
@@ -277,8 +282,16 @@ fn parse_record(j: &Json) -> Result<Rec, String> {
         "boolean" => Body::Boolean(RawExpr::parse(j.get("expr").ok_or_else(|| format!("'{name}': boolean gate has no expr"))?).map_err(|e| format!("'{name}': {e}"))?),
         "subsample" => return Err(format!("'{name}': random-subsample populations are not supported (they need the engine to redraw them)")),
         "flowjo" | "plugin" | "embedding" => {
-            let raw = j.get("plugin_indices").and_then(Json::as_arr).ok_or_else(|| format!("'{name}': {ty} population has no saved event indices"))?;
-            let mut rows = Vec::with_capacity(raw.len());
+            let mut rows = match j.get("plugin_rows").and_then(Json::as_str) {
+                Some(t) => rows_from_text(t).map_err(|e| format!("'{name}': {e}"))?,
+                None => Vec::new(),
+            };
+            let raw = match j.get("plugin_indices").and_then(Json::as_arr) {
+                Some(a) => a,
+                None if j.get("plugin_rows").is_some() => &[],
+                None => return Err(format!("'{name}': {ty} population has no saved event indices")),
+            };
+            rows.reserve(raw.len());
             for v in raw {
                 match v.as_f64() {
                     Some(x) if x >= 0.0 && x.fract() == 0.0 && x <= u32::MAX as f64 => rows.push(x as u32),
@@ -455,6 +468,77 @@ pub fn workspace_from_json(gates: &Json, root_name: &str) -> Result<(BTreeMap<St
         out.insert(sample.clone(), sg);
     }
     Ok((out, warnings))
+}
+
+/// `[0, 1, 2, 5, 8, 9]` as `0-2,5,8-9`; `None` unless the rows ascend without repeats (then the order means nothing).
+fn rows_to_text(rows: &[u32]) -> Option<String> {
+    use std::fmt::Write;
+    if rows.windows(2).any(|w| w[0] >= w[1]) {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let mut j = i;
+        while j + 1 < rows.len() && rows[j + 1] == rows[j] + 1 {
+            j += 1;
+        }
+        let comma = if i > 0 { "," } else { "" };
+        let _ = if j > i { write!(out, "{comma}{}-{}", rows[i], rows[j]) } else { write!(out, "{comma}{}", rows[i]) };
+        i = j + 1;
+    }
+    Some(out)
+}
+
+/// The most rows one population of a file may name: a damaged or hostile text must not fill the memory.
+const MOST_ROWS: u64 = 500_000_000;
+
+fn rows_from_text(t: &str) -> Result<Vec<u32>, String> {
+    let bad = |p: &str| format!("the saved event rows '{}' cannot be read", p.chars().take(40).collect::<String>());
+    let runs: Vec<(u32, u32)> = t
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (a, b) = p.split_once('-').unwrap_or((p, p));
+            let (a, b) = (a.parse::<u32>().map_err(|_| bad(p))?, b.parse::<u32>().map_err(|_| bad(p))?);
+            if a <= b { Ok((a, b)) } else { Err(bad(p)) }
+        })
+        .collect::<Result<_, String>>()?;
+    if runs.windows(2).any(|w| w[1].0 <= w[0].1) || runs.iter().map(|r| (r.1 - r.0) as u64 + 1).sum::<u64>() > MOST_ROWS {
+        return Err("the saved event rows are not in order".into());
+    }
+    Ok(runs.into_iter().flat_map(|(a, b)| a..=b).collect())
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn a_large_set_of_events_is_saved_as_runs_and_reads_back() {
+        let rows: Vec<u32> = (0..100_000).filter(|i| i % 50 != 7).collect();
+        let t = rows_to_text(&rows).unwrap();
+        assert!(t.starts_with("0-6,8-56,58-"), "{}", &t[..30]);
+        assert!(t.len() < 30_000, "{}", t.len());
+        assert_eq!(rows_from_text(&t).unwrap(), rows);
+        assert_eq!(rows_to_text(&[3, 2]), None, "an order of its own is kept as a list");
+        for bad in ["5-3", "1,1", "4,2", "a", "0-4294967295", "-1"] {
+            assert!(rows_from_text(bad).is_err(), "{bad}");
+        }
+        let mut tree = GateTree::new("All Events");
+        let mut g = Gate::indexed(rows.clone());
+        g.invert = true;
+        tree.add_gate(GateTree::ROOT, "Set", g).unwrap();
+        let mut all = BTreeMap::new();
+        all.insert("a".to_string(), SampleGates { tree, meta: Default::default() });
+        let j = Json::parse(&workspace_to_json(&all).write()).unwrap();
+        let (back, notes) = workspace_from_json(&j, "All Events").unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        match back["a"].tree.kind(1).unwrap() {
+            NodeKind::Gate(g) => assert!(g.invert && matches!(&g.kind, GateKind::Indexed(r) if **r == rows)),
+            _ => panic!(),
+        }
+    }
 }
 
 #[cfg(test)]

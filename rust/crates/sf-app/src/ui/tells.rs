@@ -64,6 +64,14 @@ fn tidy(v: f64, tail: bool) -> f64 {
     (v / p).round() * p
 }
 
+/// Which cells a cut counts: from it up (gates), over it only (titration, percentiles of a control), or below it.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    From,
+    Over,
+    Below,
+}
+
 type Paint = Box<dyn Fn(&egui::Painter, Rect)>;
 
 /// What stands under a number: a picture (or none), the number's place on it, and the sentence. `true` = look here.
@@ -90,11 +98,29 @@ struct Cleaned {
     per_bin: usize,
 }
 
+impl State {
+    /// The window is closed: the copies of its cells go with it.
+    pub(super) fn forget(&mut self) {
+        self.columns.clear();
+        self.counts.clear();
+        self.known.clear();
+        self.picture = None;
+        self.cleaned = None;
+    }
+}
+
+/// Copies of columns kept at once.
+const MOST_BYTES: usize = 256 << 20;
+
 #[derive(Default)]
 pub struct State {
     columns: HashMap<(usize, Vec<String>, String), Column>,
     counts: HashMap<(usize, Vec<String>), ((u64, usize, usize), Option<usize>)>,
-    picture: Option<(String, egui::TextureHandle, Vec<(String, bool)>)>,
+    /// What was worked out from the columns, by what it was worked out from: a frame that asks the same again gets it
+    /// without another pass over the cells.
+    known: HashMap<String, Rc<dyn std::any::Any>>,
+    /// The picture asked for last; `None` in it: it could not be made, and is not tried again until something changes.
+    picture: Option<(String, Option<(egui::TextureHandle, Vec<(String, bool)>)>)>,
     /// The cleaning asked for and since when, the one being worked out, and the last one.
     asked: Option<(String, Instant)>,
     working: Option<(String, mpsc::Receiver<Result<Cleaned, String>>)>,
@@ -226,12 +252,27 @@ impl App {
         let mut sorted: Vec<f64> = raw.iter().copied().filter(|x| x.is_finite()).collect();
         sorted.sort_unstable_by(f64::total_cmp);
         let (raw, sorted) = (Rc::new(raw), Rc::new(sorted));
-        if self.tells.columns.len() > 40 {
+        let bytes = |c: &Column| (c.raw.len() + c.sorted.len()) * 8;
+        if self.tells.columns.values().map(bytes).sum::<usize>() + (raw.len() + sorted.len()) * 8 > MOST_BYTES {
             self.tells.columns.clear();
         }
         self.tells.columns.insert(key, Column { of, raw: raw.clone(), sorted: sorted.clone() });
         self.looked(started);
         Some((raw, sorted))
+    }
+
+    /// What `make` gives, worked out once for the same `key` on the same samples.
+    fn once<T: Clone + 'static>(&mut self, key: String, samples: &[usize], make: impl FnOnce(&mut App) -> Option<T>) -> Option<T> {
+        let key = format!("{key} {:?}", samples.iter().map(|&s| (s, self.sample_stamp(s))).collect::<Vec<_>>());
+        if let Some(k) = self.tells.known.get(&key).and_then(|k| k.downcast_ref::<T>()) {
+            return Some(k.clone());
+        }
+        let v = make(self)?;
+        if self.tells.known.len() > 60 {
+            self.tells.known.clear();
+        }
+        self.tells.known.insert(key, Rc::new(v.clone()));
+        Some(v)
     }
 
     /// Events of a population in a sample; the outer `None`: not counted yet, the inner: the sample has none by that name.
@@ -250,8 +291,14 @@ impl App {
         Some(n)
     }
 
-    /// A cut on a channel: the cells there, where the cut falls and how many lie on either side.
+    /// A cut on a channel: the cells there, where the cut falls and how many lie on either side. A cell exactly on the
+    /// cut counts as above it, as gates count.
     pub(super) fn tell_cut(&mut self, ctx: &egui::Context, s: usize, path: &[String], chan: &str, v: Option<f64>, below: bool) -> Option<Tell> {
+        self.tell_cut_as(ctx, s, path, chan, v, if below { Side::Below } else { Side::From })
+    }
+
+    fn tell_cut_as(&mut self, ctx: &egui::Context, s: usize, path: &[String], chan: &str, v: Option<f64>, side: Side) -> Option<Tell> {
+        let below = side == Side::Below;
         let (_, sorted) = self.told_column(ctx, s, path, chan)?;
         let shape = self.shapes(ctx, &[s], path, chan);
         let (lo, hi) = shape.first()?.ends();
@@ -262,7 +309,7 @@ impl App {
         let at = ctl.and_then(|c| axis.at(c));
         let mut say = Vec::new();
         if let Some(v) = v {
-            let k = above(&sorted, v);
+            let k = if side == Side::Over { sorted.len() - sorted.partition_point(|x| *x <= v) } else { above(&sorted, v) };
             let k = if below { sorted.len() - k } else { k };
             say.push((format!("{} of {} cells {} ({}%).", thousands(k), thousands(sorted.len()), if below { "below" } else { "above" }, pct(100.0 * k as f64 / sorted.len().max(1) as f64)), false));
         }
@@ -284,13 +331,25 @@ impl App {
         if edges.iter().all(Option::is_none) || (y.is_empty() && edges[2..].iter().any(Option::is_some)) {
             return None;
         }
+        // a rectangle takes its edges either way round; a range does not
+        let mut edges = edges;
+        if !y.is_empty() {
+            for k in [0, 2] {
+                if matches!((edges[k], edges[k + 1]), (Some(a), Some(b)) if a > b) {
+                    edges.swap(k, k + 1);
+                }
+            }
+        }
+        if matches!((edges[0], edges[1]), (Some(a), Some(b)) if a >= b) {
+            return Some(Tell { say: vec![("The first edge is not below the second: the gate would hold nothing.".into(), true)], ..Default::default() });
+        }
         let inside = |v: f64, lo: Option<f64>, hi: Option<f64>| lo.map_or(true, |l| v >= l) && hi.map_or(true, |h| v < h);
-        let count = |app: &mut App, s: usize| -> Option<(usize, usize)> {
+        let count = |app: &mut App, s: usize| app.once(format!("edges {path:?} {x} {y} {edges:?}"), &[s], |app| {
             let xs = app.told_column(ctx, s, path, x)?.0;
             let ys = if y.is_empty() { None } else { Some(app.told_column(ctx, s, path, y)?.0) };
             let k = (0..xs.len()).filter(|&i| inside(xs[i], edges[0], edges[1]) && ys.as_ref().map_or(true, |y| inside(y[i], edges[2], edges[3]))).count();
             Some((k, xs.len()))
-        };
+        });
         let (k, n) = count(self, s)?;
         let mut say = vec![(format!("The gate so far: {} cells, {}% of {}.", thousands(k), pct(100.0 * k as f64 / n.max(1) as f64), path.last().map_or("all events", |p| p)), false)];
         let marks: Vec<String> = [x, y].iter().filter(|c| !c.is_empty()).filter_map(|c| self.session.marker(c)).collect();
@@ -315,7 +374,8 @@ impl App {
         if let Some(v) = v {
             let few: Vec<&(usize, usize)> = have.iter().filter(|h| (h.1 as f64) < v).collect();
             let sum: f64 = have.iter().map(|h| (h.1 as f64).min(v)).sum();
-            say.push((format!("{} cells in all.", thousands(sum as usize)), false));
+            let clean = self.disc.clean.any() && (self.tells.tool.is_empty() || matches!(self.tells.tool, "run_dim_reduction" | "run_clustering"));
+            say.push((format!("{} cells in all{}.", thousands(sum as usize), if clean { ", less what the clean-up takes out" } else { "" }), false));
             if !few.is_empty() {
                 let who: Vec<String> = few.iter().rev().take(2).map(|h| format!("{} ({})", self.told_name(h.0), thousands(h.1))).collect();
                 let rest = if few.len() > 2 { format!(" and {} more", few.len() - 2) } else { String::new() };
@@ -375,7 +435,8 @@ impl App {
     /// How many cells a share that counts as rare is, against the smallest group reported.
     pub(super) fn tell_rare(&mut self, ctx: &egui::Context, s: usize, path: &[String], most: f64, below: f64, least: f64) -> Option<Tell> {
         let n = (self.known_count(ctx, s, path)?? as f64).min(most);
-        let k = (n * below / 100.0).floor();
+        // the search takes groups strictly below the share
+        let k = ((n * below / 100.0).ceil() - 1.0).max(0.0);
         let mut say = vec![(format!("Of {} cells looked at, that is up to {}.", thousands(n as usize), thousands(k as usize)), false)];
         if k < least {
             say.push((format!("Nothing can be found: a group needs at least {}.", num(least)), true));
@@ -405,11 +466,12 @@ impl App {
             return None;
         }
         let (raw, _) = self.told_column(ctx, s, path, chan)?;
-        let step = raw.len().div_ceil(20_000).max(1);
-        let x: Vec<f64> = raw.iter().step_by(step).filter(|x| x.is_finite()).map(|x| (x / v).asinh()).collect();
-        let shape = Rc::new(super::glance::shape_of(&mut x.iter().copied())?);
+        let (shape, peaks) = self.once(format!("cofactor {path:?} {chan} {v}"), &[s], |_| {
+            let step = raw.len().div_ceil(20_000).max(1);
+            let x: Vec<f64> = raw.iter().step_by(step).filter(|x| x.is_finite()).map(|x| (x / v).asinh()).collect();
+            Some((Rc::new(super::glance::shape_of(&mut x.iter().copied())?), sf_core::shape::shape(&x, 1.0, 0.01, 0.1).ok()?.peaks.len()))
+        })?;
         let (lo, hi) = shape.ends();
-        let peaks = sf_core::shape::shape(&x, 1.0, 0.01, 0.1).ok()?.peaks.len();
         let say = vec![(format!("{} in {}: {} with this number. A small one can split the negative cells in two, a large one flattens dim cells into them.", self.session.channel_label(chan), self.told_name(s), count_of(peaks, "peak", "peaks")), false)];
         // below the line the axis is close to linear
         let line = (1f64.asinh() - lo) / (hi - lo);
@@ -421,8 +483,11 @@ impl App {
     fn tell_peaks(&mut self, ctx: &egui::Context, s: usize, path: &[String], chan: &str, v: f64) -> Option<Tell> {
         let (raw, _) = self.told_column(ctx, s, path, chan)?;
         let t = self.session.default_scale_of(s, chan).build().ok()?;
-        let x: Vec<f64> = raw.iter().step_by(raw.len().div_ceil(20_000).max(1)).map(|x| t.forward(*x)).filter(|x| x.is_finite()).collect();
-        let found = sf_core::shape::shape(&x, 1.0, v / 100.0, 0.1).ok()?;
+        // every cell, as the command takes them
+        let found = self.once(format!("peaks {path:?} {chan} {v}"), &[s], |_| {
+            let x: Vec<f64> = raw.iter().map(|x| t.forward(*x)).filter(|x| x.is_finite()).collect();
+            sf_core::shape::shape(&x, 1.0, v / 100.0, 0.1).ok().map(Rc::new)
+        })?;
         let shape = self.shapes(ctx, &[s], path, chan);
         let (lo, hi) = shape.first()?.ends();
         let dots: Vec<f64> = found.peaks.iter().map(|p| (p.at - lo) / (hi - lo)).collect();
@@ -440,19 +505,27 @@ impl App {
     }
 
     /// A percentile of control cells: the cut it gives, and how much of a stained sample is above it.
-    pub(super) fn tell_percentile(&mut self, ctx: &egui::Context, controls: &[usize], ctl_path: &[String], stained: Option<usize>, path: &[String], chan: &str, v: f64) -> Option<Tell> {
-        let mut c = Vec::new();
-        for &s in controls {
-            c.extend_from_slice(&self.told_column(ctx, s, ctl_path, chan)?.1);
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tell_percentile(&mut self, ctx: &egui::Context, controls: &[usize], ctl_path: &[String], stained: Option<usize>, path: &[String], chan: &str, v: f64, least: usize) -> Option<Tell> {
+        // tubes without the marker or the population are left out, as the command leaves them out
+        let controls: Vec<usize> = controls.iter().copied().filter(|&s| self.session.sample(s).channel_index(chan).is_some() && self.told_node(s, ctl_path).is_some()).collect();
+        let (cut, decide, n) = self.once(format!("percentile {ctl_path:?} {chan} {v}"), &controls, |app| {
+            let mut c = Vec::new();
+            for &s in &controls {
+                c.extend_from_slice(&app.told_column(ctx, s, ctl_path, chan)?.1);
+            }
+            if controls.len() > 1 {
+                c.sort_unstable_by(f64::total_cmp);
+            }
+            let cut = if c.is_empty() { f64::NAN } else { stats::percentile_sorted(&c, v) };
+            Some((cut, c.len() - c.partition_point(|x| *x <= cut), c.len()))
+        })?;
+        if n < least {
+            return Some(Tell { say: vec![(format!("{} in the control: at least {least} are needed.", count_of(n, "cell", "cells")), true)], ..Default::default() });
         }
-        if c.is_empty() {
-            return None;
-        }
-        let cut = stats::percentile(&c, v);
-        let decide = c.iter().filter(|x| **x > cut).count();
         let mut t = match stained {
-            Some(s) => self.tell_cut(ctx, s, path, chan, Some(cut), false)?,
-            None => self.tell_cut(ctx, controls[0], ctl_path, chan, Some(cut), false)?,
+            Some(s) => self.tell_cut_as(ctx, s, path, chan, Some(cut), Side::Over)?,
+            None => self.tell_cut_as(ctx, controls[0], ctl_path, chan, Some(cut), Side::Over)?,
         };
         t.axis = None;
         let of = stained.map(|s| format!("In {}: ", self.told_name(s))).unwrap_or_default();
@@ -569,11 +642,10 @@ impl App {
 
     fn picture(&mut self, ctx: &egui::Context, key: String, make: impl FnOnce(&mut App) -> Option<(usize, usize, Vec<u8>, Vec<(String, bool)>)>) -> Option<Tell> {
         if self.tells.picture.as_ref().map_or(true, |p| p.0 != key) {
-            let (w, h, rgba, say) = make(self)?;
-            let tex = ctx.load_texture("tell", egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba), egui::TextureOptions::LINEAR);
-            self.tells.picture = Some((key, tex, say));
+            let made = make(self).map(|(w, h, rgba, say)| (ctx.load_texture("tell", egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba), egui::TextureOptions::LINEAR), say));
+            self.tells.picture = Some((key, made));
         }
-        let (_, tex, say) = self.tells.picture.as_ref()?;
+        let (tex, say) = self.tells.picture.as_ref()?.1.as_ref()?;
         let (tex, size, say) = (tex.clone(), tex.size_vec2(), say.clone());
         let high = (300.0 * size.y / size.x).min(76.0);
         let draw: Paint = Box::new(move |p, r| {
@@ -590,41 +662,45 @@ impl App {
             return Some(Tell { say: vec![(format!("The events of this file are numbered from 0 to {}.", thousands(n.saturating_sub(1))), true)], ..Default::default() });
         }
         let row = v as usize;
-        let Ok(img) = self.session.event_image(s, row) else {
-            return Some(Tell { say: vec![("This event has no picture.".into(), true)], ..Default::default() });
-        };
+        let none = || Some(Tell { say: vec![("This event has no picture.".into(), true)], ..Default::default() });
         let mut names: Vec<String> = vec!["all channels".into()];
         names.extend(self.session.images.link(&self.session.sample(s).name).map(|l| l.channel_names.clone()).unwrap_or_default());
-        self.picture(ctx, format!("event {:?} {row}", (s, self.sample_stamp(s))), |_| {
+        self.picture(ctx, format!("event {:?} {row}", (s, self.sample_stamp(s))), |app| {
+            let img = app.session.event_image(s, row).ok()?;
             let k = img.planes.len();
             let (w, h, px) = crate::imaging::event_strip(&img, &crate::imaging::ChannelDisplay::defaults(k), &crate::imaging::auto_ranges(&[&img], k), 96);
             Some((w, h, px, vec![(format!("Left to right: {}.", names.join(", ")), false)]))
         })
+        .or_else(none)
     }
 
     /// What a pixel level takes as cell, outlined on six cells of the sample.
-    fn tell_mask(&mut self, ctx: &egui::Context, s: usize, v: Option<f64>) -> Option<Tell> {
+    fn tell_mask(&mut self, ctx: &egui::Context, s: usize, path: &[String], dark: &[String], v: Option<f64>) -> Option<Tell> {
         use sf_core::imgfeat::{mask, separation, MaskRule};
         let name = self.session.sample(s).name.clone();
         self.session.images.link(&name)?;
-        self.picture(ctx, format!("mask {:?} {v:?}", (s, self.sample_stamp(s))), |app| {
-            let n = app.session.sample(s).n_events;
+        self.picture(ctx, format!("mask {:?} {v:?} {path:?} {dark:?}", (s, self.sample_stamp(s))), |app| {
+            let node = app.told_node(s, path)?;
+            let cells = app.session.population_rows(s, node).ok()?;
+            let n = cells.len();
             let x = app.session.sample(s);
             let link = app.session.images.link(&name)?;
-            let rows: Vec<usize> = (0..60).map(|k| k * n / 60).filter(|&r| link.has_image(x, r)).take(60).collect();
+            let rows: Vec<usize> = (0..60.min(n)).map(|k| cells[k * n / 60.min(n)]).filter(|&r| link.has_image(x, r)).collect();
             let rows: Vec<usize> = rows.iter().copied().step_by(rows.len().div_ceil(6).max(1)).collect();
-            let imgs: Vec<_> = rows.into_iter().filter_map(|r| app.session.event_image(s, r).ok()).collect();
+            let turned: Vec<bool> = link.channel_names.iter().map(|c| dark.iter().any(|d| d.eq_ignore_ascii_case(c))).collect();
+            // a channel in which cells are darker than their background is turned round first, as the command does
+            let imgs: Vec<(Vec<sf_core::imgfeat::Plane>, _)> = rows.into_iter().filter_map(|r| app.session.event_image(s, r).ok()).map(|i| (i.planes.iter().enumerate().map(|(k, p)| if turned.get(k) == Some(&true) { p.inverted() } else { p.clone() }).collect(), i)).collect();
             // the channel in which cells stand out most from their background
-            let by = |c: usize| imgs.iter().filter_map(|i| i.planes.get(c)).filter_map(|p| mask(p, MaskRule::Otsu).ok().map(|m| separation(p, m.1))).filter(|x| x.is_finite()).sum::<f64>();
-            let c = (0..imgs.first()?.planes.len()).max_by(|a, b| by(*a).total_cmp(&by(*b)))?;
+            let by = |c: usize| imgs.iter().filter_map(|i| i.0.get(c)).filter_map(|p| mask(p, MaskRule::Otsu).ok().map(|m| separation(p, m.1))).filter(|x| x.is_finite()).sum::<f64>();
+            let c = (0..imgs.first()?.0.len()).max_by(|a, b| by(*a).total_cmp(&by(*b)))?;
             let label = app.session.images.link(&name)?.channel_names.get(c).cloned().unwrap_or_else(|| format!("Ch{}", c + 1));
             const T: usize = 96;
             let (w, h) = (imgs.len() * (T + 4), T);
             let mut px = vec![0u8; w * h * 4];
             let mut part = Vec::new();
             for (k, img) in imgs.iter().enumerate() {
-                let p = &img.planes[c];
-                let (m, _) = mask(p, v.map_or(MaskRule::Otsu, MaskRule::Fixed)).ok()?;
+                let p = &img.1.planes[c];
+                let (m, _) = mask(&img.0[c], v.map_or(MaskRule::Otsu, MaskRule::Fixed)).ok()?;
                 part.push(100.0 * m.iter().filter(|x| **x).count() as f64 / m.len().max(1) as f64);
                 let (lo, hi) = p.px.iter().filter(|x| x.is_finite()).fold((f32::MAX, f32::MIN), |a, x| (a.0.min(*x), a.1.max(*x)));
                 let side = p.w.max(p.h).max(1);
@@ -657,7 +733,17 @@ impl App {
         }
         match s.extra.get("samples").and_then(Json::as_arr) {
             Some(v) if !v.is_empty() => v.iter().filter_map(Json::as_f64).map(|x| x as usize).filter(|x| *x < n).collect(),
-            _ => (0..n).collect(),
+            _ => match self.tells.tool {
+                // a map takes the samples ticked on its screen
+                "run_dim_reduction" | "run_clustering" => {
+                    let on: Vec<usize> = (0..n).filter(|&i| self.disc.sel.get(i).copied().unwrap_or(true)).collect();
+                    if on.is_empty() { (0..n).collect() } else { on }
+                }
+                "conditional_markers" => self.asked_members(s, "groups").concat(),
+                "normalize_batches" => self.asked_members(s, if s.extra.contains_key("train_on") { "train_on" } else { "batches" }).concat(),
+                "add_to_map" => vec![],
+                _ => (0..n).collect(),
+            },
         }
     }
 
@@ -667,6 +753,9 @@ impl App {
             return None;
         }
         let tool = self.tells.tool;
+        if matches!(tool, "run_dim_reduction" | "run_clustering") && self.disc.sel.len() != self.session.samples().len() {
+            self.poll_jobs(); // which samples the map's screen has ticked
+        }
         let field = |k: &str| s.extra.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(super::sheet_more::number)));
         let word = |k: &str| s.extra.get(k).and_then(Json::as_str).unwrap_or_default().to_string();
         let v = field(key).or(usual);
@@ -683,7 +772,11 @@ impl App {
                 };
                 if key.ends_with("percentile") {
                     let v = v.filter(|v| (0.0..=100.0).contains(v))?;
-                    let at = stats::percentile(&self.told_column(ctx, si, &inside, &chan)?.1, v);
+                    let sorted = self.told_column(ctx, si, &inside, &chan)?.1;
+                    if sorted.is_empty() {
+                        return None;
+                    }
+                    let at = stats::percentile_sorted(&sorted, v);
                     let mut t = self.tell_cut(ctx, si, &inside, &chan, Some(at), key == "high_percentile")?;
                     (t.axis, t.say) = (None, vec![(format!("Falls at {}.", num(at)), false)]);
                     return Some(t);
@@ -699,12 +792,18 @@ impl App {
                 let y = if kind == "interval" { String::new() } else { word("y_channel") };
                 self.tell_edges(ctx, si, &path, &word("x_channel"), &y, ["x_min", "x_max", "y_min", "y_max"].map(field))
             }
-            "threshold" if tool == "analyze_titration" => self.tell_cut(ctx, si, &path, &word("channel"), v, false),
+            "threshold" if tool == "analyze_titration" => self.tell_cut_as(ctx, si, &path, &word("channel"), v, Side::Over),
             "events_per_sample" | "cells_per_sample" | "cells_per_file" => {
                 let samples = self.asked_samples(s);
+                // more samples go on the map with the population it was made of
+                let path = match (tool, &self.disc.emb) {
+                    ("add_to_map", Some(e)) => e.input.request.restrict.clone(),
+                    _ => path,
+                };
+                let v = if tool == "add_to_map" { v.or(self.disc.emb.as_ref().map(|e| e.input.request.per_sample as f64)) } else if matches!(tool, "run_dim_reduction" | "run_clustering") { v.or(Some(self.disc.per_sample as f64)) } else { v };
                 self.tell_cells(ctx, &samples, &path, v)
             }
-            "n_neighbors" | "perplexity" | "k" if matches!(tool, "run_dim_reduction" | "compare_on_map") => {
+            "n_neighbors" | "perplexity" if tool == "run_dim_reduction" => {
                 let samples = self.asked_samples(s);
                 let per = field("events_per_sample").unwrap_or(self.disc.per_sample as f64);
                 self.tell_near(ctx, &samples, &path, per, v?)
@@ -732,10 +831,16 @@ impl App {
                 self.tell_cleaning(ctx, of, opt)
             }
             "event" => self.tell_event(ctx, si, v?),
-            "mask" => self.tell_mask(ctx, si, v),
+            "mask" => {
+                let dark: Vec<String> = s.extra.get("dark_channels").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).map(str::to_string).collect();
+                self.tell_mask(ctx, si, &path, &dark, v)
+            }
             "doses" => {
                 let c = s.extra.get("doses")?.get("column").and_then(Json::as_str)?.to_string();
-                let d: Vec<f64> = (0..self.session.samples().len()).filter_map(|i| self.fact(i, &c)).filter_map(|t| super::sheet_more::number(&t)).collect();
+                // the samples chosen for the curve, without the two kinds of controls
+                let list = |k: &str| -> Vec<usize> { s.extra.get(k).and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_f64).map(|x| x as usize).collect() };
+                let (on, off) = (list("samples"), [list("positive_controls"), list("negative_controls")].concat());
+                let d: Vec<f64> = (0..self.session.samples().len()).filter(|i| (on.is_empty() || on.contains(i)) && !off.contains(i)).filter_map(|i| self.fact(i, &c)).filter_map(|t| super::sheet_more::number(&t)).collect();
                 self.tell_doses(&d)
             }
             _ => None,
@@ -743,9 +848,14 @@ impl App {
     }
 
     fn asked_groups(&self, s: &Sheet) -> Vec<usize> {
-        let Some(g) = s.extra.get("groups") else { return vec![] };
+        self.asked_members(s, "groups").iter().map(Vec::len).collect()
+    }
+
+    /// The samples of each group chosen in a setting.
+    fn asked_members(&self, s: &Sheet, key: &str) -> Vec<Vec<usize>> {
+        let Some(g) = s.extra.get(key) else { return vec![] };
         let sets = self.split_by(g.get("by").and_then(Json::as_str).unwrap_or_default());
-        g.get("on").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).filter_map(|n| sets.iter().find(|x| x.0 == n)).map(|x| x.1.len()).collect()
+        g.get("on").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).filter_map(|n| sets.iter().find(|x| x.0 == n)).map(|x| x.1.clone()).collect()
     }
 
     /// The share of the window's population in a sample, as a bar beside the sample's name; the odd ones in the

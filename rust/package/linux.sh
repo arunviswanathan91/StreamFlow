@@ -40,7 +40,7 @@ Section: science
 Priority: optional
 Architecture: amd64
 Installed-Size: $(du -ks "$root/usr" | cut -f1)
-Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, curl
+Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, curl
 Recommends: xdg-desktop-portal, fonts-noto-core
 Maintainer: Arun Geetha Viswanathan <arunviswanathan91@users.noreply.github.com>
 Homepage: https://arunviswanathan91.github.io/streamflow/

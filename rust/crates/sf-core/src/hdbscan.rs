@@ -145,6 +145,7 @@ pub fn mutual_reachability_mst(data: &[f64], n: usize, d: usize, core: &[f64]) -
     let mut current = 0usize;
     for _ in 0..n - 1 {
         in_tree[current] = true;
+        crate::cancel::here();
         let a = &data[current * d..(current + 1) * d];
         let core_a = core[current];
         let (mut best, mut best_j) = (f64::MAX, usize::MAX);

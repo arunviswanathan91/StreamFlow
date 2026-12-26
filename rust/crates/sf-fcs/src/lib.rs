@@ -66,7 +66,7 @@ pub struct Param {
 /// A defect the reader worked around (plan E3), with a stable code so a report or an agent can name it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Repair {
-    /// `FCS-R1` .. `FCS-R5`; see [`Fcs::parse`].
+    /// `FCS-R1` .. `FCS-R6`; see [`Fcs::parse`].
     pub code: &'static str,
     pub message: String,
 }
@@ -111,7 +111,8 @@ impl Fcs {
     /// - `FCS-R2` the HEADER's DATA offsets are unusable and `$BEGINDATA`/`$ENDDATA` in TEXT are used instead.
     /// - `FCS-R3` the file ends inside the DATA segment (an interrupted write): the complete events are kept.
     /// - `FCS-R4` two parameters share a `$PnN` name: the later ones get `_2`, `_3`.
-    /// - `FCS-R5` `$TOT` is missing: the event count is the DATA length over the bytes per event.
+    /// - `FCS-R5` `$TOT` is missing or not a number: the event count is the DATA length over the bytes per event.
+    /// - `FCS-R6` a `$PnR` is missing or not a number: an integer channel gets the range of its bits, any other 262144.
     ///
     /// A `$TOT` that contradicts a DATA segment lying wholly inside the file is never repaired: nothing says which
     /// of the two is right.
@@ -143,6 +144,9 @@ impl Fcs {
             return bad(format!("unsupported $MODE '{mode}' (only list mode)"));
         }
         let n_params = kw_usize(&text, "$PAR").ok_or_else(|| FcsError::Format("missing $PAR".into()))?;
+        if n_params == 0 {
+            return bad("$PAR is 0: the file describes no channel".to_string());
+        }
         let tot = kw_usize(&text, "$TOT");
         let dtype = text.get("$DATATYPE").map(|s| s.trim().to_uppercase()).unwrap_or_default();
 
@@ -154,7 +158,17 @@ impl Fcs {
         let mut params: Vec<Param> = Vec::with_capacity(n_params);
         for i in 1..=n_params {
             let key = |s: &str| format!("$P{i}{s}");
-            let range = text.get(&key("R")).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let bits = kw_usize(&text, &key("B")).unwrap_or(0) as u32;
+            let range = match text.get(&key("R")).and_then(|s| s.trim().parse::<f64>().ok()) {
+                Some(r) => r,
+                None => {
+                    // FCS-R6: an axis needs an end; integers can only fill their own bits
+                    let kind = text.get(&key("DATATYPE")).map_or(dtype.clone(), |s| s.trim().to_uppercase());
+                    let r = if kind == "I" && (1..=32).contains(&bits) { 2f64.powi(bits as i32) } else { 262_144.0 };
+                    repairs.push(Repair { code: "FCS-R6", message: format!("$P{i}R is {}: {r} is used as the channel's range", text.get(&key("R")).map_or("missing".to_string(), |s| format!("'{}', not a number", s.trim()))) });
+                    r
+                }
+            };
             // "inf", "NaN" or 1e400 would become an infinite axis, mask and scale downstream
             if !range.is_finite() {
                 return bad(format!("$P{i}R is '{}', not a finite range", text.get(&key("R")).map_or("", |s| s.trim())));
@@ -163,7 +177,7 @@ impl Fcs {
                 name: text.get(&key("N")).cloned().unwrap_or_else(|| format!("P{i}")),
                 stain: text.get(&key("S")).cloned().unwrap_or_default(),
                 range,
-                bits: kw_usize(&text, &key("B")).unwrap_or(0) as u32,
+                bits,
                 exponent: text.get(&key("E")).cloned().unwrap_or_else(|| "0,0".into()),
             });
         }
@@ -234,7 +248,7 @@ impl Fcs {
             None => match row {
                 Some(r) if inside(d0, d1) && (d1 - d0 + 1) % r == 0 => {
                     let n = (d1 - d0 + 1) / r;
-                    repairs.push(Repair { code: "FCS-R5", message: format!("$TOT is missing: {n} events, from the DATA segment's {} bytes at {r} bytes per event", d1 - d0 + 1) });
+                    repairs.push(Repair { code: "FCS-R5", message: format!("$TOT is {}: {n} events, from the DATA segment's {} bytes at {r} bytes per event", if text.contains_key("$TOT") { "not a number" } else { "missing" }, d1 - d0 + 1) });
                     n
                 }
                 _ => return bad("missing $TOT"),
@@ -777,6 +791,18 @@ mod tests {
         }
         assert_eq!(out.len(), file.len());
         out
+    }
+
+    #[test]
+    fn a_missing_range_is_filled_and_said_and_a_file_without_channels_is_refused() {
+        let ints = make("I", "1,2,3,4", 16, 1024, vec![0u8; 4], 2, 1);
+        let f = Fcs::parse(&swap(&ints, &[("$P1R/1024/", "$P1R/what/")])).unwrap();
+        assert_eq!(f.params[0].range, 65_536.0);
+        assert!(f.repairs.iter().any(|r| r.code == "FCS-R6" && r.message.contains("'what'")), "{:?}", f.repairs);
+        let floats = make("F", "1,2,3,4", 32, 1024, vec![0u8; 8], 2, 1);
+        assert_eq!(Fcs::parse(&swap(&floats, &[("$P2R/1024/", "$P2Q/1024/")])).unwrap().params[1].range, 262_144.0);
+        let e = Fcs::parse(&swap(&floats, &[("$PAR/2/", "$PAR/0/")])).unwrap_err().to_string();
+        assert!(e.contains("describes no channel"), "{e}");
     }
 
     #[test]

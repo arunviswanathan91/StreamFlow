@@ -424,6 +424,7 @@ pub fn pacmap(data: &[f64], n: usize, d: usize, params: &PacmapParams) -> Result
     let mut adj_fp = partners(&pairs.further, n);
     let (p1, p2, p3) = params.num_iters;
     for itr in 0..p1 + p2 + p3 {
+        crate::cancel::here();
         let w = phase_weights(itr, params.num_iters);
         // LocalMAP changes the neighbour pull from the iteration after the second phase ends (reference: itr > p1 + p2)
         let local = params.local_adjust.filter(|_| itr > p1 + p2);

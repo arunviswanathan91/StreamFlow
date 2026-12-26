@@ -337,9 +337,15 @@ impl LoadedSample {
             .collect::<Result<_, _>>()?;
         let comp = Compensation::new(info.detectors.clone(), info.spill.clone()).map_err(|e| e.to_string())?;
         let d = self.channels.len();
-        let mut work = self.events.clone();
-        comp.apply(&mut work, d, &cols, mode).map_err(|e| e.to_string())?;
-        let data: Vec<Vec<f32>> = cols.iter().map(|&c| (0..self.n_events).map(|r| work[r * d + c]).collect()).collect();
+        // only the detectors are copied, not every channel of the file, and the copy goes before the new table is made
+        let k = cols.len();
+        let mut work: Vec<f32> = Vec::with_capacity(self.n_events * k);
+        for row in self.events.chunks_exact(d) {
+            work.extend(cols.iter().map(|&c| row[c]));
+        }
+        comp.apply(&mut work, k, &(0..k).collect::<Vec<_>>(), mode).map_err(|e| e.to_string())?;
+        let data: Vec<Vec<f32>> = (0..k).map(|c| work.iter().skip(c).step_by(k).copied().collect()).collect();
+        drop(work);
         let names: Vec<String> = info.detectors.iter().map(|det| format!("{COMP_PREFIX}{det}")).collect();
         let labels: Vec<String> = cols.iter().map(|&c| self.labels[c].clone()).collect();
         let ranges: Vec<f64> = cols.iter().map(|&c| self.ranges[c]).collect();

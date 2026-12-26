@@ -245,6 +245,28 @@ impl Session {
         &self.samples
     }
 
+    /// Every loaded sample but `out`, taken from the session (which is left without samples: see `App::take_out`).
+    pub(crate) fn take_samples_but(&mut self, out: usize) -> Vec<LoadedSample> {
+        self.states.clear();
+        self.windows.clear();
+        self.selected = None;
+        std::mem::take(&mut self.samples).into_iter().enumerate().filter(|(i, _)| *i != out).map(|(_, s)| s).collect()
+    }
+
+    /// Give up what is kept for a sample whose file is not loaded.
+    pub(crate) fn forget_waiting(&mut self, name: &str) {
+        self.waiting.remove(name);
+        for g in &mut self.groups {
+            g.members.retain(|m| m != name);
+        }
+        for a in &mut self.applied {
+            a.own.retain(|m| m != name);
+        }
+        for (_, values) in &mut self.about {
+            values.remove(name);
+        }
+    }
+
     pub fn add_sample(&mut self, s: LoadedSample) -> usize {
         self.samples.push(s);
         self.states.push(SampleState { tree: GateTree::new("All Events"), meta: HashMap::new(), version: 0, cache: None, undo: vec![], redo: vec![], snaps: 0 });
@@ -587,7 +609,17 @@ impl Session {
     }
 
     pub fn count(&mut self, sample: usize, node: NodeId) -> usize {
-        self.evaluation(sample).ok().and_then(|e| e.counts.get(node).copied()).unwrap_or(0)
+        match self.evaluation(sample) {
+            Ok(e) => e.counts.get(node).copied().unwrap_or(0),
+            Err(e) => {
+                // said once: a 0 that is no count must not pass in silence
+                let line = format!("{}: the gates could not be worked out, so its counts read 0: {e}", self.samples[sample].name);
+                if !self.log.contains(&line) {
+                    self.log.push(line);
+                }
+                0
+            }
+        }
     }
 
     pub fn default_axes(&self, sample: usize) -> (String, String) {

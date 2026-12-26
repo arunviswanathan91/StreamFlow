@@ -37,6 +37,8 @@ pub struct Dialogs {
     pub carry: Option<CarryDlg>,
     /// A group-owned gate whose deletion is being decided.
     pub group_delete: Option<(usize, NodeId)>,
+    /// The sample to take out of the workspace, waiting for the user's yes.
+    pub take_out: Option<usize>,
     pub mgr: GroupMgr,
     /// How many times a plot menu has been laid out (so tests can tell a menu opened).
     pub plot_menus_shown: u32,
@@ -1096,6 +1098,8 @@ pub struct GroupMgr {
     pub keyword: String,
     pub msg: String,
     pub del_mode: usize,
+    /// A table waiting for the choice of its columns: (the file, its columns but the file names, chosen or not).
+    pub table: Option<(std::path::PathBuf, Vec<(String, bool)>)>,
 }
 
 impl GroupMgr {
@@ -1252,13 +1256,31 @@ impl App {
             }
         }
         self.group_manager(ctx);
+        self.take_out_window(ctx);
         self.markers_window(ctx);
         self.describe_window(ctx);
         self.carry_window(ctx);
     }
 
+    /// A table with one column besides the file names makes its groups at once; one with more asks which columns.
     pub(super) fn groups_from_table(&mut self, p: &std::path::Path) {
-        let out = self.run_as_user("create_sample_group", &sf_core::json::Json::obj().with("path", sf_core::json::Json::Str(p.display().to_string())));
+        let header = std::fs::read_to_string(p).ok().and_then(|t| super::assistant_analysis::parse_table(&t).ok()).and_then(|t| t.into_iter().next()).unwrap_or_default();
+        let files = super::assistant_analysis::file_column(&header);
+        let columns: Vec<(String, bool)> = header.into_iter().enumerate().filter(|(i, h)| *i != files && !h.trim().is_empty()).map(|(_, h)| (h.trim().to_string(), true)).collect();
+        if columns.len() > 1 {
+            self.dlg.mgr.table = Some((p.to_path_buf(), columns));
+        } else {
+            self.groups_from_columns(p, None);
+        }
+    }
+
+    pub(super) fn groups_from_columns(&mut self, p: &std::path::Path, columns: Option<Vec<String>>) {
+        use sf_core::json::Json;
+        let mut input = Json::obj().with("path", Json::Str(p.display().to_string()));
+        if let Some(c) = columns {
+            input = input.with("columns", Json::Arr(c.into_iter().map(Json::Str).collect()));
+        }
+        let out = self.run_as_user("create_sample_group", &input);
         if out.is_error {
             self.fail(out.text);
         } else {
@@ -1280,6 +1302,7 @@ impl App {
         keywords.dedup();
         let names: Vec<String> = self.session.samples().iter().map(|s| s.name.clone()).collect();
         let mut mgr = std::mem::take(&mut self.dlg.mgr);
+        let (mut pick, mut chosen, mut drop_table): (Option<std::path::PathBuf>, Option<(std::path::PathBuf, Vec<String>)>, bool) = (None, None, false);
         egui::Window::new("Groups").open(&mut open).default_size([700.0, 480.0]).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -1319,8 +1342,23 @@ impl App {
                     }
                     if ui.button("Groups from a table…").on_hover_text("A CSV with one row per file, the file name first. Each value of each further column becomes a group.").clicked() {
                         if let Some(p) = rfd::FileDialog::new().add_filter("Table", &["csv", "tsv", "txt"]).pick_file() {
-                            self.groups_from_table(&p);
+                            pick = Some(p);
                         }
+                    }
+                    if let Some((p, cols)) = &mut mgr.table {
+                        theme::caption(ui, "Make a group of each value of:");
+                        for (c, on) in cols.iter_mut() {
+                            ui.checkbox(on, c.as_str());
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(cols.iter().any(|c| c.1), egui::Button::new("Make the groups")).clicked() {
+                                chosen = Some((p.clone(), cols.iter().filter(|c| c.1).map(|c| c.0.clone()).collect()));
+                            }
+                            drop_table = ui.button("Cancel").clicked();
+                        });
+                    }
+                    if chosen.is_some() || drop_table {
+                        mgr.table = None;
                     }
                     ui.add_space(6.0);
                     ui.label(RichText::new("From a keyword").size(12.0).color(theme::muted()));
@@ -1442,5 +1480,11 @@ impl App {
         });
         mgr.open = open;
         self.dlg.mgr = mgr;
+        if let Some(p) = pick {
+            self.groups_from_table(&p);
+        }
+        if let Some((p, columns)) = chosen {
+            self.groups_from_columns(&p, Some(columns));
+        }
     }
 }

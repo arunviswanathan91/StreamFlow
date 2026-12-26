@@ -302,6 +302,10 @@ impl App {
     }
 
     /// Ctrl+Z and Ctrl+Y on the two cluster screens: the last name, tick or approval made here.
+    pub(super) fn disc_can_undo(&self, redo: bool) -> bool {
+        !(if redo { &self.disc.look.future } else { &self.disc.look.past }).is_empty()
+    }
+
     pub(crate) fn disc_undo(&mut self, redo: bool) {
         let look = &mut self.disc.look;
         let Some(p) = (if redo { look.future.pop() } else { look.past.pop() }) else {

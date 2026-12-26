@@ -51,6 +51,10 @@ pub struct TTest {
 }
 
 fn t_result(est: f64, se: f64, df: f64, level: f64) -> TTest {
+    if se == 0.0 && est == 0.0 {
+        // every value the same in both groups: nothing differs (as the rank tests say), where 0 / 0 has no value
+        return TTest { t: 0.0, df, p: 1.0, estimate: 0.0, ci: (0.0, 0.0) };
+    }
     let t = est / se;
     let q = t_ppf(0.5 + level / 2.0, df);
     let p = if se > 0.0 { t_two_sided(t, df) } else if est == 0.0 { f64::NAN } else { 0.0 };
@@ -64,7 +68,8 @@ pub fn welch_t(x: &[f64], y: &[f64], level: f64) -> Result<TTest, String> {
     let (nx, ny) = (x.len() as f64, y.len() as f64);
     let (ax, ay) = (var1(x) / nx, var1(y) / ny);
     let se = (ax + ay).sqrt();
-    let df = (ax + ay).powi(2) / (ax * ax / (nx - 1.0) + ay * ay / (ny - 1.0));
+    // without any spread the formula is 0 / 0: the samples counted, then
+    let df = if se > 0.0 { (ax + ay).powi(2) / (ax * ax / (nx - 1.0) + ay * ay / (ny - 1.0)) } else { nx + ny - 2.0 };
     Ok(t_result(mean(x) - mean(y), se, df, level))
 }
 
@@ -551,5 +556,14 @@ mod tests {
         for k in ["tsf", "tppf", "fsf", "chi2ppf", "welch", "student", "paired", "anova", "welchanova", "friedman", "rmanova", "adjust", "clopper", "garwood"] {
             assert!(seen.get(k).copied().unwrap_or(0) > 0, "no {k} cases");
         }
+    }
+
+    #[test]
+    fn groups_that_are_all_one_value_do_not_differ() {
+        for t in [welch_t(&[5.0; 3], &[5.0; 4], 0.95), student_t(&[5.0; 3], &[5.0; 4], 0.95), paired_t(&[5.0; 3], &[5.0; 3], 0.95)] {
+            let t = t.unwrap();
+            assert!(t.p == 1.0 && t.t == 0.0 && t.df.is_finite() && t.ci == (0.0, 0.0), "{t:?}");
+        }
+        assert_eq!(welch_t(&[5.0; 3], &[6.0; 4], 0.95).unwrap().p, 0.0);
     }
 }

@@ -723,7 +723,13 @@ pub fn compute(samples: &[&LoadedSample], setups: &[ControlSetup], detectors: &[
     // ---- refinement
     let (mut rounds, mut residual) = (0usize, f64::NAN);
     if opt.method == Method::Refined {
-        let (r, e) = refine(&mut spill, d, &prepared);
+        let mut unread = Default::default();
+        let (r, e) = refine(&mut spill, d, &prepared, &mut unread);
+        if !unread.is_empty() {
+            let who: Vec<String> = unread.iter().take(6).map(|&(i, j): &(usize, usize)| format!("{} into {}", detectors[i], detectors[j])).collect();
+            let more = if unread.len() > 6 { format!(" and {} more", unread.len() - 6) } else { String::new() };
+            notes.push(format!("not refined, because the control's events are too few or too much alike to show a slope: {}{more}. The first estimate stands there", who.join(", ")));
+        }
         rounds = r;
         residual = e;
         if e > 1e-3 {
@@ -755,8 +761,9 @@ pub fn compute(samples: &[&LoadedSample], setups: &[ControlSetup], detectors: &[
 
 /// Make the compensated controls show no leftover slope. With `r_i` the compensated row of control `i` (primary
 /// normalised to 1) and `E_i` its off-primary slopes, the exact correction is `S_i <- (e_i + E_i) S`; damping guards
-/// against oscillation on noisy data. Returns (rounds, largest remaining slope).
-fn refine(spill: &mut Vec<f64>, d: usize, ctrls: &[Prepared]) -> (usize, f64) {
+/// against oscillation on noisy data. Returns (rounds, largest remaining slope); `unread` gets the (control, detector) pairs
+/// whose slope could not be measured, which keep their first estimate.
+fn refine(spill: &mut Vec<f64>, d: usize, ctrls: &[Prepared], unread: &mut std::collections::BTreeSet<(usize, usize)>) -> (usize, f64) {
     let mut damp = 1.0;
     let mut last = f64::INFINITY;
     let mut best = spill.clone();
@@ -775,8 +782,16 @@ fn refine(spill: &mut Vec<f64>, d: usize, ctrls: &[Prepared]) -> (usize, f64) {
                     continue;
                 }
                 let yj: Vec<f64> = (0..c.n).map(|r| comp[r * d + j]).collect();
-                e[j] = robust_slope(&xi, &yj).unwrap_or(0.0);
-                max_e = max_e.max(e[j].abs());
+                match robust_slope(&xi, &yj) {
+                    Some(s) => {
+                        e[j] = s;
+                        max_e = max_e.max(s.abs());
+                        unread.remove(&(c.i, j));
+                    }
+                    None => {
+                        unread.insert((c.i, j));
+                    }
+                }
             }
             errs.push((c.i, e));
         }
@@ -1014,7 +1029,7 @@ mod tests {
                 Prepared { x, n, i }
             })
             .collect();
-        let (rounds, e) = refine(&mut bad, det, &prepared);
+        let (rounds, e) = refine(&mut bad, det, &prepared, &mut Default::default());
         assert!(e < 5e-3 && rounds > 0, "rounds {rounds} residual {e}");
         assert!((bad[1] - 0.18).abs() < 0.015, "FITC->PE refined to {}", bad[1]);
     }

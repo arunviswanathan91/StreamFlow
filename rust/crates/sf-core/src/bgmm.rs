@@ -299,6 +299,7 @@ pub fn bgmm_from_labels(x: &[f64], n: usize, d: usize, start: &[usize], p: &Bgmm
     let mut model = m_step(x, n, d, &resp, k, &pr, p.reg_covar)?;
     let (mut lb, mut converged, mut n_iter) = (f64::NEG_INFINITY, false, 0);
     for it in 1..=p.max_iter {
+        crate::cancel::here();
         n_iter = it;
         let prev = lb;
         let log_resp = e_step(x, n, &model);

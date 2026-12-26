@@ -480,6 +480,13 @@ impl App {
         if del {
             if let Some(n) = selected_child {
                 self.gate_delete(w.sample, n);
+            } else if let Some((s, n)) = self.session.selected.filter(|&(s, n)| s == w.sample && n != GateTree::ROOT) {
+                // the population in the tree; not the one this graph shows, which a stray key must not take away
+                if n == w.node {
+                    self.status = format!("{} is what this graph shows. Delete it from its menu in the tree.", self.pop_name(s, n));
+                } else {
+                    self.gate_delete(s, n);
+                }
             }
         }
         // Ctrl+C / Ctrl+V reach egui as Copy / Paste events, not as keys. Copy takes the selected gate on this plot, or the
