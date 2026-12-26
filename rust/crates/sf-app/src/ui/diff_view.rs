@@ -181,7 +181,7 @@ impl App {
     }
 
     fn kw_value(&self, si: usize, kw: &str) -> Option<String> {
-        self.session.sample(si).keywords.iter().find(|(k, _)| k.eq_ignore_ascii_case(kw)).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty())
+        self.fact(si, kw)
     }
 
     /// FCS keywords whose value differs between the loaded samples: the candidates for a subject or a covariate.
@@ -227,10 +227,8 @@ impl App {
         if groups.len() != 2 {
             return Err(format!("this question compares exactly two groups (the first is the reference); {} named", groups.len()));
         }
-        let mut g = Json::obj();
-        for (name, m) in &groups {
-            g = g.with(name, Json::Arr(m.iter().map(|&s| Json::num(s as f64)).collect()));
-        }
+        // a list, so that the first group stays the reference: the names of an object come in alphabetical order
+        let g = Json::Arr(groups.iter().map(|(name, m)| Json::obj().with("name", Json::Str(name.clone())).with("samples", Json::Arr(m.iter().map(|&s| Json::num(s as f64)).collect()))).collect());
         let samples: Vec<usize> = groups.iter().flat_map(|(_, m)| m.iter().copied()).collect();
         let name = |s: usize| self.session.sample(s).name.clone();
         let mut input = Json::obj().with("groups", g);
@@ -335,7 +333,7 @@ impl App {
     /// The Design section: the unit of analysis, pairing and covariates.
     pub(super) fn diff_design_section(&mut self, ui: &mut egui::Ui) {
         theme::section(ui, "Design");
-        let kws = self.diff_keywords();
+        let kws = self.fact_columns();
         let unit = if self.cmp.subject_kw.is_empty() { "Sample (= subject)".to_string() } else { format!("Subject from {}", self.cmp.subject_kw) };
         ui.horizontal(|ui| {
             ui.label(RichText::new("Unit").color(theme::muted()));
@@ -358,7 +356,11 @@ impl App {
             ui.label(RichText::new("Covariates").color(theme::muted()));
             theme::combo("diff_cov").width(196.0).selected_text(cur).show_ui(ui, |ui| {
                 if kws.is_empty() {
-                    ui.label(RichText::new("No FCS keyword differs between the samples.").color(theme::muted()));
+                    ui.label(RichText::new("Nothing tells the samples apart yet.").color(theme::muted()));
+                }
+                if ui.button("Write about the samples…").clicked() {
+                    self.about.open = true;
+                    ui.close_menu();
                 }
                 for k in &kws {
                     let mut on = self.cmp.covariates.contains(k);
@@ -374,7 +376,7 @@ impl App {
         });
         match self.cmp.question {
             0 if !self.cmp.covariates.is_empty() => theme::caption(ui, "The rank and t tests take no covariates; the other questions adjust for them."),
-            4 if !self.cmp.covariates.is_empty() => theme::caption(ui, "conditional_markers takes no covariates; it uses the subjects."),
+            4 if !self.cmp.covariates.is_empty() => theme::caption(ui, "This question takes no covariates; it uses the subjects."),
             _ => {}
         }
         theme::caption(ui, "The subject, never the cell, is the unit of every test.");

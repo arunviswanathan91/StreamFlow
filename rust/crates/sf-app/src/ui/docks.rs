@@ -257,7 +257,19 @@ impl App {
         if self.module == Module::Workstation {
             return self.ws_tools(ui);
         }
-        ui.label(RichText::new(self.module.label()).strong());
+        // the screen's name opens everything it can do, each with every setting
+        let here: Vec<super::sheet::Work> = super::sheet_full::FULL.iter().enumerate().filter(|(_, f)| f.on.contains(&self.module)).map(|(i, _)| super::sheet::Work::Full(i)).collect();
+        if here.is_empty() {
+            ui.label(RichText::new(self.module.label()).strong());
+        } else {
+            ui.menu_button(RichText::new(self.module.label()).strong(), |ui| {
+                for w in here {
+                    self.full_item(ui, w);
+                }
+            })
+            .response
+            .on_hover_text("Everything this screen can do, with every setting");
+        }
         ui.separator();
         // the screen's main action, the same call as its button in the Setup panel (reachable with Setup folded)
         let busy = self.disc.is_busy() || self.is_busy();

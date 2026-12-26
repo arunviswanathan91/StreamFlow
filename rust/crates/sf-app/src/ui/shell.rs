@@ -110,6 +110,7 @@ impl App {
                         ui.close_menu();
                         self.link_cif_dialog();
                     }
+                    ui.menu_button("Images, with every setting", |ui| self.full_items(ui, &["link_images", "open_images"]));
                     if item(ui, true, "Open images as a sample…", "") {
                         ui.close_menu();
                         self.open_images_dialog(false);
@@ -280,6 +281,8 @@ impl App {
                         ui.close_menu();
                         self.bool_dlg.open = true;
                     }
+                    ui.menu_button("By numbers and words", |ui| self.full_items(ui, &["create_gate", "edit_gate", "create_boolean", "delete_population"]));
+                    ui.menu_button("Across samples", |ui| self.full_items(ui, &["adapt_gate", "check_robustness", "apply_gating_template"]));
                     ui.separator();
                     let Some((id, w)) = active.zip(w.clone()) else {
                         ui.label(RichText::new("Open a population in the Workstation first.").color(theme::muted()));
@@ -344,6 +347,7 @@ impl App {
                         self.refit_window(id);
                     }
                     let strip = self.ws.graphs.get(&id).is_some_and(|g| g.strip_open);
+                    self.full_items(ui, &["channel_summary", "suggest_transform"]);
                     if item(ui, true, "New channel from a formula…", "") {
                         ui.close_menu();
                         self.open_sheet_here(super::sheet::Work::Formula);
@@ -402,9 +406,14 @@ impl App {
                         let si = w.as_ref().map_or(self.ws.tree_sample, |w| w.sample).min(self.session.samples().len().saturating_sub(1));
                         self.dlg.panel = Some(self.panel_report(si));
                     }
+                    ui.menu_button("Cell images", |ui| self.full_items(ui, &["image_set", "get_event_image"]));
                     if item(ui, !self.session.samples().is_empty(), "What each channel is…", "") {
                         ui.close_menu();
                         self.open_sheet_here(super::sheet::Work::Channels);
+                    }
+                    if item(ui, !self.session.samples().is_empty(), "About the samples…", "") {
+                        ui.close_menu();
+                        self.about.open = true;
                     }
                     if item(ui, true, "Groups…", "") {
                         ui.close_menu();
@@ -453,6 +462,9 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     self.agent_badge(ui);
                     if let Some(job) = self.disc.job_label() {
+                        if ui.small_button("Stop").on_hover_text("Stop it. What was there before stays.").clicked() {
+                            self.disc_stop();
+                        }
                         ui.label(RichText::new(format!("⏳ {job}")).color(theme::warn()).size(12.0));
                         ui.add(egui::Spinner::new().size(14.0));
                         ui.add_space(8.0);
@@ -463,6 +475,22 @@ impl App {
                 });
             });
         });
+    }
+
+    pub(super) fn full_items(&mut self, ui: &mut egui::Ui, tools: &[&str]) {
+        for w in tools.iter().filter_map(|t| super::sheet::Work::full(t)) {
+            self.full_item(ui, w);
+        }
+    }
+
+    /// A menu line that opens a command with every setting.
+    pub(super) fn full_item(&mut self, ui: &mut egui::Ui, w: super::sheet::Work) {
+        let a = w.about();
+        let on = w.works_empty() || !self.session.samples().is_empty();
+        if ui.add_enabled(on, egui::Button::new(format!("{}…", a.title.trim_end_matches('?')))).on_hover_text(a.why).clicked() {
+            ui.close_menu();
+            self.open_sheet_here(w);
+        }
     }
 
     /// The column of module icons; their names stand beside them unless the user folds them away.

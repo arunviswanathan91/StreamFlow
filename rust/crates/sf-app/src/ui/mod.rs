@@ -109,8 +109,10 @@ mod assistant_deep;
 mod workspace_file;
 mod workstation;
 mod certificate;
+mod about_samples;
 mod sheet;
 mod sheet_forms;
+mod sheet_full;
 mod sheet_more;
 
 #[cfg(test)]
@@ -295,6 +297,7 @@ pub struct App {
     pub(crate) range_dlg: Option<range_gate::Dlg>,
     /// The open sheet and the settings and answers of the others.
     pub(crate) sheets: sheet::State,
+    pub(crate) about: about_samples::State,
     /// The standard curves of the last bead array, one per analyte.
     pub(crate) bead_curves: Vec<BeadCurve>,
     /// Image Walls, the seeker and the picked event (plan I2).
@@ -371,6 +374,7 @@ impl App {
             bool_dlg: boolean_view::State::default(),
             range_dlg: None,
             sheets: Default::default(),
+            about: Default::default(),
             bead_curves: Vec::new(),
             img: image_wall::State::default(),
         }
@@ -433,7 +437,7 @@ impl App {
     // ---- file actions -------------------------------------------------------------------------
 
     pub(crate) fn open_fcs(&mut self) {
-        let Some(files) = rfd::FileDialog::new().add_filter("FCS files", &["fcs"]).add_filter("Event tables (CSV, TSV)", &["csv", "tsv"]).set_title("Open FCS files").pick_files() else { return };
+        let Some(files) = rfd::FileDialog::new().add_filter("FCS files", &["fcs"]).add_filter("Event tables (CSV, TSV)", &["csv", "tsv"]).add_filter("List-mode files (LMD)", &["lmd"]).set_title("Open FCS files").pick_files() else { return };
         self.run_busy(format!("Loading {} file(s)…", files.len()), move |app| app.load_files(&files));
     }
 
@@ -660,6 +664,7 @@ impl App {
         self.proposals_window(ctx);
         self.boolean_window(ctx);
         self.range_gate_window(ctx);
+        self.about_window(ctx);
         self.sheet_window(ctx);
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| {
             // screens with no side dock draw no dock at all: their Activity dock comes first

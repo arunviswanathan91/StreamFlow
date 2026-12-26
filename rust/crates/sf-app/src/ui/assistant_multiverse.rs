@@ -137,23 +137,21 @@ impl App {
     /// `check_robustness`: its answer, and the verdict with how many specifications agree.
     pub(crate) fn robustness(&mut self, input: &Json) -> R<(String, Robustness)> {
         self.need_samples()?;
-        let n = self.session.samples().len();
         let path: Vec<String> = input.get("population").and_then(Json::as_arr).ok_or("'population' is required (the population whose statistic is compared)")?.iter().filter_map(|v| v.as_str().map(str::to_string)).filter(|s| s != "All Events").collect();
         let metric = super::assistant_tools::parse_metric(input.get("metric").and_then(Json::as_str).ok_or("'metric' is required, e.g. pct_parent or median")?)?;
         if matches!(metric, Metric::PctOf | Metric::PctGrandparent | Metric::Correlation) {
             return Err(format!("{} is not supported here; use count, pct_parent, pct_total or a statistic of one channel", metric.label()));
         }
-        let groups = input.get("groups").and_then(Json::as_obj).ok_or("'groups' is required: {\"A\": [samples], \"B\": [samples]}")?;
+        let groups = self.parse_groups(input, 1)?;
         if groups.len() != 2 {
             return Err(format!("give exactly two groups (got {})", groups.len()));
         }
         let mut gl: Vec<(String, Vec<usize>)> = Vec::new();
-        for (g, m) in groups {
-            let v: Vec<usize> = m.as_arr().ok_or(format!("group {g}: a list of sample numbers"))?.iter().map(|x| x.as_f64().filter(|&i| i >= 0.0 && (i as usize) < n).map(|i| i as usize).ok_or(format!("group {g}: samples are numbered 0 to {}", n - 1))).collect::<R<_>>()?;
+        for (g, v) in groups {
             if v.len() < 2 {
                 return Err(format!("group {g} needs at least 2 samples"));
             }
-            gl.push((g.clone(), v));
+            gl.push((g, v));
         }
         // pairing by subject: B reordered to follow A's subjects
         let subjects: Option<BTreeMap<usize, String>> = input.get("subjects").and_then(Json::as_obj).map(|m| m.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_string()))).collect());

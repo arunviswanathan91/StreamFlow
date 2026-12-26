@@ -46,6 +46,8 @@ pub enum Work {
     Edges,
     Scales,
     Channels,
+    /// A command of a screen, with every setting it takes: its place in [`super::sheet_full::FULL`].
+    Full(usize),
 }
 
 /// What a sheet is called, the one line under its title, the word on its button and the command it runs.
@@ -94,6 +96,10 @@ impl Work {
 
     pub fn about(self) -> About {
         let (title, why, verb, tool) = match self {
+            Work::Full(i) => {
+                let f = &super::sheet_full::FULL[i];
+                (f.title, f.why, f.verb, f.tool)
+            }
             Work::Formula => ("Channel from a formula", "A new channel worked out per event from others, in every sample. Click a channel to put it in the formula.", "Make the channel", "create_formula_channel"),
             Work::ImageFeatures => ("Measure the images", "Area, intensity, shape and overlap of every cell image, as channels to plot and gate.", "Measure", "compute_image_features"),
             Work::TrainImages => ("Train an image classifier", "Learns from cells you have already gated: tick the populations to tell apart.", "Train", "train_image_classifier"),
@@ -128,6 +134,18 @@ impl Work {
             Work::Channels => ("What each channel is", "Scatter, detector, unmixed, imaging: how StreamFLOW reads this file's channels.", "Read again", "parameter_classes"),
         };
         About { title, why, verb, tool }
+    }
+}
+
+impl Work {
+    /// The window of a command that has a screen.
+    pub(super) fn full(tool: &str) -> Option<Work> {
+        super::sheet_full::FULL.iter().position(|f| f.tool == tool).map(Work::Full)
+    }
+
+    /// It has something to do before any sample is open.
+    pub(super) fn works_empty(self) -> bool {
+        matches!(self, Work::HowMany | Work::CheckCertificate | Work::Scales) || matches!(self.about().tool, "find_dyes" | "assign_panel" | "open_images" | "read_analysis_steps")
     }
 }
 
@@ -166,6 +184,8 @@ pub struct Sheet {
     /// Changed under "More settings", by the command's own name for it; its rows where it has several.
     pub extra: BTreeMap<&'static str, Json>,
     pub extra_rows: BTreeMap<&'static str, Vec<(String, String, f64)>>,
+    /// Rows of cells written by hand, by the same names.
+    pub cells: BTreeMap<&'static str, Vec<[String; 4]>>,
     pub answer: Option<Answer>,
 }
 
@@ -211,7 +231,7 @@ pub(super) fn strs(v: &[String]) -> Json {
 impl App {
     /// Open a sheet on a sample's population. Its last answer is still there when it was about the same cells.
     pub fn open_sheet(&mut self, w: Work, si: usize, path: Vec<String>) {
-        if self.session.samples().is_empty() && !matches!(w, Work::HowMany | Work::CheckCertificate | Work::Scales) {
+        if self.session.samples().is_empty() && !w.works_empty() {
             self.fail("Load samples first (File ▸ Load FCS files…).");
             return;
         }
@@ -290,8 +310,49 @@ impl App {
         let a = w.about();
         self.run_busy(format!("{}…", a.title.trim_end_matches('?')), move |app| {
             let out = app.run_as_user(a.tool, &input);
+            let started = !out.is_error && matches!(a.tool, "run_dim_reduction" | "run_clustering" | "compare_on_map") && (app.disc.is_busy() || app.disc.cmp.job_label().is_some());
             app.sheet_answer(w, base, out);
+            if let Some(s) = app.sheets.kept.get_mut(&w).filter(|_| started) {
+                s.on.insert("job");
+            }
         });
+    }
+
+    /// The maps, clusterings and map tests a window started go on beside it; their answer comes when they are done.
+    fn sheet_waits(&mut self) -> bool {
+        self.poll_jobs();
+        self.disc_poll_compare_jobs();
+        self.disc.is_busy() || self.disc.cmp.job_label().is_some()
+    }
+
+    fn sheet_job_done(&mut self) {
+        let Some((&w, tool)) = self.sheets.kept.iter().find(|(_, s)| s.on.contains("job")).map(|(w, _)| (w, w.about().tool)) else { return };
+        if self.sheet_waits() {
+            return;
+        }
+        let input = self.sheets.kept.get_mut(&w).and_then(|s| {
+            s.on.remove("job");
+            s.answer.as_ref().map(|a| a.input.clone())
+        });
+        let said = self.status.clone();
+        let out = match tool {
+            // asked once more, it reads what was worked out
+            "compare_on_map" => {
+                let mut i = input.clone().unwrap_or_else(Json::obj);
+                if let Json::Obj(m) = &mut i {
+                    m.remove("rerun");
+                }
+                self.run_as_user(tool, &i)
+            }
+            "run_clustering" if self.disc.clus.is_some() => {
+                let mut o = self.run_as_user("describe_clusters", &Json::obj());
+                o.text = format!("{said}\n\n{}", o.text);
+                o
+            }
+            _ => ToolOutput::ok(said.clone()),
+        };
+        self.status = said;
+        self.sheet_answer(w, input.unwrap_or(Json::Null), out);
     }
 
     pub(super) fn sheet_answer(&mut self, w: Work, input: Json, out: ToolOutput) {
@@ -394,6 +455,7 @@ impl App {
     /// The open sheet: beside the work, not over all of it, so the graphs stay in reach.
     pub(crate) fn sheet_window(&mut self, ctx: &egui::Context) {
         self.sheet_jobs(ctx);
+        self.sheet_job_done();
         if let Some(w) = ctx.data_mut(|d| d.remove_temp::<Option<Work>>(egui::Id::new(ASK))).flatten() {
             self.open_sheet_here(w);
         }
@@ -403,7 +465,12 @@ impl App {
             return;
         };
         // the samples changed under it: start again from what is open now
-        if s.samples.len() != self.session.samples().len() {
+        let n = self.session.samples().len();
+        if matches!(w, Work::Full(_)) && s.samples.len() < n {
+            // samples were added after the others, whose numbers stay: keep what is chosen and answered
+            s.samples.resize(n, true);
+            s.tubes.resize(n, Default::default());
+        } else if s.samples.len() != n {
             s = self.new_sheet(w, 0, vec![]);
         }
         let a = w.about();
@@ -428,7 +495,7 @@ impl App {
                     self.sheet_more(ui, w, &mut s);
                     ui.add_space(8.0);
                     let input = self.sheet_input(w, &s);
-                    let busy = self.is_busy() || self.sheets.replaying.is_some() || s.on.contains("training");
+                    let busy = self.is_busy() || self.sheets.replaying.is_some() || s.on.contains("training") || s.on.contains("job");
                     ui.horizontal_wrapped(|ui| {
                         let b = egui::Button::new(RichText::new(a.verb).strong()).fill(theme::accent_dim()).min_size(egui::vec2(120.0, 28.0));
                         let r = ui.add_enabled(!busy && input.is_ok(), b);
@@ -454,6 +521,9 @@ impl App {
                     }
                 });
             });
+        if s.on.contains("job") {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         self.sheets.kept.insert(w, s);
         if !open {
             self.sheets.open = None;
@@ -606,7 +676,7 @@ fn place(tool: &str) -> String {
 
 /// One line without command names. Advice about commands goes; an error keeps its advice, in the app's words.
 fn plain(line: &str, tools: &[String], error: bool) -> String {
-    let names = |s: &str| tools.iter().any(|t| t.contains('_') && s.contains(t.as_str())) || s.split(' ').zip(s.split(' ').skip(1)).any(|(a, b)| a.contains('_') && b == "true") || ["true to", "pass apply", "apply true", "apply: true", "agent"].iter().any(|k| s.contains(k));
+    let names = |s: &str| tools.iter().any(|t| t.contains('_') && s.contains(t.as_str())) || s.split(' ').zip(s.split(' ').skip(1)).any(|(a, b)| a.contains('_') && b == "true") || ["true to", "channel_map", "pass apply", "apply true", "apply: true", "agent"].iter().any(|k| s.contains(k));
     let mut l = line.to_string();
     // brackets that hold a command
     while let Some((a, b)) = brackets(&l, &names) {

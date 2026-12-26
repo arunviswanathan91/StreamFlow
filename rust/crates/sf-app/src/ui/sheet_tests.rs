@@ -53,7 +53,7 @@ impl Desk {
         let start = std::time::Instant::now();
         while start.elapsed().as_secs() < 240 {
             self.frame();
-            let training = self.app.sheets.kept.values().any(|s| s.on.contains("training") || s.on.contains("started"));
+            let training = self.app.sheets.kept.values().any(|s| s.on.contains("training") || s.on.contains("started") || s.on.contains("job"));
             if !self.app.is_busy() && self.app.sheets.replaying.is_none() && !training {
                 return;
             }
@@ -642,22 +642,17 @@ fn more_settings_reach_the_command_and_only_when_changed() {
 }
 
 /// Every setting is on screen once its section is opened.
-#[test]
-fn every_more_setting_is_drawn_open() {
+fn more_drawn(part: usize, of: usize) {
     use super::sheet_more::more_of;
     let mut d = Desk::new(samples());
     d.tall = 2400.0;
-    for w in Work::ALL {
-        d.ctx = egui::Context::default();
-        d.snap = Default::default();
+    for w in Work::ALL.into_iter().skip(part).step_by(of) {
         d.app.open_sheet(w, 0, path(&["T cells"]));
         for deep in [false, true] {
             let list = more_of(w, deep);
             if list.is_empty() || (deep && w != Work::TrainImages) {
                 continue;
             }
-            d.ctx = egui::Context::default();
-            d.snap = Default::default();
             let s = d.app.sheets.kept.get_mut(&w).unwrap();
             s.on.insert("more open");
             if deep {
@@ -672,4 +667,198 @@ fn every_more_setting_is_drawn_open() {
             }
         }
     }
+}
+
+/// Every command an agent has: a window with every option, or the place in the app where it is done.
+#[test]
+fn every_command_and_every_option_has_its_place_in_the_window() {
+    use super::sheet_full::{ELSEWHERE, FULL};
+    use super::sheet_more::OTHERWISE;
+    let mut missing = Vec::new();
+    for f in FULL {
+        let rows: Vec<&str> = (f.rows)().iter().map(|m| m.key).chain(f.then.iter().map(|t| t.1)).collect();
+        let takes = crate::assist::tools::options(f.tool);
+        for k in &takes {
+            if k != "overwrite" && !rows.contains(&k.as_str()) && !OTHERWISE.iter().any(|o| o.0 == f.tool && o.1 == k) {
+                missing.push(format!("{}: {k}", f.tool));
+            }
+        }
+        for k in rows.iter().chain(f.need) {
+            assert!(takes.iter().any(|o| o == k), "{} has no option {k}", f.tool);
+        }
+        assert!(FULL.iter().filter(|g| g.tool == f.tool).count() == 1 && !f.why.contains('_'), "{}", f.tool);
+    }
+    for t in crate::assist::tools::names() {
+        let sheet = Work::ALL.iter().any(|w| w.about().tool == t) || FULL.iter().any(|f| f.tool == t);
+        if !sheet && !ELSEWHERE.iter().any(|e| e.0 == t) {
+            missing.push(t);
+        }
+    }
+    assert!(missing.is_empty(), "only an agent can reach {missing:#?}");
+}
+
+/// Two groups that alphabetical order would turn round, facts about the samples, and a few cells in each window.
+fn told() -> App {
+    let mut a = samples();
+    let n = a.session.samples().len();
+    let put = |a: &mut App, c: &str, v: &dyn Fn(usize) -> String| {
+        let m = (0..n).map(|i| (a.session.sample(i).name.clone(), v(i))).collect();
+        a.session.about.push((c.to_string(), m));
+    };
+    put(&mut a, "donor", &|i| format!("{}", i % 2 + 1));
+    put(&mut a, "day", &|i| format!("{}", i / 2 * 7));
+    put(&mut a, "dose", &|i| format!("{}", [0.0, 1.0, 10.0, 100.0][i % 4]));
+    put(&mut a, "state", &|i| if i < n / 2 { "rested".into() } else { "active".into() });
+    a
+}
+
+#[test]
+fn what_is_written_about_the_samples_reaches_the_commands() {
+    let mut d = Desk::new(told());
+    let w = Work::full("check_robustness").unwrap();
+    d.app.open_sheet(w, 0, path(&["T cells"]));
+    d.frame();
+    let set = |d: &mut Desk, w: Work, k: &'static str, v: &str| {
+        d.app.sheets.kept.get_mut(&w).unwrap().extra.insert(k, j(v));
+    };
+    set(&mut d, w, "groups", r#"{"by":"state","on":["rested","active"]}"#);
+    set(&mut d, w, "subjects", r#"{"column":"donor"}"#);
+    let i = d.app.sheet_input(w, &d.app.sheets.kept[&w]).unwrap();
+    let g = i.get("groups").and_then(Json::as_arr).unwrap();
+    assert_eq!(g[0].get("name").and_then(Json::as_str), Some("rested"), "the first one ticked stays the reference");
+    assert_eq!(i.get("subjects").and_then(|s| s.get("1")).and_then(Json::as_str), Some("2"), "a donor's number is a name");
+    // and the command keeps that order
+    assert_eq!(d.app.parse_groups(&i, 2).unwrap()[0].0, "rested");
+    // doses are numbers, visits need both columns
+    let w = Work::full("fit_dose_response").unwrap();
+    d.app.open_sheet(w, 0, path(&["T cells"]));
+    set(&mut d, w, "doses", r#"{"column":"dose"}"#);
+    let i = d.app.sheet_input(w, &d.app.sheets.kept[&w]).unwrap();
+    assert_eq!(i.get("doses").and_then(|s| s.get("2")).and_then(Json::as_f64), Some(10.0));
+    set(&mut d, w, "doses", r#"{"column":"state"}"#);
+    assert!(d.app.sheet_input(w, &d.app.sheets.kept[&w]).unwrap_err().contains("numbers"));
+    // the table is kept with the workspace, draws, and can be filled from a file
+    let doc = d.app.session.to_workspace_json();
+    let mut back = samples();
+    back.session.apply_workspace_json(&doc).unwrap();
+    assert_eq!(back.session.about, d.app.session.about);
+    d.app.sheets.open = None;
+    d.app.about.open = true;
+    let seen = d.words();
+    assert!(seen.contains("About the samples") && seen.contains("From the file names"), "{seen}");
+    if let Some(p) = std::env::var_os("SF_SHEETS") {
+        d.picture(&std::path::PathBuf::from(p), "about");
+    }
+    let name = back.session.sample(1).name.clone();
+    assert!(back.facts_from_table(&format!("file,age\n{name},34\nother.fcs,2\n")).unwrap().contains("1 of"));
+    assert_eq!(back.fact(1, "age").as_deref(), Some("34"));
+}
+
+/// Every full window opens with its own fields on screen, all of them once the section is opened, and those that need
+/// nothing more give an answer without a command's name in it.
+fn full_drawn(part: usize, of: usize) {
+    use super::sheet_full::FULL;
+    let mut d = Desk::new(told());
+    d.tall = 2400.0;
+    for (i, f) in FULL.iter().enumerate().skip(part).step_by(of) {
+        let w = Work::Full(i);
+        d.app.open_sheet(w, 0, path(&["T cells"]));
+        d.app.sheets.kept.get_mut(&w).unwrap().on.insert("more open");
+        let seen = d.words();
+        assert!(seen.contains(f.title), "{}", f.tool);
+        let mut left: Vec<&str> = (f.rows)().iter().map(|m| m.label).filter(|l| !seen.contains(l)).collect();
+        if let Some(k) = super::sheet_full::decides(f.tool) {
+            // the others come with the choice they belong to
+            let picks = (f.rows)().into_iter().find(|m| m.key == k).map(|m| if let super::sheet_more::Kind::Pick(p) = m.kind { p } else { &[] }).unwrap();
+            for p in picks {
+                d.app.sheets.kept.get_mut(&w).unwrap().extra.insert(k, Json::Str(p.0.into()));
+                let seen = d.words();
+                left.retain(|l| !seen.contains(l));
+            }
+            d.app.sheets.kept.get_mut(&w).unwrap().extra.remove(k);
+            d.frame();
+        }
+        assert!(left.is_empty(), "{}: {left:?} not drawn", f.tool);
+        if let Some(p) = std::env::var_os("SF_SHEETS") {
+            d.picture(&std::path::PathBuf::from(p), &format!("full-{}", f.tool));
+        }
+        // what is still needed is said in the window's words
+        if let Err(e) = d.app.sheet_input(w, &d.app.sheets.kept[&w]) {
+            assert!(e.starts_with("Choose \""), "{}: {e}", f.tool);
+        }
+    }
+}
+
+#[test]
+fn the_full_windows_give_their_answers() {
+    let mut d = Desk::new(told());
+    let chan = super::discover_view::default_features(d.app.session.sample(0))[0].clone();
+    let c = chan.as_str();
+    let groups = r#"{"by":"state","on":["rested","active"]}"#;
+    let runs: Vec<(&str, Vec<(&'static str, String)>)> = vec![
+        ("compare_groups", vec![("groups", groups.into()), ("test", "\"parametric\"".into()), ("subjects", r#"{"column":"donor"}"#.into())]),
+        ("compare_samples", vec![]),
+        ("check_batches", vec![("batches", r#"{"by":"day","on":["0","7"]}"#.into())]),
+        ("run_longitudinal", vec![("timepoints", r#"{"subject":"donor","time":"day"}"#.into())]),
+        ("channel_summary", vec![("channels", format!("[\"{c}\"]"))]),
+        ("population_stats", vec![("populations", r#"[["T cells"]]"#.into()), ("metrics", r#"["count","median"]"#.into()), ("channels", format!("[\"{c}\"]"))]),
+        ("create_gate", vec![("type", "\"interval\"".into()), ("x_channel", format!("\"{c}\"")), ("x_min", "\"100\"".into()), ("x_max", "\"5000\"".into()), ("name", "\"by numbers\"".into())]),
+        ("create_boolean", vec![("expression", "\"not CD4+\"".into())]),
+        ("suggest_transform", vec![]),
+        ("run_qc", vec![("kinetic", "true".into()), ("method", "\"streamflow\"".into())]),
+        ("run_clustering", vec![("method", "\"kmeans\"".into()), ("k", "\"3\"".into()), ("events_per_sample", "300".into())]),
+        ("differential_state", vec![("groups", groups.into()), ("covariates", r#"["donor"]"#.into()), ("markers", format!("[\"{c}\"]"))]),
+        ("gate_from_cluster", vec![("cluster", "1".into())]),
+        ("describe_clusters", vec![]),
+    ];
+    for (tool, set) in runs {
+        let w = Work::full(tool).unwrap();
+        d.app.open_sheet(w, 0, path(&["T cells"]));
+        let s = d.app.sheets.kept.get_mut(&w).unwrap();
+        for (k, v) in set {
+            s.extra.insert(k, j(&v));
+        }
+        let t = d.good(w);
+        println!("== {tool}\n{t}\n");
+        match tool {
+            "run_clustering" => assert!(!d.app.sheets.kept[&w].on.contains("job") && t.contains("Cluster"), "{t}"),
+            "create_gate" => assert!(d.app.session.tree(0).find(&["T cells", "by numbers"]).is_some()),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn every_more_setting_is_drawn_open_1() {
+    more_drawn(0, 3);
+}
+
+#[test]
+fn every_more_setting_is_drawn_open_2() {
+    more_drawn(1, 3);
+}
+
+#[test]
+fn every_more_setting_is_drawn_open_3() {
+    more_drawn(2, 3);
+}
+
+#[test]
+fn every_full_window_opens_and_shows_every_setting_1() {
+    full_drawn(0, 4);
+}
+
+#[test]
+fn every_full_window_opens_and_shows_every_setting_2() {
+    full_drawn(1, 4);
+}
+
+#[test]
+fn every_full_window_opens_and_shows_every_setting_3() {
+    full_drawn(2, 4);
+}
+
+#[test]
+fn every_full_window_opens_and_shows_every_setting_4() {
+    full_drawn(3, 4);
 }

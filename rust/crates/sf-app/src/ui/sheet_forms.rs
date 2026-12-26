@@ -81,6 +81,12 @@ impl App {
         for (k, g) in s.groups.iter_mut().zip(&groups) {
             *k = g.clone();
         }
+        if let Work::Full(_) = w {
+            // two groups are there to be compared: start with them
+            for o in super::sheet_more::more_of(w, false).iter().filter(|o| o.key == "groups" && matches!(o.kind, super::sheet_more::Kind::Groups2) && groups.len() > 1) {
+                s.extra.insert(o.key, Json::obj().with("by", Json::Str(String::new())).with("on", strs(&groups[..2])));
+            }
+        }
         let nums: &[(&'static str, f64)] = match w {
             Work::Rare => &[("below", 1.0), ("least", 20.0), ("k", 20.0)],
             Work::Sorter => &[("gates", 4.0), ("beta", 1.0)],
@@ -155,10 +161,11 @@ impl App {
             Ok(strs(&s.groups))
         };
         let gated = || need(!s.pop.is_empty(), "Choose a gated population.");
-        if !matches!(w, Work::HowMany | Work::CheckCertificate | Work::Scales) {
+        if !w.works_empty() {
             need(!self.session.samples().is_empty(), "Load samples first.")?;
         }
         Ok(match w {
+            Work::Full(_) => o,
             Work::Formula => {
                 need(!s.t("expr").is_empty(), "Write a formula.")?;
                 need(!s.t("name").is_empty(), "Give the channel a name.")?;
@@ -384,8 +391,9 @@ impl App {
 
     fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
         ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(Vec2::new(92.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_width(92.0);
+            let wide = ui.data(|d| d.get_temp(egui::Id::new(super::sheet_more::LABEL_WIDTH))).unwrap_or(92.0f32);
+            ui.allocate_ui_with_layout(Vec2::new(wide, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_width(wide);
                 ui.label(RichText::new(label).color(theme::muted()));
             });
             add(ui);
@@ -425,7 +433,7 @@ impl App {
         }
     }
 
-    fn sheet_sample(&self, ui: &mut egui::Ui, id: &str, label: &str, cur: &mut usize) {
+    pub(super) fn sheet_sample(&self, ui: &mut egui::Ui, id: &str, label: &str, cur: &mut usize) {
         let names = theme::distinct_names(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
         Self::field(ui, label, |ui| {
             theme::combo(("sheet_si", id)).width(300.0).truncate().selected_text(names.get(*cur).cloned().unwrap_or_default()).show_ui(ui, |ui| {
@@ -437,7 +445,7 @@ impl App {
     }
 
     /// A population of a sample, each with its number of events.
-    fn sheet_pop(&mut self, ui: &mut egui::Ui, id: &str, label: &str, si: usize, cur: &mut Vec<String>) {
+    pub(super) fn sheet_pop(&mut self, ui: &mut egui::Ui, id: &str, label: &str, si: usize, cur: &mut Vec<String>) {
         let paths = self.paths_of(si);
         let n = self.count_at(si, cur);
         let shown = |p: &[String]| p.last().cloned().unwrap_or_else(|| "All Events".into());
@@ -636,6 +644,7 @@ impl App {
         let si = s.sample;
         let path = s.pop.clone();
         match w {
+            Work::Full(_) => {}
             Work::Formula => self.formula_form(ui, s),
             Work::ImageFeatures => {
                 self.sheet_pop(ui, "p", "Cells", si, &mut s.pop);
@@ -1156,6 +1165,13 @@ impl App {
                     }
                 }
             }
+            Work::Full(_) if s.on.contains("job") => {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(self.disc.job_label().or_else(|| self.disc.cmp.job_label()).unwrap_or_default());
+                if self.disc.is_busy() && ui.button("Stop").clicked() {
+                    self.disc_stop();
+                }
+            }
             Work::Scales => {
                 let ok = sf_core::scalerules::rules_from_json(&Json::Arr(s.rules.clone())).is_ok();
                 let go = |app: &mut App, action: &str, s: &mut Sheet| {
@@ -1265,6 +1281,7 @@ impl App {
                     }
                 });
             }
+            Work::Full(i) => row(ui, super::sheet_full::FULL[i].then),
             Work::NameCells => row(ui, &[("Make each type a population", "make_populations", "One undo step per sample")]),
             Work::Refine => row(ui, &[("Add the settled population", "make_population", "Beside the gate, which stays as drawn. One undo step per sample.")]),
             Work::MoveEdges => row(ui, &[("Move the gates", "apply", "The gate in each ticked sample gets these edges. One undo step per sample.")]),
