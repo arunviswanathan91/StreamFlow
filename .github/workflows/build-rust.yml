@@ -46,8 +46,7 @@ jobs:
           workspaces: rust
 
       - name: Test (whole workspace, release)
-        working-directory: rust
-        run: cargo test --workspace --release --locked
+        run: python rust/ci-test.py
 
       # build-release.sh remaps the runner's folder names out of the exe; the binary check below
       # fails if any are left
@@ -112,11 +111,13 @@ jobs:
         with:
           workspaces: rust
       - name: Test (whole workspace, release)
-        working-directory: rust
-        run: cargo test --workspace --release --locked
+        run: python3 rust/ci-test.py
       - name: App and disk image
+        # also after a failed test: the job fails all the same, and one push shows both
+        if: ${{ !cancelled() }}
         run: bash rust/package/mac.sh "$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' rust/Cargo.toml | head -1)" out
       - name: Copy the app from the disk image and start it
+        if: ${{ !cancelled() }}
         run: |
           hdiutil attach out/*.dmg -mountpoint /tmp/sfdmg -nobrowse
           cp -R /tmp/sfdmg/StreamFLOW.app /Applications/
@@ -152,11 +153,13 @@ jobs:
         with:
           workspaces: rust
       - name: Test (whole workspace, release)
-        working-directory: rust
-        run: cargo test --workspace --release --locked
+        run: python3 rust/ci-test.py
       - name: Packages
+        # also after a failed test: the job fails all the same, and one push shows both
+        if: ${{ !cancelled() }}
         run: bash rust/package/linux.sh "$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' rust/Cargo.toml | head -1)" out
       - name: Install the package and start it
+        if: ${{ !cancelled() }}
         run: |
           sudo apt-get install -y --no-install-recommends ./out/*.deb
           streamflow commands | head -3
