@@ -6,6 +6,7 @@
 //! are computed on the MARKER values, never on the 2-D coordinates (their distances are not metric).
 //! Everything here is plain data in / plain data out so it can run on a worker thread.
 
+use std::sync::Arc;
 use crate::sample::LoadedSample;
 use crate::session::Session;
 use sf_core::cluster::{flowsom, FlowSom, Scale, Scaler};
@@ -169,7 +170,7 @@ pub fn suggest_cofactor(samples: &[&LoadedSample], features: &[String]) -> Optio
     Some((c, format!("chosen for spectral data: 3 x the spread of the negative values ({:.0}, median over {} marker(s))", sf_core::stats::median(&spreads), spreads.len())))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EmbedRequest {
     pub samples: Vec<usize>,
     /// Population path to restrict to in every sample (empty = all events).
@@ -187,9 +188,10 @@ pub struct EmbedRequest {
 #[derive(Debug, Clone)]
 pub struct EmbedInput {
     /// `(sample index, row in that sample's file)` of every pooled event.
-    pub rows: Vec<(usize, u32)>,
-    /// Transformed marker values, `rows.len() x features.len()`.
-    pub feats: Vec<f64>,
+    pub rows: Arc<Vec<(usize, u32)>>,
+    /// Transformed marker values, `rows.len() x features.len()`. Shared, as `rows`: the map, its clusters, the list of
+    /// earlier maps and the running jobs all look at one copy.
+    pub feats: Arc<Vec<f64>>,
     pub request: EmbedRequest,
     pub notes: Vec<String>,
 }
@@ -211,7 +213,7 @@ impl EmbedInput {
 pub struct Embedding {
     pub input: EmbedInput,
     /// `n x 2`.
-    pub xy: Vec<f64>,
+    pub xy: Arc<Vec<f64>>,
     /// How faithfully the map keeps each event's neighbours ([`assess`]); `None` until assessed or when too few events.
     pub quality: Option<sf_core::embedmetrics::MapQuality>,
 }
@@ -220,7 +222,7 @@ impl Embedding {
     /// A map with its quality assessed (CPU-heavy; call from a worker thread).
     pub fn assessed(input: EmbedInput, xy: Vec<f64>) -> Embedding {
         let quality = assess(&input, &xy);
-        Embedding { input, xy, quality }
+        Embedding { input, xy: Arc::new(xy), quality }
     }
 }
 
@@ -327,7 +329,7 @@ pub fn build_input(session: &mut Session, req: &EmbedRequest) -> Result<EmbedInp
     if matches!(req.method, Method::Umap { .. } | Method::Densmap { .. } | Method::Trimap) && rows.len() > sf_core::nndescent::EXACT_UP_TO {
         notes.push(format!("the map's neighbour graph uses {} ({} events)", sf_core::nndescent::knn_method(rows.len()), rows.len()));
     }
-    Ok(EmbedInput { rows, feats, request: req.clone(), notes })
+    Ok(EmbedInput { rows: Arc::new(rows), feats: Arc::new(feats), request: req.clone(), notes })
 }
 
 /// Run the embedding (CPU-heavy; call from a worker thread). Returns `n x 2` coordinates.
@@ -424,6 +426,12 @@ pub fn attach_map(session: &mut Session, emb: &Embedding) -> Result<MapAttached,
                     session.clear_map(s); // this sample is not part of the new map
                 }
             }
+        }
+    }
+    if !unchanged {
+        // an earlier state of the gates holds shapes drawn on the old map: undo must not put them on this one
+        for s in 0..session.samples().len() {
+            session.forget_steps_on(s, crate::sample::MAP_PREFIX);
         }
     }
     let (mut done, mut first) = (0, None);
@@ -526,6 +534,10 @@ impl ClusterMethod {
     /// PhenoGraph and FlowGrid choose their own number of clusters (Bayesian uses k as a guide: up to 2k).
     pub fn uses_k(self) -> bool {
         !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid | ClusterMethod::Leiden | ClusterMethod::Hdbscan | ClusterMethod::XShift | ClusterMethod::FlowPeaks | ClusterMethod::ImmunoClust)
+    }
+    /// The method of that name, as [`ClusterMethod::label`] writes it.
+    pub fn from_label(l: &str) -> Option<ClusterMethod> {
+        ClusterMethod::ALL.into_iter().chain(ClusterMethod::AGENT_ONLY).find(|m| m.label() == l)
     }
     /// Methods agents can run (`run_clustering`) that the Dim. Reduction screen's list does not offer yet: their
     /// screen controls wait for an approved demo.
@@ -639,7 +651,7 @@ impl ClusterModel {
 #[derive(Debug, Clone)]
 pub struct ClusterResult {
     /// Per pooled event; `None` = unclustered (PhenoGraph's small clusters).
-    pub labels: Vec<Option<usize>>,
+    pub labels: Arc<Vec<Option<usize>>>,
     pub n_clusters: usize,
     pub counts: Vec<usize>,
     /// Per-cluster median of every marker in the TRANSFORMED (unscaled) space, `k x d`.
@@ -722,7 +734,7 @@ pub fn cluster_stability(input: &EmbedInput, res: &ClusterResult, runs: usize, f
         }
         pick.truncate(m);
         pick.sort_unstable();
-        let sub = EmbedInput { rows: pick.iter().map(|&i| input.rows[i]).collect(), feats: pick.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].iter().copied()).collect(), request: input.request.clone(), notes: vec![] };
+        let sub = EmbedInput { rows: Arc::new(pick.iter().map(|&i| input.rows[i]).collect()), feats: Arc::new(pick.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].iter().copied()).collect()), request: input.request.clone(), notes: vec![] };
         let mut req = res.request.clone();
         req.seed = seed.wrapping_add(1 + r as u64);
         let again = cluster(&sub, &req)?;
@@ -1024,7 +1036,7 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
     let flat: Vec<f64> = okf.iter().flat_map(|&i| input.feats[i * d..(i + 1) * d].to_vec()).collect();
     let medians = discovery::cluster_medians(&flat, okf.len(), d, &okl, k);
     let separation = separation(&x, d, &labels, k, 1500);
-    Ok(ClusterResult { labels, n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation, confidence, notes, request: req.clone(), pac })
+    Ok(ClusterResult { labels: Arc::new(labels), n_clusters: k, counts, medians, requested: req.method, actual: req.method, model, separation, confidence, notes, request: req.clone(), pac })
 }
 
 /// Whether immunoClust fits an asinh scale for a channel (fluorescence) or leaves it linear (scatter, time).
@@ -1651,12 +1663,12 @@ pub fn extend_map(session: &mut Session, emb: &Embedding, clus: Option<&ClusterR
     let placed = sf_core::umap::umap_transform(&emb.input.feats, n_ref, d, &emb.xy, &add.feats, add.n(), &params)?;
     let novel = placed.novelty.iter().filter(|&&v| v > 1.0).count();
     let mut input = emb.input.clone();
-    input.rows.extend_from_slice(&add.rows);
-    input.feats.extend_from_slice(&add.feats);
+    Arc::make_mut(&mut input.rows).extend_from_slice(&add.rows);
+    Arc::make_mut(&mut input.feats).extend_from_slice(&add.feats);
     input.request.samples.extend_from_slice(&new);
     input.notes.extend(add.notes.iter().map(|n| format!("added later: {n}")));
     let mut xy = emb.xy.clone();
-    xy.extend_from_slice(&placed.embedding);
+    Arc::make_mut(&mut xy).extend_from_slice(&placed.embedding);
     let out = Embedding { input, xy, quality: emb.quality.clone() };
     let mut clustered = None;
     let clus = match clus {
@@ -1672,7 +1684,7 @@ pub fn extend_map(session: &mut Session, emb: &Embedding, clus: Option<&ClusterR
                     *n += 1;
                 }
             }
-            c.labels.extend(labels);
+            Arc::make_mut(&mut c.labels).extend(labels);
             if let Some(conf) = c.confidence.as_mut() {
                 conf.extend(std::iter::repeat_n(f64::NAN, add.n()));
             }
@@ -1878,8 +1890,8 @@ mod tests {
             5.0, 0.0, 5.0, 0.2, // CD8 T
             0.0, 0.0, 0.0, 0.2, // nothing
         ];
-        let input = EmbedInput { rows: vec![], feats: vec![], request: req(vec![0], 10), notes: vec![] };
-        let res = ClusterResult { labels: vec![], n_clusters: 4, counts: vec![10; 4], medians, requested: ClusterMethod::KMeans, actual: ClusterMethod::KMeans, model: None, separation: 0.5, confidence: None, notes: vec![], request: ClusterRequest { method: ClusterMethod::KMeans, k: 4, scale: Scale::ZScore, seed: 1 }, pac: vec![] };
+        let input = EmbedInput { rows: Default::default(), feats: Default::default(), request: req(vec![0], 10), notes: vec![] };
+        let res = ClusterResult { labels: Default::default(), n_clusters: 4, counts: vec![10; 4], medians, requested: ClusterMethod::KMeans, actual: ClusterMethod::KMeans, model: None, separation: 0.5, confidence: None, notes: vec![], request: ClusterRequest { method: ClusterMethod::KMeans, k: 4, scale: Scale::ZScore, seed: 1 }, pac: vec![] };
         let rules = vec![Rule::new("CD4 T", &[("CD3", true), ("CD4", true)])];
         let names = name_clusters(&input, &res, NameMethod::ZScore, &BTreeMap::new(), &rules, &|c| Some(c.to_string()));
         assert!(names[0].starts_with("CD4 T ") && names[1].starts_with("CD4 T ") && names[0] != names[1], "{names:?}");
@@ -2003,7 +2015,7 @@ mod tests {
     #[test]
     fn stability_keeps_separated_clusters_and_dissolves_cuts_of_a_continuous_cloud() {
         let mut rng = sf_core::rng::Rng::new(11);
-        let mk = |pts: Vec<f64>| EmbedInput { rows: (0..pts.len() / 2).map(|i| (0usize, i as u32)).collect(), feats: pts, request: EmbedRequest { features: vec!["a".into(), "b".into()], ..req(vec![0], 3000) }, notes: vec![] };
+        let mk = |pts: Vec<f64>| EmbedInput { rows: Arc::new((0..pts.len() / 2).map(|i| (0usize, i as u32)).collect()), feats: Arc::new(pts), request: EmbedRequest { features: vec!["a".into(), "b".into()], ..req(vec![0], 3000) }, notes: vec![] };
         let gauss = |r: &mut sf_core::rng::Rng| { let (u, v) = (r.next_f64().max(1e-12), r.next_f64()); (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos() };
         let two: Vec<f64> = (0..3000).flat_map(|i| { let c = if i % 3 == 0 { 8.0 } else { 0.0 }; [c + gauss(&mut rng), c + gauss(&mut rng)] }).collect();
         let req = ClusterRequest { method: ClusterMethod::KMeans, k: 2, scale: Scale::None, seed: 1 };

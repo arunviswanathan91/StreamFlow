@@ -480,6 +480,13 @@ impl App {
         if del {
             if let Some(n) = selected_child {
                 self.gate_delete(w.sample, n);
+            } else if let Some((s, n)) = self.session.selected.filter(|&(s, n)| s == w.sample && n != GateTree::ROOT) {
+                // the population in the tree; not the one this graph shows, which a stray key must not take away
+                if n == w.node {
+                    self.status = format!("{} is what this graph shows. Delete it from its menu in the tree.", self.pop_name(s, n));
+                } else {
+                    self.gate_delete(s, n);
+                }
             }
         }
         // Ctrl+C / Ctrl+V reach egui as Copy / Paste events, not as keys. Copy takes the selected gate on this plot, or the
@@ -675,10 +682,11 @@ impl App {
                 for (chan, idx) in [(&w.x_chan, xi), (&w.y_chan, yi)] {
                     if idx.is_some() && !(chan == &w.y_chan && w.kind == PlotKind::Histogram) {
                         if let Ok(vals) = self.session.population_values(w.sample, w.node, chan) {
+                            let vals = stats::finite(&vals);
                             if !vals.is_empty() {
                                 rows.push((format!("{chan} median"), format!("{:.1}", stats::median(&vals))));
                                 rows.push((format!("{chan} mean"), format!("{:.1}", stats::mean(&vals))));
-                                rows.push((format!("{chan} CV %"), format!("{:.1}", stats::cv(&vals))));
+                                rows.push((format!("{chan} CV %"), if stats::mean(&vals) == 0.0 { "-".to_string() } else { format!("{:.1}", stats::cv(&vals)) }));
                                 if let Some(frac) = self.session.fraction_above_fmo(w.sample, w.node, chan) {
                                     rows.push((format!("{chan} ≥ FMO"), format!("{:.2} %", 100.0 * frac)));
                                 }
@@ -1040,6 +1048,9 @@ impl App {
             let tx = w.x_scale.build().map(|t| t.inverse(d.0)).unwrap_or(f64::NAN);
             let ty = w.y_scale.build().map(|t| t.inverse(d.1)).unwrap_or(f64::NAN);
             let text = if hist { format!("{}: {:.0}", w.x_chan, tx) } else { format!("{}: {:.0}    {}: {:.0}", w.x_chan, tx, w.y_chan, ty) };
+            // the axes carry the names already: only the numbers when the names would run into the axis title at the left
+            let wide = painter.layout_no_wrap(text.clone(), FontId::proportional(11.0), Color32::PLACEHOLDER).size().x;
+            let text = if hist || wide < plot.width() * 0.45 { text } else { format!("{tx:.0}, {ty:.0}") };
             painter.text(Pos2::new(plot.right() - 6.0, plot.top() + 4.0), Align2::RIGHT_TOP, text, FontId::proportional(11.0), Color32::from_gray(70));
             if w.tool == Tool::Quadrant {
                 let s = Stroke::new(1.2_f32, theme::accent());

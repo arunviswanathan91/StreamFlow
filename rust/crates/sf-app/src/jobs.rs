@@ -1,5 +1,7 @@
 //! Run heavy computations on a worker thread so the interface stays responsive. The UI polls each frame.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -7,8 +9,16 @@ pub struct Job<T> {
     pub label: String,
     rx: Receiver<Result<T, String>>,
     started: Instant,
+    /// Set when nobody waits for the result any more: the computation gives up at its next round.
+    stop: Arc<AtomicBool>,
     /// The agent step that started it (see [`with_origin`]); `None` when the user did.
     pub origin: Option<usize>,
+}
+
+impl<T> Drop for Job<T> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 thread_local! {
@@ -31,14 +41,16 @@ pub fn with_origin<R>(step: Option<usize>, f: impl FnOnce() -> R) -> R {
 /// Start `f` on a new thread. A panic in `f` is reported as an error, never as a hang.
 pub fn spawn<T: Send + 'static>(label: impl Into<String>, f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Job<T> {
     let (tx, rx) = channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
     std::thread::spawn(move || {
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sf_core::cancel::stoppable(flag, f))).unwrap_or_else(|p| {
             let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown panic".into());
             Err(format!("the computation crashed: {msg}"))
         });
         let _ = tx.send(out);
     });
-    Job { label: label.into(), rx, started: Instant::now(), origin: ORIGIN.with(|o| o.get()) }
+    Job { label: label.into(), rx, started: Instant::now(), stop, origin: ORIGIN.with(|o| o.get()) }
 }
 
 impl<T> Job<T> {

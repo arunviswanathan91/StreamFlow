@@ -72,6 +72,7 @@ mod rehearse_view;
 mod panel_view;
 mod batches_view;
 mod discover_view;
+mod discover_save;
 mod cluster_look;
 mod discover_panels;
 mod map_compare_view;
@@ -114,6 +115,7 @@ mod sheet;
 mod sheet_forms;
 mod sheet_full;
 mod sheet_more;
+mod tells;
 
 #[cfg(test)]
 mod tests;
@@ -170,7 +172,7 @@ impl Module {
             "Analyses",
             &[Module::CellCycle, Module::Proliferation, Module::Apoptosis, Module::StatsComparison, Module::Kinetic, Module::Assays, Module::Classifier, Module::CrossSample, Module::Longitudinal, Module::Scatter3d],
         ),
-        ("Output", &[Module::Export, Module::Layout, Module::Plugins, Module::AnalysisLog]),
+        ("Output", &[Module::Export, Module::Layout, Module::AnalysisLog]),
     ];
 
     pub fn label(self) -> &'static str {
@@ -297,6 +299,7 @@ pub struct App {
     pub(crate) range_dlg: Option<range_gate::Dlg>,
     /// The open sheet and the settings and answers of the others.
     pub(crate) sheets: sheet::State,
+    pub(crate) tells: tells::State,
     pub(crate) about: about_samples::State,
     /// The standard curves of the last bead array, one per analyte.
     pub(crate) bead_curves: Vec<BeadCurve>,
@@ -374,6 +377,7 @@ impl App {
             bool_dlg: boolean_view::State::default(),
             range_dlg: None,
             sheets: Default::default(),
+            tells: Default::default(),
             about: Default::default(),
             bead_curves: Vec::new(),
             img: image_wall::State::default(),
@@ -498,14 +502,14 @@ impl App {
         }
         self.status = if failed.is_empty() { format!("Loaded {ok} file(s).") } else { format!("Loaded {ok}; {} failed: {}", failed.len(), failed.join(" | ")) };
         if !repaired.is_empty() {
-            self.status.push_str(&format!(" Repaired on reading: {}; fcs_diagnostics says what.", repaired.join("; ")));
+            self.status.push_str(&format!(" Repaired on reading: {}; Samples ▸ FCS diagnostics says what.", repaired.join("; ")));
         }
     }
 
     /// Everything a workspace file holds: samples, gates, compensation, FMO levels and the layout.
     pub fn workspace_document(&mut self) -> Json {
         let journal = Json::Arr(self.journal.iter().map(|(t, m)| Json::Arr(vec![Json::Str(t.clone()), Json::Str(m.clone())])).collect());
-        self.workspace_content().with("journal", journal).with("agent_steps", self.steps_json())
+        self.workspace_content().with("journal", journal).with("agent_steps", self.steps_json()).with("open_graphs", self.open_graphs_json())
     }
 
     /// The workspace without its analysis log: what "unsaved changes" compares (saving is itself logged, so the log
@@ -526,7 +530,7 @@ impl App {
         if !named.is_empty() {
             doc = doc.with("layouts", crate::layout_doc::layouts_to_json(&named));
         }
-        doc
+        self.screens_json(doc)
     }
 
     /// Load the FCS files a workspace lists that are not loaded yet: from beside the workspace file (`base`), by
@@ -571,7 +575,7 @@ impl App {
                     }
                 }
                 None if !refused.is_empty() => notes.push(format!("{name}: not opened: {}", refused.join("; "))),
-                None => notes.push(format!("{name}: file not found{} — load it and open the workspace again to restore its gates", saved.map_or(String::new(), |p| format!(" at {}", p.display())))),
+                None => notes.push(format!("{name}: file not found{} — its gates are kept; open the file and they come back", saved.map_or(String::new(), |p| format!(" at {}", p.display())))),
             }
         }
         notes
@@ -590,6 +594,7 @@ impl App {
         let (named, bad) = crate::layout_doc::layouts_from_json(j.get("layouts"));
         self.lay.ed.named = named;
         notes.extend(bad);
+        notes.extend(self.read_screens(j));
         // the analysis log of the saved workspace (the methods text is built from it)
         if let Some(entries) = j.get("journal").and_then(Json::as_arr) {
             self.journal = entries
@@ -707,7 +712,48 @@ impl App {
         if let Some((rect, dest)) = req.and_then(|r| r.lock().ok().and_then(|mut g| g.take())) {
             self.begin_capture(rect, dest);
         }
+        self.late_keys(ctx);
         self.keep_place();
+    }
+
+    /// Whose last gating step Undo (or Redo) takes: the sample of the graph in front, or elsewhere the sample the
+    /// last step was made on. `None` on a screen that has nothing to do with gates.
+    pub(super) fn undo_sample(&self, redo: bool) -> Option<usize> {
+        if matches!(self.module, Module::PanelDesigner | Module::Layout) {
+            return None;
+        }
+        if self.module == Module::Workstation {
+            if let Some(w) = self.active_graph().and_then(|id| self.session.window(id)) {
+                return Some(w.sample);
+            }
+        }
+        let steps = (0..self.session.samples().len()).filter_map(|s| self.session.next_step(s, redo).map(|q| (q, s)));
+        // the newest step is undone first, and done again last
+        if redo { steps.min().map(|x| x.1) } else { steps.max().map(|x| x.1) }
+    }
+
+    /// Undo, redo and delete on the screens that did not take the keys themselves.
+    fn late_keys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() || self.layout_editor_active() {
+            return;
+        }
+        let (undo, redo, del) = ctx.input_mut(|i| {
+            let z = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+            let y = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+            (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z), y || z, i.key_pressed(egui::Key::Delete))
+        });
+        if undo || redo {
+            if matches!(self.module, Module::DimReduction | Module::Clustering) {
+                self.disc_undo(redo);
+            } else if let Some(s) = self.undo_sample(redo) {
+                if redo { self.do_redo(s) } else { self.do_undo(s) }
+            }
+        }
+        if del && self.module == Module::Workstation && self.active_graph().is_none() {
+            if let Some((s, n)) = self.session.selected.filter(|(_, n)| *n != sf_gating::GateTree::ROOT) {
+                self.gate_delete(s, n);
+            }
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -743,11 +789,11 @@ impl App {
                     let other = self.share_offer().filter(|_| undo.is_some());
                     let wide = |t: &str| ui.fonts(|f| f.layout_no_wrap(t.to_string(), eframe::egui::FontId::proportional(12.0), theme::text()).size().x);
                     let room = ui.available_width() - if bad || undo.is_some() { 70.0 } else { 0.0 } - other.as_ref().map_or(0.0, |t| wide(t) + 14.0);
-                    let text = RichText::new(&self.status).size(12.0);
+                    let text = RichText::new(theme::keys(&self.status)).size(12.0);
                     let text = if bad { text.color(theme::warn()).strong() } else { text };
                     ui.scope(|ui| {
                         ui.set_max_width(room.max(60.0));
-                        ui.add(egui::Label::new(text).truncate()).on_hover_text(&self.status);
+                        ui.add(egui::Label::new(text).truncate()).on_hover_text(theme::keys(&self.status));
                     });
                     if let Some(seq) = undo {
                         if ui.link(RichText::new("Undo").size(12.0)).on_hover_text("Take this change back, on every sample it touched").clicked() {

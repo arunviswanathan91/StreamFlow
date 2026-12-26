@@ -48,7 +48,7 @@ pub struct State {
     spent: Duration,
 }
 
-fn shape_of(values: &mut dyn Iterator<Item = f64>) -> Option<Shape> {
+pub(super) fn shape_of(values: &mut dyn Iterator<Item = f64>) -> Option<Shape> {
     let v: Vec<f64> = values.filter(|v| v.is_finite()).collect();
     if v.len() < 20 {
         return None;
@@ -134,13 +134,13 @@ pub(super) fn count_of(k: usize, one: &str, many: &str) -> String {
 }
 
 impl App {
-    fn sample_stamp(&self, s: usize) -> (u64, usize, usize) {
+    pub(super) fn sample_stamp(&self, s: usize) -> (u64, usize, usize) {
         let e = &self.session.sample(s).events;
         (self.session.version(s), e.as_ptr() as usize, e.len())
     }
 
     /// Whether this frame may still work something out; if not, another frame is asked for.
-    fn may_look(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn may_look(&mut self, ctx: &egui::Context) -> bool {
         let pass = ctx.cumulative_pass_nr();
         if self.ws.glance.pass != pass {
             (self.ws.glance.pass, self.ws.glance.spent) = (pass, Duration::ZERO);
@@ -150,6 +150,11 @@ impl App {
             ctx.request_repaint();
         }
         free
+    }
+
+    /// Time spent on a picture counts against this frame.
+    pub(super) fn looked(&mut self, started: Instant) {
+        self.ws.glance.spent += started.elapsed();
     }
 
     /// A channel's curve in each of these samples, inside a population. Those not ready yet are left out.
@@ -188,7 +193,7 @@ impl App {
 
     // ---- markers ---------------------------------------------------------------------------------------
 
-    fn ticked_samples(&self) -> Vec<usize> {
+    pub(super) fn ticked_samples(&self) -> Vec<usize> {
         (0..self.session.samples().len()).filter(|&i| self.disc.sel.get(i).copied().unwrap_or(false)).collect()
     }
 
@@ -273,7 +278,7 @@ impl App {
 
     /// A population's % of its parent in one sample: the number, and whether it is the one of now (the last known is
     /// shown fainter until the new one is ready). `None`: not worked out yet, or this sample has no such population.
-    fn share_in(&mut self, ctx: &egui::Context, s: usize, path: &[String]) -> Option<(f64, bool)> {
+    pub(super) fn share_in(&mut self, ctx: &egui::Context, s: usize, path: &[String]) -> Option<(f64, bool)> {
         let of = self.sample_stamp(s);
         let key = (s, path.to_vec());
         let old = self.ws.glance.shares.get(&key).map(|k| (k.of == of, k.it));

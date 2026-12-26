@@ -94,24 +94,23 @@ impl App {
                 cands.into_iter().step_by(step).collect()
             }
         };
-        let gated_samples: Vec<LoadedSample> = samples.iter().map(|&i| self.gated_copy(i, input).map(|g| g.unwrap_or_else(|| self.session.sample(i).clone()))).collect::<R<_>>()?;
+        // only a gated sample is a copy; a whole one is read where it is
+        let gated_samples: Vec<(usize, Option<LoadedSample>)> = samples.iter().map(|&i| Ok((i, self.gated_copy(i, input)?))).collect::<R<_>>()?;
         let unst = self.unstained_for(input, first)?;
         let mut checks: Vec<ControlCheck> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         for (si, det) in &controls {
-            let s = match self.gated_copy(*si, input)? {
-                Some(g) => g,
-                None => self.session.sample(*si).clone(),
-            };
+            let gated = self.gated_copy(*si, input)?;
+            let s = gated.as_ref().unwrap_or(self.session.sample(*si));
             let dets: Vec<String> = match &matrix {
                 Some(m) if m.detectors.contains(det) && m.detectors.iter().all(|d| s.channel_index(d).is_some()) => m.detectors.clone(),
                 _ => super::comp_view::fluor_detectors(s.base_channels()),
             };
             let m_here = matrix.as_ref().filter(|m| m.detectors == dets);
             let cut = unst.as_ref().and_then(|(_, u)| unstained_cut(u, det));
-            let refs: Vec<&LoadedSample> = gated_samples.iter().filter(|g| g.channel_index(det).is_some()).collect();
+            let refs: Vec<&LoadedSample> = gated_samples.iter().map(|(i, g)| g.as_ref().unwrap_or(self.session.sample(*i))).filter(|g| g.channel_index(det).is_some()).collect();
             let top = sample_top(&refs, det);
-            match check_control(*si, &s, det, &dets, m_here, cut, top, &opts) {
+            match check_control(*si, s, det, &dets, m_here, cut, top, &opts) {
                 Ok(mut c) => {
                     if let Some(m) = m_here {
                         c.notes = matrix_notes(&c, &m.source);
@@ -130,7 +129,7 @@ impl App {
         if let Some(m) = &matrix {
             let pairs: Vec<(String, String)> = checks.iter().flat_map(|c| m.detectors.iter().filter(|d| **d != c.detector).map(|d| (c.detector.clone(), d.clone())).collect::<Vec<_>>()).filter(|(a, _)| m.detectors.contains(a)).collect();
             for (k, &si) in samples.iter().enumerate() {
-                let g = &gated_samples[k];
+                let g = gated_samples[k].1.as_ref().unwrap_or(self.session.sample(si));
                 if !m.detectors.iter().all(|d| g.channel_index(d).is_some()) {
                     sample_lines.push(format!("  sample {si} ({}): not checked (it lacks some of the matrix's detectors)", g.name));
                     continue;
@@ -273,13 +272,14 @@ impl App {
         let unst = self.unstained_for(input, controls.first().map_or(0, |c| c.0)).ok().flatten();
         let mut out = Vec::new();
         for (si, det) in controls {
-            let Ok(s) = self.gated_copy(*si, input).map(|g| g.unwrap_or_else(|| self.session.sample(*si).clone())) else { continue };
+            let Ok(gated) = self.gated_copy(*si, input) else { continue };
+            let s = gated.as_ref().unwrap_or(self.session.sample(*si));
             let dets: Vec<String> = match matrix {
                 Some(m) if m.detectors.contains(det) && m.detectors.iter().all(|d| s.channel_index(d).is_some()) => m.detectors.clone(),
                 _ => super::comp_view::fluor_detectors(s.base_channels()),
             };
             let cut = unst.as_ref().and_then(|(_, u)| unstained_cut(u, det));
-            if let Ok(c) = check_control(*si, &s, det, &dets, None, cut, None, &Opts::default()) {
+            if let Ok(c) = check_control(*si, s, det, &dets, None, cut, None, &Opts::default()) {
                 if c.verdict != Verdict::Ok {
                     out.push(format!("sample {si} ({}) for {}: {} - {}", c.name, short(det), c.verdict.label(), c.reasons.first().map(|r| r.split(". ").next().unwrap_or(r).to_string()).unwrap_or_default()));
                 }

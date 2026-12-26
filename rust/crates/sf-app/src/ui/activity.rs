@@ -27,6 +27,11 @@ pub struct State {
     pub shown: Option<String>,
 }
 
+/// Whether what a piece of work left in the status line says that it did not succeed.
+fn reads_as_failure(status: &str) -> bool {
+    ["Could not", "Cannot", "Not "].iter().any(|w| status.starts_with(w)) || status.contains("could not be")
+}
+
 impl App {
     /// Run `work` on the next-but-one frame with `label` showing as the activity. Only one at a time: a second
     /// request while one is waiting replaces nothing and is ignored (the button that issued it is still busy).
@@ -84,7 +89,8 @@ impl App {
                 (p.work)(self);
                 // slow work on the interface thread is a job too: the Jobs tab lists it with its time
                 let st = self.status.clone();
-                self.record_job(&p.label, p.since.elapsed().as_secs_f32(), p.by, &st, true, None, None);
+                let ok = !self.status_is_problem() && !reads_as_failure(&st);
+                self.record_job(&p.label, p.since.elapsed().as_secs_f32(), p.by, &st, ok, None, None);
             }
         }
     }

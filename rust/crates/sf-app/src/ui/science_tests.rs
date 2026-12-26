@@ -142,8 +142,8 @@ fn pooling_again_drops_the_old_map_so_exports_and_colours_never_mix_events() {
     // a map and clusters of different events (as before the fix) are refused, never indexed out of bounds
     let input = app.disc.input.clone().unwrap();
     let mut short = input.clone();
-    short.rows.truncate(10);
-    app.disc.emb = Some(crate::embed::Embedding { input: short, xy: vec![0.0; 20], quality: None });
+    std::sync::Arc::make_mut(&mut short.rows).truncate(10);
+    app.disc.emb = Some(crate::embed::Embedding { input: short, xy: vec![0.0; 20].into(), quality: None });
     let e = app.run_tool("export_map", &j(&format!(r#"{{"path":{}}}"#, Json::Str(path.display().to_string()).write())));
     assert!(e.is_error && e.text.contains("other pooled events"), "{}", e.text);
     let v = app.run_tool("view_map", &j(r#"{"color_by":"cluster"}"#));

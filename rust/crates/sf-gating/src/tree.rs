@@ -41,7 +41,7 @@ impl BoolExpr {
         }
     }
 
-    fn refs(&self, out: &mut Vec<NodeId>) {
+    pub fn refs(&self, out: &mut Vec<NodeId>) {
         match self {
             BoolExpr::Ref(id) => out.push(*id),
             BoolExpr::Not(e) => e.refs(out),

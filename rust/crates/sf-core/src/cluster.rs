@@ -224,6 +224,7 @@ fn consensus_from(full: &[f64], n: usize, k: usize, reps: usize, p_item: f64, se
     let m = ((n as f64 * p_item).round() as usize).clamp(k.max(2), n);
     let (mut together, mut both) = (vec![0u32; n * n], vec![0u32; n * n]);
     for _ in 0..reps {
+        crate::cancel::here();
         let idx = rng.choose_sorted(n, m);
         let mut sub = vec![0.0; m * m];
         for (a, &i) in idx.iter().enumerate() {
@@ -417,10 +418,14 @@ impl Som {
         let mut order: Vec<usize> = (0..n).collect();
         let mut step = 0.0f64;
         for _ in 0..rlen {
+            crate::cancel::here();
             for i in (1..n).rev() {
                 order.swap(i, rng.below(i + 1)); // Fisher-Yates
             }
             for &e in &order {
+                if step as usize % 1024 == 0 {
+                    crate::cancel::here();
+                }
                 let frac = step / total;
                 step += 1.0;
                 let alpha = a0 + (a1 - a0) * frac;

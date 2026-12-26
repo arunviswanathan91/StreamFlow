@@ -436,6 +436,7 @@ pub fn tsne(data: &[f64], n: usize, d: usize, params: &TsneParams) -> Result<Tsn
     let mut kl_recent: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
     let mut iters = params.n_iter;
     for it in 0..params.n_iter {
+        crate::cancel::here();
         let early = it < ee_end;
         let exag = if early { params.exaggeration } else { 1.0 };
         let lr = params.learning_rate.unwrap_or(n as f64 / exag) / 4.0;

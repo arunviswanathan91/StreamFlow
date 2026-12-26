@@ -72,6 +72,7 @@ fn lloyd(data: &[f64], n: usize, d: usize, k: usize, max_iter: usize, rng: &mut 
     }
     let mut labels = vec![usize::MAX; n];
     for _ in 0..max_iter.max(1) {
+        crate::cancel::here();
         let mut changed = false;
         for i in 0..n {
             let (mut bl, mut bd) = (0usize, f64::INFINITY);

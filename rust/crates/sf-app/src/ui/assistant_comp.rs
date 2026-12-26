@@ -357,6 +357,7 @@ impl App {
         let median_of = |app: &mut Self, si: usize, ch: &str| -> R<f64> {
             let node = if refs.is_empty() { GateTree::ROOT } else { app.session.tree(si).find(&refs).ok_or(format!("sample {si} has no population {}", path.join(" ▸ ")))? };
             let v = app.session.population_values(si, node, ch)?;
+            let v = sf_core::stats::finite(&v);
             if v.is_empty() {
                 return Err(format!("sample {si}: the population is empty"));
             }
@@ -609,15 +610,10 @@ impl App {
     }
 
     fn apply_matrix(&mut self, m: &CompInfo, samples: &[usize], mode: Mode) -> String {
-        let mut failed = Vec::new();
-        for &i in samples {
-            if let Err(e) = self.session.set_compensation(i, m, mode) {
-                failed.push(format!("{}: {e}", self.session.sample(i).name));
-            }
-        }
+        let failed = self.session.compensate(samples, m, mode);
         self.comp.matrix = Some(m.clone());
         let ok = samples.len() - failed.len();
-        self.status = format!("AI agent applied a {0}×{0} compensation matrix to {ok} sample(s). Ctrl+Z does not undo compensation; apply another matrix or remove it.", m.detectors.len());
+        self.status = format!("AI agent applied a {0}×{0} compensation matrix to {ok} sample(s). Ctrl+Z takes it back.", m.detectors.len());
         format!("Applied to {ok} sample(s){}.", if failed.is_empty() { String::new() } else { format!("; not applied to {}", failed.join("; ")) })
     }
 
@@ -634,16 +630,19 @@ impl App {
             }
             "embedded" => {
                 let (mut ok, mut failed) = (0, Vec::new());
+                self.session.begin_step();
                 for &i in &samples {
                     match self.session.sample(i).embedded_spillover() {
-                        Some(Ok(m)) => match self.session.set_compensation(i, &m, mode) {
-                            Ok(()) => ok += 1,
-                            Err(e) => failed.push(format!("{}: {e}", self.session.sample(i).name)),
-                        },
+                        Some(Ok(m)) => {
+                            let e = self.session.compensate(&[i], &m, mode);
+                            ok += e.is_empty() as usize;
+                            failed.extend(e);
+                        }
                         Some(Err(e)) => failed.push(format!("{}: {e}", self.session.sample(i).name)),
                         None => failed.push(format!("{}: no matrix in the file", self.session.sample(i).name)),
                     }
                 }
+                self.session.close_step();
                 self.status = format!("AI agent applied each file's own matrix to {ok} sample(s).");
                 Ok(format!("Applied each file's own matrix to {ok} sample(s){}.", if failed.is_empty() { String::new() } else { format!("; not to {}", failed.join("; ")) }))
             }
@@ -714,13 +713,8 @@ impl App {
 
     fn c_remove(&mut self, input: &Json) -> R<String> {
         let samples = samples_arg(self, input)?;
-        let mut n = 0;
-        for &i in &samples {
-            if self.session.sample(i).comp.is_some() {
-                self.session.clear_compensation(i);
-                n += 1;
-            }
-        }
+        let n = samples.iter().filter(|&&i| self.session.sample(i).comp.is_some()).count();
+        self.session.uncompensate(&samples);
         self.status = format!("AI agent removed compensation from {n} sample(s).");
         Ok(format!("Removed compensation from {n} sample(s)."))
     }

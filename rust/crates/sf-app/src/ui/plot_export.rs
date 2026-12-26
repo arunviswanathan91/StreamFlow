@@ -154,13 +154,12 @@ impl Settings {
     }
 }
 
-/// Where the preference is kept: the STREAMFLOW_EXPORT_PREFS file if set, else APPDATA/StreamFLOW (or ~/.config/streamflow).
+/// Where the preference is kept: the STREAMFLOW_EXPORT_PREFS file if set, else the settings folder ([`crate::assist::user_dir`]).
 pub fn prefs_path() -> Option<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("STREAMFLOW_EXPORT_PREFS") {
         return Some(p.into());
     }
-    let base = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("StreamFLOW")).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config").join("streamflow")))?;
-    Some(base.join("export_defaults.json"))
+    Some(crate::assist::user_dir()?.join("export_defaults.json"))
 }
 
 pub const MIN_PT: f32 = 72.0;

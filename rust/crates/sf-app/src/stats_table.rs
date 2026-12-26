@@ -220,6 +220,8 @@ pub fn pop_label(path: &[String]) -> String {
 /// channel or no events); `parent_count` is `None` for the root, whose parent is all events. Undefined (empty
 /// population, no usable value) is `None`, never zero. All the maths is in `Stats`.
 pub fn apply_metric(m: Metric, values: &[f64], count: usize, parent_count: Option<usize>, total: usize) -> Option<f64> {
+    // events without a value do not count: a median over them would be too high, a mean no number at all
+    let values = &*stats::finite(values);
     let have = !values.is_empty();
     let v = match m {
         Metric::Count => Some(count as f64),
@@ -237,8 +239,9 @@ pub fn apply_metric(m: Metric, values: &[f64], count: usize, parent_count: Optio
         }
         Metric::Mode => Some(stats::mode(values)),
         Metric::Sd => Some(stats::sd(values)),
-        Metric::Cv => Some(stats::cv(values)),
-        Metric::RobustCv => Some(stats::rcv(values)),
+        // around zero a CV has no meaning: blank, not 0
+        Metric::Cv => (stats::mean(values) != 0.0).then(|| stats::cv(values)),
+        Metric::RobustCv => (stats::median(values) != 0.0).then(|| stats::rcv(values)),
         Metric::Mad => Some(stats::mad(values)),
         Metric::Min => Some(stats::min(values)),
         Metric::Max => Some(stats::max(values)),
@@ -314,15 +317,20 @@ pub fn compute_ext(session: &mut Session, samples: &[usize], metrics: &[Metric],
                     Metric::Correlation => match (vs_col, &rows_of[node]) {
                         (Some(vc), Some(r)) if !values.is_empty() => {
                             let ys: Vec<f64> = r.iter().map(|&i| s.events[i * d + vc] as f64).collect();
-                            Some(stats::correlation(&values, &ys)).filter(|x| x.is_finite())
+                            let (a, b): (Vec<f64>, Vec<f64>) = values.iter().zip(&ys).filter(|(a, b)| a.is_finite() && b.is_finite()).map(|(a, b)| (*a, *b)).unzip();
+                            (a.len() > 1).then(|| stats::correlation(&a, &b)).filter(|x| x.is_finite())
                         }
                         _ => None,
                     },
                     m => apply_metric(*m, &values, counts[node], parents[k].map(|p| counts[p]), total),
                 })
                 .collect();
-            if metrics.contains(&Metric::GeoMean) && !values.is_empty() {
-                let g = stats::geo_mean(&values);
+            let real = stats::finite(&values);
+            if real.len() < values.len() {
+                notes.push(format!("{sname} / {}: {} of {} events have no value in {} and were left out", pop_label(&path), values.len() - real.len(), values.len(), channel.unwrap_or("the channel")));
+            }
+            if metrics.contains(&Metric::GeoMean) && !real.is_empty() {
+                let g = stats::geo_mean(&real);
                 if g.excluded > 0 {
                     notes.push(format!("{sname} / {}: geometric mean ignored {} of {} events with value <= 0", pop_label(&path), g.excluded, g.total));
                 }
@@ -478,6 +486,18 @@ mod tests {
         }
         s.commit_shape(w, &Shape::Rect { x0: 5.0, x1: 10.0, y0: -1.0, y1: 5.0 }, "High").unwrap();
         (s, i)
+    }
+
+    #[test]
+    fn events_without_a_value_are_left_out_and_a_cv_around_zero_is_blank() {
+        let of = |m: Metric, v: &[f64]| apply_metric(m, v, v.len(), None, v.len());
+        let v = [f64::NAN, 1.0, 2.0, 3.0, f64::INFINITY];
+        assert_eq!(of(Metric::Median, &v), Some(2.0));
+        assert_eq!(of(Metric::Mean, &v), Some(2.0));
+        assert_eq!(of(Metric::Mean, &[f64::NAN]), None);
+        assert_eq!(of(Metric::Cv, &[-1.0, 1.0]), None);
+        assert_eq!(of(Metric::RobustCv, &[-1.0, 0.0, 1.0]), None);
+        assert!(of(Metric::Cv, &[1.0, 3.0]).unwrap() > 0.0);
     }
 
     fn val(t: &Table, pop: &str, m: Metric) -> Option<f64> {

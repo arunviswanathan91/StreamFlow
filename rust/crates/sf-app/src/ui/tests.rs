@@ -102,7 +102,7 @@ fn every_module_renders_with_and_without_data() {
     // each module has a unique label and icon-bearing nav entry
     let all: Vec<Module> = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied()).collect();
     let labels: std::collections::HashSet<&str> = all.iter().map(|m| m.label()).collect();
-    assert_eq!((all.len(), labels.len()), (22, 22));
+    assert_eq!((all.len(), labels.len()), (21, 21));
 }
 
 #[test]
@@ -1517,6 +1517,38 @@ fn two_sample_app() -> App {
 }
 
 #[test]
+fn files_dropped_on_the_window_are_opened() {
+    use super::workspace_file::Pending;
+    let dir = std::env::temp_dir().join(format!("sf-drop-{}", crate::assist::bridge::new_token()));
+    std::fs::create_dir_all(dir.join("inner")).unwrap();
+    std::fs::write(dir.join("inner").join("b.csv"), "A,B\n1,2\n3,4\n").unwrap();
+    std::fs::write(dir.join("c.csv"), "A,B\n5,6\n7,8\n").unwrap();
+    let ctx = egui::Context::default();
+    let drop = |app: &mut App, p: std::path::PathBuf| {
+        let input = egui::RawInput { dropped_files: vec![egui::DroppedFile { path: Some(p), ..Default::default() }], ..Default::default() };
+        let _ = ctx.run(input, |ctx| app.show(ctx));
+        for _ in 0..5 {
+            let _ = ctx.run(Default::default(), |ctx| app.show(ctx));
+        }
+    };
+    let mut app = App::new();
+    drop(&mut app, dir.join("inner").join("b.csv"));
+    assert_eq!(app.session.samples().len(), 1, "{}", app.status);
+    let saved = dir.join("one.sfw");
+    app.write_workspace(&saved).unwrap();
+    // a workspace dropped over unsaved work asks first, and nothing is lost meanwhile
+    drop(&mut app, dir.join("c.csv"));
+    assert_eq!(app.session.samples().len(), 2);
+    drop(&mut app, saved.clone());
+    assert_eq!((app.file.pending, app.session.samples().len()), (Some(Pending::Open), 2));
+    // over an empty window it opens at once
+    let mut app = App::new();
+    drop(&mut app, saved);
+    assert_eq!(app.session.samples().len(), 1, "{}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn unsaved_work_is_never_lost_silently() {
     use super::workspace_file::Pending;
     let ctx = egui::Context::default();
@@ -1551,7 +1583,7 @@ fn unsaved_work_is_never_lost_silently() {
     assert!(cmds.contains(&egui::ViewportCommand::CancelClose), "{cmds:?}");
 
     // the recovery copy is written when it is due and there are unsaved changes, beside the workspace file
-    let rec = super::workspace_file::recovery_path(Some(&path));
+    let rec = super::workspace_file::recovery_path(&path);
     let _ = std::fs::remove_file(&rec);
     app.autosave_tick(super::workspace_file::AUTOSAVE_MINUTES * 60.0 + 1.0);
     assert!(rec.is_file(), "recovery copy at {}", rec.display());
@@ -3912,9 +3944,9 @@ fn measure_what_the_cross_entropy_test_detects() {
             for g in 0..2 {
                 let idx: Vec<usize> = (0..emb.input.n()).filter(|&i| labels.label[i] == Some(g)).collect();
                 let d = emb.input.d();
-                let sub = embed::EmbedInput { rows: idx.iter().map(|&i| emb.input.rows[i]).collect(), feats: idx.iter().flat_map(|&i| emb.input.feats[i * d..(i + 1) * d].iter().copied()).collect(), request: emb.input.request.clone(), notes: vec![] };
+                let sub = embed::EmbedInput { rows: idx.iter().map(|&i| emb.input.rows[i]).collect::<Vec<_>>().into(), feats: idx.iter().flat_map(|&i| emb.input.feats[i * d..(i + 1) * d].iter().copied()).collect::<Vec<_>>().into(), request: emb.input.request.clone(), notes: vec![] };
                 let xy = embed::run_embedding(&sub).unwrap();
-                per_group.push(crate::map_compare::point_cross_entropy(&embed::Embedding { input: sub, xy, quality: None }).unwrap().ce);
+                per_group.push(crate::map_compare::point_cross_entropy(&embed::Embedding { input: sub, xy: xy.into(), quality: None }).unwrap().ce);
             }
             let ks = sf_core::crossentropy::ks_two_sample(&per_group[0], &per_group[1]).unwrap();
             eprintln!("        separate maps per group: D {:.3} p {:.2e}", ks.d, ks.p);
@@ -5003,12 +5035,14 @@ fn a_script_runs_commands_headless_and_saves_a_workspace_the_window_can_open() {
 fn an_agent_cannot_open_another_workspace_over_unsaved_work() {
     let mut app = app_with_sample();
     app.run_tool("create_gate", &j(r#"{"parent":[],"name":"Cells","type":"interval","x_channel":"FSC-A","x_min":0,"x_max":100000}"#));
-    let r = app.run_tool("open_workspace", &j(r#"{"path":"C:/nowhere/x.sfw"}"#));
+    // full paths on every system
+    let nowhere = |f: &str| sf_core::json::Json::Str(std::env::temp_dir().join("sf-nowhere").join(f).display().to_string()).write();
+    let r = app.run_tool("open_workspace", &j(&format!(r#"{{"path":{}}}"#, nowhere("x.sfw"))));
     assert!(r.is_error && r.text.contains("unsaved changes"), "{}", r.text);
     let r = app.run_tool("save_workspace", &j("{}"));
     assert!(r.is_error && r.text.contains("never been saved"), "{}", r.text);
-    let r = app.run_tool("open_files", &j(r#"{"paths":["C:/nowhere/a.fcs"]}"#));
-    assert!(r.is_error && r.text.contains("no such file"));
+    let r = app.run_tool("open_files", &j(&format!(r#"{{"paths":[{}]}}"#, nowhere("a.fcs"))));
+    assert!(r.is_error && r.text.contains("no such file"), "{}", r.text);
 }
 
 /// Two single-stain controls and a stained sample with known spillover: FITC puts 15 % into PE, PE 4 % into FITC.
@@ -5521,6 +5555,23 @@ fn the_count_inside_a_gate_shows_while_it_is_being_drawn() {
     pointer(&mut app, &ctx, vec![button(mid, false)]);
     settle(&mut app, &ctx);
     assert!(app.live_count(w, &app.session.window(w).unwrap().clone()).is_none(), "nothing being drawn, no count");
+}
+
+#[test]
+fn the_bisector_works_on_a_histogram_too() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let (w, _) = ready_tab(&mut app, &ctx);
+    app.session.window_mut(w).unwrap().kind = crate::density::PlotKind::Histogram;
+    settle(&mut app, &ctx);
+    let plot = app.ws.graphs[&w].plot_rect.expect("plot drawn");
+    app.session.window_mut(w).unwrap().tool = Tool::Bisector;
+    let at = plot.center();
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    pointer(&mut app, &ctx, vec![button(at, true)]);
+    pointer(&mut app, &ctx, vec![button(at, false)]);
+    settle(&mut app, &ctx);
+    assert_eq!(children(&app).len(), 2, "status: {}", app.status);
 }
 
 #[test]
@@ -7039,7 +7090,7 @@ fn an_agent_adds_a_sample_to_a_finished_map_and_hears_when_it_holds_new_cells() 
     run(&mut app, "run_clustering", r#"{"method":"kmeans","k":2,"seed":3}"#);
     run(&mut app, "wait_for_job", "{}");
     run(&mut app, "map_to_gating", "{}");
-    let before: Vec<f64> = app.disc.emb.as_ref().unwrap().xy.clone();
+    let before: Vec<f64> = app.disc.emb.as_ref().unwrap().xy.to_vec();
     let add = run(&mut app, "add_to_map", r#"{"samples":[2]}"#);
     assert!(add.text.contains("Placed 300 events of 1 sample(s)") && add.text.contains("now holds 900 events"), "{}", add.text);
     assert!(add.text.contains("That is a lot"), "a third of c is new: {}", add.text);
@@ -7751,7 +7802,8 @@ fn a_workspace_finds_its_files_one_folder_down() {
     let elsewhere = std::env::temp_dir().join(format!("sf-wsp-other-{}", crate::assist::bridge::new_token()));
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::fs::copy(sub.join("x1.fcs"), elsewhere.join("x2.fcs")).unwrap();
-    let uri = format!("file:/{}", elsewhere.join("x2.fcs").display().to_string().replace('\\', "/").replace(' ', "%20"));
+    // "file:/C:/..." on Windows, "file:/Users/..." elsewhere: one slash, or the first folder would read as a server
+    let uri = format!("file:/{}", elsewhere.join("x2.fcs").display().to_string().replace('\\', "/").replace(' ', "%20").trim_start_matches('/'));
     let ws2 = format!(r#"<Workspace><SampleList><Sample><DataSet uri="{uri}"/><SampleNode name="x2.fcs" count="200"/></Sample></SampleList></Workspace>"#);
     let mut s3 = crate::session::Session::new();
     let rep3 = s3.import_wsp(&ws2, &root).unwrap();
@@ -10886,6 +10938,7 @@ fn quick_nudges_are_one_undo_step_that_names_itself_and_an_open_end_stays() {
 
 /// Whole-window pictures of any files, off screen, so they never touch an open StreamFLOW or its saved state. SF_PIC
 /// names a JSON file: {"out": folder, "files": [..], "steps": [..]}, each step one of {"tool": name, "args": {..}},
+/// {"point" or "click": word on the window}, {"at": [graph, x, y]}, {"hold": "Space", "C", "X", "U", "Shift" or ""}, {"select": [path]},
 /// {"module": label}, {"open": [population path], "sample": n}, {"clean": method}, {"run": "cross" or "statistics"}, {"wall": [x, y], "pick": event}, {"docks": [left, right]} or
 /// {"save": name} (written light and dark at twice the size: name-light.png, name-dark.png).
 #[test]
@@ -10907,19 +10960,25 @@ fn pictures_of_open_files() {
     ctx.set_pixels_per_point(scale);
     let mut snap = super::snapshot::Snapshotter::default();
     let mut time = 1.0;
+    // what the hand does: events for the next frame, and whether Shift is down
+    let hand = std::cell::RefCell::new((Vec::<egui::Event>::new(), false));
+    let seen = std::cell::RefCell::new(Vec::<(String, Pos2)>::new());
+    let quiet = std::cell::Cell::new(false); // frames only, no picture
     let mut draw = |app: &mut App, dark: bool, n: usize| {
         let mut last = None;
         for k in 0..n {
             // the app sets its colours when the theme changes, so every picture starts in the other theme
             app.theme_choice = if dark == (k > 0) { theme::Choice::Dark } else { theme::Choice::Light };
             time += 0.05;
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(pw, ph))), time: Some(time), ..Default::default() };
+            let (events, shift) = { let mut h = hand.borrow_mut(); (std::mem::take(&mut h.0), h.1) };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(pw, ph))), time: Some(time), events, modifiers: egui::Modifiers { shift, ..Default::default() }, focused: true, ..Default::default() };
             let o = ctx.run(input, |c| app.show(c));
             snap.update(&o.textures_delta);
+            *seen.borrow_mut() = o.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.pos + t.galley.size() * 0.5)) } else { None }).collect();
             last = Some(o);
         }
         let (w, h) = ((pw * scale) as usize, (ph * scale) as usize);
-        (w, h, snap.render(&ctx, &last.unwrap(), w, h))
+        (w, h, if quiet.get() { vec![] } else { snap.render(&ctx, &last.unwrap(), w, h) })
     };
     for step in spec.get("steps").and_then(Json::as_arr).unwrap() {
         if let Some(tool) = text(step, "tool") {
@@ -10927,6 +10986,62 @@ fn pictures_of_open_files() {
             println!("PIC {tool}: {}", r.text.lines().take(12).collect::<Vec<_>>().join(" / "));
             assert!(!r.is_error, "{tool}: {}", r.text);
             while app.run_tool("wait_for_job", &j("{}")).text.starts_with("running") {}
+        } else if let Some(word) = text(step, "point").or_else(|| text(step, "click")) {
+            // the pointer on a word of the window (the leftmost of several), or a click on it
+            let _ = draw(&mut app, false, 4);
+            let at = seen.borrow().iter().filter(|t| t.0 == word).map(|t| t.1).min_by(|a, b| a.x.total_cmp(&b.x)).unwrap_or_else(|| panic!("no '{word}' in {:?}", seen.borrow().iter().map(|t| &t.0).collect::<Vec<_>>()));
+            hand.borrow_mut().0.push(egui::Event::PointerMoved(at));
+            let _ = draw(&mut app, false, 2);
+            if step.get("click").is_some() {
+                hand.borrow_mut().0.push(button(at, true));
+                let _ = draw(&mut app, false, 1);
+                hand.borrow_mut().0.push(button(at, false));
+            }
+            let _ = draw(&mut app, false, 6);
+        } else if let Some(d) = step.get("at").and_then(Json::as_arr) {
+            // the pointer on a place of the k-th open graph, in the numbers of its axes: [k, x, y]
+            let _ = draw(&mut app, false, 4);
+            let v: Vec<f64> = d.iter().filter_map(Json::as_f64).collect();
+            let id = app.session.windows[v[0] as usize].id;
+            let g = &app.ws.graphs[&id];
+            let map = super::graph::Mapper { rect: g.plot_rect.unwrap(), range: g.range.unwrap() };
+            let w = app.session.window(id).unwrap();
+            let at = map.to_screen((w.x_scale.build().unwrap().forward(v[1]), w.y_scale.build().unwrap().forward(v[2])));
+            hand.borrow_mut().0.push(egui::Event::PointerMoved(at));
+            let _ = draw(&mut app, false, 2);
+        } else if let Some(tool) = text(step, "sheet") {
+            // a command's window with these settings: {"sheet": tool, "on": [path], "sample": n, "set": {setting: value}}
+            let w = super::sheet::Work::full(&tool).unwrap_or_else(|| super::sheet::Work::ALL.into_iter().find(|w| w.about().tool == tool).unwrap());
+            let on = step.get("on").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).map(str::to_string).collect();
+            app.open_sheet(w, step.get("sample").and_then(Json::as_f64).unwrap_or(0.0) as usize, on);
+            for x in super::sheet_more::more_of(w, false) {
+                if let Some(v) = step.get("set").and_then(|s| s.get(x.key)) {
+                    app.sheets.kept.get_mut(&w).unwrap().extra.insert(x.key, v.clone());
+                }
+            }
+            app.sheets.kept.get_mut(&w).unwrap().on.insert("more open");
+            quiet.set(true);
+            let mut slowest = std::time::Duration::ZERO;
+            for k in 0..60 {
+                let t = std::time::Instant::now();
+                let _ = draw(&mut app, false, 2);
+                if k > 2 {
+                    slowest = slowest.max(t.elapsed()); // the first frames lay the text out
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            quiet.set(false);
+            println!("PIC {tool}: the slowest two frames took {} ms", slowest.as_millis());
+        } else if let Some(k) = text(step, "hold") {
+            // a key held until {"hold": ""}
+            hand.borrow_mut().1 = k == "Shift";
+            for key in [egui::Key::Space, egui::Key::C, egui::Key::X, egui::Key::U] {
+                hand.borrow_mut().0.push(egui::Event::Key { key, physical_key: None, pressed: key.name() == k, repeat: false, modifiers: Default::default() });
+            }
+            let _ = draw(&mut app, false, 6);
+        } else if let Some(path) = step.get("select").and_then(Json::as_arr) {
+            let names: Vec<&str> = path.iter().filter_map(Json::as_str).collect();
+            app.session.selected = Some((0, app.session.tree(0).find(&names).unwrap()));
         } else if let Some(m) = text(step, "module") {
             let all = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied());
             app.set_module(all.into_iter().find(|x| x.label() == m).unwrap_or_else(|| panic!("no module {m}")));
@@ -12337,7 +12452,7 @@ fn two_single_stains_are_rehearsed_as_a_double_stain() {
     let mark = |ctx: &egui::Context| -> Vec<Rect> { ctx.viewport(|v| v.this_pass.widgets.layers().flat_map(|(_, w)| w.iter()).filter(|w| w.sense.click && w.sense.drag && w.rect.width() == 22.0 && w.rect.height() == 22.0).map(|w| w.rect).collect()) };
     let m = mark(&ctx);
     assert_eq!(m.len(), 2, "{m:?}");
-    let run = |app: &mut App, events: Vec<egui::Event>| { ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), events, ..Default::default() }, |c| app.show(c)); };
+    let run = |app: &mut App, events: Vec<egui::Event>| { let _ = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1600.0))), events, ..Default::default() }, |c| app.show(c)); };
     let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     let p = m[0].center();
     run(&mut app, vec![egui::Event::PointerMoved(p)]);

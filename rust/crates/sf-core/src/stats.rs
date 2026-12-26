@@ -47,7 +47,17 @@ pub fn sd(v: &[f64]) -> f64 {
     (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / v.len() as f64).sqrt()
 }
 
-/// CV = 100 * SD / mean; 0 when the mean is 0.
+/// The values that are numbers: an event without a value (not on the map, outside a formula's range, an empty cell of a
+/// table) is no part of a statistic. Borrowed when every value is one.
+pub fn finite(v: &[f64]) -> std::borrow::Cow<'_, [f64]> {
+    if v.iter().all(|x| x.is_finite()) {
+        std::borrow::Cow::Borrowed(v)
+    } else {
+        std::borrow::Cow::Owned(v.iter().copied().filter(|x| x.is_finite()).collect())
+    }
+}
+
+/// CV = 100 * SD / mean; 0 when the mean is 0 (it has no meaning there: a table shows it blank).
 pub fn cv(v: &[f64]) -> f64 {
     let m = mean(v);
     if m == 0.0 {
@@ -228,7 +238,7 @@ fn median_sorted(s: &[f64]) -> f64 {
     }
 }
 
-pub(crate) fn percentile_sorted(s: &[f64], p: f64) -> f64 {
+pub fn percentile_sorted(s: &[f64], p: f64) -> f64 {
     let n = s.len();
     if n == 0 {
         return 0.0;

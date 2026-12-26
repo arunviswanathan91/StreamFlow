@@ -228,10 +228,10 @@ impl App {
                         }
                         ui.horizontal(|ui| {
                             let have = self.xs.batch.as_ref().is_some_and(|r| r.batches == batches && r.population == population);
-                            if ui.add_enabled(!busy, egui::Button::new(if have { "Check again" } else { "Check batches" })).on_hover_text("check_batches: each batch's medians against the other batches' Tukey fences and its distribution distance to the others (CytoBatchFlagR)").clicked() {
+                            if ui.add_enabled(!busy, egui::Button::new(if have { "Check again" } else { "Check batches" })).on_hover_text("Each batch's medians against the other batches' Tukey fences and its distribution distance to the others (CytoBatchFlagR)").clicked() {
                                 self.run_check_batches();
                             }
-                            if ui.add_enabled(!busy, egui::Button::new("Normalise batches")).on_hover_text("normalize_batches: adds Norm- channels next to the originals, which stay as they are").clicked() {
+                            if ui.add_enabled(!busy, egui::Button::new("Normalise batches")).on_hover_text("Adds Norm- channels next to the originals, which stay as they are").clicked() {
                                 self.run_normalise_batches();
                             }
                             theme::combo("xs_norm_method").width(190.0).selected_text(NORM_METHODS[self.xs.norm_method].1).show_ui(ui, |ui| {

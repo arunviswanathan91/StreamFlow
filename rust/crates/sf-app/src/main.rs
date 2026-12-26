@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
     // `streamflow [files]`: `.fcs` files are loaded, a `.wsp` FlowJo workspace is imported (its FCS files are
-    // looked up next to it); the first population is then opened in a tab.
+    // looked up next to it), a `.sfw` workspace is opened; the first population is then opened in a tab.
     // `streamflow mcp | run | commands | help`: for AI agents and scripts (see sf_app::cli); no window opens
     install_crash_log();
     let argv: Vec<String> = std::env::args().collect();
@@ -26,13 +26,21 @@ fn main() -> eframe::Result<()> {
     if let Err(e) = rules_load {
         app.set_status(format!("Scaling rules not read: {e}"));
     }
+    let mut sfw = None;
     let (mut fcs, mut wsp) = (Vec::<PathBuf>::new(), Vec::<PathBuf>::new());
     for arg in std::env::args().skip(1).filter(|a| !a.starts_with("--")) {
         let p = PathBuf::from(&arg);
         match p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
             Some("wsp") => wsp.push(p),
+            Some("sfw") => sfw = Some(p),
             _ => fcs.push(p),
         }
+    }
+    if let Some(w) = &sfw {
+        app.open_workspace_fresh(w);
+    }
+    if sfw.is_none() && fcs.is_empty() && wsp.is_empty() {
+        app.offer_left_behind();
     }
     if !fcs.is_empty() {
         app.load_files(&fcs);

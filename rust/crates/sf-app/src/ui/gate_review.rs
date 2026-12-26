@@ -150,7 +150,7 @@ impl App {
             match (&cand, &self.ws.review.target) {
                 (Some(c), t) if t.as_ref() != Some(c) => {
                     ui.label(RichText::new(format!("{} · drawn on {}", c.1.join(" ▸ "), short(c.0))).color(theme::muted()));
-                    if ui.button(RichText::new("Review this gate").strong()).on_hover_text("review_gate on this sample, and adapt_gate to every other sample. Nothing changes until you accept.").clicked() {
+                    if ui.button(RichText::new("Review this gate").strong()).on_hover_text("Looks at the gate on this sample and works out where it belongs on every other. Nothing changes until you accept.").clicked() {
                         self.run_gate_review(c.0, c.1.clone());
                     }
                     ui.add_space(6.0);
@@ -244,7 +244,7 @@ impl App {
                 let n = a.rows.iter().zip(&self.ws.review.accept).filter(|(r, &t)| t && !r.skipped && r.moved.is_some()).count();
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(n > 0, egui::Button::new(RichText::new(format!("Accept {n} sample{}", if n == 1 { "" } else { "s" })).strong()).fill(theme::accent_dim())).on_hover_text("Put the adapted gate on the ticked samples (adapt_gate with apply): one undo step each.").clicked() {
+                    if ui.add_enabled(n > 0, egui::Button::new(RichText::new(format!("Accept {n} sample{}", if n == 1 { "" } else { "s" })).strong()).fill(theme::accent_dim())).on_hover_text("Put the adapted gate on the ticked samples: one undo step each.").clicked() {
                         let _ = self.accept_adapted();
                     }
                     if ui.button("Keep the plain copies").on_hover_text("Leave every sample's gate as it is.").clicked() {
@@ -441,7 +441,7 @@ impl App {
                     }
                 });
                 self.ws.review.cluster = pick;
-                if ui.button("Add as gate").on_hover_text("gate_from_cluster: the cluster as 2-D gates on marker pairs, added under the map's population in every sample of the map (one undo step per sample).").clicked() {
+                if ui.button("Add as gate").on_hover_text("The cluster as 2-D gates on marker pairs, added under the map's population in every sample of the map (one undo step per sample).").clicked() {
                     let mut o = BTreeMap::new();
                     o.insert("cluster".to_string(), Json::Num((pick + 1) as f64));
                     o.insert("apply".to_string(), Json::Bool(true));

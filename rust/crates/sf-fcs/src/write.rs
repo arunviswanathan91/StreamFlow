@@ -49,7 +49,7 @@ pub fn to_bytes(params: &[Param], events: &[f32], extra: &[(String, String)]) ->
             kv.push((format!("$P{i}B"), "32".into()));
             kv.push((format!("$P{i}E"), "0,0".into()));
             kv.push((format!("$P{i}N"), pa.name.clone()));
-            kv.push((format!("$P{i}R"), format!("{}", pa.range.max(1.0).round() as u64)));
+            kv.push((format!("$P{i}R"), format!("{}", if pa.range.is_finite() { pa.range.clamp(1.0, 1e15).round() as u64 } else { 262_144 })));
             if !pa.stain.is_empty() {
                 kv.push((format!("$P{i}S"), pa.stain.clone()));
             }
@@ -156,5 +156,13 @@ mod tests {
         assert!(f.map_or(true, |f| f.n_events == 0));
         assert!(to_bytes(&params(), &[1.0, 2.0], &[]).is_err());
         assert!(to_bytes(&[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn a_range_without_an_end_is_written_as_the_usual_one() {
+        for (range, want) in [(f64::INFINITY, 262_144.0), (f64::NAN, 262_144.0), (1e30, 1e15), (1024.0, 1024.0)] {
+            let p = [Param { name: "A".into(), stain: String::new(), range, bits: 32, exponent: "0,0".into() }];
+            assert_eq!(crate::Fcs::parse(&to_bytes(&p, &[1.0, 2.0], &[]).unwrap()).unwrap().params[0].range, want);
+        }
     }
 }

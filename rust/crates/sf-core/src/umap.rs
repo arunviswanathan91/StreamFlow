@@ -536,6 +536,7 @@ fn layout(data: &[f64], n: usize, d: usize, params: &UmapParams) -> Result<(Vec<
     let mut phi_sum = vec![0.0; re.len()];
 
     for epoch in 0..n_epochs {
+        crate::cancel::here();
         let alpha = params.learning_rate * (1.0 - epoch as f64 / n_epochs as f64);
         // (re_std, re_mean, re_cov) of this epoch when the density term is active
         let dens_now = match &dens {
@@ -712,6 +713,7 @@ pub fn umap_transform(reference: &[f64], n_ref: usize, d: usize, ref_embedding: 
     let mut next_neg = neg_eps.clone();
     let lr = params.learning_rate / 4.0;
     for epoch in 0..n_epochs {
+        crate::cancel::here();
         let alpha = lr * (1.0 - epoch as f64 / n_epochs as f64);
         for (e, &(i, j, _)) in edges.iter().enumerate() {
             if next_pos[e] > epoch as f64 {

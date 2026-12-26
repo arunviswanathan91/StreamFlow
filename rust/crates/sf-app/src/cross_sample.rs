@@ -123,7 +123,7 @@ pub fn mfi_drift(session: &mut Session, samples: &[usize], population: &[String]
             channels
                 .iter()
                 .map(|c| match node {
-                    Some(n) => session.population_values(si, n, c).ok().filter(|v| !v.is_empty()).map_or(f64::NAN, |v| stats::median(&v)),
+                    Some(n) => session.population_values(si, n, c).ok().map(|v| stats::finite(&v).into_owned()).filter(|v| !v.is_empty()).map_or(f64::NAN, |v| stats::median(&v)),
                     None => f64::NAN,
                 })
                 .collect()

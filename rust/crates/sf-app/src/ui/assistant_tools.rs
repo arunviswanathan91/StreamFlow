@@ -63,6 +63,8 @@ struct StatRows {
     header: Vec<String>,
     is_count: Vec<bool>,
     rows: Vec<(String, String, Vec<StatCell>)>,
+    /// Why a cell is blank or what was left out of it, in words.
+    notes: Vec<String>,
 }
 
 impl StatRows {
@@ -858,6 +860,9 @@ impl App {
                 .collect();
             out.push_str(&format!("{sample}\t{pop}\t{}\n", cells.join("\t")));
         }
+        for n in &t.notes {
+            out.push_str(&format!("note: {n}\n"));
+        }
         Ok(ToolOutput::ok(out.trim_end()).with_data(data))
     }
 
@@ -903,7 +908,29 @@ impl App {
             .collect();
         let is_count = cols.iter().map(|(m, _)| matches!(m, Metric::Count)).collect();
         let mut rows = Vec::new();
+        let mut notes = Vec::new();
         for &si in &samples {
+            let sname = self.session.sample(si).name.clone();
+            let mut told: Vec<&String> = Vec::new();
+            for (_, c) in &cols {
+                let Some(c) = c.as_ref().filter(|c| !told.contains(c)) else { continue };
+                told.push(c);
+                if self.session.sample(si).channel_index(c).is_none() {
+                    notes.push(format!("{sname} has no channel {c}: its cells are blank"));
+                    continue;
+                }
+                for p in &pops {
+                    let Ok(node) = self.node_at(si, p) else { continue };
+                    let v = self.session.population_values(si, node, c).unwrap_or_default();
+                    let (none, low) = (v.iter().filter(|x| !x.is_finite()).count(), v.iter().filter(|x| **x <= 0.0).count());
+                    if none > 0 {
+                        notes.push(format!("{sname} / {}: {none} of {} events have no value in {c} and were left out", path_text(p), v.len()));
+                    }
+                    if low > 0 && cols.iter().any(|(m, k)| *m == Metric::GeoMean && k.as_ref() == Some(c)) {
+                        notes.push(format!("{sname} / {}: the geometric mean of {c} leaves out {low} of {} events (value 0 or below)", path_text(p), v.len()));
+                    }
+                }
+            }
             for p in &pops {
                 let refs: Vec<&str> = p.iter().map(String::as_str).collect();
                 let node = if p.is_empty() { Some(GateTree::ROOT) } else { self.session.tree(si).find(&refs) };
@@ -916,7 +943,7 @@ impl App {
         }
         let chans: Vec<String> = cols.iter().filter_map(|(_, c)| c.clone()).collect();
         self.mirror_statistics_screen(&samples, &metrics, &chans, &pops);
-        Ok(StatRows { header, is_count, rows })
+        Ok(StatRows { header, is_count, rows, notes })
     }
 
     /// The Statistics screen shows the table an agent asked for (same samples, statistics, channels and
@@ -1359,19 +1386,38 @@ impl App {
             // counted before and after: deleting a group-owned copy removes it from the whole group at once, and
             // counting the calls reported 3 samples for a gate on 90 (ALTRA-24)
             let had: Vec<usize> = (0..self.session.samples().len()).filter(|&s| self.session.tree(s).find(&refs).is_some()).collect();
-            for s in had.clone() {
-                let Some(node) = self.session.tree(s).find(&refs) else { continue };
-                let _ = match self.session.gate_owner(s, node) {
-                    Some(_) => self.session.delete_from_group(s, node, crate::session::GroupDelete::Entirely).map(|_| ()),
-                    None => self.session.delete(s, node).map(|_| ()),
-                };
-            }
             if had.is_empty() {
                 return Err(format!("no sample has \"{}\"", path_text(&path)));
             }
+            let release = match text(input, "group") {
+                Some("release") => true,
+                Some("delete") | None => false,
+                Some(o) => return Err(format!("'group' is \"delete\" or \"release\", not \"{o}\"")),
+            };
+            let mut refused = Vec::new();
+            for s in had.clone() {
+                let Some(node) = self.session.tree(s).find(&refs) else { continue };
+                let r = match self.session.gate_owner(s, node) {
+                    Some(o) if release => {
+                        self.session.delete_from_group(s, node, crate::session::GroupDelete::ToSamples)?;
+                        self.status = format!("AI agent: '{}' released to the samples of group '{}'.", path_text(&path), o.group);
+                        return Ok(format!("\"{}\" is no longer owned by the group '{}': every sample keeps its own copy. Nothing was deleted; call again to delete the copies.", path_text(&path), o.group));
+                    }
+                    Some(_) => self.session.delete_from_group(s, node, crate::session::GroupDelete::Entirely).map(|_| ()),
+                    None => self.session.delete(s, node).map(|_| ()),
+                };
+                if let Err(e) = r {
+                    refused.push(e);
+                }
+            }
+            refused.dedup();
+            if had.iter().all(|&s| self.session.tree(s).find(&refs).is_some()) && !refused.is_empty() {
+                return Err(refused.join("; "));
+            }
             let gone: Vec<usize> = had.into_iter().filter(|&s| self.session.tree(s).find(&refs).is_none()).collect();
             self.status = format!("AI agent deleted '{}' from {} sample(s).", path_text(&path), gone.len());
-            return Ok(format!("Deleted \"{}\" (and what was gated below it) from {} sample(s): {:?}. Each sample can undo its own.", path_text(&path), gone.len(), gone));
+            let left = if refused.is_empty() { String::new() } else { format!(" Not deleted: {}", refused.join("; ")) };
+            return Ok(format!("Deleted \"{}\" (and what was gated below it) from {} sample(s): {:?}. Each sample can undo its own.{left}", path_text(&path), gone.len(), gone));
         }
         let si = self.sample_arg(input)?;
         let path = path_arg(input, "population")?;
@@ -1676,7 +1722,7 @@ impl App {
                 if let Some(nd) = node {
                     if let Ok(v) = self.session.population_values(t, nd, &ch) {
                         if !v.is_empty() {
-                            pooled.extend(v);
+                            pooled.extend(v.into_iter().filter(|x| x.is_finite()));
                             used += 1;
                         }
                     }
@@ -1809,7 +1855,7 @@ impl App {
         }
         // a file that cannot be read or is not a workspace leaves the open one as it was
         let text = std::fs::read_to_string(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-        Json::parse(&text).map_err(|e| format!("{} is not a workspace file: {e}", path.display()))?;
+        super::workspace_file::readable_workspace(&text).map_err(|e| format!("could not open {}: {e}", path.display()))?;
         // a workspace replaces what is open, as File > Open does
         self.new_workspace_now();
         // the FCS files the workspace names are read only from the folders agents may read

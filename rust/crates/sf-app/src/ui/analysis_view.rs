@@ -139,6 +139,14 @@ pub fn guess_channel(channels: &[String], hints: &[&str]) -> Option<String> {
 }
 
 impl App {
+    /// A peak's place on the DNA channel, on its picture: the cells, with a line where the number falls.
+    fn peak_told(&mut self, ui: &mut egui::Ui, si: usize, v: f64) -> f64 {
+        let (path, chan) = (self.ana.restrict.clone(), self.ana.cycle_channel.clone());
+        let Some(mut t) = self.tell_cut(&ui.ctx().clone(), si, &path, &chan, Some(v), false) else { return v };
+        t.say = vec![("Put the line on the peak.".into(), false)];
+        super::tells::show(ui, &t, 0.0).unwrap_or(v)
+    }
+
     fn ana_sync(&mut self) {
         let n = self.session.samples().len();
         if self.ana.sample >= n {
@@ -523,13 +531,17 @@ impl App {
         }
         // every sample gets the same gates (a sample without the parent population is named in the Analysis Log)
         for &n in &made {
-            let _ = self.session.apply_to_group(si, n, crate::session::ALL_SAMPLES);
+            self.session.apply_to_group(si, n, crate::session::ALL_SAMPLES)?;
         }
         if let Some(g) = self.ws.graphs.get_mut(&id) {
             g.refit = true;
         }
-        let n = self.session.samples().len();
-        Ok(format!("{} {} gate(s) on {n} sample(s): {}. They are ordinary gates now: drag them on the plot (Workstation), or compare the samples in the table.", if updated { "Updated" } else { "Made" }, made.len(), Self::ana_gate_names(kind).join(", ")))
+        // the samples that have them all, counted
+        let paths: Vec<Vec<String>> = made.iter().filter_map(|&n| self.session.tree(si).path(n).ok()).collect();
+        let all = self.session.samples().len();
+        let n = (0..all).filter(|&s| paths.iter().all(|p| self.session.tree(s).find(&p.iter().map(String::as_str).collect::<Vec<_>>()).is_some())).count();
+        let left = if n < all { format!(" {} sample(s) lack the population above them (named in the Analysis Log).", all - n) } else { String::new() };
+        Ok(format!("{} {} gate(s) on {n} sample(s): {}.{left} They are ordinary gates now: drag them on the plot (Workstation), or compare the samples in the table.", if updated { "Updated" } else { "Made" }, made.len(), Self::ana_gate_names(kind).join(", ")))
     }
 
     /// Percent of the analysed population inside each of the analysis' gates, for every sample (`None` where a
@@ -827,6 +839,7 @@ impl App {
                 ui.checkbox(&mut self.ana.use_hint, "Start from a G0/G1 peak position");
                 if self.ana.use_hint {
                     ui.add(egui::DragValue::new(&mut self.ana.mu_hint).speed(100.0).range(0.0..=1e9));
+                    self.ana.mu_hint = self.peak_told(ui, si, self.ana.mu_hint);
                 }
                 if ui.checkbox(&mut self.ana.use_g2_hint, "Start from a G2/M peak position").on_hover_text("When the G0/G1 peak is small (G2/M arrest), give where G2/M sits; G0/G1 is taken as half of it").changed() && self.ana.use_g2_hint {
                     self.ana.use_hint = false;
@@ -834,6 +847,7 @@ impl App {
                 if self.ana.use_g2_hint {
                     self.ana.use_hint = false;
                     ui.add(egui::DragValue::new(&mut self.ana.g2_hint).speed(100.0).range(0.0..=1e9));
+                    self.ana.g2_hint = self.peak_told(ui, si, self.ana.g2_hint);
                 }
                 ui.horizontal(|ui| {
                     ui.label("Histogram bins");
@@ -869,6 +883,14 @@ impl App {
                         ui.label("Control percentile");
                         ui.add(egui::DragValue::new(&mut self.ana.control_percentile).range(90.0..=99.9).speed(0.1));
                     });
+                    let ctl = self.session.samples().iter().position(|x| Some(&x.name) == self.ana.control.as_ref());
+                    let (path, chan, v) = (self.ana.restrict.clone(), self.ana.annexin_channel.clone(), self.ana.control_percentile);
+                    if let Some(c) = ctl {
+                        if let Some(t) = self.tell_percentile(&ui.ctx().clone(), &[c], &path, Some(si), &path, &chan, v, 1) {
+                            theme::caption(ui, "On Annexin V:");
+                            super::tells::show(ui, &t, 0.0);
+                        }
+                    }
                     theme::caption(ui, "The threshold on each axis is this percentile of the control (an unstained or untreated tube, same population). At 99, 1 % of the control is positive by construction.");
                 } else {
                     theme::caption(ui, "Without a control the thresholds are a guess from this sample's own shape. No automatic rule is reliable on real data: an unstained tube can be split at 90 % \"positive\". Use a control for numbers you will report.");
@@ -912,7 +934,7 @@ impl App {
             let rect = plot_area(ui, 300.0);
             let (x, hist) = (&r.x, &r.hist);
             let ymax = hist.iter().cloned().fold(1.0, f64::max) * 1.08;
-            let frame = Frame::new(rect, x[0], *x.last().unwrap(), 0.0, ymax);
+            let frame = Frame::new(rect, x.first().copied().unwrap_or(0.0), x.last().copied().unwrap_or(1.0), 0.0, ymax);
             frame.draw_axes(ui);
             frame.bars(ui, x, hist, Color32::from_rgba_unmultiplied(0x60, 0x80, 0xA0, 150));
             frame.line(ui, x, &r.g1, G1, 1.6);
@@ -963,7 +985,7 @@ impl App {
             ui.label(RichText::new(format!("{label} · {} events fitted", r.n)).strong());
             let rect = plot_area(ui, 300.0);
             let ymax = r.hist.iter().cloned().fold(1.0, f64::max) * 1.08;
-            let frame = Frame::new(rect, r.x[0], *r.x.last().unwrap(), 0.0, ymax);
+            let frame = Frame::new(rect, r.x.first().copied().unwrap_or(0.0), r.x.last().copied().unwrap_or(1.0), 0.0, ymax);
             frame.draw_axes(ui);
             frame.bars(ui, &r.x, &r.hist, Color32::from_rgba_unmultiplied(0x60, 0x80, 0xA0, 150));
             frame.line(ui, &r.x, &r.total, FIT, 1.2);

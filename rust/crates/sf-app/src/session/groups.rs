@@ -479,6 +479,14 @@ impl Session {
     fn delete_from_group_step(&mut self, sample: usize, node: NodeId, mode: GroupDelete) -> Result<usize, String> {
         let path = self.states[sample].tree.path(node).map_err(|e| e.to_string())?;
         let i = self.applied_index(sample, &path).ok_or("This gate is not owned by a group")?;
+        if mode != GroupDelete::ToSamples {
+            for s in self.member_indices(&self.applied[i].group.clone()) {
+                if let Some(n) = self.find_path(s, &path) {
+                    let doomed = self.states[s].tree.self_and_descendants(n).map_err(|e| e.to_string())?;
+                    self.not_used_elsewhere(s, &doomed)?;
+                }
+            }
+        }
         let a = self.applied.remove(i);
         let n = self.dispose_group_gate(&a, mode);
         self.prune_applied();

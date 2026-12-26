@@ -88,37 +88,38 @@ pub fn flow_rate(time: &[f64], timestep: f64, opt: &RateOptions) -> Result<RateR
         rate[b] += 1.0;
     }
     let mut flagged_bins = vec![false; n_bins];
-    let mut trend = rate.clone();
-    if n_bins >= 8 {
-        let cycle = cf_filter(&rate, opt.cf_low, opt.cf_high);
-        trend = rate.iter().zip(&cycle).map(|(y, c)| y - c).collect();
-        let med = stats::median(&rate);
-        let pen: Vec<f64> = rate.iter().zip(&cycle).map(|(y, c)| if *y >= med { y + c.abs() } else { y - c.abs() }).collect();
-        let cap = ((n_bins as f64) * opt.max_outlier_share) as usize;
-        // the paper's statistic: R_i = max |y.pen - median(y)| / MAD(y), centre and scale from the rate itself, so
-        // the penalty widens a bin's deviation instead of the yardstick; Rosner's critical values
-        let scale = 1.4826 * stats::mad(&rate);
-        if scale > 0.0 {
-            let mut dev: Vec<(f64, usize)> = pen.iter().enumerate().map(|(i, p)| ((p - med).abs() / scale, i)).collect();
-            dev.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            let nf = n_bins as f64;
-            let mut found = 0;
-            for (k, &(ri, _)) in dev.iter().enumerate().take(cap.min(n_bins.saturating_sub(3))) {
-                let fi = (k + 1) as f64;
-                let t = t_ppf(1.0 - opt.alpha / (2.0 * (nf - fi + 1.0)), nf - fi - 1.0);
-                let lambda = (nf - fi) * t / ((nf - fi - 1.0 + t * t) * (nf - fi + 1.0)).sqrt();
-                if ri > lambda {
-                    found = k + 1;
-                }
+    if n_bins < 8 {
+        // "0 % removed" would read as "looked at and found clean"
+        return Err(format!("the run is too short: {n_bins} time bin(s), and at least 8 are needed"));
+    }
+    let cycle = cf_filter(&rate, opt.cf_low, opt.cf_high);
+    let trend: Vec<f64> = rate.iter().zip(&cycle).map(|(y, c)| y - c).collect();
+    let med = stats::median(&rate);
+    let pen: Vec<f64> = rate.iter().zip(&cycle).map(|(y, c)| if *y >= med { y + c.abs() } else { y - c.abs() }).collect();
+    let cap = ((n_bins as f64) * opt.max_outlier_share) as usize;
+    // the paper's statistic: R_i = max |y.pen - median(y)| / MAD(y), centre and scale from the rate itself, so
+    // the penalty widens a bin's deviation instead of the yardstick; Rosner's critical values
+    let scale = 1.4826 * stats::mad(&rate);
+    if scale > 0.0 {
+        let mut dev: Vec<(f64, usize)> = pen.iter().enumerate().map(|(i, p)| ((p - med).abs() / scale, i)).collect();
+        dev.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let nf = n_bins as f64;
+        let mut found = 0;
+        for (k, &(ri, _)) in dev.iter().enumerate().take(cap.min(n_bins.saturating_sub(3))) {
+            let fi = (k + 1) as f64;
+            let t = t_ppf(1.0 - opt.alpha / (2.0 * (nf - fi + 1.0)), nf - fi - 1.0);
+            let lambda = (nf - fi) * t / ((nf - fi - 1.0 + t * t) * (nf - fi + 1.0)).sqrt();
+            if ri > lambda {
+                found = k + 1;
             }
-            for &(_, i) in &dev[..found] {
-                flagged_bins[i] = true;
-            }
-        } else {
-            // a perfectly even rate: any bin off it is flagged by the robust ESD on the penalised rate
-            for i in generalized_esd(&pen, opt.alpha, cap, true) {
-                flagged_bins[i] = true;
-            }
+        }
+        for &(_, i) in &dev[..found] {
+            flagged_bins[i] = true;
+        }
+    } else {
+        // a perfectly even rate: any bin off it is flagged by the robust ESD on the penalised rate
+        for i in generalized_esd(&pen, opt.alpha, cap, true) {
+            flagged_bins[i] = true;
         }
     }
     let keep = bin_of.iter().map(|&b| !flagged_bins[b]).collect();
@@ -204,13 +205,12 @@ pub fn signal(channels: &[Vec<f64>], opt: &SignalOptions) -> Result<SignalResult
     }
     let size = opt.bin_events.min(n.div_ceil(opt.min_bins.max(1))).max(2);
     let n_bins = n / size;
+    if n_bins < 4 {
+        return Err(format!("too few events: {n_bins} bin(s), and at least 4 are needed"));
+    }
     let bin_of = |i: usize| (i / size).min(n_bins.saturating_sub(1));
     let mut changepoints = Vec::with_capacity(channels.len());
     for ch in channels {
-        if n_bins < 4 {
-            changepoints.push(Vec::new());
-            continue;
-        }
         let med: Vec<f64> = (0..n_bins)
             .map(|k| {
                 let end = if k + 1 == n_bins { n } else { (k + 1) * size };
@@ -339,26 +339,28 @@ pub fn flow_rate_steps(time: &[f64], timestep: f64, opt: &StepOptions) -> Result
         rate[b] += 1.0;
     }
     let mut flagged_bins = vec![false; n_bins];
-    let mut trend = rate.clone();
-    if n_bins >= 8 {
-        // the inner bins; the partial first and last bins take their neighbour's verdict
-        let inner = &rate[1..n_bins - 1];
-        let z: Vec<f64> = inner.iter().map(|c: &f64| 2.0 * (c + 0.375).sqrt()).collect();
-        let cps = pelt(&z, Cost::MeanSigma(1.0), Penalty::Mbic, 1)?;
-        let typical = stats::median(inner);
-        let mut bounds = vec![0];
-        bounds.extend(cps);
-        bounds.push(inner.len());
-        for w in bounds.windows(2) {
-            let m = stats::mean(&inner[w[0]..w[1]]);
-            trend[w[0] + 1..w[1] + 1].iter_mut().for_each(|t| *t = m);
-            if typical > 0.0 && (m / typical - 1.0).abs() >= opt.rate_change {
-                flagged_bins[w[0] + 1..w[1] + 1].iter_mut().for_each(|f| *f = true);
-            }
-        }
-        flagged_bins[0] = flagged_bins[1];
-        flagged_bins[n_bins - 1] = flagged_bins[n_bins - 2];
+    if n_bins < 8 {
+        // "0 % removed" would read as "looked at and found clean"
+        return Err(format!("the run is too short: {n_bins} time bin(s), and at least 8 are needed"));
     }
+    // the inner bins; the partial first and last bins take their neighbour's verdict
+    let inner = &rate[1..n_bins - 1];
+    let z: Vec<f64> = inner.iter().map(|c: &f64| 2.0 * (c + 0.375).sqrt()).collect();
+    let cps = pelt(&z, Cost::MeanSigma(1.0), Penalty::Mbic, 1)?;
+    let typical = stats::median(inner);
+    let mut trend = rate.clone();
+    let mut bounds = vec![0];
+    bounds.extend(cps);
+    bounds.push(inner.len());
+    for w in bounds.windows(2) {
+        let m = stats::mean(&inner[w[0]..w[1]]);
+        trend[w[0] + 1..w[1] + 1].iter_mut().for_each(|t| *t = m);
+        if typical > 0.0 && (m / typical - 1.0).abs() >= opt.rate_change {
+            flagged_bins[w[0] + 1..w[1] + 1].iter_mut().for_each(|f| *f = true);
+        }
+    }
+    flagged_bins[0] = flagged_bins[1];
+    flagged_bins[n_bins - 1] = flagged_bins[n_bins - 2];
     let keep = bin_of.iter().map(|&b| !flagged_bins[b]).collect();
     Ok(RateResult { keep, rate, trend, flagged_bins })
 }
@@ -382,14 +384,13 @@ pub fn signal_steps(channels: &[Vec<f64>], opt: &StepOptions) -> Result<SignalRe
     }
     let size = opt.bin_events.min(n.div_ceil(opt.min_bins.max(1))).max(2);
     let n_bins = n / size;
+    if n_bins < 4 {
+        return Err(format!("too few events: {n_bins} bin(s), and at least 4 are needed"));
+    }
     let bin_of = |i: usize| (i / size).min(n_bins.saturating_sub(1));
     let mut bad = vec![false; n_bins];
     let mut changepoints = Vec::with_capacity(channels.len());
     for ch in channels {
-        if n_bins < 4 {
-            changepoints.push(Vec::new());
-            continue;
-        }
         let med: Vec<f64> = (0..n_bins)
             .map(|k| {
                 let end = if k + 1 == n_bins { n } else { (k + 1) * size };
@@ -559,5 +560,16 @@ mod tests {
         let wrong = (0..n).filter(|&i| s.keep[i] == bad(i)).count();
         assert!(wrong <= 1_000, "{wrong} events judged wrongly; changepoints {:?}", s.changepoints);
 
+    }
+
+    #[test]
+    fn a_run_too_short_to_check_is_not_called_clean() {
+        let t: Vec<f64> = (0..200).map(|i| i as f64 * 0.001).collect();
+        for r in [flow_rate(&t, 1.0, &RateOptions::default()), flow_rate_steps(&t, 1.0, &StepOptions::default())] {
+            assert!(r.unwrap_err().contains("too short"));
+        }
+        let v = vec![vec![1.0, 2.0, 3.0]];
+        assert!(signal(&v, &SignalOptions::default()).unwrap_err().contains("too few events"));
+        assert!(signal_steps(&v, &StepOptions::default()).unwrap_err().contains("too few events"));
     }
 }

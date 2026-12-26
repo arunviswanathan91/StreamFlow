@@ -1,10 +1,12 @@
 name: release
 
-# Builds and publishes StreamFLOW for Windows as a GitHub Release.
+# Builds and publishes StreamFLOW for Windows, Mac and Linux as a GitHub Release.
 #
-# StreamFLOW ships as ONE native executable built from rust/ :
-#   StreamFLOW-<version>-win-x64.exe   download and double-click. No installer, no Java, no Python,
-#                                      no Visual C++ redistributable - nothing else on the PC.
+# StreamFLOW is ONE native program built from rust/ , packed for each system:
+#   StreamFLOW-<version>-windows-setup.exe   installer for the current user
+#   StreamFLOW-<version>-win-x64.exe         the same program alone: download and double-click
+#   StreamFLOW-<version>-mac.dmg             Apple Silicon and Intel in one app
+#   StreamFLOW-<version>-linux-x64.deb/.tar.gz
 #
 # Triggers:
 #   * push a tag like v0.1.0   -> test, build, check, PUBLISH the release
@@ -142,16 +144,112 @@ jobs:
           Copy-Item NOTICE (Join-Path out "NOTICE.txt")
           Copy-Item THIRD-PARTY-NOTICES.txt out
 
+      # Install it for real, look for what it should have made, start the installed copy, take it off again.
+      - name: Windows installer
+        shell: pwsh
+        run: |
+          $v = "${{ needs.version.outputs.version }}"
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y | Out-Null }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$v" "/DExe=$PWD\rust\target\release\streamflow.exe" "/DOut=$PWD\out" rust\package\windows.iss
+          if ($LASTEXITCODE -ne 0) { throw "the installer was not built" }
+          $setup = Get-Item "out\StreamFLOW-$v-windows-setup.exe"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the installer stopped with code $($p.ExitCode)" }
+          $app = "$env:LOCALAPPDATA\Programs\StreamFLOW"
+          if (-not (Test-Path "$app\streamflow.exe")) { throw "streamflow.exe was not installed" }
+          if ((Get-FileHash "$app\streamflow.exe").Hash -ne (Get-FileHash rust\target\release\streamflow.exe).Hash) { throw "another file was installed" }
+          if ((Get-ItemProperty "HKCU:\Software\Classes\.sfw").'(default)' -ne "StreamFLOW.Workspace") { throw ".sfw files do not open in it" }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\StreamFLOW.lnk")) { throw "no Start menu entry" }
+          $p = Start-Process "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          for ($i = 0; $i -lt 30 -and (Test-Path "$app\streamflow.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$app\streamflow.exe") { throw "it was not removed" }
+          Write-Host "INSTALLER CHECK PASSED: $($setup.Name) installs, registers .sfw, and removes itself."
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: StreamFLOW-${{ needs.version.outputs.version }}-win-x64
           path: out/*
           if-no-files-found: error
 
+  # The same program on a Mac and on Linux: tested, packed, installed from the package and started.
+  mac:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+      - name: Test (whole workspace, release)
+        working-directory: rust
+        run: cargo test --workspace --release --locked
+      - name: App and disk image
+        run: bash rust/package/mac.sh "${{ needs.version.outputs.version }}" out
+      - name: Copy the app from the disk image and start it
+        run: |
+          hdiutil attach out/*.dmg -mountpoint /tmp/sfdmg -nobrowse
+          cp -R /tmp/sfdmg/StreamFLOW.app /Applications/
+          hdiutil detach /tmp/sfdmg || { sleep 5; hdiutil detach -force /tmp/sfdmg; }
+          codesign --verify --strict /Applications/StreamFLOW.app
+          /Applications/StreamFLOW.app/Contents/MacOS/streamflow commands | head -3
+          KEEP_SHOT=mac.png bash rust/smoke-test.sh /Applications/StreamFLOW.app/Contents/MacOS/streamflow
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: StreamFLOW-${{ needs.version.outputs.version }}-mac
+          path: out/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: picture-mac
+          path: mac.png
+          if-no-files-found: warn
+
+  linux:
+    needs: version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust toolchain and a screen to draw on
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri libgl1 libxkbcommon-x11-0 fonts-noto-core
+      - name: Test (whole workspace, release)
+        working-directory: rust
+        run: cargo test --workspace --release --locked
+      - name: Packages
+        run: bash rust/package/linux.sh "${{ needs.version.outputs.version }}" out
+      - name: Install the package and start it
+        run: |
+          sudo apt-get install -y --no-install-recommends ./out/*.deb
+          streamflow commands | head -3
+          KEEP_SHOT=linux.png xvfb-run -a -s "-screen 0 1600x1000x24" bash rust/smoke-test.sh /usr/bin/streamflow
+          sudo apt-get remove -y streamflow
+          test ! -e /usr/bin/streamflow
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: StreamFLOW-${{ needs.version.outputs.version }}-linux-x64
+          path: out/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: picture-linux
+          path: linux.png
+          if-no-files-found: warn
+
   # ---------------------------------------------------------------------------------------------
   publish:
     name: publish GitHub Release
-    needs: [version, build]
+    needs: [version, build, mac, linux]
     # Only a tag push publishes.
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
@@ -163,13 +261,14 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
+          pattern: StreamFLOW-*
           merge-multiple: true
 
       # A signed statement, checkable with `gh attestation verify`, that this exe was built by this
       # workflow from this commit.
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: dist/*.exe
+          subject-path: dist/StreamFLOW-*
 
       - name: Checksums and release notes
         env:
@@ -177,19 +276,25 @@ jobs:
         run: |
           cd dist
           ls -la
-          sha256sum *.exe > SHA256SUMS.txt
+          sha256sum StreamFLOW-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           cat > ../notes.md <<EOF
           ## Download
 
           | File | What it is |
           |---|---|
-          | \`StreamFLOW-${VERSION}-win-x64.exe\` | **StreamFLOW for Windows 10/11 (64-bit).** One file, no installation: download and double-click. Nothing else needs to be installed. |
-          | \`SHA256SUMS.txt\` | Checksum of the file. |
-          | \`NOTICE.txt\`, \`THIRD-PARTY-NOTICES.txt\` | Licence notices for the third-party code in the executable. |
+          | \`StreamFLOW-${VERSION}-windows-setup.exe\` | **Windows 10 and 11, installer.** For your own account, no administrator rights. Puts StreamFLOW in the Start menu; Settings ▸ Apps removes it. |
+          | \`StreamFLOW-${VERSION}-win-x64.exe\` | **Windows 10 and 11, one file.** No installation: download and double-click. |
+          | \`StreamFLOW-${VERSION}-mac.dmg\` | **macOS 11 or newer, Apple Silicon and Intel.** Open it and drag StreamFLOW to Applications. |
+          | \`StreamFLOW-${VERSION}-linux-x64.deb\` | **Ubuntu 22.04+, Debian 12+.** \`sudo apt install ./StreamFLOW-${VERSION}-linux-x64.deb\` |
+          | \`StreamFLOW-${VERSION}-linux-x64.tar.gz\` | **Other Linux (64-bit, glibc 2.35 or newer).** Unpack and run \`streamflow\`. |
+          | \`SHA256SUMS.txt\` | Checksums of the files. |
+          | \`NOTICE.txt\`, \`THIRD-PARTY-NOTICES.txt\` | Licence notices for the third-party code in the program. |
 
-          **First run:** the file is not code-signed, so Windows SmartScreen may show
-          "Windows protected your PC". Choose **More info**, then **Run anyway**.
+          **First start on Windows:** SmartScreen may show "Windows protected your PC". Choose **More info**, then
+          **Run anyway**.
+          **First start on a Mac:** open it once, then go to System Settings ▸ Privacy & Security and choose
+          **Open Anyway**.
 
           EOF
 

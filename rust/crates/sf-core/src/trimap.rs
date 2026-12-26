@@ -180,6 +180,7 @@ pub fn trimap(data: &[f64], n: usize, d: usize, p: &TrimapParams) -> Result<Trim
     let mut look = vec![0.0; n * 2];
     let (mut loss, mut viol) = (0.0, 0usize);
     for it in 0..p.n_iters {
+        crate::cancel::here();
         let gamma = if it > 250 { 0.8 } else { 0.5 };
         for t in 0..n * 2 {
             look[t] = y[t] + gamma * vel[t];

@@ -89,7 +89,7 @@ pub enum GateKind {
     /// parent's `pct`-th percentile (raw data units: FlowJo's offset is a multiplier), the upper edge open; recomputed
     /// per sample. `xs` as for `Percentile`.
     Tethered { pct: f64, factor: f64 },
-    Indexed(Vec<u32>),
+    Indexed(std::sync::Arc<Vec<u32>>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -215,7 +215,7 @@ impl Gate {
     }
 
     pub fn indexed(rows: Vec<u32>) -> Gate {
-        Gate { kind: GateKind::Indexed(rows), x_chan: String::new(), y_chan: None, xs: vec![], ys: vec![], angle: 0.0, invert: false, edges: EdgeRule::default(), x_scale: ScaleSpec::Identity, y_scale: ScaleSpec::Identity }
+        Gate { kind: GateKind::Indexed(std::sync::Arc::new(rows)), x_chan: String::new(), y_chan: None, xs: vec![], ys: vec![], angle: 0.0, invert: false, edges: EdgeRule::default(), x_scale: ScaleSpec::Identity, y_scale: ScaleSpec::Identity }
     }
 
     /// Declare the scales of the axes this gate was drawn on (its coordinates are in that space).
@@ -285,7 +285,7 @@ impl Gate {
         let n = view.n_events();
         if let GateKind::Indexed(rows) = &self.kind {
             let mut m = Mask::zeros(n);
-            for &r in rows {
+            for &r in rows.iter() {
                 if r as usize >= n {
                     return Err(GateError::RowOutOfRange { row: r, n_events: n });
                 }

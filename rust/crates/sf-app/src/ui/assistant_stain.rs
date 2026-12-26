@@ -78,7 +78,8 @@ impl App {
                 return Err("'positive' and 'negative' are two different gated populations of the sample".into());
             }
             let (pn, qn) = (self.node_at(si, &p)?, self.node_at(si, &q)?);
-            let (pos, neg) = (self.session.population_values(si, pn, &chan)?, self.session.population_values(si, qn, &chan)?);
+            let real = |v: Vec<f64>| -> Vec<f64> { v.into_iter().filter(|x| x.is_finite()).collect() };
+            let (pos, neg) = (real(self.session.population_values(si, pn, &chan)?), real(self.session.population_values(si, qn, &chan)?));
             let sep = separation(&pos, &neg).ok_or("no stain index: a population is empty, or the negatives have no spread")?;
             rows.push(StainRow { sample: si, name: self.session.sample(si).name.clone(), channel: chan, sep, cut: None, from_unstained: false, grade: None, neg_width: None, hist: Vec::new() });
             return Ok((rows, left));

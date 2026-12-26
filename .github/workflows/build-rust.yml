@@ -46,8 +46,7 @@ jobs:
           workspaces: rust
 
       - name: Test (whole workspace, release)
-        working-directory: rust
-        run: cargo test --workspace --release --locked
+        run: python rust/ci-test.py
 
       # build-release.sh remaps the runner's folder names out of the exe; the binary check below
       # fails if any are left
@@ -66,12 +65,118 @@ jobs:
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File rust/smoke-test.ps1 -Exe rust/target/release/streamflow.exe
 
+      # Install it for real, look for what it should have made, start the installed copy, take it off again.
+      - name: Windows installer
+        shell: pwsh
+        run: |
+          $v = "$((Select-String -Path rust/Cargo.toml -Pattern '^version *= *"(.*)"').Matches[0].Groups[1].Value)"
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y | Out-Null }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$v" "/DExe=$PWD\rust\target\release\streamflow.exe" "/DOut=$PWD\out" rust\package\windows.iss
+          if ($LASTEXITCODE -ne 0) { throw "the installer was not built" }
+          $setup = Get-Item "out\StreamFLOW-$v-windows-setup.exe"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the installer stopped with code $($p.ExitCode)" }
+          $app = "$env:LOCALAPPDATA\Programs\StreamFLOW"
+          if (-not (Test-Path "$app\streamflow.exe")) { throw "streamflow.exe was not installed" }
+          if ((Get-FileHash "$app\streamflow.exe").Hash -ne (Get-FileHash rust\target\release\streamflow.exe).Hash) { throw "another file was installed" }
+          if ((Get-ItemProperty "HKCU:\Software\Classes\.sfw").'(default)' -ne "StreamFLOW.Workspace") { throw ".sfw files do not open in it" }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\StreamFLOW.lnk")) { throw "no Start menu entry" }
+          $p = Start-Process "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          for ($i = 0; $i -lt 30 -and (Test-Path "$app\streamflow.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$app\streamflow.exe") { throw "it was not removed" }
+          Write-Host "INSTALLER CHECK PASSED: $($setup.Name) installs, registers .sfw, and removes itself."
+
       - name: Upload the binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: streamflow-native-win-x64
-          path: rust/target/release/streamflow.exe
+          name: streamflow-windows-x64
+          path: |
+            rust/target/release/streamflow.exe
+            out/*
           if-no-files-found: error
+
+  # The same program on a Mac and on Linux: tested, packed, installed from the package and started.
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+      - name: Test (whole workspace, release)
+        run: python3 rust/ci-test.py
+      - name: App and disk image
+        # also after a failed test: the job fails all the same, and one push shows both
+        if: ${{ !cancelled() }}
+        run: bash rust/package/mac.sh "$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' rust/Cargo.toml | head -1)" out
+      - name: Copy the app from the disk image and start it
+        if: ${{ !cancelled() }}
+        run: |
+          hdiutil attach out/*.dmg -mountpoint /tmp/sfdmg -nobrowse
+          cp -R /tmp/sfdmg/StreamFLOW.app /Applications/
+          hdiutil detach /tmp/sfdmg || { sleep 5; hdiutil detach -force /tmp/sfdmg; }
+          codesign --verify --strict /Applications/StreamFLOW.app
+          /Applications/StreamFLOW.app/Contents/MacOS/streamflow commands | head -3
+          KEEP_SHOT=mac.png bash rust/smoke-test.sh /Applications/StreamFLOW.app/Contents/MacOS/streamflow
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: streamflow-mac
+          path: out/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: picture-mac
+          path: mac.png
+          if-no-files-found: warn
+
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust toolchain and a screen to draw on
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri libgl1 libxkbcommon-x11-0 fonts-noto-core
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+      - name: Test (whole workspace, release)
+        run: python3 rust/ci-test.py
+      - name: Packages
+        # also after a failed test: the job fails all the same, and one push shows both
+        if: ${{ !cancelled() }}
+        run: bash rust/package/linux.sh "$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' rust/Cargo.toml | head -1)" out
+      - name: Install the package and start it
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y --no-install-recommends ./out/*.deb
+          streamflow commands | head -3
+          KEEP_SHOT=linux.png xvfb-run -a -s "-screen 0 1600x1000x24" bash rust/smoke-test.sh /usr/bin/streamflow
+          sudo apt-get remove -y streamflow
+          test ! -e /usr/bin/streamflow
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: streamflow-linux-x64
+          path: out/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: picture-linux
+          path: linux.png
+          if-no-files-found: warn
 
   # Known security advisories in the dependency tree (RustSec). Vulnerabilities fail the build;
   # "unmaintained" notices (e.g. the paste crate, pulled in by other crates) are only reported.

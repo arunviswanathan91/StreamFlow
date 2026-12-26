@@ -279,10 +279,14 @@ pub fn ellipse_polygon(foci: [(f64, f64); 2], edges: &[(f64, f64)], n: usize) ->
     let a = v1.max(v3);
     // which axis (of the rotated frame) the major one lies on: that of the point that gave `a`
     let major = if v1 >= v3 { p1 } else { p3 };
-    let b = (focus.0 * focus.0 - a * a).abs().sqrt();
     if !(a > 0.0) {
         return Err("the ellipse has no size".into());
     }
+    let b2 = a * a - focus.0 * focus.0;
+    if b2 < -1e-6 * a * a {
+        return Err("the ellipse's focus lies outside it".into());
+    }
+    let b = b2.max(0.0).sqrt();
     Ok((0..n)
         .map(|i| {
             let t = std::f64::consts::TAU * i as f64 / n as f64;
@@ -630,6 +634,10 @@ mod tests {
     fn only_a_plain_local_path_in_a_uri_is_kept() {
         assert_eq!(local_uri_path("file:/C:/data/run%201/x.fcs").as_deref(), Some("C:/data/run 1/x.fcs"));
         assert_eq!(local_uri_path("file:///D:/x.fcs").as_deref(), Some("D:/x.fcs"));
+        // a Mac's or Linux's path is a path only there
+        for uri in ["file:/Users/me/run%201/x.fcs", "file:///Users/me/run%201/x.fcs"] {
+            assert_eq!(local_uri_path(uri).as_deref(), if cfg!(windows) { None } else { Some("/Users/me/run 1/x.fcs") }, "{uri}");
+        }
         for bad in ["file://server/share/x.fcs", "file:%5C%5Cserver%5Cshare%5Cx.fcs", "file:/C:/a/../b/x.fcs", "file:x.fcs", "http://h/x.fcs", "file:/C:/x.fcs:stream", "file:%2F%2Fserver/x.fcs"] {
             assert_eq!(local_uri_path(bad), None, "{bad}");
         }

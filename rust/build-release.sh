@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release build of streamflow.exe without the build machine's folder names inside it.
+# Release build of StreamFLOW (Windows, Mac, Linux) without the build machine's folder names inside it.
 #
 # Rust keeps source paths in the binary for panic messages: every dependency's path under
 # %USERPROFILE%\.cargo\registry, the workspace path and the target folder. Built on a personal PC
@@ -21,9 +21,11 @@ target="$(win "${CARGO_TARGET_DIR:-$here/target}")"
 # When several prefixes match, rustc applies the LAST one, so the most specific come last.
 # RUSTFLAGS-style variables replace the rustflags in .cargo/config.toml, so +crt-static is repeated.
 sep=$'\x1f'
-flags="-Ctarget-feature=+crt-static"
+# (Windows only: on Linux it would link the C library in, and OpenGL could then not be loaded.)
+flags=""
+if command -v cygpath >/dev/null; then flags="-Ctarget-feature=+crt-static"; fi
 for pair in "$home=/home" "$repo=/src" "$cargo_home=/cargo" "$rustup_home=/rustup" "$target=/target"; do
-    flags+="${sep}--remap-path-prefix=${pair}"
+    flags+="${flags:+$sep}--remap-path-prefix=${pair}"
 done
 export CARGO_ENCODED_RUSTFLAGS="$flags"
 

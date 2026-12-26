@@ -245,7 +245,7 @@ pub fn button(ui: &mut Ui, icon: Icon, size: f32, on: bool, tip: &str) -> Respon
     }
     let color = if !enabled { super::theme::faint() } else if on || resp.hovered() { super::theme::text() } else { super::theme::muted() };
     paint(ui.painter(), rect.shrink(size * 0.18), icon, color);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(super::theme::keys(tip))
 }
 
 /// A small close button (tabs, graph headers): it turns red on hover so it is clear what a click will do.

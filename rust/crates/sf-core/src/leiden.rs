@@ -386,6 +386,7 @@ fn iterate(base: &Level, init: &[usize], r: f64, eps: f64, rng: &mut Rng) -> Vec
     let mut comm = renumber(init).0;
     let mut node_of: Vec<usize> = (0..base.n).collect();
     loop {
+        crate::cancel::here();
         let g: &Level = owned.as_ref().unwrap_or(base);
         fast_move(g, &mut comm, r, eps, rng);
         let (dense, nc) = renumber(&comm);

@@ -518,6 +518,62 @@ fn clusters_are_read_as_phenotypes() {
 }
 
 #[test]
+fn a_table_with_several_columns_asks_which_make_groups() {
+    let mut app = ungated();
+    let p = std::env::temp_dir().join(format!("sf-groups2-{}.csv", std::process::id()));
+    std::fs::write(&p, "file,arm,day\nrest0.fcs,rest,1\nrest1.fcs,rest,2\nstim2.fcs,stim,1\nstim3.fcs,stim,2\n").unwrap();
+    app.groups_from_table(&p);
+    assert!(app.session.groups.is_empty(), "nothing is made before the columns are chosen");
+    let cols: Vec<String> = app.dlg.mgr.table.clone().unwrap().1.into_iter().map(|c| c.0).collect();
+    assert_eq!(cols, ["arm", "day"]);
+    app.groups_from_columns(&p, Some(vec!["day".into()]));
+    let _ = std::fs::remove_file(&p);
+    assert_eq!(app.session.groups.iter().map(|g| g.name.clone()).collect::<Vec<_>>(), ["1", "2"], "{}", app.status);
+}
+
+#[test]
+fn a_sample_can_be_taken_out_and_the_others_keep_everything() {
+    let mut app = samples();
+    let names: Vec<String> = app.session.samples().iter().map(|s| s.name.clone()).collect();
+    app.run_tool("create_sample_group", &j(r#"{"name":"pair","samples":[0,2]}"#));
+    let before: Vec<Vec<usize>> = (0..names.len()).map(|s| app.session.evaluation(s).unwrap().counts.clone()).collect();
+    let n = app.session.tree(1).children(sf_gating::GateTree::ROOT).unwrap()[0];
+    app.session.open_population(1, n).unwrap();
+    app.file.path = Some("C:/work/run.sfw".into());
+    let said = app.take_out(0).unwrap();
+    assert!(said.contains(&names[0]) && said.contains(&format!("{} sample", names.len() - 1)), "{said}");
+    assert_eq!(app.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>(), names[1..]);
+    for s in 0..names.len() - 1 {
+        assert_eq!(app.session.evaluation(s).unwrap().counts, before[s + 1], "{}", names[s + 1]);
+    }
+    assert_eq!(app.session.member_indices("pair"), [1], "the third sample is the second now");
+    assert_eq!(app.session.windows.iter().map(|w| w.sample).collect::<Vec<_>>(), [0], "its graph is still open");
+    assert_eq!(app.file.path.as_deref(), Some(std::path::Path::new("C:/work/run.sfw")));
+    let doc = app.workspace_content().write();
+    let at = doc.find(&format!("\"{}\"", names[0]));
+    assert!(at.is_none(), "still saved: …{}…", &doc[at.unwrap().saturating_sub(120)..][..200]);
+    assert!(app.take_out(99).is_err());
+}
+
+#[test]
+fn undo_reaches_the_last_gating_step_from_any_screen() {
+    let mut app = samples();
+    let pops = |a: &App, s: usize| a.session.tree(s).self_and_descendants(sf_gating::GateTree::ROOT).unwrap().len();
+    app.set_module(crate::ui::Module::Statistics);
+    let (a, b) = (pops(&app, 0), pops(&app, 1));
+    let g = sf_gating::Gate::new(sf_gating::GateKind::Interval, &app.session.sample(0).channels[0].clone(), None, vec![0.0, 1.0], vec![]).unwrap();
+    app.session.paste_gate(0, 0, g.clone(), "One").unwrap();
+    app.session.paste_gate(1, 0, g, "Two").unwrap();
+    assert_eq!(app.undo_sample(false), Some(1), "the newest step first");
+    app.do_undo(1);
+    assert_eq!((pops(&app, 0), pops(&app, 1), app.undo_sample(false)), (a + 1, b, Some(0)));
+    app.do_undo(0);
+    assert_eq!((pops(&app, 0), app.undo_sample(true)), (a, Some(0)), "and done again in the order they were made");
+    app.set_module(crate::ui::Module::PanelDesigner);
+    assert_eq!(app.undo_sample(false), None, "the panel has nothing to do with the gates");
+}
+
+#[test]
 fn groups_come_from_a_table_and_bead_values_become_a_channel() {
     let mut app = ungated();
     let p = std::env::temp_dir().join(format!("sf-groups-{}.csv", std::process::id()));
@@ -550,7 +606,7 @@ fn every_sheet_can_be_reached_from_a_screen_or_a_menu() {
         seen += &d.words();
     }
     d.tall = 900.0;
-    d.app.set_module(Module::Workstation);
+    d.app.set_module(crate::ui::Module::Workstation);
     d.app.open_tab(0, sf_gating::GateTree::ROOT).unwrap();
     d.frame();
     let click = |d: &mut Desk, at: Pos2| {
@@ -695,6 +751,19 @@ fn every_command_and_every_option_has_its_place_in_the_window() {
         }
     }
     assert!(missing.is_empty(), "only an agent can reach {missing:#?}");
+    // the places named for the others are places: every step of a path is written somewhere in the window
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+    let source: String = std::fs::read_dir(dir).unwrap().filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "rs") && !p.ends_with("sheet_full.rs") && !p.to_string_lossy().contains("tests")).map(|p| std::fs::read_to_string(p).unwrap()).collect();
+    let names = crate::assist::tools::names();
+    for (tool, place) in ELSEWHERE {
+        assert!(names.iter().any(|n| n == tool), "{tool} is no command");
+        assert!(!place.contains("F2"), "{tool}");
+        if place.contains('▸') {
+            for step in place.split(['▸', ';']).map(str::trim).filter(|s| !s.starts_with("a population's") && !s.starts_with('%')) {
+                assert!(source.contains(step), "{tool}: nothing in the window is called '{step}'");
+            }
+        }
+    }
 }
 
 /// Two groups that alphabetical order would turn round, facts about the samples, and a few cells in each window.
@@ -861,4 +930,147 @@ fn every_full_window_opens_and_shows_every_setting_3() {
 #[test]
 fn every_full_window_opens_and_shows_every_setting_4() {
     full_drawn(3, 4);
+}
+
+// ---- what a number does, under its field (tells.rs) -----------------------------------------------------------
+
+/// Four tubes with a negative and a positive half in CD3 and CD4; the third has only 400 cells, the last is the FMO CD4.
+fn tubes_told() -> Desk {
+    let mut app = App::new();
+    app.set_headless();
+    for (k, (name, n)) in [("a.fcs", 4000), ("b.fcs", 3000), ("c.fcs", 400), ("FMO CD4.fcs", 3000)].iter().enumerate() {
+        let mut rng = Rng::new(90 + k as u64);
+        let mut two = |i: usize, off: bool| if i % 2 == 0 || off { (rng.next_f64() * 400.0 - 200.0) as f32 } else { (8000.0 + rng.next_f64() * 9000.0) as f32 };
+        let events = (0..*n).flat_map(|i| [i as f32, 60_000.0 + (i % 977) as f32 * 40.0, two(i, false), two(i / 2, k == 3)]).collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["Time", "FSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], events));
+    }
+    Desk::new(app)
+}
+
+fn said_under(d: &mut Desk, w: Work, set: &[(&'static str, Json)]) -> String {
+    d.tall = 2400.0;
+    let s = d.app.sheets.kept.get_mut(&w).unwrap();
+    s.on.insert("more open");
+    for (k, v) in set {
+        s.extra.insert(k, v.clone());
+    }
+    for _ in 0..12 {
+        d.frame();
+    }
+    d.words().replace('\n', " ")
+}
+
+#[test]
+fn the_count_under_a_gate_is_the_gate_the_button_makes() {
+    let mut d = tubes_told();
+    for c in ["CD3-A", "CD4-A"] {
+        d.app.session.set_marker(c, Some(c.trim_end_matches("-A")));
+    }
+    let w = Work::full("create_gate").unwrap();
+    d.app.open_sheet(w, 0, vec![]);
+    let t = |s: &str| Json::Str(s.into());
+    let said = said_under(&mut d, w, &[("type", t("rectangle")), ("name", t("Both")), ("x_channel", t("CD3-A")), ("y_channel", t("CD4-A")), ("x_min", t("9000")), ("x_max", t("15000")), ("y_min", t("8500")), ("y_max", t("16000"))]);
+    let out = d.press(w);
+    assert!(!out.is_error, "{}", out.text);
+    let n = d.app.session.tree(0).find(&["Both"]).unwrap();
+    let k = d.app.session.count(0, n);
+    assert!(k > 100, "{k}");
+    assert!(said.contains(&format!("The gate so far: {k} cells, {}% of all events.", super::tells::pct(k as f64 / 40.0))), "{k}: {said}");
+    assert!(said.contains("In its control tubes: 0 in FMO CD4"), "{said}");
+    // one edge alone: the cells above it, as statistics count them
+    let above = d.app.session.population_values(0, sf_gating::GateTree::ROOT, "CD4-A").unwrap().iter().filter(|v| **v >= 8500.0).count();
+    let below = d.app.session.population_values(0, sf_gating::GateTree::ROOT, "CD4-A").unwrap().iter().filter(|v| **v < 16_000.0).count();
+    assert!(said.contains(&format!("{} of 4,000 cells below", super::shell::thousands(below))), "{below}: {said}");
+    assert!(said.contains(&format!("{} of 4,000 cells above", super::shell::thousands(above))), "{above}: {said}");
+}
+
+#[test]
+fn a_window_says_what_the_samples_can_give() {
+    let mut d = tubes_told();
+    let map = Work::full("run_dim_reduction").unwrap();
+    d.app.open_sheet(map, 0, vec![]);
+    let said = said_under(&mut d, map, &[("events_per_sample", Json::num(1000.0))]);
+    // the FMO tube is not ticked for a map: it is not counted here either, and the command takes what is said
+    assert!(said.contains("2,400 cells in all.") && said.contains("1 of 3 samples have fewer: c (400)."), "{said}");
+
+    // two groups of three: the exact test cannot go below 0.1
+    let mut d = tubes_told();
+    for k in 0..2 {
+        d.app.session.add_sample(LoadedSample::synthetic(&format!("x{k}.fcs"), &["Time", "FSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], vec![1.0; 400]));
+    }
+    d.app.run_tool("create_sample_group", &j(r#"{"name":"rested","samples":[0,1,2]}"#));
+    d.app.run_tool("create_sample_group", &j(r#"{"name":"active","samples":[3,4,5]}"#));
+    let w = Work::full("compare_groups").unwrap();
+    d.app.open_sheet(w, 0, vec![]);
+    let said = said_under(&mut d, w, &[("groups", j(r#"{"by":"","on":["rested","active"]}"#))]);
+    let few = "a test by ranks cannot go below p";
+    assert!(said.contains(&format!("With 3 against 3 samples {few} = 0.1 (unless values are equal): too few samples for 0.05.")), "{said}");
+    let said = said_under(&mut d, w, &[("test", Json::Str("parametric".into()))]);
+    assert!(!said.contains(few), "{said}");
+    let w = Work::full("compare_composition").unwrap();
+    d.app.open_sheet(w, 0, vec![]);
+    let said = said_under(&mut d, w, &[("groups", j(r#"{"by":"","on":["rested","active"]}"#))]);
+    assert!(said.contains("can be split in only 10 different ways: p stays near 0.1 or above"), "{said}");
+}
+
+#[test]
+fn doses_an_event_and_the_sample_list_say_what_is_there() {
+    let mut d = Desk::new(told());
+    let w = Work::full("fit_dose_response").unwrap();
+    d.app.open_sheet(w, 0, path(&["T cells"]));
+    let said = said_under(&mut d, w, &[("doses", j(r#"{"column":"dose"}"#))]);
+    assert!(said.contains("3 doses and untreated samples, 1 to 100.") && !said.contains("Nothing between"), "{said}");
+    for v in d.app.session.about.iter_mut().filter(|c| c.0 == "dose").flat_map(|c| c.1.values_mut()).filter(|v| *v == "10") {
+        *v = "2".into();
+    }
+    let said = said_under(&mut d, w, &[]);
+    assert!(said.contains("Nothing between 2 and 100"), "{said}");
+    let w = Work::full("get_event_image").unwrap();
+    d.app.open_sheet(w, 0, vec![]);
+    let said = said_under(&mut d, w, &[("event", Json::Str("99999999".into()))]);
+    assert!(said.contains("The events of this file are numbered from 0 to"), "{said}");
+    assert!(said_under(&mut d, w, &[("event", Json::Str("3".into()))]).contains("This event has no picture."));
+    // the bars beside the samples are the shares the statistics give
+    d.app.tells.pop = path(&["T cells"]);
+    let ctx = d.ctx.clone();
+    let mut v = vec![];
+    for _ in 0..20 {
+        let _ = ctx.run(Default::default(), |c| v = d.app.sample_shares(c));
+    }
+    for (s, v) in v.iter().enumerate() {
+        let n = d.app.session.tree(s).find(&["T cells"]).unwrap();
+        let share = 100.0 * d.app.session.count(s, n) as f64 / d.app.session.sample(s).n_events as f64;
+        assert!(v.0.map_or(true, |x| (x - share).abs() < 0.01), "sample {s}: {v:?} against {share}");
+    }
+    assert!(v.iter().all(|x| x.0.is_some()), "{v:?}");
+}
+
+#[test]
+fn the_cleaning_shown_is_the_cleaning_done() {
+    let mut app = App::new();
+    app.set_headless();
+    let mut rng = Rng::new(5);
+    // the signal moves for 6% of the run
+    let mut bell = || (0..12).map(|_| rng.next_f64()).sum::<f64>() - 6.0;
+    let events = (0..100_000).flat_map(|i| [i as f32, (50_000.0 + 5000.0 * bell()) as f32, (150.0 * (2.5 + 0.35 * bell() + if (40_000..46_000).contains(&i) { 1.5 } else { 0.0 }).sinh()) as f32]).collect();
+    app.session.add_sample(LoadedSample::synthetic("run.fcs", &["Time", "FSC-A", "CD3-A"], vec![262_144.0; 3], events));
+    let mut d = Desk::new(app);
+    let w = Work::full("run_qc").unwrap();
+    d.app.open_sheet(w, 0, vec![]);
+    let start = std::time::Instant::now();
+    let said = loop {
+        let said = said_under(&mut d, w, &[("method", Json::Str("peacoqc".into())), ("mad", Json::num(5.0))]);
+        if said.contains("would go") && !said.contains("Working out") || start.elapsed().as_secs() > 60 {
+            break said;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    };
+    if let Some(p) = std::env::var_os("SF_SHEETS") {
+        d.tall = 900.0;
+        d.picture(&std::path::PathBuf::from(p), "cleaning");
+    }
+    let vals: Vec<Vec<f64>> = super::assistant_qc::peacoqc_channels(d.app.session.sample(0)).into_iter().map(|c| c.1).collect();
+    let r = sf_core::peacoqc::clean(&vals, &sf_core::peacoqc::Options { mad: 5.0, ..Default::default() }).unwrap();
+    assert!(r.removed_pct() > 5.0);
+    assert!(said.contains(&format!("run: {}% of the events would go", super::tells::pct(r.removed_pct()))), "{} : {said}", r.removed_pct());
 }

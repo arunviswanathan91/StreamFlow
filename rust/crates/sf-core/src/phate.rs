@@ -647,7 +647,7 @@ fn randomized_row_pca(rows: &[Vec<(usize, f64)>], deg: &[f64], root: &[f64], n: 
             bbt[b * l + a] = s;
         }
     }
-    let (vals, vecs) = linalg::sym_eig(&bbt, l).unwrap_or((vec![0.0; l], vec![0.0; l * l]));
+    let (vals, vecs) = linalg::sym_eig(&bbt, l).expect("the main directions of the cells could not be found");
     let mut out = vec![0.0; n * c];
     for i in 0..n {
         for k in 0..c {

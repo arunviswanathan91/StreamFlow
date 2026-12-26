@@ -100,6 +100,21 @@ fn uri_encode(p: &str) -> String {
     p.bytes().map(|c| if c.is_ascii_alphanumeric() || b"-._~/:".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect()
 }
 
+/// The `file:` URI of a full path, as FlowJo writes it: "file:/C:/data/x.fcs", "file:/Users/me/x.fcs". One slash:
+/// after two, the first folder would read as the name of a server.
+fn file_uri(path: &str) -> String {
+    format!("file:/{}", uri_encode(path.replace('\\', "/").trim_start_matches('/')))
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_uri_has_one_slash_on_every_system() {
+    assert_eq!(file_uri(r"C:\My Data\x.fcs"), "file:/C:/My%20Data/x.fcs");
+    assert_eq!(file_uri("/Users/me/My Data/x.fcs"), "file:/Users/me/My%20Data/x.fcs");
+    let here = std::env::temp_dir().join("x.fcs").display().to_string();
+    assert_eq!(sf_gating::wsp::local_uri_path(&file_uri(&here)), Some(here.replace('\\', "/")), "it reads back as the same path");
+}
+
 #[cfg(test)]
 #[test]
 fn file_names_are_percent_encoded_in_the_uri() {
@@ -271,7 +286,7 @@ impl Session {
                     }
                 }
             }
-            let uri = s.path.as_ref().map(|p| format!("file:/{}", uri_encode(&p.display().to_string().replace('\\', "/")))).unwrap_or_else(|| uri_encode(&s.name));
+            let uri = s.path.as_ref().map(|p| file_uri(&p.display().to_string())).unwrap_or_else(|| uri_encode(&s.name));
             let _ = write!(x, "<Sample>\n<DataSet uri=\"{}\" sampleID=\"{}\"/>\n", esc(&uri), ids[si]);
             if let Some(c) = &s.comp {
                 let n = c.detectors.len();

@@ -261,9 +261,10 @@ impl App {
                 let mode = if app.comp.non_negative { Mode::NonNegative } else { Mode::Standard };
                 if ui.add(egui::Button::new(RichText::new("Apply to this sample").strong()).fill(theme::accent_dim()).min_size(egui::vec2(240.0, 30.0))).clicked() {
                     if let Some(m) = app.comp.matrix.clone() {
-                        app.status = match app.session.set_compensation(si, &m, mode) {
-                            Ok(()) => format!("Compensated {} — new channels Comp-… are available on every axis.", app.session.samples()[si].name),
-                            Err(e) => format!("Not applied: {e}"),
+                        let failed = app.session.compensate(&[si], &m, mode);
+                        app.status = match failed.first() {
+                            None => format!("Compensated {}: new channels Comp-… are available on every axis. Undo takes it back.", app.session.samples()[si].name),
+                            Some(e) => format!("Not applied: {e}"),
                         };
                     }
                 }
@@ -276,8 +277,8 @@ impl App {
                     }
                 }
                 if ui.add_enabled(applied.is_some(), egui::Button::new("Remove compensation").min_size(egui::vec2(240.0, 28.0))).clicked() {
-                    app.session.clear_compensation(si);
-                    app.status = "Compensation removed.".into();
+                    app.session.uncompensate(&[si]);
+                    app.status = "Compensation removed. Undo brings it back.".into();
                 }
             });
         });

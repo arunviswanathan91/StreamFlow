@@ -218,6 +218,7 @@ fn value(session: &mut Session, si: usize, path: &[String], metric: &PlateMetric
         PlateMetric::PercentTotal => 100.0 * n as f64 / session.sample(si).n_events.max(1) as f64,
         PlateMetric::Median(c) | PlateMetric::Mean(c) => {
             let v = session.population_values(si, node, c).ok()?;
+            let v = sf_core::stats::finite(&v);
             if v.is_empty() {
                 return None;
             }

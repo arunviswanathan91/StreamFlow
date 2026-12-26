@@ -424,6 +424,15 @@ impl Session {
 
     /// After a rename: what was expected goes with the name, once no sample has the old one.
     pub(super) fn expected_renamed(&mut self, old: &[String], new_name: &str) {
+        // its label's place and the statistics under its name go with it, and stay with samples that keep the old name
+        fn copied<V: Clone>(m: &mut BTreeMap<Vec<String>, V>, old: &[String], new_name: &str) {
+            for (mut p, v) in m.iter().filter(|(p, _)| !old.is_empty() && p.starts_with(old)).map(|(p, v)| (p.clone(), v.clone())).collect::<Vec<_>>() {
+                p[old.len() - 1] = new_name.to_string();
+                m.insert(p, v);
+            }
+        }
+        copied(&mut self.gate_stats, old, new_name);
+        copied(&mut self.label_offsets, old, new_name);
         if (0..self.states.len()).any(|s| self.find_path(s, old).is_some()) {
             return;
         }

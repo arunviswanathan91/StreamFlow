@@ -586,6 +586,7 @@ pub fn fit_from_labels(x: &[f64], n: usize, d: usize, start: &[usize], s: &Setti
     let (mut lower_bound, mut converged, mut n_iter) = (f64::NEG_INFINITY, false, 0);
     let mut at_bound = Vec::new();
     for it in 1..=s.max_iter.max(1) {
+        crate::cancel::here();
         n_iter = it;
         let prev = lower_bound;
         let (log_resp, u, ll) = model.e_step(x, n);

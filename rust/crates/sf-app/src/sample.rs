@@ -116,6 +116,8 @@ pub struct LoadedSample {
     pub comp_mode: Mode,
     /// True while `Unmix-` channels from spectral unmixing are present.
     pub unmixed: bool,
+    /// What those channels were worked out from, kept in the workspace file so they are there again on opening.
+    pub unmix_recipe: Option<std::sync::Arc<sf_core::json::Json>>,
     /// Defects the FCS reader repaired to read the file, as "FCS-Rn: what" (plan E3); empty for a sound file.
     pub repairs: Vec<String>,
 }
@@ -142,6 +144,7 @@ impl LoadedSample {
             comp: None,
             comp_mode: Mode::Standard,
             unmixed: false,
+            unmix_recipe: None,
             repairs,
         })
     }
@@ -162,6 +165,7 @@ impl LoadedSample {
             comp: None,
             comp_mode: Mode::Standard,
             unmixed: false,
+            unmix_recipe: None,
             repairs: Vec::new(),
         }
     }
@@ -333,9 +337,15 @@ impl LoadedSample {
             .collect::<Result<_, _>>()?;
         let comp = Compensation::new(info.detectors.clone(), info.spill.clone()).map_err(|e| e.to_string())?;
         let d = self.channels.len();
-        let mut work = self.events.clone();
-        comp.apply(&mut work, d, &cols, mode).map_err(|e| e.to_string())?;
-        let data: Vec<Vec<f32>> = cols.iter().map(|&c| (0..self.n_events).map(|r| work[r * d + c]).collect()).collect();
+        // only the detectors are copied, not every channel of the file, and the copy goes before the new table is made
+        let k = cols.len();
+        let mut work: Vec<f32> = Vec::with_capacity(self.n_events * k);
+        for row in self.events.chunks_exact(d) {
+            work.extend(cols.iter().map(|&c| row[c]));
+        }
+        comp.apply(&mut work, k, &(0..k).collect::<Vec<_>>(), mode).map_err(|e| e.to_string())?;
+        let data: Vec<Vec<f32>> = (0..k).map(|c| work.iter().skip(c).step_by(k).copied().collect()).collect();
+        drop(work);
         let names: Vec<String> = info.detectors.iter().map(|det| format!("{COMP_PREFIX}{det}")).collect();
         let labels: Vec<String> = cols.iter().map(|&c| self.labels[c].clone()).collect();
         let ranges: Vec<f64> = cols.iter().map(|&c| self.ranges[c]).collect();
@@ -356,6 +366,7 @@ impl LoadedSample {
         let k = names.len();
         self.append_derived(names, vec![String::new(); k], vec![range; k], &data);
         self.unmixed = true;
+        self.unmix_recipe = None;
         Ok(())
     }
 
@@ -443,6 +454,7 @@ impl LoadedSample {
 
     pub fn clear_unmixed(&mut self) {
         self.drop_derived(UNMIX_PREFIX);
+        self.unmix_recipe = None;
         self.unmixed = false;
     }
 }

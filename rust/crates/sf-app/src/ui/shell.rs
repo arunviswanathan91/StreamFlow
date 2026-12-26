@@ -42,13 +42,13 @@ impl Module {
 
 /// A menu entry with its shortcut on the right; `enabled` greys it out.
 fn item(ui: &mut egui::Ui, enabled: bool, label: &str, key: &str) -> bool {
-    let b = egui::Button::new(label).shortcut_text(key).min_size(Vec2::new(230.0, 0.0));
+    let b = egui::Button::new(label).shortcut_text(theme::keys(key)).min_size(Vec2::new(230.0, 0.0));
     ui.add_enabled(enabled, b).clicked()
 }
 
 /// A checkable menu entry.
 fn check(ui: &mut egui::Ui, on: bool, label: &str, key: &str) -> bool {
-    let b = egui::Button::new(format!("{}  {label}", if on { "✓" } else { "    " })).shortcut_text(key).min_size(Vec2::new(230.0, 0.0));
+    let b = egui::Button::new(format!("{}  {label}", if on { "✓" } else { "    " })).shortcut_text(theme::keys(key)).min_size(Vec2::new(230.0, 0.0));
     ui.add(b).clicked()
 }
 
@@ -192,12 +192,21 @@ impl App {
                             ui.close_menu();
                             self.editor_undo(true);
                         }
+                    } else if matches!(self.module, Module::DimReduction | Module::Clustering) {
+                        // these screens keep their own steps: names, picks and what was put in the trees from here
+                        for redo in [false, true] {
+                            if item(ui, self.disc_can_undo(redo), if redo { "Redo" } else { "Undo" }, if redo { "Ctrl+Y" } else { "Ctrl+Z" }) {
+                                ui.close_menu();
+                                self.disc_undo(redo);
+                            }
+                        }
                     } else {
-                        let sample = w.as_ref().map(|w| w.sample);
+                        let sample = self.undo_sample(false);
                         if item(ui, sample.is_some_and(|s| self.session.can_undo(s)), &sample.map_or("Undo".into(), |s| self.undo_label(s, false)), "Ctrl+Z") {
                             ui.close_menu();
                             self.do_undo(sample.unwrap());
                         }
+                        let sample = self.undo_sample(true);
                         if item(ui, sample.is_some_and(|s| self.session.can_redo(s)), &sample.map_or("Redo".into(), |s| self.undo_label(s, true)), "Ctrl+Y") {
                             ui.close_menu();
                             self.do_redo(sample.unwrap());
@@ -415,6 +424,10 @@ impl App {
                         ui.close_menu();
                         self.about.open = true;
                     }
+                    if item(ui, !self.session.samples().is_empty(), "Take this sample out…", "") {
+                        ui.close_menu();
+                        self.dlg.take_out = Some(w.as_ref().map_or(self.ws.tree_sample, |w| w.sample).min(self.session.samples().len().saturating_sub(1)));
+                    }
                     if item(ui, true, "Groups…", "") {
                         ui.close_menu();
                         self.open_group_manager(ALL_SAMPLES);
@@ -550,6 +563,7 @@ impl App {
                 for (what, key) in [
                     ("Pointer · Polygon · Rectangle", "N · P · R"),
                     ("Ellipse · Interval · Quadrant", "E · I · Q"),
+                    ("Split in two · Wand · Lasso", "B · W · L"),
                     ("Previous / next sample", "← / →"),
                     ("Look at another sample", "hold it in the list"),
                     ("Go through the populations", "↑ / ↓"),
@@ -570,20 +584,21 @@ impl App {
                     ("Undo / redo", "Ctrl+Z / Ctrl+Y"),
                     ("See how it was before the last step", "hold the Undo button"),
                     ("Copy a result as text (and its gate)", "Ctrl+C"),
-                    ("Delete the selected gate", "Del"),
+                    ("Delete the selected population", "Del"),
                     ("Transpose axes", "Alt+T"),
                     ("Next / previous X parameter", "Alt+→ / Alt+←"),
                     ("Next / previous Y parameter", "Alt+↓ / Alt+↑"),
                     ("Zoom a graph", "mouse wheel"),
                     ("Open a population", "double-click it"),
                     ("Load FCS files", "Ctrl+O"),
-                    ("Save workspace", "Ctrl+S"),
+                    ("Save workspace · under another name", "Ctrl+S · Ctrl+Shift+S"),
+                    ("The AI agent's panel", "F2"),
                     ("Left panel · right panel · bottom panel", "Ctrl+B · Ctrl+Alt+B · Ctrl+J"),
                     ("Focus on the results (every panel folded)", "F11 · Esc"),
                     ("This list", "F1"),
                 ] {
                     ui.label(what);
-                    ui.label(RichText::new(key).monospace());
+                    ui.label(RichText::new(theme::keys(key)).monospace());
                     ui.end_row();
                 }
             });

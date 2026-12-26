@@ -473,6 +473,7 @@ impl App {
         } else if s.samples.len() != n {
             s = self.new_sheet(w, 0, vec![]);
         }
+        self.tells.pop = s.pop.clone();
         let a = w.about();
         let (mut open, mut run, mut more) = (true, false, Vec::new());
         let screen = ctx.screen_rect();
@@ -527,6 +528,7 @@ impl App {
         self.sheets.kept.insert(w, s);
         if !open {
             self.sheets.open = None;
+            self.tells.forget();
         }
         if run {
             self.press_sheet(w);

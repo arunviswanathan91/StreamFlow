@@ -108,7 +108,7 @@ fn cols(k: Kind) -> Option<(&'static [Col], usize)> {
     })
 }
 
-fn number(t: &str) -> Option<f64> {
+pub(super) fn number(t: &str) -> Option<f64> {
     t.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
@@ -286,6 +286,7 @@ impl App {
     /// The folded settings, under the sheet's own fields.
     pub(super) fn sheet_more(&mut self, ui: &mut egui::Ui, w: Work, s: &mut Sheet) {
         let mut list = more_of(w, s.on.contains("deep"));
+        self.tells.tool = if let Work::Full(i) = w { super::sheet_full::FULL[i].tool } else { "" };
         if let Work::Full(i) = w {
             // the usual fields stand open, and of those only the ones that mean something now
             let f = &super::sheet_full::FULL[i];
@@ -337,6 +338,17 @@ impl App {
                 s.cells.remove(o.key);
             }
         });
+        // what the number does, on the user's own data; a drag on the picture is a number typed
+        let usual = if let Kind::Num(_, _, _, u) = o.kind { u } else { None };
+        if let Some(t) = self.tell(&ui.ctx().clone(), o.key, usual, s) {
+            if let Some(v) = ui.push_id((o.key, "tells"), |ui| super::tells::show(ui, &t, 158.0)).inner {
+                let v = match o.kind {
+                    Kind::Num(lo, hi, dec, _) => Json::num((v.clamp(lo, hi) * 10f64.powi(dec as i32)).round() / 10f64.powi(dec as i32)),
+                    _ => Json::Str(format!("{v}")),
+                };
+                s.extra.insert(o.key, v);
+            }
+        }
         if matches!(o.kind, Kind::Cuts | Kind::Spread | Kind::Tubes) {
             ui.push_id((o.key, "rows"), |ui| self.more_rows(ui, o, s));
         } else if cols(o.kind).is_some() {
@@ -647,6 +659,13 @@ impl App {
                     gone = Some(i);
                 }
             });
+            if matches!(o.kind, Kind::Cuts) && !r.0.is_empty() {
+                if let Some(t) = self.tell_cut(&ui.ctx().clone(), s.sample, &s.pop, &r.0, Some(r.2), false) {
+                    if let Some(v) = ui.push_id((i, "tells"), |ui| super::tells::show(ui, &t, 24.0)).inner {
+                        r.2 = v;
+                    }
+                }
+            }
         }
         if let Some(i) = gone {
             rows.remove(i);
@@ -844,7 +863,8 @@ impl App {
                 // the window shows these as set, so the command is told
                 (Kind::Flag(true), None) => Some(Json::Bool(true)),
                 (Kind::Flag(false), None) if f.need.contains(&x.key) => Some(Json::Bool(false)),
-                (Kind::Pick(p), None) if f.need.contains(&x.key) => Some(Json::Str(p[0].0.into())),
+                (Kind::Pick(p), None) if f.need.contains(&x.key) => Some(p[0].0.parse::<f64>().map_or_else(|_| Json::Str(p[0].0.into()), Json::num)),
+                (Kind::OrAuto(t), None) if f.need.contains(&x.key) => t.parse::<f64>().ok().map(Json::num),
                 (Kind::Num(_, _, _, Some(v)), None) if f.need.contains(&x.key) => Some(Json::num(v)),
                 _ => None,
             };

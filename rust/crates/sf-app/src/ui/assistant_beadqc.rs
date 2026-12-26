@@ -88,7 +88,7 @@ impl App {
     pub(crate) fn bead_report(&mut self, si: usize, node: sf_gating::NodeId, channels: &[String], expected: Option<usize>, mef: Option<&Json>) -> R<Vec<BeadChannel>> {
         let mut rows = Vec::new();
         for ch in channels {
-            let v = self.session.population_values(si, node, ch)?;
+            let v: Vec<f64> = self.session.population_values(si, node, ch)?.into_iter().filter(|x| x.is_finite()).collect();
             let label = self.session.channel_label(ch);
             let peaks = bead_peaks(&v, expected);
             let model = peaks.as_ref().ok().map(|p| noise_model(&p.iter().map(|p| (p.median, p.rsd)).collect::<Vec<_>>()));

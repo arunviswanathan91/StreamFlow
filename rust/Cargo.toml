@@ -5,7 +5,7 @@ members = ["crates/sf-fcs", "crates/sf-core", "crates/sf-gating", "crates/sf-dee
 [workspace.package]
 edition = "2021"
 license = "AGPL-3.0-only"
-version = "0.7.0"
+version = "0.8.0"
 
 [profile.release]
 opt-level = 3

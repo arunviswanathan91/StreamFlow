@@ -184,7 +184,7 @@ impl App {
                     continue;
                 }
             };
-            let v = self.session.population_values(si, node, &chan)?;
+            let v: Vec<f64> = self.session.population_values(si, node, &chan)?.into_iter().filter(|x| x.is_finite()).collect();
             match sf_core::voltwalk::step(volt, &v, sat) {
                 Some(st) => {
                     steps.push(st);
@@ -270,7 +270,7 @@ impl App {
                 continue;
             };
             let node = self.node_at(si, &path)?;
-            let v = self.session.population_values(si, node, &chan)?;
+            let v: Vec<f64> = self.session.population_values(si, node, &chan)?.into_iter().filter(|x| x.is_finite()).collect();
             let cut = fixed.unwrap_or_else(|| crate::comp_wizard::auto_cut(&v, crate::comp_wizard::SplitMethod::Auto));
             let (pos, neg): (Vec<f64>, Vec<f64>) = v.iter().filter(|x| x.is_finite()).partition(|&&x| x > cut);
             match stain_index(&pos, &neg) {
