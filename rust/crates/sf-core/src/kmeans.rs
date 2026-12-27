@@ -2,7 +2,8 @@
 //!
 //! Results are reproducible for a given `(data, k, seed)` but are **not** bit-identical to
 //! scikit-learn's (different RNG and initialisation order); anything validated against it is checked
-//! on cluster *structure*, not label numbering.
+//! on cluster *structure*, not label numbering. The starts run side by side, their rows on all cores, and distances
+//! that can no longer win are left unfinished; none of it changes a bit of the result.
 
 use crate::rng::Rng;
 
@@ -20,6 +21,54 @@ fn dist2(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
 }
 
+/// `dist2`, given up once it is above `bound` (the sum only grows, so it could not have won).
+fn dist2_below(a: &[f64], b: &[f64], bound: f64) -> f64 {
+    let mut sum = 0.0;
+    for (x, y) in a.chunks(4).zip(b.chunks(4)) {
+        for (x, y) in x.iter().zip(y) {
+            sum += (x - y) * (x - y);
+        }
+        if sum > bound {
+            return f64::INFINITY;
+        }
+    }
+    sum
+}
+
+/// The nearest centre of a row, ties to the lower index; `guess` is looked at first.
+fn nearest(row: &[f64], centers: &[f64], d: usize, guess: usize) -> usize {
+    let mut at = guess;
+    let mut low = dist2(row, &centers[guess * d..(guess + 1) * d]);
+    for (c, centre) in centers.chunks_exact(d).enumerate() {
+        if c != guess {
+            let v = dist2_below(row, centre, low);
+            if v < low || (v == low && c < at) {
+                (at, low) = (c, v);
+            }
+        }
+    }
+    at
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |t| t.get()).min(16)
+}
+
+/// `f(first row, rows of out)` over `threads` pieces of `out`, side by side when the work is worth it.
+fn side_by_side<T: Send>(out: &mut [T], work: usize, threads: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let threads = if work < 500_000 { 1 } else { threads };
+    if threads == 1 {
+        return f(0, out);
+    }
+    let piece = out.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (i, part) in out.chunks_mut(piece).enumerate() {
+            let f = &f;
+            s.spawn(move || f(i * piece, part));
+        }
+    });
+}
+
 /// `data` is `n x d` row-major. Keeps the best of `n_init` restarts (lowest inertia).
 pub fn kmeans(data: &[f64], n: usize, d: usize, k: usize, n_init: usize, max_iter: usize, seed: u64) -> Result<KMeans, String> {
     if d == 0 || data.len() != n * d {
@@ -32,9 +81,26 @@ pub fn kmeans(data: &[f64], n: usize, d: usize, k: usize, n_init: usize, max_ite
         return Err("kmeans: data contains NaN or infinite values".into());
     }
     let mut rng = Rng::new(seed);
+    let n_init = n_init.max(1);
+    // only the first centres draw random numbers, so they are drawn one start after the other
+    let starts: Vec<Vec<f64>> = (0..n_init).map(|_| plus_plus(data, n, d, k, &mut rng)).collect();
+    let runs: Vec<KMeans> = if n_init == 1 || n * k * d < 500_000 {
+        starts.into_iter().map(|c| lloyd(data, n, d, k, max_iter, c, 1.max(cores() / n_init))).collect()
+    } else {
+        let mut runs = Vec::with_capacity(n_init);
+        let mut starts = starts.into_iter().peekable();
+        while starts.peek().is_some() {
+            let group: Vec<Vec<f64>> = starts.by_ref().take(cores()).collect();
+            let each = cores().div_ceil(group.len());
+            std::thread::scope(|s| {
+                let going: Vec<_> = group.into_iter().map(|c| s.spawn(crate::cancel::carry(move || lloyd(data, n, d, k, max_iter, c, each)))).collect();
+                runs.extend(going.into_iter().map(|g| g.join().unwrap_or_else(|e| std::panic::resume_unwind(e))));
+            });
+        }
+        runs
+    };
     let mut best: Option<KMeans> = None;
-    for _ in 0..n_init.max(1) {
-        let run = lloyd(data, n, d, k, max_iter, &mut rng);
+    for run in runs {
         if best.as_ref().map_or(true, |b| run.inertia < b.inertia) {
             best = Some(run);
         }
@@ -42,20 +108,21 @@ pub fn kmeans(data: &[f64], n: usize, d: usize, k: usize, n_init: usize, max_ite
     Ok(best.expect("n_init >= 1"))
 }
 
-fn lloyd(data: &[f64], n: usize, d: usize, k: usize, max_iter: usize, rng: &mut Rng) -> KMeans {
+/// The first `k` centres (k-means++): each drawn with a chance in proportion to its squared distance from those before.
+fn plus_plus(data: &[f64], n: usize, d: usize, k: usize, rng: &mut Rng) -> Vec<f64> {
     let row = |i: usize| &data[i * d..(i + 1) * d];
-    // k-means++ seeding
     let mut centers = Vec::with_capacity(k * d);
     centers.extend_from_slice(row(rng.below(n)));
-    let mut nearest: Vec<f64> = (0..n).map(|i| dist2(row(i), &centers[..d])).collect();
+    let mut nearest_to: Vec<f64> = (0..n).map(|i| dist2(row(i), &centers[..d])).collect();
     while centers.len() < k * d {
-        let total: f64 = nearest.iter().sum();
+        crate::cancel::here();
+        let total: f64 = nearest_to.iter().sum();
         let pick = if total <= 0.0 {
             rng.below(n)
         } else {
             let mut target = rng.next_f64() * total;
             let mut chosen = n - 1;
-            for (i, &w) in nearest.iter().enumerate() {
+            for (i, &w) in nearest_to.iter().enumerate() {
                 if target < w {
                     chosen = i;
                     break;
@@ -66,28 +133,28 @@ fn lloyd(data: &[f64], n: usize, d: usize, k: usize, max_iter: usize, rng: &mut 
         };
         let c0 = centers.len();
         centers.extend_from_slice(row(pick));
-        for i in 0..n {
-            nearest[i] = nearest[i].min(dist2(row(i), &centers[c0..c0 + d]));
-        }
+        let new = &centers[c0..c0 + d];
+        side_by_side(&mut nearest_to, n * d, cores(), |from, part| {
+            for (t, v) in part.iter_mut().enumerate() {
+                *v = v.min(dist2(row(from + t), new));
+            }
+        });
     }
+    centers
+}
+
+fn lloyd(data: &[f64], n: usize, d: usize, k: usize, max_iter: usize, mut centers: Vec<f64>, threads: usize) -> KMeans {
+    let row = |i: usize| &data[i * d..(i + 1) * d];
     let mut labels = vec![usize::MAX; n];
     for _ in 0..max_iter.max(1) {
         crate::cancel::here();
-        let mut changed = false;
-        for i in 0..n {
-            let (mut bl, mut bd) = (0usize, f64::INFINITY);
-            for c in 0..k {
-                let dd = dist2(row(i), &centers[c * d..(c + 1) * d]);
-                if dd < bd {
-                    bd = dd;
-                    bl = c;
-                }
+        let before = labels.clone();
+        side_by_side(&mut labels, n * k * d, threads, |from, part| {
+            for (t, l) in part.iter_mut().enumerate() {
+                *l = nearest(row(from + t), &centers, d, if *l < k { *l } else { 0 });
             }
-            if labels[i] != bl {
-                labels[i] = bl;
-                changed = true;
-            }
-        }
+        });
+        let changed = labels != before;
         if !changed {
             break;
         }
