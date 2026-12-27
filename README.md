@@ -61,7 +61,7 @@ Nothing else needs to be installed. Notes:
   tables.
 - **Spectral unmixing** — signatures from controls, OLS / WLS / NNLS unmixing, per-cell
   autofluorescence and signature quality checks.
-- **Discovery** — UMAP, densMAP, PaCMAP, PHATE and t-SNE maps; FlowSOM, PhenoGraph, HDBSCAN,
+- **Discovery** — UMAP, densMAP, PaCMAP, PHATE and t-SNE maps; FlowSOM, PhenoGraph, e-means, HDBSCAN,
   X-Shift, t mixture, k-means and more for clustering, each checked for stability; click a cluster
   to see its markers and its share of every file, give it a name, and it becomes a population in
   the gating tree.

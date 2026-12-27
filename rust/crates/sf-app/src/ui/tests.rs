@@ -11,8 +11,10 @@ use workstation::Tab;
 use crate::embed;
 use crate::layout_doc::LayerRole;
 
+#[path = "windows_tests.rs"]
+mod own_windows;
 #[path = "classic_tests.rs"]
-mod classic;
+pub(super) mod classic;
 
 fn app_with_sample() -> App {
     let mut app = App::new();
@@ -910,7 +912,7 @@ fn bayesian_and_flowgrid_clustering_run_from_the_screen_and_say_what_they_decide
     app.set_module(Module::Clustering);
     settle(&mut app, &ctx);
     app.disc.per_sample = 1000;
-    for (method, word) in [(embed::ClusterMethod::Bayesian, "offered components"), (embed::ClusterMethod::FlowGrid, "noise"), (embed::ClusterMethod::Leiden, "every community is connected"), (embed::ClusterMethod::Hdbscan, "membership strength")] {
+    for (method, word) in [(embed::ClusterMethod::Bayesian, "offered components"), (embed::ClusterMethod::EMeans, "starts of 5 passes"), (embed::ClusterMethod::FlowGrid, "noise"), (embed::ClusterMethod::Leiden, "every community is connected"), (embed::ClusterMethod::Hdbscan, "membership strength")] {
         app.disc.cluster_method = method;
         app.disc.k = 4;
         app.disc.clus = None;
@@ -2949,7 +2951,8 @@ fn slow_work_shows_its_cue_for_two_frames_before_it_runs() {
 #[test]
 fn the_export_preference_is_saved_reloaded_and_used_by_quick_exports() {
     let path = std::env::temp_dir().join(format!("sf_export_prefs_{}.json", std::process::id()));
-    std::env::set_var("STREAMFLOW_EXPORT_PREFS", &path);
+    // SAFETY: a test; the environment is read only through std, which locks it
+    unsafe { std::env::set_var("STREAMFLOW_EXPORT_PREFS", &path) };
     let _ = std::fs::remove_file(&path);
     let ctx = egui::Context::default();
     let mut app = app_with_sample();
@@ -2988,7 +2991,8 @@ fn the_export_preference_is_saved_reloaded_and_used_by_quick_exports() {
     assert!(app3.pexp.defaults.is_none() && app3.status.contains("Ignored"));
     app2.reset_export_prefs();
     assert!(app2.pexp.defaults.is_none() && !path.exists());
-    std::env::remove_var("STREAMFLOW_EXPORT_PREFS");
+    // SAFETY: a test; the environment is read only through std, which locks it
+    unsafe { std::env::remove_var("STREAMFLOW_EXPORT_PREFS") };
 }
 
 #[test]
@@ -7031,7 +7035,7 @@ fn the_gate_review_tab_shows_the_numbers_of_review_gate_adapt_gate_and_check_rob
         assert!(tool.text.contains(&format!("plain copy {:.2}%, adapted {:.2}%", r.plain, r.adapted)), "{}", tool.text);
     }
     // the ticks are what adapt_gate with apply puts in place by default (confidence at least 0.5)
-    let ticked: Vec<usize> = a.rows.iter().zip(&app.ws.review.accept).filter(|(_, &t)| t).map(|(r, _)| r.sample).collect();
+    let ticked: Vec<usize> = a.rows.iter().zip(&app.ws.review.accept).filter(|&(_, &t)| t).map(|(r, _)| r.sample).collect();
     assert!(ticked.contains(&1) && ticked.contains(&2), "the clean shifts are ticked: {ticked:?}");
     // Accept N samples = adapt_gate apply on a twin workspace: the same gate in every sample
     assert_eq!(app.accept_adapted().unwrap(), ticked.len());
@@ -10963,7 +10967,7 @@ fn quick_nudges_are_one_undo_step_that_names_itself_and_an_open_end_stays() {
 /// Whole-window pictures of any files, off screen, so they never touch an open StreamFLOW or its saved state. SF_PIC
 /// names a JSON file: {"out": folder, "files": [..], "steps": [..]}, each step one of {"tool": name, "args": {..}},
 /// {"point" or "click": word on the window}, {"at": [graph, x, y]}, {"hold": "Space", "C", "X", "U", "Shift" or ""}, {"select": [path]},
-/// {"module": label}, {"open": [population path], "sample": n}, {"clean": method}, {"run": "cross" or "statistics"}, {"wall": [x, y], "pick": event}, {"docks": [left, right]} or
+/// {"module": label}, {"open": [population path], "sample": n}, {"clean": method}, {"run": "cross" or "statistics"}, {"look": "classic"}, {"wall": [x, y], "pick": event}, {"docks": [left, right]} or
 /// {"save": name} (written light and dark at twice the size: name-light.png, name-dark.png).
 #[test]
 #[ignore]
@@ -11076,6 +11080,14 @@ fn pictures_of_open_files() {
                 node = app.session.tree(sample).children(node).unwrap().iter().copied().find(|&c| app.session.tree(sample).name(c).unwrap() == name).unwrap();
             }
             app.open_tab(sample, node).unwrap();
+        } else if let Some(look) = text(step, "look") {
+            // {"look": "classic", "front": k}: the other arrangement, its graph windows side by side, the k-th in front
+            app.set_look(if look == "classic" { theme::Look::Classic } else { theme::Look::StreamFlow });
+            let _ = draw(&mut app, false, 6);
+            app.arrange_windows(true);
+            if let Some(k) = step.get("front").and_then(Json::as_f64) {
+                app.ws.tab = super::workstation::Tab::Graph(app.session.windows[k as usize].id);
+            }
         } else if let Some(what) = text(step, "run") {
             match what.as_str() {
                 "cross" => app.run_cross_sample(),

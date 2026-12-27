@@ -48,11 +48,11 @@ fn known_documents() -> Option<PathBuf> {
         d: [u8; 8],
     }
     #[link(name = "shell32")]
-    extern "system" {
+    unsafe extern "system" {
         fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: *mut std::ffi::c_void, out: *mut *mut u16) -> i32;
     }
     #[link(name = "ole32")]
-    extern "system" {
+    unsafe extern "system" {
         fn CoTaskMemFree(p: *mut std::ffi::c_void);
     }
     // FOLDERID_Documents

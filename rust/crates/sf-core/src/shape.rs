@@ -146,7 +146,7 @@ pub fn shape(v: &[f64], adjust: f64, min_share: f64, min_depth: f64) -> Result<S
                 let right = if w + 1 == peaks.len() { 1.0 } else { share_below(valley_between(peaks[w], peaks[w + 1])) };
                 right - left
             }).collect();
-            if let Some((w, _)) = bounds.iter().enumerate().filter(|(_, &sh)| sh < min_share).min_by(|a, b| a.1.total_cmp(b.1)) {
+            if let Some((w, _)) = bounds.iter().enumerate().filter(|&(_, &sh)| sh < min_share).min_by(|a, b| a.1.total_cmp(b.1)) {
                 if peaks.len() > 1 {
                     peaks.remove(w);
                     merged = true;

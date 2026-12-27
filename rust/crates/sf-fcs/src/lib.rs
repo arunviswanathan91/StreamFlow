@@ -82,11 +82,29 @@ pub struct Fcs {
     pub events: Vec<f32>,
     /// What was repaired to read the file; empty for a file that follows the standard.
     pub repairs: Vec<Repair>,
+    /// How far after this dataset's first byte the next one begins (`$NEXTDATA`), when the file holds another.
+    pub next: Option<usize>,
 }
 
 impl Fcs {
     pub fn read(path: impl AsRef<Path>) -> Result<Fcs, FcsError> {
         Fcs::parse(&fs::read(path)?)
+    }
+
+    /// Every dataset of a file, in order. A later one that cannot be read ends the list with its reason: the ones
+    /// before it stand.
+    pub fn parse_all(b: &[u8]) -> Result<(Vec<Fcs>, Option<FcsError>), FcsError> {
+        let mut all = vec![Fcs::parse(b)?];
+        let mut at = 0;
+        // each step goes forward by at least a HEADER, so the walk ends
+        while let Some(next) = all[all.len() - 1].next {
+            at += next;
+            match Fcs::parse(&b[at..]) {
+                Ok(f) => all.push(f),
+                Err(e) => return Ok((all, Some(e))),
+            }
+        }
+        Ok((all, None))
     }
 
     pub fn n_params(&self) -> usize {
@@ -114,8 +132,12 @@ impl Fcs {
     /// - `FCS-R5` `$TOT` is missing or not a number: the event count is the DATA length over the bytes per event.
     /// - `FCS-R6` a `$PnR` is missing, 0 or not a number: an integer channel gets the range of its bits, any other 262144.
     ///
-    /// A `$TOT` that contradicts a DATA segment lying wholly inside the file is never repaired: nothing says which
-    /// of the two is right.
+    /// - `FCS-R7` `$TOT` is smaller than what the DATA segment holds: `$TOT` events are read, all of them when it is 0.
+    /// - `FCS-R8` HEADER and TEXT put the DATA segment in different places: the one whose length fits the events is
+    ///   used, the HEADER's when both do.
+    ///
+    /// A `$TOT` larger than a DATA segment lying wholly inside the file is never repaired: nothing says which of the
+    /// two is right. Only the first dataset of the file is read; `next` tells of another (see [`Fcs::parse_all`]).
     pub fn parse(b: &[u8]) -> Result<Fcs, FcsError> {
         let mut repairs: Vec<Repair> = Vec::new();
         if b.len() < 58 || &b[0..3] != b"FCS" {
@@ -132,7 +154,16 @@ impl Fcs {
             return bad(format!("bad TEXT offsets {t0}..{t1} for a {}-byte file", b.len()));
         }
 
-        let text = parse_text(&b[t0..=t1])?;
+        let mut text = parse_text(&b[t0..=t1])?;
+        // keywords that did not fit the primary TEXT segment; what the primary one says stands
+        if let (Some(a), Some(z)) = (kw_usize(&text, "$BEGINSTEXT"), kw_usize(&text, "$ENDSTEXT")) {
+            if a >= 58 && z > a && z < b.len() && (z < t0 || a > t1) && b[a] == b[t0] {
+                for (k, v) in parse_text(&b[a..=z])? {
+                    text.entry(k).or_insert(v);
+                }
+            }
+        }
+        let text = text;
         // Large files: the header offsets are 0 and the real ones live in TEXT.
         if d0 == 0 && d1 == 0 {
             d0 = kw_usize(&text, "$BEGINDATA").unwrap_or(0);
@@ -183,10 +214,12 @@ impl Fcs {
             });
         }
 
-        let big = match text.get("$BYTEORD").map(|s| s.trim()) {
-            Some("4,3,2,1") | Some("2,1") => true,
-            Some("1,2,3,4") | Some("1,2") | None => false,
-            Some(o) => return bad(format!("unsupported $BYTEORD '{o}'")),
+        // 1,2,3,4 (or 1,2, or 1 to 8) is little-endian, the same backwards big-endian
+        let big = match text.get("$BYTEORD").map(|s| s.split(',').map(|v| v.trim().parse::<usize>().unwrap_or(0)).collect::<Vec<_>>()) {
+            None => false,
+            Some(o) if o.iter().copied().eq(1..=o.len()) => false,
+            Some(o) if o.iter().copied().eq((1..=o.len()).rev()) => true,
+            Some(_) => return bad(format!("unsupported $BYTEORD '{}'", text["$BYTEORD"].trim())),
         };
         // FCS-R4: a name used twice would make every lookup by name find the first
         // (the new name is one no parameter of the file has and no earlier rename took: A, A, A_2 reads as A, A_3, A_2)
@@ -214,7 +247,7 @@ impl Fcs {
             _ => 0,
         }).collect());
         if let Some(w) = &mixed_widths {
-            if let Some(j) = kinds.iter().zip(w).position(|(k, &x)| ![1, 2, 4, 8].contains(&x) || !["I", "F", "D"].contains(&k.as_str())) {
+            if let Some(j) = kinds.iter().zip(w).position(|(k, &x)| !(1..=8).contains(&x) || !["I", "F", "D"].contains(&k.as_str())) {
                 return bad(format!("$P{}DATATYPE '{}' with $P{}B {} is not a width that can be read", j + 1, kinds[j], j + 1, params[j].bits));
             }
         }
@@ -226,7 +259,7 @@ impl Fcs {
             "D" => n_params.checked_mul(8),
             "I" => {
                 let w: Vec<usize> = params.iter().map(|p| (p.bits as usize).div_ceil(8)).collect();
-                w.iter().all(|x| [1, 2, 4].contains(x)).then(|| w.iter().sum())
+                w.iter().all(|x| (1..=8).contains(x)).then(|| w.iter().sum())
             }
             _ => None,
             },
@@ -244,6 +277,17 @@ impl Fcs {
                 }
             }
         }
+        // FCS-R8: two places for the DATA segment, both inside the file
+        if let (Some(a), Some(z)) = (kw_usize(&text, "$BEGINDATA"), kw_usize(&text, "$ENDDATA")) {
+            if a != d0 && inside(a, z) && inside(d0, d1) {
+                let need = row.zip(tot).and_then(|(r, n)| r.checked_mul(n)).filter(|n| *n > 0);
+                let of_text = need.is_some_and(|n| z - a + 1 == n && d1 - d0 + 1 != n);
+                repairs.push(Repair { code: "FCS-R8", message: format!("the HEADER puts the DATA segment at {d0}..{d1} and $BEGINDATA/$ENDDATA at {a}..{z}: {} was used", if of_text { "the second" } else { "the first" }) });
+                if of_text {
+                    (d0, d1) = (a, z);
+                }
+            }
+        }
         // FCS-R5: no $TOT, counted from the DATA segment
         let mut n_events = match tot {
             Some(n) => n,
@@ -256,6 +300,17 @@ impl Fcs {
                 _ => return bad("missing $TOT"),
             },
         };
+        // FCS-R7: more events than $TOT says
+        if let (Some(r), Some(n), true) = (row, tot, inside(d0, d1)) {
+            let have = (d1 - d0 + 1) / r;
+            if have > n {
+                let whole = n == 0 && (d1 - d0 + 1) % r == 0;
+                if whole {
+                    n_events = have;
+                }
+                repairs.push(Repair { code: "FCS-R7", message: format!("$TOT says {n} events, the DATA segment holds {have}: {} were read", if whole { "all of them" } else { "the first ones, as many as $TOT says," }) });
+            }
+        }
         // FCS-R1 / FCS-R3: the DATA segment runs past the end of the file
         if n_events > 0 && n_params > 0 && d0 > 0 && d0 < flen && d1 >= flen {
             if let Some(r) = row {
@@ -334,8 +389,32 @@ impl Fcs {
                 }
             }
         }
-        Ok(Fcs { version, text, params, n_events, events, repairs })
+        // the amplifier gain: the FCS standard's scale value of a linear channel is the stored one / $PnG
+        for j in 0..params.len() {
+            let g = linear_gain(&text, j);
+            let range = params[j].range / g;
+            if g != 1.0 && range.is_finite() && (range as f32).is_finite() {
+                let np = params.len();
+                events.iter_mut().skip(j).step_by(np).for_each(|v| *v = (*v as f64 / g) as f32);
+                params[j].range = range;
+            }
+        }
+        // (a value that points at no further HEADER is no other dataset)
+        let next = kw_usize(&text, "$NEXTDATA").filter(|&n| n >= 58 && n.checked_add(58).is_some_and(|z| z <= b.len()) && &b[n..n + 3] == b"FCS");
+        Ok(Fcs { version, text, params, n_events, events, repairs, next })
     }
+}
+
+/// The gain the reader divides parameter `j` (from 0) by: its `$PnG`, 1 when there is none. Only a linear channel has one
+/// (FCS 3.1: `$PnG` is not to be used with logarithmic amplification; Guava's "HLog" channels carry one and hold
+/// logarithms). Time has none either: BD writes the time step there, and the values are already in seconds.
+pub fn linear_gain(text: &HashMap<String, String>, j: usize) -> f64 {
+    let kw = |s: &str| text.get(&format!("$P{}{s}", j + 1)).map_or("", |v| v.trim());
+    let log = kw("E").split(',').next().and_then(|d| d.trim().parse::<f64>().ok()).is_some_and(|d| d > 0.0);
+    if log || kw("N").eq_ignore_ascii_case("time") {
+        return 1.0;
+    }
+    kw("G").parse().ok().filter(|g: &f64| g.is_finite() && *g > 0.0).unwrap_or(1.0)
 }
 
 /// Fixed-width floats; each N-byte chunk is put in little-endian order before `conv` decodes it.
@@ -403,8 +482,8 @@ fn packed(params: &[Param]) -> Vec<bool> {
 
 fn read_ints(data: &[u8], params: &[Param], n_events: usize, big: bool, out: &mut Vec<f32>) -> Result<(), FcsError> {
     let widths: Vec<usize> = params.iter().map(|p| (p.bits as usize).div_ceil(8)).collect();
-    if widths.iter().any(|w| ![1, 2, 4].contains(w)) {
-        return bad("integer data needs $PnB of 8, 16 or 32 bits for every parameter");
+    if widths.iter().any(|w| !(1..=8).contains(w)) {
+        return bad("integer data needs $PnB of 1 to 64 bits for every parameter");
     }
     let row: usize = widths.iter().sum();
     if data.len() < row * n_events {
@@ -463,35 +542,34 @@ fn text_of(b: &[u8]) -> String {
     }
 }
 
-/// TEXT is `D key D value D key D value D`; a doubled delimiter inside a token is a literal one.
+/// TEXT is `D key D value D key D value D`. A delimiter inside a value is written twice, and many instruments also write
+/// two of them for a value that is empty, which the standard forbids. The two are told apart by where they stand, since a
+/// key is never empty: right after a key it is an empty value, after the start of a value it belongs to the value
+/// (Bras and van der Velden 2020, doi 10.1002/cyto.a.24187). A keyword without a value is left out.
 fn parse_text(seg: &[u8]) -> Result<HashMap<String, String>, FcsError> {
     let Some((&delim, rest)) = seg.split_first() else {
         return bad("empty TEXT segment");
     };
-    let mut tokens: Vec<Vec<u8>> = Vec::new();
-    let mut cur: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        if rest[i] == delim {
-            if i + 1 < rest.len() && rest[i + 1] == delim {
-                cur.push(delim);
-                i += 2;
-                continue;
-            }
-            tokens.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(rest[i]);
-        }
-        i += 1;
-    }
-    if !cur.is_empty() {
-        tokens.push(cur); // writers that omit the closing delimiter
-    }
+    let pieces: Vec<&[u8]> = rest.split(|c| *c == delim).collect();
     let mut map = HashMap::new();
-    for pair in tokens.chunks(2) {
-        if let [k, v] = pair {
-            map.insert(text_of(k).trim().to_uppercase(), text_of(v));
+    let mut i = 0;
+    while i + 1 < pieces.len() {
+        let key = text_of(pieces[i]).trim().to_uppercase();
+        if key.is_empty() {
+            i += 1; // a doubled closing delimiter, or padding
+            continue;
         }
+        let mut value = pieces[i + 1].to_vec();
+        i += 2;
+        if value.is_empty() {
+            continue;
+        }
+        while i + 1 < pieces.len() && pieces[i].is_empty() && !pieces[i..].iter().all(|p| p.iter().all(|c| c.is_ascii_whitespace())) {
+            value.push(delim);
+            value.extend(pieces[i + 1]);
+            i += 2;
+        }
+        map.insert(key, text_of(&value));
     }
     Ok(map)
 }
@@ -549,6 +627,114 @@ mod tests {
         out.extend(t);
         out.extend(data);
         out
+    }
+
+    /// `f` with one piece of its TEXT replaced; the segments after it move, so the HEADER is written again.
+    fn retext(f: &[u8], from: &str, to: &str) -> Vec<u8> {
+        let n = |a: usize| std::str::from_utf8(&f[a..a + 8]).unwrap().trim().parse::<usize>().unwrap();
+        let (t0, t1, d0, d1) = (n(10), n(18), n(26), n(34));
+        let text = String::from_utf8(f[t0..=t1].to_vec()).unwrap();
+        assert_eq!(text.matches(from).count(), 1, "{from}");
+        let text = text.replace(from, to);
+        let a = t0 + text.len();
+        let mut out = format!("FCS3.1    {t0:8}{:8}{a:8}{:8}{:8}{:8}", a - 1, a + d1 - d0, 0, 0).into_bytes();
+        out.resize(t0, b' ');
+        out.extend(text.bytes());
+        out.extend(&f[d0..=d1]);
+        out
+    }
+
+    fn shorts(v: &[u16]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn an_empty_value_does_not_swallow_the_keyword_after_it() {
+        let map = |s: &str| {
+            let mut v: Vec<(String, String)> = parse_text(s.as_bytes()).unwrap().into_iter().collect();
+            v.sort();
+            v.into_iter().map(|(k, x)| format!("{k}={x}")).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(map("/A/1/$INST//$EXP/me/B/2/"), "$EXP=me A=1 B=2");
+        assert_eq!(map("/A//B//C/3/"), "C=3", "several in a row");
+        assert_eq!(map("/A/1//2/B/x////y/"), "A=1/2 B=x//y", "doubled inside a value it is still an escape");
+        assert_eq!(map("/A/1/B/2//"), "A=1 B=2", "a doubled closing delimiter ends the segment");
+        assert_eq!(map("/A/1/B/2/  "), "A=1 B=2", "padding is not a keyword");
+        // in a file: an empty label costs neither its own channel's name nor the next one's
+        let f = retext(&make("I", "1,2", 16, 1024, shorts(&[1, 2, 3, 4]), 2, 2), "/$P1S/marker1/", "/$P1S//");
+        let f = Fcs::parse(&f).unwrap();
+        assert_eq!((f.params[0].name.as_str(), f.params[0].stain.as_str(), f.params[1].name.as_str()), ("CH1", "", "CH2"));
+        assert_eq!(f.events, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn integers_of_any_whole_byte_width_and_long_byte_orders_are_read() {
+        // 24-bit big-endian, as Cytek writes them; the top bits above the range are masked off
+        let f = Fcs::parse(&make("I", "3,2,1", 24, 262_144, vec![0, 1, 2, 0xFC, 0, 5], 1, 2)).unwrap();
+        assert_eq!(f.events, vec![258.0, 5.0]);
+        let v: Vec<u8> = [7u64, 70_000].iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(Fcs::parse(&make("I", "1,2,3,4,5,6,7,8", 64, 1 << 32, v, 1, 2)).unwrap().events, vec![7.0, 70_000.0]);
+        let e = Fcs::parse(&make("I", "3,4,1,2", 32, 1024, vec![0; 4], 1, 1)).unwrap_err().to_string();
+        assert!(e.contains("$BYTEORD"), "{e}");
+    }
+
+    #[test]
+    fn a_linear_channel_is_divided_by_its_gain_and_no_other() {
+        let base = make("I", "1,2", 16, 1024, shorts(&[640, 512, 5, 0]), 2, 2);
+        let read = |to: &str| Fcs::parse(&retext(&base, "/$P2E/0,0/", to)).unwrap();
+        let g = read("/$P2E/0,0/$P1G/5.0/$P2G/0.5/");
+        assert_eq!(g.events, vec![128.0, 1024.0, 1.0, 0.0]);
+        assert_eq!((g.params[0].range, g.params[1].range), (204.8, 2048.0));
+        // a gain on a logarithmic channel is not used: 512 of 1024 over 4 decades is 100
+        let l = read("/$P2E/4,1/$P2G/48/").column("CH2").unwrap();
+        assert!((l[0] - 100.0).abs() < 1e-3, "{l:?}");
+        // no gain at all: missing, 1, 0 or not a number
+        for v in ["1", "0", "-2", "NaN", "x"] {
+            assert_eq!(read(&format!("/$P2E/0,0/$P1G/{v}/")).events, vec![640.0, 512.0, 5.0, 0.0], "{v}");
+        }
+        let time = retext(&base, "/$P1N/CH1/", "/$P1N/Time/$P1G/0.01/");
+        assert_eq!(Fcs::parse(&time).unwrap().column("Time").unwrap(), vec![640.0, 5.0]);
+    }
+
+    #[test]
+    fn every_dataset_of_a_file_is_reached() {
+        let one = retext(&make("I", "1,2", 16, 1024, shorts(&[1, 2]), 1, 2), "/$TOT/2/", "/$TOT/2/$NEXTDATA/00000400/");
+        let mut two = one.clone();
+        assert!(two.len() <= 400, "{}", two.len());
+        two.resize(400, b' ');
+        two.extend(make("I", "1,2", 16, 1024, shorts(&[7, 8, 9]), 1, 3));
+        let first = Fcs::parse(&two).unwrap();
+        assert_eq!((first.events.clone(), first.next), (vec![1.0, 2.0], Some(400)));
+        let (all, e) = Fcs::parse_all(&two).unwrap();
+        assert!(e.is_none());
+        assert_eq!(all.iter().map(|f| f.n_events).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(all[1].events, vec![7.0, 8.0, 9.0]);
+        // pointing at no dataset is not one; a broken one ends the list with its reason
+        assert_eq!(Fcs::parse(&one).unwrap().next, None);
+        two.truncate(480);
+        let (all, e) = Fcs::parse_all(&two).unwrap();
+        assert!(all.len() == 1 && e.is_some());
+    }
+
+    #[test]
+    fn a_count_or_a_place_that_disagrees_is_said() {
+        let codes = |f: &Fcs| f.repairs.iter().map(|r| r.code).collect::<Vec<_>>();
+        let good = make("I", "1,2", 16, 1024, shorts(&[1, 2, 3, 4]), 1, 4);
+        let few = Fcs::parse(&retext(&good, "/$TOT/4/", "/$TOT/3/")).unwrap();
+        assert_eq!((few.events.clone(), codes(&few)), (vec![1.0, 2.0, 3.0], vec!["FCS-R7"]));
+        let none = Fcs::parse(&retext(&good, "/$TOT/4/", "/$TOT/0/")).unwrap();
+        assert_eq!((none.n_events, codes(&none)), (4, vec!["FCS-R7"]));
+        // the HEADER is one byte long at each end, TEXT is right
+        let mut f = retext(&good, "/$TOT/4/", "/$TOT/4/$BEGINDATA/AAAAAAAA/$ENDDATA/BBBBBBBB/");
+        let d0: usize = std::str::from_utf8(&f[26..34]).unwrap().trim().parse().unwrap();
+        for (tag, v) in [("AAAAAAAA", d0), ("BBBBBBBB", d0 + 7)] {
+            let at = f.windows(8).position(|w| w == tag.as_bytes()).unwrap();
+            f[at..at + 8].copy_from_slice(format!("{v:08}").as_bytes());
+        }
+        assert!(Fcs::parse(&f).unwrap().repairs.is_empty());
+        f[26..34].copy_from_slice(format!("{:8}", d0 - 1).as_bytes());
+        let g = Fcs::parse(&f).unwrap();
+        assert_eq!((g.events.clone(), codes(&g)), (vec![1.0, 2.0, 3.0, 4.0], vec!["FCS-R8"]));
     }
 
     #[test]

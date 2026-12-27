@@ -385,8 +385,8 @@ pub fn sinkhorn(a: &[f64], b: &[f64], cost: &[f64], eps: f64, max_iter: usize, t
     let mass: f64 = r.iter().sum();
     let cost_val: f64 = plan.iter().zip(cost).map(|(p, c)| p * c).sum();
     // eps KL(P | a⊗b) = Σ P (f_i + g_j - C_ij) - eps (mass - 1), because log(P / ab) = (f + g - C) / eps on the support
-    let fr: f64 = pot.f.iter().zip(&r).filter(|(_, &ri)| ri > 0.0).map(|(f, ri)| f * ri).sum();
-    let gc: f64 = pot.g.iter().zip(&c).filter(|(_, &cj)| cj > 0.0).map(|(g, cj)| g * cj).sum();
+    let fr: f64 = pot.f.iter().zip(&r).filter(|&(_, &ri)| ri > 0.0).map(|(f, ri)| f * ri).sum();
+    let gc: f64 = pot.g.iter().zip(&c).filter(|&(_, &cj)| cj > 0.0).map(|(g, cj)| g * cj).sum();
     let objective = fr + gc - eps * (mass - 1.0);
     let marginal_error = r.iter().zip(&a).map(|(x, y)| (x - y).abs()).sum::<f64>() + c.iter().zip(&b).map(|(x, y)| (x - y).abs()).sum::<f64>();
     Ok(SinkhornResult { plan, cost: cost_val, objective, dual_f: pot.f, dual_g: pot.g, iterations: pot.iterations, converged: pot.converged, marginal_error })

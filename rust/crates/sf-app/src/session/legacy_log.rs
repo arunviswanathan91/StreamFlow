@@ -24,7 +24,9 @@ use sf_core::scale::ScaleSpec;
 use sf_gating::{Gate, GateKind, GateTree, NodeKind};
 
 /// The workspace format written now; `streamflow-rust-1` files hold channel numbers on log-amplified channels.
-pub const WORKSPACE_FORMAT: &str = "streamflow-rust-2";
+pub const WORKSPACE_FORMAT: &str = "streamflow-rust-3";
+/// These, and the ones before, hold values not divided by the gain ([`super::legacy_gain`]).
+pub const UNDIVIDED_FORMAT: &str = "streamflow-rust-2";
 pub const LEGACY_FORMAT: &str = "streamflow-rust-1";
 
 /// (decades, log0, `$PnR`) of `channel` when `s` decodes it from a log-amplified integer channel.

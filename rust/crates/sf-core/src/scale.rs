@@ -85,6 +85,19 @@ impl ScaleSpec {
         })
     }
 
+    /// The scale that shows `v / gain` exactly where this one shows `v`.
+    pub fn for_divided(&self, gain: f64) -> ScaleSpec {
+        match *self {
+            ScaleSpec::Identity => ScaleSpec::Linear { min: 0.0, max: 1.0 / gain },
+            ScaleSpec::Linear { min, max } => ScaleSpec::Linear { min: min / gain, max: max / gain },
+            ScaleSpec::Arcsinh { cofactor } => ScaleSpec::Arcsinh { cofactor: cofactor / gain },
+            ScaleSpec::Log { offset, decades } => ScaleSpec::Log { offset: offset / gain, decades },
+            ScaleSpec::Biex { neg, width, pos, max } => ScaleSpec::Biex { neg, width, pos, max: max / gain },
+            ScaleSpec::Logicle { t, w, m, a } => ScaleSpec::Logicle { t: t / gain, w, m, a },
+            ScaleSpec::Hyperlog { t, w, m, a } => ScaleSpec::Hyperlog { t: t / gain, w, m, a },
+        }
+    }
+
     /// Short text form, the inverse of [`ScaleSpec::parse`].
     pub fn to_text(&self) -> String {
         match *self {
@@ -271,6 +284,27 @@ mod tests {
             let y = t.forward(1234.5);
             assert!(y.is_finite(), "{s:?}");
             assert!((t.inverse(y) - 1234.5).abs() < 1e-3 * 1234.5, "{s:?}: {}", t.inverse(y));
+        }
+    }
+
+    #[test]
+    fn a_scale_for_divided_values_shows_them_where_the_undivided_ones_were() {
+        for text in ["linear", "biex:0,-10,4.41854,262144", "biex:1,-100,4.5,1024"] {
+            check(ScaleSpec::parse(text).unwrap().0);
+        }
+        check(ScaleSpec::Linear { min: -10.0, max: 1024.0 });
+        check(ScaleSpec::Arcsinh { cofactor: 150.0 });
+        check(ScaleSpec::Log { offset: 1.0, decades: 4.0 });
+        check(ScaleSpec::Logicle { t: 262_144.0, w: 0.5, m: 4.5, a: 0.0 });
+        check(ScaleSpec::Hyperlog { t: 10_000.0, w: 0.5, m: 4.5, a: 0.0 });
+        fn check(s: ScaleSpec) {
+            for gain in [0.5, 6.5536, 48.0] {
+                let (a, b) = (s.build().unwrap(), s.for_divided(gain).build().unwrap());
+                for v in [-50.0, 3.0, 700.0, 9000.0] {
+                    let (x, y) = (a.forward(v), b.forward(v / gain));
+                    assert!(!x.is_finite() && !y.is_finite() || (x - y).abs() <= 1e-6 * x.abs().max(1.0), "{s:?} gain {gain} at {v}: {x} {y}");
+                }
+            }
         }
     }
 

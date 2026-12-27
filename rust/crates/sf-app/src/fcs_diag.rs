@@ -417,6 +417,10 @@ pub fn summary(s: &LoadedSample) -> Vec<(String, String)> {
             out.push((label.to_string(), v.to_string()));
         }
     }
+    let gains: Vec<String> = (0..s.n_base).filter(|&c| s.gain(c) != 1.0).map(|c| format!("{} {}", s.channels[c], s.gain(c))).collect();
+    if !gains.is_empty() {
+        out.push(("Divided by the amplifier gain ($PnG)".to_string(), gains.join(", ")));
+    }
     out.push(("Spillover matrix in the file".to_string(), if s.embedded_spillover().is_some() { "yes".into() } else { "no".into() }));
     if let Some(p) = &s.path {
         out.push(("File".to_string(), p.display().to_string()));

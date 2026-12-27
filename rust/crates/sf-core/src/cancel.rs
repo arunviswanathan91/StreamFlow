@@ -34,6 +34,15 @@ pub fn stoppable<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> Result<T, String>
     }
 }
 
+/// `f` for a thread an engine starts itself: [`here`] works in it as on the thread that called this.
+pub fn carry<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let flag = STOP.with(|s| s.borrow().clone());
+    move || {
+        STOP.with(|s| *s.borrow_mut() = flag);
+        f()
+    }
+}
+
 struct Stopped;
 
 /// Called once per round of a long computation: leaves it when the work around it was stopped (see [`stoppable`]).

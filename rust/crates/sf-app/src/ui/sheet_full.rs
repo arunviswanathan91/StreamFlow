@@ -475,7 +475,7 @@ pub(super) const FULL: &[Full] = &[
         rows: || {
             with(
                 vec![
-                    m("method", "Method", "", Pick(&[("flowsom", "FlowSOM"), ("phenograph", "PhenoGraph"), ("leiden", "Leiden"), ("kmeans", "k-means"), ("bayesian", "Bayesian mixture"), ("flowgrid", "FlowGrid"), ("hdbscan", "HDBSCAN"), ("xshift", "X-shift"), ("flowpeaks", "flowPeaks"), ("immunoclust", "immunoClust"), ("tmix", "t mixture")])),
+                    m("method", "Method", "", Pick(&[("flowsom", "FlowSOM"), ("phenograph", "PhenoGraph"), ("leiden", "Leiden"), ("kmeans", "k-means"), ("emeans", "e-means"), ("bayesian", "Bayesian mixture"), ("flowgrid", "FlowGrid"), ("hdbscan", "HDBSCAN"), ("xshift", "X-shift"), ("flowpeaks", "flowPeaks"), ("immunoclust", "immunoClust"), ("tmix", "t mixture")])),
                     m("k", "Clusters", "For the methods that need a number. \"auto\" lets FlowSOM choose it from the cells.", OrAuto("8")),
                 ],
                 MAP_CELLS.into_iter().chain([COF, m("scale", "Weight of a marker", "", Pick(&[("none", "By its spread, as on the map"), ("zscore", "The same for every marker"), ("minmax", "Each from 0 to 1")])), SEED]),

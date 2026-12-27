@@ -530,7 +530,7 @@ mod tests {
         // new images of the same kind
         let (fresh, fy) = shapes(80, 99);
         let p = t.model.predict(&fresh).unwrap();
-        let acc = p.iter().zip(&fy).filter(|(p, &c)| argmax(p) == c).count() as f64 / 80.0;
+        let acc = p.iter().zip(&fy).filter(|&(ref p, &c)| argmax(p) == c).count() as f64 / 80.0;
         assert!(acc >= 0.85, "accuracy on new images {acc}");
         assert!(p.iter().all(|r| (r.iter().sum::<f32>() - 1.0).abs() < 1e-4));
         let e = t.model.embed(&fresh).unwrap();

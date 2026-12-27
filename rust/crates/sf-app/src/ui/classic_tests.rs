@@ -5,16 +5,16 @@ use crate::ui::classic::Line;
 use crate::ui::theme::Look;
 use crate::ui::Module;
 
-fn sample(name: &str, seed: u64) -> LoadedSample {
+pub(super) fn sample(name: &str, seed: u64) -> LoadedSample {
     let mut rng = Rng::new(seed);
     let ev = (0..2000).flat_map(|_| [(rng.next_f64() * 200_000.0) as f32, (rng.next_f64() * 100_000.0) as f32, (rng.next_f64() * 20_000.0 - 500.0) as f32, (rng.next_f64() * 20_000.0 - 500.0) as f32]).collect();
     LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], ev)
 }
 
-const PATH: [&str; 5] = ["Cells", "Single", "Live", "CD3+", "CD4+"];
+pub(super) const PATH: [&str; 5] = ["Cells", "Single", "Live", "CD3+", "CD4+"];
 
 /// Three samples, five gates one inside the other in the first, the Classic look on.
-fn classic(ctx: &egui::Context) -> App {
+pub(super) fn classic(ctx: &egui::Context) -> App {
     let mut app = App::new();
     for (k, n) in ["a.fcs", "b.fcs", "c.fcs"].iter().enumerate() {
         app.session.add_sample(sample(n, k as u64 + 3));
@@ -65,7 +65,7 @@ fn on_name(r: Rect) -> Pos2 {
     Pos2::new(r.left() + 230.0, r.center().y)
 }
 
-fn node(app: &App, s: usize, depth: usize) -> usize {
+pub(super) fn node(app: &App, s: usize, depth: usize) -> usize {
     app.session.tree(s).find(&PATH[..depth]).unwrap()
 }
 

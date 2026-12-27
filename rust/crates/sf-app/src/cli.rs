@@ -43,7 +43,7 @@ fn attach_console() {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn AttachConsole(process: u32) -> i32;
             fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
         }
@@ -77,7 +77,9 @@ pub fn load_inputs(app: &mut App, inputs: &[PathBuf]) -> Result<(), String> {
     if !fcs.is_empty() {
         let before = app.session.samples().len();
         app.load_files(&fcs);
-        if app.session.samples().len() - before != fcs.len() {
+        // a file may hold several samples, so each file is looked for
+        let new = &app.session.samples()[before..];
+        if new.len() < fcs.len() || fcs.iter().any(|p| !new.iter().any(|s| s.path.as_ref() == Some(p))) {
             return Err(app.status_text().to_string());
         }
     }

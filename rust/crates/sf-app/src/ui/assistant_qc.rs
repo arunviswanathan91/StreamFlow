@@ -460,7 +460,7 @@ impl App {
     /// below it): `run_qc` with create_gate, and the QC screen's Make 'QC pass'. The population says which
     /// `rule` made it.
     pub(crate) fn put_qc_pass(&mut self, si: usize, keep: &[bool], name: &str, rule: &str) -> R<()> {
-        let rows: Vec<u32> = keep.iter().enumerate().filter(|(_, &k)| k).map(|(i, _)| i as u32).collect();
+        let rows: Vec<u32> = keep.iter().enumerate().filter(|&(_, &k)| k).map(|(i, _)| i as u32).collect();
         let n = self.session.set_index_population(si, GateTree::ROOT, name, rows)?;
         self.session.set_node_made(si, n, Some(format!("{}{rule}", super::qc_rule::MADE)));
         Ok(())

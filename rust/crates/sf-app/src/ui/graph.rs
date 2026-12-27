@@ -412,6 +412,7 @@ impl App {
             // floats over the right edge instead of taking width from the plot, so showing it never reshapes the graph
             let r = ui.available_rect_before_wrap();
             let width = 250.0;
+            super::windows::not_a_dialog(ui.ctx(), egui::Id::new(("g_opts", id)));
             egui::Area::new(egui::Id::new(("g_opts", id))).order(egui::Order::Middle).fixed_pos(Pos2::new((r.right() - width - 24.0).max(r.left()), r.top() + 6.0)).show(ui.ctx(), |ui| {
                 egui::Frame::none().fill(theme::panel_2()).rounding(8.0).stroke(Stroke::new(1.0_f32, theme::line())).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
                     ui.set_width(width);
@@ -1256,7 +1257,7 @@ impl App {
             }
         }
         // ---- what is being looked at, over everything else
-        let seen = super::explore::Seen { id, map, clip: ui.clip_rect(), layer: ui.layer_id() };
+        let seen = super::explore::Seen { id, map, clip: ui.clip_rect(), layer: ui.layer_id(), window: self.own.here };
         self.ws.explore.seen.push(seen);
         if let Some(rows) = self.ws.explore.near.as_ref().filter(|n| n.sample == w.sample).map(|n| n.rows.clone()) {
             let marks = if hist { self.session.points_of_rows(w.sample, w.node, &rows, (&w.x_chan, &w.x_scale), (&w.y_chan, &w.y_scale)).unwrap_or_default() } else { Vec::new() };
@@ -1453,7 +1454,7 @@ impl App {
         Ok(Shape::Polygon(r.polygon))
     }
 
-    fn snapper(&self, id: u64, map: &Mapper, hist: bool) -> impl Fn((f64, f64)) -> (f64, f64) {
+    fn snapper(&self, id: u64, map: &Mapper, hist: bool) -> impl Fn((f64, f64)) -> (f64, f64) + use<> {
         let g = self.ws.graphs.get(&id);
         let on = g.map_or(false, |g| g.style.snap);
         let (vx, vy) = g.and_then(|g| g.quality.as_ref()).filter(|_| on).map(|q| (q.1.clone(), q.2.clone())).unwrap_or_default();

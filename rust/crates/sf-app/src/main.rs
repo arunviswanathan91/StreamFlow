@@ -381,8 +381,13 @@ fn main() -> eframe::Result<()> {
     if let Some(p) = flag("screenshot") {
         app.request_screenshot(PathBuf::from(p), 60);
     }
+    let icon = std::sync::Arc::new(app_icon());
+    let _ = sf_app::ui::windows::ICON.set(icon.clone());
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_maximized(true).with_min_inner_size([960.0, 600.0]).with_title("StreamFLOW").with_icon(app_icon()),
+        // each window would wait for the monitor in turn, so four windows would run at a quarter of its rate: the app
+        // keeps its own pace instead (`App::update`)
+        vsync: false,
+        viewport: eframe::egui::ViewportBuilder::default().with_maximized(true).with_min_inner_size([960.0, 600.0]).with_title("StreamFLOW").with_icon(icon),
         ..Default::default()
     };
     eframe::run_native("StreamFLOW", options, Box::new(move |_cc| Ok(Box::new(app))))

@@ -144,7 +144,7 @@ pub fn separation(p: &Plane, t: f64) -> f64 {
 
 /// The median of the pixels outside the mask (0 when the mask covers the whole image).
 pub fn background(p: &Plane, m: &[bool]) -> f64 {
-    let out: Vec<f64> = p.px.iter().zip(m).filter(|(v, &inm)| !inm && v.is_finite()).map(|(&v, _)| v as f64).collect();
+    let out: Vec<f64> = p.px.iter().zip(m).filter(|&(ref v, &inm)| !inm && v.is_finite()).map(|(&v, _)| v as f64).collect();
     if out.is_empty() {
         0.0
     } else {
@@ -206,7 +206,7 @@ pub fn shape(p: &Plane, m: &[bool], bg: f64) -> Shape {
     if area == 0.0 {
         return Shape::undefined(bg);
     }
-    let total: f64 = p.px.iter().zip(m).filter(|(_, &b)| b).map(|(&v, _)| v as f64 - bg).sum();
+    let total: f64 = p.px.iter().zip(m).filter(|&(_, &b)| b).map(|(&v, _)| v as f64 - bg).sum();
     let corrected = |i: usize| (p.px[i] as f64 - bg).max(0.0);
     let Some((m20, m02, m11, cx, cy, _)) = moments(p, m, &corrected) else {
         return Shape { area, total, mean: total / area, ..Shape::undefined(bg) };
@@ -257,7 +257,7 @@ pub const HARALICK: [&str; 5] = ["ASM", "Contrast", "Correlation", "Homogeneity"
 /// both in the mask.
 pub fn haralick(p: &Plane, m: &[bool], levels: usize) -> [f64; 5] {
     let levels = levels.max(2);
-    let inside: Vec<f32> = p.px.iter().zip(m).filter(|(v, &b)| b && v.is_finite()).map(|(&v, _)| v).collect();
+    let inside: Vec<f32> = p.px.iter().zip(m).filter(|&(ref v, &b)| b && v.is_finite()).map(|(&v, _)| v).collect();
     if inside.is_empty() {
         return [f64::NAN; 5];
     }

@@ -35,6 +35,7 @@ pub mod glmm;
 pub mod kinetics;
 pub mod wand;
 pub mod xshift;
+pub mod emeans;
 pub mod flowpeaks;
 pub mod immunoclust;
 pub mod cycadas;

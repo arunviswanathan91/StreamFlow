@@ -21,6 +21,8 @@ pub struct State {
     pub options_open: bool,
     /// Graph windows shown in their own floating window instead of a tab.
     pub detached: HashSet<u64>,
+    /// Graphs that were sent out into a window of their own once: one the user puts back stays back.
+    pub sent_out: HashSet<u64>,
     /// Detached windows that show their axes and plot options.
     pub own_options: HashSet<u64>,
     pub tab: Tab,
@@ -93,6 +95,7 @@ impl Default for State {
             asks: Default::default(),
             classic: Default::default(),
             detached: HashSet::new(),
+            sent_out: HashSet::new(),
             own_options: HashSet::new(),
             tab: Tab::Overview,
             graphs: HashMap::new(),
@@ -121,6 +124,8 @@ impl State {
     /// Forget everything tied to the loaded session (after opening a workspace or importing one).
     pub fn reset(&mut self) {
         self.tab = Tab::Overview;
+        self.detached.clear();
+        self.sent_out.clear();
         self.graphs.clear();
         self.collapsed.clear();
         self.gate_colors.clear();
@@ -145,6 +150,7 @@ impl App {
         self.leave_across();
         let id = self.session.open_population(sample, node)?;
         self.ws.tab = Tab::Graph(id);
+        self.own.raise = Some(super::windows::graph_vid(id));
         Ok(id)
     }
 
@@ -229,7 +235,7 @@ impl App {
             }
         }
         let live: HashSet<u64> = self.session.windows.iter().map(|w| w.id).chain(self.graphs_kept()).collect();
-        self.ws.explore.seen.clear();
+        self.ws.explore.seen.retain(|s| s.window != self.own.here);
         self.ws.explore.row = None;
         self.ws.graphs.retain(|k, _| live.contains(k));
         if self.ws.tree_sample >= self.session.samples().len() {
@@ -246,8 +252,12 @@ impl App {
         self.dock(ui, super::docks::Side::Right, 300.0, |app, ui| app.inspector(ui));
         self.dock(ui, super::docks::Side::Bottom, 200.0, |app, ui| app.stats_dock(ui));
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show_inside(ui, |ui| self.graph_area(ui, ctx));
-        self.detached_graphs(ctx);
-        self.trying_list(ctx);
+        if !self.own.native {
+            self.detached_graphs(ctx);
+        }
+        if self.trying_in_main() {
+            self.trying_list(ctx);
+        }
     }
 
     /// Every detached graph in a floating window of its own: the tile's header, the toolbar's icons, the same plot.
@@ -261,24 +271,7 @@ impl App {
             let frame = egui::Frame::window(&ctx.style()).fill(theme::panel_2()).inner_margin(egui::Margin::same(1.0));
             let step = 26.0 * (id % 6) as f32;
             let shown = egui::Window::new("graph").id(egui::Id::new(("g_detached", id))).title_bar(false).frame(frame).resizable(true).min_size([420.0, 360.0]).default_size([920.0, 680.0]).default_pos([(ctx.screen_rect().right() - 944.0 - step).max(60.0), 84.0 + step]).show(ctx, |ui| {
-                // the header moves the window: nothing in it but its buttons takes a drag
-                let bar = |ui: &mut egui::Ui, h: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
-                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(egui::vec2(8.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt((id, h as i32)));
-                    row.set_clip_rect(r.intersect(ui.clip_rect()));
-                    add(&mut row);
-                };
-                ui.spacing_mut().item_spacing.y = 0.0;
-                bar(ui, 30.0, &mut |ui| self.tile_header(ui, id, &w));
-                theme::rule(ui);
-                bar(ui, 36.0, &mut |ui| self.graph_tools(ui, id, true));
-                theme::rule(ui);
-                ui.spacing_mut().item_spacing.y = 6.0;
-                // the plot takes the rest of the window, and the window knows it: its frame, its edges to drag and the
-                // clicks that belong to it all follow from the space claimed here
-                let (body, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-                let mut plot = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)).id_salt(("detached_body", id)));
-                self.graph_view(&mut plot, ctx, id, true);
+                self.detached_body(ui, ctx, id, &w);
             });
             // a press anywhere in it makes it the active graph, as for a tile: the keys and the Inspector follow
             if let Some(s) = shown {
@@ -288,6 +281,33 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The channel list belongs to a graph of the main window.
+    pub(super) fn trying_in_main(&self) -> bool {
+        !self.ws.shared.trying.as_ref().is_some_and(|t| self.graph_is_out(t.id))
+    }
+
+    /// A graph on its own: the tile's header, the toolbar's icons, the plot.
+    pub(super) fn detached_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, w: &crate::session::GraphWindow) {
+        // the header moves the window: nothing in it but its buttons takes a drag
+        let bar = |ui: &mut egui::Ui, h: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(egui::vec2(8.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt((id, h as i32)));
+            row.set_clip_rect(r.intersect(ui.clip_rect()));
+            add(&mut row);
+        };
+        ui.spacing_mut().item_spacing.y = 0.0;
+        bar(ui, 30.0, &mut |ui| self.tile_header(ui, id, w));
+        theme::rule(ui);
+        bar(ui, 36.0, &mut |ui| self.graph_tools(ui, id, true));
+        theme::rule(ui);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        // the plot takes the rest of the window, and the window knows it: its frame, its edges to drag and the
+        // clicks that belong to it all follow from the space claimed here
+        let (body, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let mut plot = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)).id_salt(("detached_body", id)));
+        self.graph_view(&mut plot, ctx, id, true);
     }
 
     // ---- populations panel ------------------------------------------------------------------------

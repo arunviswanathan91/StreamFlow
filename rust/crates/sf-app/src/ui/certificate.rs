@@ -54,7 +54,7 @@ impl App {
             let p = s.path.as_ref().ok_or_else(|| format!("{} was not read from a file, so it cannot be certified", s.name))?;
             let h = crate::methods_refs::file_sha256(p).ok_or_else(|| format!("{} cannot be read now ({}), so its hash cannot be taken", s.name, p.display()))?;
             // the hash is of the file as it is now; the counts are of what was read when it was opened
-            let same = crate::sample::LoadedSample::from_fcs(p).is_ok_and(|now| {
+            let same = crate::sample::LoadedSample::from_fcs_named(p, &s.name).is_ok_and(|now| {
                 let (a, b) = (now.channels.len(), s.channels.len());
                 now.n_events == s.n_events && now.n_base == s.n_base && now.events.chunks_exact(a.max(1)).zip(s.events.chunks_exact(b.max(1))).all(|(x, y)| x[..now.n_base].iter().zip(&y[..s.n_base]).all(|(u, v)| u.to_bits() == v.to_bits()))
             });
@@ -170,7 +170,7 @@ impl App {
             };
             match crate::methods_refs::file_sha256(&p) {
                 Some(h) if h == want => {
-                    if let Err(e) = self.session.load_fcs(&p) {
+                    if let Err(e) = self.session.load_fcs_named(&p, name) {
                         inputs_ok = false;
                         r.push_str(&format!("  FAIL  {name}: the file matches but could not be read ({e})\n"));
                     } else if crate::methods_refs::file_sha256(&p).as_deref() != Some(want) {

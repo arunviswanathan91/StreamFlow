@@ -477,20 +477,20 @@ impl App {
         let a = w.about();
         let (mut open, mut run, mut more) = (true, false, Vec::new());
         let screen = ctx.screen_rect();
-        egui::Window::new(a.title)
+        let own = self.own_on();
+        let shape = super::windows::shaped(|win| win
             .id(egui::Id::new(("sheet", w)))
-            .open(&mut open)
             .collapsible(true)
             .resizable([true, false])
             .default_width(520.0)
             .default_height(screen.height() - 130.0)
             .default_pos(egui::pos2((screen.right() - 900.0).max(60.0), 96.0))
-            .max_height(screen.height() - 130.0)
-            .show(ctx, |ui| {
+            .max_height(screen.height() - 130.0));
+        super::windows::dialog(ctx, own, a.title, a.title, [600.0, 720.0], &mut open, shape, |ui| {
                 ui.set_max_width(ui.available_width().min(860.0));
                 theme::caption(ui, a.why);
                 ui.add_space(6.0);
-                let room = (screen.height() - 190.0).max(240.0);
+                let room = if own { ui.available_height() } else { screen.height() - 190.0 }.max(240.0);
                 egui::ScrollArea::vertical().id_salt(("sheet_body", w)).max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                     self.sheet_form(ui, w, &mut s);
                     self.sheet_more(ui, w, &mut s);

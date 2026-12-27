@@ -25,6 +25,10 @@ const AROUND: f32 = TITLE + MENU + TOOLS + PATH + AXIS + HINT + 3.0 * FOLD + 2.0
 const PLOT_X: f32 = 58.0;
 const PLOT_Y: f32 = 29.0;
 pub(super) const NARROWEST: f32 = 292.0;
+/// Everything but the plot and the folds in a window of its own: the system draws the title and the border.
+const AROUND_OWN: f32 = AROUND - TITLE - 2.0;
+/// Room for the list of channels beside the graph.
+const LIST: f32 = 258.0;
 
 const FOLDS: [&str; 3] = ["Options", "Active gate", "Statistics"];
 
@@ -37,6 +41,14 @@ pub struct Win {
     pub open: [bool; 3],
     /// How tall what each fold holds was drawn.
     tall: [f32; 3],
+    /// In a window of its own: how much taller the folds and how much wider the channel list made it, and what the
+    /// folds asked for.
+    grown: Vec2,
+    asked: f32,
+    /// The size the user gave it, without that; not read from the window for a few frames after a change of size, which
+    /// the system carries out later.
+    base: Vec2,
+    settling: u8,
     /// Place and width before it was made large.
     was: Option<(Vec2, f32)>,
     /// Where it was drawn last, cut to the canvas (for tests).
@@ -50,7 +62,7 @@ pub struct Win {
 impl Win {
     fn new(at: Vec2, width: f32) -> Win {
         let r = Rect::NOTHING;
-        Win { at, width, open: [false; 3], tall: [120.0; 3], was: None, rect: r, title: r, x_button: r, y_button: r, fold_rects: [r; 3] }
+        Win { at, width, open: [false; 3], tall: [120.0; 3], grown: Vec2::ZERO, asked: 0.0, base: Vec2::ZERO, settling: 0, was: None, rect: r, title: r, x_button: r, y_button: r, fold_rects: [r; 3] }
     }
 
     fn plot_height(width: f32) -> f32 {
@@ -64,7 +76,73 @@ fn start_width(canvas: Vec2) -> f32 {
     ((canvas.x - 30.0) / 2.0).clamp(NARROWEST, 384.0).min(by_height.max(NARROWEST))
 }
 
+/// The size a graph opens at in a window of its own (without the system's title bar and border).
+pub(super) fn own_width(room: Vec2) -> f32 {
+    let by_height = room.y - AROUND_OWN + AXIS + PLOT_X - PLOT_Y;
+    ((room.x - 16.0) / 2.0).clamp(384.0, 460.0).min(room.x).min(by_height).max(NARROWEST)
+}
+
+pub(super) fn own_height(width: f32) -> f32 {
+    AROUND_OWN + Win::plot_height(width + 2.0)
+}
+
 impl App {
+    /// A graph's whole window, when the system draws its title bar: the plot takes the size the window is given. A fold
+    /// that opens, or the list of channels, makes the window larger instead of the plot smaller.
+    pub(super) fn own_graph_body(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(w) = self.session.window(id).cloned() else { return };
+        if !ctx.wants_keyboard_input() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
+                self.close_graph(id);
+                return;
+            }
+            self.graph_shortcuts(ctx, id, &w);
+        }
+        let Some(w) = self.session.window(id).cloned() else { return };
+        let mut win = self.ws.classic.wins.get(&id).cloned().unwrap_or_else(|| Win::new(Vec2::ZERO, NARROWEST));
+        let screen = ctx.screen_rect();
+        let trying = self.ws.shared.trying.as_ref().is_some_and(|t| t.id == id);
+        let (large, outer, mon) = ctx.input(|i| (i.viewport().maximized == Some(true) || i.viewport().fullscreen == Some(true), i.viewport().outer_rect, i.viewport().monitor_size));
+        let wish: f32 = (0..3).filter(|k| win.open[*k]).map(|k| win.tall[k].min(300.0)).sum();
+        if !large {
+            if win.settling == 0 || win.base == Vec2::ZERO {
+                win.base = screen.size() - win.grown;
+            } else {
+                win.settling -= 1;
+                ctx.request_repaint();
+            }
+            let mut by = Vec2::new(if trying { LIST } else { 0.0 } - win.grown.x, 0.0);
+            if (wish - win.asked).abs() > 0.5 {
+                win.asked = wish;
+                by.y = wish - win.grown.y;
+                // not past the bottom of the monitor it is on
+                if let (Some(o), Some(m)) = (outer, mon) {
+                    if o.top() >= 0.0 && o.bottom() <= m.y {
+                        by.y = by.y.min((m.y - 48.0 - o.bottom()).max(0.0));
+                    }
+                }
+            }
+            if by.abs().max_elem() > 0.5 {
+                win.grown += by;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(win.base + win.grown));
+                win.settling = 4;
+                ctx.request_repaint();
+            }
+        }
+        let list = if trying && screen.width() >= NARROWEST + LIST { LIST } else { 0.0 };
+        let area = Rect::from_min_max(screen.min, screen.max - Vec2::new(list, 0.0));
+        let room = area.height() - AROUND_OWN;
+        let folds = wish.min((room - 190.0).max(0.0));
+        let fold_h: [f32; 3] = std::array::from_fn(|k| if win.open[k] { win.tall[k].min(300.0) * folds / wish.max(1.0) } else { 0.0 });
+        win.rect = area;
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::panel_2())).show(ctx, |ui| {
+            self.window_body(ui, ctx, id, &w, &mut win, area.expand(1.0), (room - folds).max(120.0), fold_h, true);
+        });
+        if self.session.window(id).is_some() {
+            self.ws.classic.wins.insert(id, win);
+        }
+    }
+
     /// The canvas: the graph windows, or what stands in their place.
     pub(super) fn graph_windows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let canvas = ui.max_rect();
@@ -115,7 +193,11 @@ impl App {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, win_id(active.unwrap())));
         }
         self.ws.explore.reveal_graph = None;
-        for id in ids {
+        let inside: Vec<u64> = ids.into_iter().filter(|id| !self.graph_is_out(*id)).collect();
+        if inside.is_empty() {
+            self.own_canvas(ui);
+        }
+        for id in inside {
             if self.session.window(id).is_some() {
                 self.graph_window(ctx, canvas, id);
             }
@@ -142,11 +224,15 @@ impl App {
     /// Every graph window in rows (side by side), or stacked with each title in view.
     pub(super) fn arrange_windows(&mut self, tile: bool) {
         self.leave_across_for_windows();
+        self.own.arrange = Some(tile).filter(|_| self.own.native);
         let canvas = self.ws.classic.canvas.size();
         if !canvas.x.is_finite() || canvas.x < NARROWEST {
             return;
         }
-        let ids: Vec<u64> = self.session.windows.iter().map(|w| w.id).collect();
+        let ids: Vec<u64> = self.session.windows.iter().map(|w| w.id).filter(|id| !self.graph_is_out(*id)).collect();
+        if ids.is_empty() {
+            return;
+        }
         let (n, gap) = (ids.len().max(1), 6.0);
         // the widest windows that all fit without covering one another, else as many columns as the canvas holds
         let most = (((canvas.x - gap) / (NARROWEST + gap)) as usize).max(1);
@@ -209,6 +295,7 @@ impl App {
                     self.refit_window(id);
                 }
                 self.ws.tab = Tab::Graph(shown);
+                self.own.raise = Some(super::windows::graph_vid(shown));
                 self.session.selected = Some((s, n));
                 (self.ws.tree_sample, self.ws.classic.stat, self.ws.classic.reveal) = (s, None, true);
             }
@@ -243,6 +330,7 @@ impl App {
         let seen = full.intersect(canvas);
         win.rect = seen;
         let active = self.ws.tab == Tab::Graph(id);
+        super::windows::not_a_dialog(ctx, win_id(id));
         let area = egui::Area::new(win_id(id)).order(egui::Order::Middle).fixed_pos(seen.min).constrain(false).fade_in(false).show(ctx, |ui| {
             // only what is seen is claimed: a click beside the canvas is never this window's
             let _ = ui.allocate_exact_size(seen.size(), Sense::hover());
@@ -272,9 +360,12 @@ impl App {
             y += h;
             r
         };
-        let title = band(TITLE);
-        win.title = title;
-        self.window_title(ui, id, w, win, title, active);
+        let own = self.own.here != egui::ViewportId::ROOT;
+        if !own {
+            let title = band(TITLE);
+            win.title = title;
+            self.window_title(ui, id, w, win, title, active);
+        }
         let menu = band(MENU);
         let mut row = row_in(ui, menu, 4.0, ("menu", id));
         flat(&mut row);
@@ -290,7 +381,12 @@ impl App {
         self.window_path(&mut row, id, w);
         line_under(ui, path);
         // ---- the plot with its axis buttons
-        let plot = band(plot_h);
+        let mut plot = band(plot_h);
+        // in a window wider than the square plot needs, the plot stands in the middle
+        let spare = (plot.width() - AXIS - PLOT_X - (plot_h - PLOT_Y)) / 2.0;
+        if own && spare > 1.0 && !self.is_image_wall(id) {
+            plot = plot.shrink2(Vec2::new(spare, 0.0));
+        }
         let left = Rect::from_min_max(plot.min, Pos2::new(plot.left() + AXIS, plot.bottom()));
         let body = Rect::from_min_max(left.right_top(), plot.max);
         let mut gui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("plot", id)).layout(Layout::top_down(Align::Min)));
@@ -302,7 +398,7 @@ impl App {
             self.ws.graphs.entry(id).or_default().bare = true;
             self.graph_canvas(&mut gui, ctx, id);
         }
-        let below = band(AXIS);
+        let below = Rect::from_x_y_ranges(plot.x_range(), band(AXIS).y_range());
         if wall {
             ui.painter().text(below.center(), Align2::CENTER_CENTER, "Images of this population's cells", FontId::proportional(11.5), theme::muted());
         } else {
@@ -342,6 +438,9 @@ impl App {
                     ctx.request_repaint();
                 }
             }
+        }
+        if own {
+            return;
         }
         // ---- the corner that makes it larger
         let corner = Rect::from_min_max(full.right_bottom() - Vec2::splat(14.0), full.right_bottom());
@@ -423,6 +522,16 @@ impl App {
             ui.separator();
             self.export_menu(ui, id, w);
             ui.separator();
+            if self.own.native {
+                let out = self.graph_is_out(id);
+                if press(ui, true, if out { "Put it in the main window" } else { "In a window of its own" }, "") {
+                    if out {
+                        self.put_graph_in(id);
+                    } else {
+                        self.ws.detached.insert(id);
+                    }
+                }
+            }
             if press(ui, true, "Close", "Ctrl+W") {
                 self.close_graph(id);
             }
@@ -526,7 +635,7 @@ impl App {
     }
 
     /// A sample's name as the table writes it: without what every sample's name shares.
-    fn sample_in_table(&self, s: usize) -> String {
+    pub(super) fn sample_in_table(&self, s: usize) -> String {
         theme::distinct_names(&self.session.samples().iter().map(|s| s.name.clone()).collect::<Vec<_>>()).swap_remove(s)
     }
 
@@ -540,6 +649,7 @@ impl App {
         let Some(w) = self.session.window(id).cloned() else { return };
         let new = self.session.open_window_like(&w);
         self.ws.tab = Tab::Graph(new);
+        self.own.raise = Some(super::windows::graph_vid(new));
         self.say("A second window on the same cells. Choose other channels for it on its axis buttons.");
     }
 
@@ -729,7 +839,7 @@ impl App {
             win.open[k] = !win.open[k];
             // on a low canvas one fold at a time, so that none runs off its edge
             let n = win.open.iter().filter(|o| **o).count() as f32;
-            if win.open[k] && self.ws.classic.canvas.height() - AROUND - 190.0 < 110.0 * n {
+            if win.open[k] && self.own.here == egui::ViewportId::ROOT && self.ws.classic.canvas.height() - AROUND - 190.0 < 110.0 * n {
                 win.open = std::array::from_fn(|i| i == k);
             }
         }

@@ -289,7 +289,7 @@ impl App {
         let mut open = true;
         let mut set = self.pexp.set.clone();
         let (kind, mut act): (_, Option<&'static str>) = (self.session.window(id).unwrap().kind, None);
-        egui::Window::new("Export plot").open(&mut open).collapsible(false).resizable(true).default_width(760.0).default_pos([180.0, 90.0]).show(ctx, |ui| {
+        super::windows::dialog(ctx, self.own_on(), "export", "Export plot", [960.0, 680.0], &mut open, |w| w.collapsible(false).resizable(true).default_width(760.0).default_pos([180.0, 90.0]), |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);

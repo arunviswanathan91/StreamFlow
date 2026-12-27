@@ -66,7 +66,11 @@ impl App {
         // the compensation goes on in the same step as the gates (one undo step per sample); where it cannot, the
         // template's Comp- gates are skipped rather than counted under another matrix
         let markers = crate::session::template::template_markers(&doc);
-        let o = self.session.apply_template_matched(&tpl, samples, comp.as_ref(), &markers, channel_map);
+        let o = if crate::session::template::template_undivided(&doc) {
+            self.session.apply_undivided_template(&tpl, samples, comp.as_ref(), &markers, channel_map)
+        } else {
+            self.session.apply_template_matched(&tpl, samples, comp.as_ref(), &markers, channel_map)
+        };
         if let Some(m) = &comp {
             out.push_str(&format!("The template's {0}×{0} compensation was applied to {1} sample(s){2}. ", m.detectors.len(), o.comp_applied, if o.comp_failed.is_empty() { String::new() } else { format!(" (not to {}: their gates on Comp- channels were skipped)", o.comp_failed.join("; ")) }));
         }

@@ -111,6 +111,7 @@ mod assistant_imaging;
 mod assistant_deep;
 mod workspace_file;
 mod workstation;
+pub mod windows;
 mod certificate;
 mod about_samples;
 mod sheet;
@@ -277,6 +278,8 @@ pub struct App {
     themed: Option<(bool, theme::Look)>,
     /// How the program is arranged (View > Look).
     pub look: theme::Look,
+    /// Graphs, screens and dialogs in windows of their own.
+    pub(crate) own: windows::State,
     /// The user's theme preference (View ▸ Theme), saved between runs.
     pub theme_choice: theme::Choice,
     /// Help ▸ Keyboard shortcuts.
@@ -316,6 +319,8 @@ pub struct App {
 struct Shot {
     path: std::path::PathBuf,
     wait_frames: u32,
+    /// When the first of the frames before the picture was drawn, and how many there were.
+    began: Option<(std::time::Instant, u32)>,
     requested: bool,
 }
 
@@ -335,6 +340,7 @@ impl App {
                 s
             },
             module: Module::Workstation,
+            own: windows::State::default(),
             nav_expanded: !shell::load_names_off(),
             ws: workstation::State::default(),
             stats: stats_view::State::default(),
@@ -393,11 +399,11 @@ impl App {
     /// Save or copy the pixels of `rect` (in points) as the app shows them, a couple of frames from now (so a
     /// closing menu is gone).
     pub(crate) fn begin_capture(&mut self, rect: egui::Rect, dest: CaptureDest) {
-        self.capture = Some(Capture { rect, dest, frames: 3, requested: false });
+        self.capture = Some(Capture { rect, dest, frames: 3, requested: false, window: self.own.here });
     }
 
     pub fn request_screenshot(&mut self, path: std::path::PathBuf, wait_frames: u32) {
-        self.shot = Some(Shot { path, wait_frames, requested: false });
+        self.shot = Some(Shot { path, wait_frames, began: None, requested: false });
     }
 
     /// The status line's text (what the last action reported).
@@ -483,7 +489,7 @@ impl App {
     }
 
     pub fn load_files(&mut self, files: &[std::path::PathBuf]) {
-        let (mut ok, mut failed, mut repaired) = (0, Vec::new(), Vec::new());
+        let (mut ok, mut failed, mut repaired, mut several) = (0, Vec::new(), Vec::new(), Vec::new());
         for f in files {
             // a folder of images or an Amnis file: opened as open_images does, with a population per class folder
             let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -494,11 +500,13 @@ impl App {
                 }
                 continue;
             }
+            let (before, said) = (self.session.samples().len(), self.session.log.len());
             match self.session.load_fcs(f) {
-                Ok(i) => {
+                Ok(_) => {
                     ok += 1;
-                    let s = self.session.sample(i);
-                    if !s.repairs.is_empty() {
+                    // a file with more than one run in it
+                    several.extend(self.session.log[said..].iter().filter(|l| !l.contains(": FCS-R") && l.contains("the file")).cloned());
+                    for s in self.session.samples()[before..].iter().filter(|s| !s.repairs.is_empty()) {
                         repaired.push(format!("{} ({})", s.name, s.repairs.iter().map(|r| r.split(':').next().unwrap_or("")).collect::<Vec<_>>().join(", ")));
                     }
                 }
@@ -506,6 +514,9 @@ impl App {
             }
         }
         self.status = if failed.is_empty() { format!("Loaded {ok} file(s).") } else { format!("Loaded {ok}; {} failed: {}", failed.len(), failed.join(" | ")) };
+        if !several.is_empty() {
+            self.status.push_str(&format!(" {}.", several.join("; ")));
+        }
         if !repaired.is_empty() {
             self.status.push_str(&format!(" Repaired on reading: {}; Samples ▸ FCS diagnostics says what.", repaired.join("; ")));
         }
@@ -575,7 +586,7 @@ impl App {
             }
             match found {
                 Some(p) => {
-                    if let Err(e) = self.session.load_any(&p) {
+                    if let Err(e) = self.session.load_any(&p, name) {
                         notes.push(format!("{name}: could not be read ({e})"));
                     }
                 }
@@ -635,6 +646,7 @@ impl App {
     pub fn set_look(&mut self, l: theme::Look) {
         self.look = l;
         self.ws.maxed = None;
+        self.own_settle();
         let text = match l {
             theme::Look::StreamFlow => "StreamFLOW look.",
             theme::Look::Classic => "Classic look. View ▸ Look changes it back; gates and results are the same in both.",
@@ -666,8 +678,11 @@ impl App {
             self.themed = Some((dark, self.look));
         }
         let classic = self.look == theme::Look::Classic;
+        self.own_start(ctx);
         self.linked_frame(ctx);
-        self.look_frame(ctx);
+        if self.has_keys() {
+            self.look_frame(ctx);
+        }
         self.record_activity();
         if !self.qc_idle() {
             self.qc_step(ctx); // cleaning goes on while another screen is open
@@ -679,6 +694,7 @@ impl App {
         if classic {
             self.ribbon(ctx);
         }
+        self.own_send_out();
         // in the Classic look each graph window has its own tools
         if !classic || self.module != Module::Workstation {
             self.toolbar(ctx);
@@ -687,56 +703,69 @@ impl App {
         if !self.focus && !classic {
             self.module_bar(ctx);
         }
-        self.shortcuts_window(ctx);
         self.assistant_panel(ctx);
+        if self.hosts() {
+            self.floats(ctx);
+        }
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| {
+            self.screen_body(ui, ctx);
+        });
+        if self.hosts() {
+            self.floats_after(ctx);
+            self.own.floating = Self::dialog_shown(ctx);
+        }
+        self.own_windows(ctx);
+        self.workspace_file_frame(ctx);
+        self.plot_request(ctx);
+        if self.has_keys() {
+            self.late_keys(ctx);
+        }
+        self.keep_place();
+    }
+
+    /// The dialogs, drawn in the window they were opened from.
+    fn floats(&mut self, ctx: &egui::Context) {
+        self.shortcuts_window(ctx);
         self.proposals_window(ctx);
         self.boolean_window(ctx);
         self.range_gate_window(ctx);
         self.about_window(ctx);
         self.sheet_window(ctx);
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show(ctx, |ui| {
-            // screens with no side dock draw no dock at all: their Activity dock comes first
-            if docks::sides(self.module).iter().all(|(_, t)| t.is_none()) {
-                self.agent_bottom_dock(ui);
-            }
-            match self.module {
-                Module::Workstation => self.workstation(ui, ctx),
-                Module::Compensation => self.compensation(ui),
-                Module::Statistics => self.statistics(ui),
-                Module::Qc => self.qc_screen(ui),
-                Module::DimReduction => self.dimred(ui, ctx),
-                Module::Clustering => self.clustering(ui, ctx),
-                Module::Spectral => self.spectral(ui),
-                Module::PanelDesigner => self.pb_screen(ui),
-                Module::CellCycle => self.cell_cycle_screen(ui),
-                Module::Proliferation => self.proliferation_screen(ui),
-                Module::Apoptosis => self.apoptosis_screen(ui),
-                Module::StatsComparison => self.comparison_screen(ui),
-                Module::Kinetic => self.kinetic_screen(ui),
-                Module::Assays => self.assays_screen(ui),
-                Module::CrossSample => self.cross_sample_screen(ui),
-                Module::Classifier => self.classifier_screen(ui),
-                Module::Export => self.export_module(ui),
-                Module::Layout => self.layout_screen(ui, ctx),
-                Module::AnalysisLog => self.analysis_log(ui),
-                Module::Longitudinal => self.longitudinal_screen(ui),
-                Module::Scatter3d => self.scatter3d_screen(ui),
-                other => modules::placeholder(ui, other),
-            }
-        });
+    }
+
+    fn floats_after(&mut self, ctx: &egui::Context) {
         self.plot_export_window(ctx);
         self.context_dialogs(ctx);
         self.group_export_window(ctx);
         self.comp_wizard_window(ctx);
         self.activity(ctx);
-        self.workspace_file_frame(ctx);
-        // a plot asked to be copied or saved (analysis screens)
-        let req: Option<CaptureRequest> = ctx.data_mut(|d| d.remove_temp(egui::Id::new(PLOT_CAPTURE)));
-        if let Some((rect, dest)) = req.and_then(|r| r.lock().ok().and_then(|mut g| g.take())) {
-            self.begin_capture(rect, dest);
+    }
+
+    fn screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        match self.module {
+            Module::Workstation => self.workstation(ui, ctx),
+            Module::Compensation => self.compensation(ui),
+            Module::Statistics => self.statistics(ui),
+            Module::Qc => self.qc_screen(ui),
+            Module::DimReduction => self.dimred(ui, ctx),
+            Module::Clustering => self.clustering(ui, ctx),
+            Module::Spectral => self.spectral(ui),
+            Module::PanelDesigner => self.pb_screen(ui),
+            Module::CellCycle => self.cell_cycle_screen(ui),
+            Module::Proliferation => self.proliferation_screen(ui),
+            Module::Apoptosis => self.apoptosis_screen(ui),
+            Module::StatsComparison => self.comparison_screen(ui),
+            Module::Kinetic => self.kinetic_screen(ui),
+            Module::Assays => self.assays_screen(ui),
+            Module::CrossSample => self.cross_sample_screen(ui),
+            Module::Classifier => self.classifier_screen(ui),
+            Module::Export => self.export_module(ui),
+            Module::Layout => self.layout_screen(ui, ctx),
+            Module::AnalysisLog => self.analysis_log(ui),
+            Module::Longitudinal => self.longitudinal_screen(ui),
+            Module::Scatter3d => self.scatter3d_screen(ui),
+            other => modules::placeholder(ui, other),
         }
-        self.late_keys(ctx);
-        self.keep_place();
     }
 
     /// Whose last gating step Undo (or Redo) takes: the sample of the graph in front, or elsewhere the sample the
@@ -1093,7 +1122,7 @@ impl App {
     /// Advance a pending capture: ask for a screenshot after a few frames and, when it arrives, crop it to the
     /// region and save it (or copy it).
     pub(crate) fn poll_capture(&mut self, ctx: &egui::Context) {
-        if let Some(c) = self.capture.as_mut() {
+        if let Some(c) = self.capture.as_mut().filter(|c| c.window == egui::ViewportId::ROOT) {
             ctx.request_repaint();
             if c.frames > 0 {
                 c.frames -= 1;
@@ -1104,19 +1133,28 @@ impl App {
             let image = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
             if let Some(img) = image {
                 let c = self.capture.take().unwrap();
-                let region = img.region(&c.rect, Some(ctx.pixels_per_point()));
-                self.status = match c.dest {
-                    CaptureDest::File(p) => match write_png(&p, &region) {
-                        Ok(()) => format!("Saved the plot as {} ({} x {} px, as shown on screen).", p.display(), region.width(), region.height()),
-                        Err(e) => format!("Could not save the image: {e}"),
-                    },
-                    CaptureDest::Clipboard => match copy_to_clipboard(&region) {
-                        Ok(()) => format!("Copied the plot to the clipboard ({} x {} px).", region.width(), region.height()),
-                        Err(e) => format!("Could not copy the image: {e}"),
-                    },
-                };
+                self.finish_capture(c, &img, ctx.pixels_per_point());
             }
         }
+    }
+
+    fn finish_capture(&mut self, c: Capture, img: &egui::ColorImage, points: f32) {
+        let region = img.region(&c.rect, Some(points));
+        self.status = match c.dest {
+            CaptureDest::File(p) => match write_png(&p, &region) {
+                Ok(()) => format!("Saved the plot as {} ({} x {} px, as shown on screen).", p.display(), region.width(), region.height()),
+                Err(e) => format!("Could not save the image: {e}"),
+            },
+            CaptureDest::Clipboard => match copy_to_clipboard(&region) {
+                Ok(()) => format!("Copied the plot to the clipboard ({} x {} px).", region.width(), region.height()),
+                Err(e) => format!("Could not copy the image: {e}"),
+            },
+        };
+    }
+
+    /// The command line's picture is taken in a moment: where it goes.
+    fn shot_soon(&self) -> Option<std::path::PathBuf> {
+        self.shot.as_ref().filter(|s| s.wait_frames == 1).map(|s| s.path.clone())
     }
 }
 
@@ -1144,6 +1182,8 @@ struct Capture {
     dest: CaptureDest,
     frames: u32,
     requested: bool,
+    /// The window it is taken of.
+    window: egui::ViewportId,
 }
 
 /// Put straight RGBA pixels on the clipboard as an image.
@@ -1158,10 +1198,15 @@ fn copy_to_clipboard(img: &egui::ColorImage) -> Result<(), String> {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.own.keep_pace();
         self.show(ctx);
         self.poll_capture(ctx);
         if let Some(s) = self.shot.as_mut() {
             ctx.request_repaint();
+            let (from, n) = *s.began.get_or_insert((std::time::Instant::now(), s.wait_frames));
+            if s.wait_frames == 1 {
+                eprintln!("{n} frames in {} ms", from.elapsed().as_millis());
+            }
             if s.wait_frames > 0 {
                 s.wait_frames -= 1;
             } else if !s.requested {

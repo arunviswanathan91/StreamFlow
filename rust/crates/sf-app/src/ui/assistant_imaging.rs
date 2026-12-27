@@ -491,7 +491,7 @@ impl App {
         if left_out > 0 {
             t.push_str(&format!("Left out of training: {left_out} event(s) whose image could not be read or has no object in any channel (every mask empty).\n"));
         }
-        let req: Vec<&str> = channels.iter().zip(&required).filter(|(_, &r)| r).map(|(c, _)| c.as_str()).collect();
+        let req: Vec<&str> = channels.iter().zip(&required).filter(|&(_, &r)| r).map(|(c, _)| c.as_str()).collect();
         t.push_str(&format!(
             "Objects per channel in the training events: {}. classify_images leaves unassigned any event without an object in {}.\n",
             channels.iter().zip(&with_obj).map(|(c, k)| format!("{c} {k} of {n}")).collect::<Vec<_>>().join(", "),
@@ -577,7 +577,7 @@ impl App {
             t.push_str(&format!("  {nm}: {} events ({:.1}%){}\n", g.len(), 100.0 * g.len() as f64 / all.len().max(1) as f64, if c < k && !g.is_empty() { format!(", mean probability {:.2}", prob_sum[c] / g.len() as f64) } else { String::new() }));
         }
         if !groups[k].is_empty() {
-            let req: Vec<&str> = model.channels.iter().zip(&model.required).filter(|(_, &q)| q).map(|(c, _)| c.as_str()).collect();
+            let req: Vec<&str> = model.channels.iter().zip(&model.required).filter(|&(_, &q)| q).map(|(c, _)| c.as_str()).collect();
             let parts: Vec<String> = [
                 (why[0], "no image".to_string()),
                 (why[1], "image could not be read".to_string()),
@@ -682,7 +682,7 @@ impl App {
         );
         t.push_str(&near.iter().map(|(q, d)| format!("{} ({d:.2})", pool[*q])).collect::<Vec<_>>().join(", "));
         if excluded > 0 {
-            let has: Vec<&str> = chans.iter().zip(&want).filter(|(_, &o)| o).map(|(c, _)| c.as_str()).collect();
+            let has: Vec<&str> = chans.iter().zip(&want).filter(|&(_, &o)| o).map(|(c, _)| c.as_str()).collect();
             t.push_str(&format!("\nNot compared: {excluded} event(s) whose objects are not in the same channels as event {row}'s ({}): no object where it has one, or one where it has none (empty masks have no features).", has.join(", ")));
         }
         if let Some(pn) = text(input, "population_name") {

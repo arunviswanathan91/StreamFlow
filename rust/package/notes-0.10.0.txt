@@ -1,0 +1,10 @@
+## What is new in 0.10.0
+
+FCS files are read as each cytometer wrote them, graphs can stand in windows of their own, and clustering is faster.
+
+- **Detector gain:** a gain stored in the file ($PnG) is divided out of linear channels. Values then match what the instrument measured, whatever gain it was set to. Workspaces, matrices and templates made before are converted when you open them and keep their counts.
+- **More kinds of FCS file:** every dataset in a file opens as its own sample, integers may be 1 to 8 bytes wide, and empty keywords, a wrong event count or a header that disagrees with the text no longer stop a file from opening.
+- **Tested on real files:** 574 public files in FCS 2.0, 3.0, 3.1 and 3.2 open, from 48 models of cytometer; two damaged ones are refused. The website's Test log has the count for each.
+- **Windows of their own:** graphs, screens and large dialogs can be laid anywhere, also on another monitor. On in the Classic look; under View in the StreamFLOW look.
+- **e-means clustering** (Bessa et al. 2026), next to k-means in the Clustering list and for agents. Made for many clusters and many cells.
+- **k-means is faster:** about 4 to 7 times on 60,000 cells, with exactly the same result.
