@@ -1,0 +1,11 @@
+## What is new in 0.9.0
+
+A second look for the window: **Classic**, under View > Look.
+
+- **Ribbon:** four tabs (Workspace, Tools, Reports, Configure) with every tool of the app.
+- **One samples table:** groups on top, then each sample with its populations and statistics as rows. A small strip shows where a sample stands among the others.
+- **Graph windows:** every graph has its own menus, gate tools, path, axis and scale buttons. Options, the active gate and the statistics fold out below the plot. Windows can be put side by side, stacked or made large.
+- **Drag and drop in the table:** a population onto a group shares its gate, onto another sample copies it; a sample onto a group joins it.
+- **Keyboard:** arrows move through the table, Enter opens, F2 renames, Del deletes, Ctrl+W closes a graph window. Shift with the sample arrows moves every graph window at once.
+
+Classic is an arrangement only. Gates, statistics, plots and workspaces are the same in both looks, and you can switch at any time. The StreamFLOW look stays the default, and your choice is kept for the next start.
