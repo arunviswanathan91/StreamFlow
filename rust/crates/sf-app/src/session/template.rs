@@ -24,6 +24,7 @@ pub fn template_json(session: &Session, sample: usize) -> Json {
     let mut doc = Json::obj()
         .with("format", Json::Str(TEMPLATE_FORMAT.into()))
         .with("source", Json::Str(session.samples[sample].name.clone()))
+        .with("gain", Json::Str("divided".into()))
         .with("gates", gates_to_json(&st.tree, &st.meta));
     // the marker on each gated channel, so another panel can be matched by marker
     let mut markers = Json::obj();
@@ -61,6 +62,11 @@ pub fn template_comp(doc: &Json) -> Option<crate::sample::CompInfo> {
 /// The marker on each gated channel where the template was made (older templates have none).
 pub fn template_markers(doc: &Json) -> HashMap<String, String> {
     doc.get("markers").and_then(Json::as_obj).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default()
+}
+
+/// Whether a template's gates are on values not divided by the gain (saved by an earlier version).
+pub fn template_undivided(doc: &Json) -> bool {
+    doc.get("gain").is_none()
 }
 
 /// The tree a template document holds.
@@ -102,6 +108,26 @@ pub struct TemplateOutcome {
 }
 
 impl Session {
+    /// [`Session::apply_template_matched`] for a template on undivided values: each sample gets it converted for the
+    /// gains in its own file.
+    pub fn apply_undivided_template(&mut self, tpl: &GateTree, samples: &[usize], comp: Option<&crate::sample::CompInfo>, markers: &HashMap<String, String>, overrides: &HashMap<String, String>) -> TemplateOutcome {
+        use super::legacy_gain::{convert_comp, convert_tree, has_gain};
+        let (gained, plain): (Vec<usize>, Vec<usize>) = samples.iter().partition(|&&i| has_gain(&self.samples[i]));
+        let mut out = self.apply_template_matched(tpl, &plain, comp, markers, overrides);
+        for i in gained {
+            let mut t = tpl.clone();
+            convert_tree(&self.samples[i], &mut t);
+            let c = comp.map(|c| convert_comp(&self.samples[i], c).unwrap_or_else(|| c.clone()));
+            let o = self.apply_template_matched(&t, &[i], c.as_ref(), markers, overrides);
+            out.added += o.added;
+            out.comp_applied += o.comp_applied;
+            out.notes.extend(o.notes);
+            out.comp_failed.extend(o.comp_failed);
+            out.remapped.extend(o.remapped);
+        }
+        out
+    }
+
     /// Apply a template tree to `samples`, first putting on the compensation it was gated on (`comp`, when given).
     /// Each sample receives the template, compensation included, as ONE undo step. Where the compensation cannot be
     /// applied, the template's gates on `Comp-` channels are skipped and named: under another matrix (or none) they

@@ -97,6 +97,12 @@ pub fn parse_signature_matrix(text: &str) -> Result<(Vec<String>, Vec<String>, V
     Ok((fluors, detectors, m))
 }
 
+/// Which run of the file a sample name stands for, counted from 1.
+fn dataset_of(path: &Path, name: &str) -> usize {
+    let file = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    name.strip_prefix(&file).and_then(|r| r.strip_prefix(" (dataset ")?.strip_suffix(')')?.parse().ok()).unwrap_or(1)
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedSample {
     pub name: String,
@@ -129,10 +135,61 @@ impl LoadedSample {
             return crate::csv_events::read(path);
         }
         let f = sf_fcs::Fcs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(LoadedSample::of_dataset(path, 1, f))
+    }
+
+    /// The sample called `name` of a file: a run after the first is named "file.fcs (dataset 3)".
+    pub fn from_fcs_named(path: &Path, name: &str) -> Result<LoadedSample, String> {
+        let k = dataset_of(path, name);
+        if k == 1 {
+            return LoadedSample::from_fcs(path);
+        }
+        let (mut all, _) = LoadedSample::datasets(path)?;
+        all.iter().position(|s| s.name == name).map(|i| all.swap_remove(i)).ok_or_else(|| format!("{}: it holds no dataset {k}", path.display()))
+    }
+
+    /// Every run a file holds, one sample each, and what to say about it. Beckman Coulter writes one run twice, as FCS2.0
+    /// in 1024 steps and again as FCS3.0 in 1048576: two samples of the same cells would count them twice, so the finer
+    /// copy is taken, with the marker names only the first one has.
+    pub fn datasets(path: &Path) -> Result<(Vec<LoadedSample>, Vec<String>), String> {
+        if crate::csv_events::is_table(path) {
+            return Ok((vec![crate::csv_events::read(path)?], vec![]));
+        }
+        let of = |e: String| format!("{}: {e}", path.display());
+        let bytes = std::fs::read(path).map_err(|e| of(e.to_string()))?;
+        let (mut all, stopped) = sf_fcs::Fcs::parse_all(&bytes).map_err(|e| of(e.to_string()))?;
+        drop(bytes);
+        let mut notes = Vec::new();
+        if let [a, b] = &mut all[..] {
+            let steps = |f: &sf_fcs::Fcs| (0..f.params.len()).filter_map(|j| f.text.get(&format!("$P{}R", j + 1))?.trim().parse::<f64>().ok()).fold(0.0, f64::max);
+            if a.version != b.version && a.n_events == b.n_events && steps(b) > steps(a) {
+                // "FL1 INT LOG" and "FL1-A" are the same detector
+                let detector = |n: &str| n.split([' ', '-']).next().unwrap_or("").to_string();
+                for p in b.params.iter_mut().filter(|p| p.stain.trim().is_empty()) {
+                    if let Some(q) = a.params.iter().find(|q| detector(&q.name) == detector(&p.name) && !q.stain.trim().is_empty() && q.stain.trim() != q.name.trim()) {
+                        p.stain = q.stain.clone();
+                    }
+                }
+                notes.push(format!("the file holds the same run twice, as {} and as {}: the finer {} copy was opened, with the marker names of the other", a.version, b.version, b.version));
+                let fine = all.pop().into_iter().map(|f| LoadedSample::of_dataset(path, 2, f)).collect();
+                return Ok((fine, notes));
+            }
+        }
+        if all.len() > 1 {
+            notes.push(format!("the file holds {} datasets: each was opened as a sample of its own", all.len()));
+        }
+        if let Some(e) = stopped {
+            notes.push(format!("dataset {} of the file could not be read: {e}", all.len() + 1));
+        }
+        Ok((all.into_iter().enumerate().map(|(i, f)| LoadedSample::of_dataset(path, i + 1, f)).collect(), notes))
+    }
+
+    fn of_dataset(path: &Path, k: usize, f: sf_fcs::Fcs) -> LoadedSample {
         let n_base = f.params.len();
         let repairs = f.repairs.iter().map(|r| format!("{}: {}", r.code, r.message)).collect();
-        Ok(LoadedSample {
-            name: path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
+        let file = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        LoadedSample {
+            name: if k == 1 { file } else { format!("{file} (dataset {k})") },
             path: Some(path.to_path_buf()),
             channels: f.params.iter().map(|p| p.name.clone()).collect(),
             labels: f.params.iter().map(|p| p.stain.clone()).collect(),
@@ -146,7 +203,7 @@ impl LoadedSample {
             unmixed: false,
             unmix_recipe: None,
             repairs,
-        })
+        }
     }
 
     /// A sample built from in-memory data (tests, synthetic data).
@@ -201,7 +258,16 @@ impl LoadedSample {
             None => x,
         };
         // the events are stored as f32: allow their rounding
-        level * (1.0 - 1e-6)
+        level / self.gain(c) * (1.0 - 1e-6)
+    }
+
+    /// The amplifier gain (`$PnG`) the reader divided channel `c` by; 1 when it has none.
+    pub fn gain(&self, c: usize) -> f64 {
+        // only when the file's own parameter table describes this channel (same name at the same position)
+        if c >= self.n_base || self.keywords.get(&format!("$P{}N", c + 1)).map(|v| v.trim()) != Some(self.channels[c].trim()) {
+            return 1.0;
+        }
+        sf_fcs::linear_gain(&self.keywords, c)
     }
 
     /// `(decades, log0, $PnR)` when channel `c` is a log-amplified integer channel of the file (`$PnE` decades > 0 on
@@ -656,5 +722,57 @@ mod csv_tests {
             let e = parse_matrix_csv(bad).unwrap_err();
             assert!(e.contains(why), "{bad:?}: {e}");
         }
+    }
+
+    /// A 16- or 32-bit integer FCS file, with another right after it when `after` holds one.
+    fn whole_numbers(version: &str, range: u32, chans: &[(&str, &str)], rows: &[u32], after: &[u8]) -> Vec<u8> {
+        let wide = range > 65_536;
+        let data: Vec<u8> = rows.iter().flat_map(|v| if wide { v.to_le_bytes().to_vec() } else { (*v as u16).to_le_bytes().to_vec() }).collect();
+        let text = |next: usize| {
+            let mut t = format!("/$BYTEORD/1,2,3,4/$DATATYPE/I/$MODE/L/$PAR/{}/$TOT/{}/$NEXTDATA/{next:08}/", chans.len(), rows.len() / chans.len());
+            for (i, (n, s)) in chans.iter().enumerate() {
+                t += &format!("$P{0}N/{n}/$P{0}S/{s}/$P{0}B/{1}/$P{0}R/{range}/$P{0}E/0,0/", i + 1, if wide { 32 } else { 16 });
+            }
+            t
+        };
+        let d0 = 58 + text(0).len();
+        let end = d0 + data.len();
+        let mut out = format!("{version}    {:8}{:8}{d0:8}{:8}{:8}{:8}{}", 58, d0 - 1, end - 1, 0, 0, text(if after.is_empty() { 0 } else { end })).into_bytes();
+        out.extend(data);
+        out.extend(after);
+        out
+    }
+
+    #[test]
+    fn a_file_with_several_datasets_opens_as_that_many_samples_and_a_workspace_finds_each_again() {
+        let dir = std::env::temp_dir().join(format!("sf-datasets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ch = [("FSC", ""), ("FL1", "CD3")];
+        let b = whole_numbers("FCS3.0", 1024, &ch, &[7, 8, 9, 10, 11, 12], &[]);
+        let runs = dir.join("runs.fcs");
+        std::fs::write(&runs, whole_numbers("FCS3.0", 1024, &ch, &[1, 2, 3, 4], &b)).unwrap();
+        let mut s = crate::session::Session::new();
+        assert_eq!(s.load_fcs(&runs).unwrap(), 0);
+        let names: Vec<&str> = s.samples().iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["runs.fcs", "runs.fcs (dataset 2)"]);
+        assert_eq!((s.sample(0).events.clone(), s.sample(1).n_events), (vec![1.0, 2.0, 3.0, 4.0], 3));
+        assert!(s.log.iter().any(|l| l.contains("2 datasets")), "{:?}", s.log);
+        assert!(s.load_fcs(&runs).is_err(), "nothing new in it");
+        // a workspace that holds only the second opens only the second
+        let mut one = crate::session::Session::new();
+        one.load_any(&runs, "runs.fcs (dataset 2)").unwrap();
+        assert_eq!((one.samples().len(), one.sample(0).events[0]), (1, 7.0));
+        assert!(LoadedSample::from_fcs_named(&runs, "runs.fcs (dataset 3)").is_err());
+
+        // one run written twice: the finer copy, named by the coarse one's markers
+        let fine = whole_numbers("FCS3.0", 1_048_576, &[("FS-A", ""), ("FL1-A", ""), ("FL2-A", "")], &[5000, 70_000, 3, 6000, 80_000, 4], &[]);
+        let lmd = dir.join("run.lmd");
+        std::fs::write(&lmd, whole_numbers("FCS2.0", 1024, &[("FS INT LIN", "FS INT LIN"), ("FL1 INT LOG", "CD3-FITC")], &[5, 70, 6, 80], &fine)).unwrap();
+        let (v, notes) = LoadedSample::datasets(&lmd).unwrap();
+        assert_eq!((v.len(), v[0].name.as_str(), v[0].labels.join("|").as_str(), v[0].events[1]), (1, "run.lmd (dataset 2)", "|CD3-FITC|", 70_000.0));
+        assert!(notes[0].contains("same run twice"), "{notes:?}");
+        // what an earlier version opened is still there under its name
+        assert_eq!(LoadedSample::from_fcs_named(&lmd, "run.lmd").unwrap().events[1], 70.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

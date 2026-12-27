@@ -489,7 +489,7 @@ impl App {
     }
 
     pub fn load_files(&mut self, files: &[std::path::PathBuf]) {
-        let (mut ok, mut failed, mut repaired) = (0, Vec::new(), Vec::new());
+        let (mut ok, mut failed, mut repaired, mut several) = (0, Vec::new(), Vec::new(), Vec::new());
         for f in files {
             // a folder of images or an Amnis file: opened as open_images does, with a population per class folder
             let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -500,11 +500,13 @@ impl App {
                 }
                 continue;
             }
+            let (before, said) = (self.session.samples().len(), self.session.log.len());
             match self.session.load_fcs(f) {
-                Ok(i) => {
+                Ok(_) => {
                     ok += 1;
-                    let s = self.session.sample(i);
-                    if !s.repairs.is_empty() {
+                    // a file with more than one run in it
+                    several.extend(self.session.log[said..].iter().filter(|l| !l.contains(": FCS-R") && l.contains("the file")).cloned());
+                    for s in self.session.samples()[before..].iter().filter(|s| !s.repairs.is_empty()) {
                         repaired.push(format!("{} ({})", s.name, s.repairs.iter().map(|r| r.split(':').next().unwrap_or("")).collect::<Vec<_>>().join(", ")));
                     }
                 }
@@ -512,6 +514,9 @@ impl App {
             }
         }
         self.status = if failed.is_empty() { format!("Loaded {ok} file(s).") } else { format!("Loaded {ok}; {} failed: {}", failed.len(), failed.join(" | ")) };
+        if !several.is_empty() {
+            self.status.push_str(&format!(" {}.", several.join("; ")));
+        }
         if !repaired.is_empty() {
             self.status.push_str(&format!(" Repaired on reading: {}; Samples ▸ FCS diagnostics says what.", repaired.join("; ")));
         }
@@ -581,7 +586,7 @@ impl App {
             }
             match found {
                 Some(p) => {
-                    if let Err(e) = self.session.load_any(&p) {
+                    if let Err(e) = self.session.load_any(&p, name) {
                         notes.push(format!("{name}: could not be read ({e})"));
                     }
                 }

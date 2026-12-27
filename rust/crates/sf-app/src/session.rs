@@ -26,6 +26,7 @@ mod gate_tools;
 mod groups;
 mod naming;
 mod shared;
+pub mod legacy_gain;
 pub mod legacy_log;
 pub mod template;
 pub mod wsp_export;
@@ -434,10 +435,11 @@ impl Session {
     }
 
     /// Load an FCS file, or open a folder of images / an Amnis `.cif` or `.rif` as a sample of its own.
-    pub fn load_any(&mut self, path: &Path) -> Result<usize, String> {
+    /// `name` is the sample wanted when the file holds several runs.
+    pub fn load_any(&mut self, path: &Path, name: &str) -> Result<usize, String> {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if !path.is_dir() && ext != "cif" && ext != "rif" {
-            return self.load_fcs(path);
+            return self.load_fcs_named(path, name);
         }
         let is = crate::imaging::open_image_sample(path, &[])?;
         if let Some(i) = self.samples.iter().position(|x| x.name == is.sample.name) {
@@ -450,8 +452,28 @@ impl Session {
         Ok(i)
     }
 
+    /// Every run of a file, each as a sample; the index of the first one added.
     pub fn load_fcs(&mut self, path: &Path) -> Result<usize, String> {
-        let s = LoadedSample::from_fcs(path)?;
+        let (all, notes) = LoadedSample::datasets(path)?;
+        let first = all[0].name.clone();
+        let (mut added, mut refused) = (None, String::new());
+        for s in all {
+            match self.take_loaded(s) {
+                Ok(i) => added = added.or(Some(i)),
+                Err(e) => refused = e,
+            }
+        }
+        let i = added.ok_or(refused)?;
+        self.log.extend(notes.into_iter().map(|n| format!("{first}: {n}")));
+        Ok(i)
+    }
+
+    /// One run of a file: the one a saved workspace calls `name`.
+    pub fn load_fcs_named(&mut self, path: &Path, name: &str) -> Result<usize, String> {
+        self.take_loaded(LoadedSample::from_fcs_named(path, name)?)
+    }
+
+    fn take_loaded(&mut self, s: LoadedSample) -> Result<usize, String> {
         if let Some(i) = self.samples.iter().position(|x| x.name == s.name) {
             return Err(format!("a sample named '{}' is already loaded (#{i})", s.name));
         }
@@ -494,6 +516,9 @@ impl Session {
                     self.touch(i);
                     if w.get("legacy_log").and_then(Json::as_bool) == Some(true) {
                         notes.extend(self.convert_legacy_log_gates(i));
+                    }
+                    if w.get("legacy_gain").and_then(Json::as_bool) == Some(true) {
+                        notes.extend(self.convert_legacy_gain(i));
                     }
                 }
                 Err(e) => notes.push(format!("{name}: {e}")),
@@ -2005,7 +2030,7 @@ impl Session {
                 .collect(),
         );
         let mut gates = workspace_to_json(&gates);
-        let mut old_kind = Vec::new();
+        let (mut old_kind, mut undivided) = (Vec::new(), Vec::new());
         for (name, w) in &self.waiting {
             for (section, key) in PER_SAMPLE {
                 let Some(v) = w.get(key) else { continue };
@@ -2020,9 +2045,13 @@ impl Session {
             if w.get("legacy_log").is_some() {
                 old_kind.push(Json::Str(name.clone()));
             }
+            if w.get("legacy_gain").is_some() {
+                undivided.push(Json::Str(name.clone()));
+            }
         }
         let doc = Json::obj();
         let doc = if old_kind.is_empty() { doc } else { doc.with("legacy_log_samples", Json::Arr(old_kind)) };
+        let doc = if undivided.is_empty() { doc } else { doc.with("legacy_gain_samples", Json::Arr(undivided)) };
         doc.with("unmixed", unmixed).with("format", Json::Str(legacy_log::WORKSPACE_FORMAT.into())).with("samples", Json::Arr(samples)).with("gates", gates).with("compensation", comp).with("fmo", fmo).with("markers", markers).with("label_offsets", labels).with("gate_stats", self.gate_stats_json()).with("maps", maps).with("map_info", self.map_info.clone().map_or(Json::Null, Json::Str)).with("map_features", Json::Arr(self.map_features.iter().map(|f| Json::Str(f.clone())).collect())).with("map_cofactor", Json::num(self.map_cofactor)).with("groups", self.groups_to_json()).with("normalization", self.norm.as_ref().map_or(Json::Null, |n| n.to_json())).with("formulas", Json::Arr(self.formulas.iter().map(|f| Json::obj().with("name", Json::Str(f.name.clone())).with("expression", Json::Str(f.expression.clone()))).collect())).with("images", self.images_json())
             .with("scale_defaults", Json::Obj(self.scale_defaults.iter().map(|(c, s)| (c.clone(), Json::Str(s.to_text()))).collect()))
             .with("expected", self.expected_json(|_| true))
@@ -2065,6 +2094,8 @@ impl Session {
         let gates = doc.get("gates").ok_or("this file has no 'gates' section")?;
         // saved before log-amplified channels were decoded: its gates there hold channel numbers (converted below)
         let legacy_log = doc.get("format").and_then(Json::as_str) == Some(legacy_log::LEGACY_FORMAT);
+        // saved before the gain was divided out
+        let undivided = legacy_log || doc.get("format").and_then(Json::as_str) == Some(legacy_log::UNDIVIDED_FORMAT);
         let mut notes = Vec::new();
         // the pooled map goes back on first, so the gates drawn on Map-1 / Map-2 find their channels
         self.map_info = doc.get("map_info").and_then(Json::as_str).map(str::to_string);
@@ -2179,6 +2210,7 @@ impl Session {
         // what belongs to files that are not loaded is kept as it was saved, so saving again does not lose it
         self.waiting.clear();
         let old_kind: Vec<&str> = doc.get("legacy_log_samples").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).collect();
+        let old_gain: Vec<&str> = doc.get("legacy_gain_samples").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).collect();
         let mut away: std::collections::BTreeSet<String> = loaded.keys().cloned().collect();
         away.extend(doc.get("samples").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(|s| s.get("name").and_then(Json::as_str)).filter(|n| !self.samples.iter().any(|s| s.name == *n)).map(str::to_string));
         for name in away {
@@ -2197,6 +2229,9 @@ impl Session {
             if legacy_log || old_kind.contains(&name.as_str()) {
                 w = w.with("legacy_log", Json::Bool(true));
             }
+            if undivided || old_gain.contains(&name.as_str()) {
+                w = w.with("legacy_gain", Json::Bool(true));
+            }
             if loaded.contains_key(&name) {
                 warnings.push(format!("the workspace has gates for '{name}', which is not loaded: they are kept, saved with the workspace, and come back when its file is opened"));
             }
@@ -2205,10 +2240,16 @@ impl Session {
         let sharing = doc.get("groups").cloned().unwrap_or_else(Json::obj);
         warnings.extend(self.groups_from_json(&sharing));
         if legacy_log {
-            for i in from_doc {
+            for &i in &from_doc {
                 warnings.extend(self.convert_legacy_log_gates(i));
             }
             warnings.extend(self.convert_legacy_log_shared());
+        }
+        if undivided {
+            for i in from_doc {
+                warnings.extend(self.convert_legacy_gain(i));
+            }
+            warnings.extend(self.convert_legacy_gain_shared());
         }
         self.windows.clear();
         self.selected = None;
@@ -2371,7 +2412,7 @@ impl Session {
                         continue;
                     }
                     if p.is_file() {
-                        match self.load_fcs(&p) {
+                        match self.load_fcs_named(&p, "") {
                             Ok(i) => {
                                 rep.opened.push(if rule.is_empty() { label.clone() } else { format!("{label} ({rule})") });
                                 i
@@ -2416,16 +2457,27 @@ impl Session {
             self.touch(idx);
             rep.imported.push(label.clone());
             // check against the counts FlowJo itself saved (user-drawn gates only; FlowJo's automatic gates differ)
-            let counts = self.evaluation(idx)?.counts.clone();
-            for (old, want) in &ws.flowjo_counts {
-                if *old == GateTree::ROOT || ws.auto_gates.contains(old) || *want < 50 {
-                    continue;
-                }
-                if let Some(&new) = map.get(old) {
-                    diff_sum += (counts[new] as f64 - *want as f64).abs() / *want as f64;
-                    rep.compared += 1;
+            let checked: Vec<(NodeId, f64)> = ws.flowjo_counts.iter().filter(|(old, want)| **old != GateTree::ROOT && !ws.auto_gates.contains(old) && **want >= 50).filter_map(|(old, want)| Some((*map.get(old)?, *want as f64))).collect();
+            let off = |counts: &[usize]| checked.iter().map(|(n, want)| (counts[*n] as f64 - want).abs() / want).sum::<f64>();
+            let mut diff = off(&self.evaluation(idx)?.counts);
+            // gates drawn where the gain of the file was not divided out: FlowJo's own counts tell
+            if !checked.is_empty() && diff > 0.0 && legacy_gain::has_gain(&self.samples[idx]) {
+                let (tree, comp, mode) = (self.states[idx].tree.clone(), self.samples[idx].comp.clone(), self.samples[idx].comp_mode);
+                self.convert_legacy_gain(idx);
+                let other = off(&self.evaluation(idx)?.counts);
+                if other < diff {
+                    diff = other;
+                    rep.warnings.push(format!("{label}: its gates were drawn on values not divided by the gain in the file ($PnG), as the counts FlowJo saved show; they were converted"));
+                } else {
+                    if let Some(c) = &comp {
+                        self.set_compensation(idx, c, mode)?;
+                    }
+                    self.states[idx].tree = tree;
+                    self.touch(idx);
                 }
             }
+            diff_sum += diff;
+            rep.compared += checked.len();
         }
         if rep.compared > 0 {
             rep.mean_diff_pct = 100.0 * diff_sum / rep.compared as f64;
