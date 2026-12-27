@@ -154,6 +154,25 @@ pub fn save_look(l: Look) -> Result<(), String> {
     std::fs::write(p, l.key()).map_err(|e| e.to_string())
 }
 
+fn windows_path() -> Option<std::path::PathBuf> {
+    pref_path().map(|p| p.with_file_name("windows.txt"))
+}
+
+/// Whether graphs and screens open in windows of their own, for (StreamFLOW, Classic): only what the user chose.
+pub fn load_windows() -> [Option<bool>; 2] {
+    let text = if cfg!(test) { None } else { windows_path().and_then(|p| std::fs::read_to_string(p).ok()) }.unwrap_or_default();
+    Look::ALL.map(|l| text.lines().find_map(|t| t.trim().strip_prefix(l.key())?.strip_prefix('=').map(|v| v == "own")))
+}
+
+pub fn save_windows(c: [Option<bool>; 2]) -> Result<(), String> {
+    let p = windows_path().ok_or("no place to keep the preference")?;
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let text: String = Look::ALL.iter().zip(c).filter_map(|(l, c)| Some(format!("{}={}\n", l.key(), if c? { "own" } else { "inside" }))).collect();
+    std::fs::write(p, text).map_err(|e| e.to_string())
+}
+
 /// Gate outlines on plots: a data colour, the same in both themes.
 pub const GATE_RED: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x45);
 

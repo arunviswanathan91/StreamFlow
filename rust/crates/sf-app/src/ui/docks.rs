@@ -217,12 +217,14 @@ impl App {
         }
         egui::TopBottomPanel::top("toolbar").exact_height(38.0).frame(egui::Frame::none().fill(theme::panel()).inner_margin(egui::Margin::symmetric(8.0, 4.0))).show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                let right_w = 6.0 * 30.0 + 20.0;
+                let can_go = self.own.native && self.module != Module::Workstation;
+                let right_w = if can_go { 7.0 } else { 6.0 } * 30.0 + 20.0;
                 let left_w = (ui.available_width() - right_w).max(0.0);
                 ui.allocate_ui_with_layout(Vec2::new(left_w, 30.0), Layout::left_to_right(Align::Center), |ui| {
                     let room = ui.max_rect();
                     ui.set_clip_rect(room);
-                    self.module_tools(ui);
+                    // its own ids for each screen: the same menu in two windows must not open in both
+                    ui.push_id(self.module.label(), |ui| ui.horizontal_centered(|ui| self.module_tools(ui)));
                     // how far the tools ran past their room (hidden under the panel buttons); 0 when they fit.
                     // The ui's own max_rect grows with what is drawn, so compare with the room it was given.
                     self.toolbar_overflow = (ui.min_rect().right() - room.right()).max(0.0);
@@ -235,6 +237,16 @@ impl App {
                     ui.add_space(6.0);
                     if icons::button(ui, Icon::Focus, 28.0, self.focus, "Focus on the results: fold every panel (F11)").clicked() {
                         self.toggle_focus();
+                    }
+                    if can_go {
+                        let (m, out) = (self.module, self.own.here != eframe::egui::ViewportId::ROOT);
+                        if icons::button(ui, if out { Icon::Restore } else { Icon::Detach }, 28.0, false, if out { "Put this screen back into the main window" } else { "Open this screen in a window of its own" }).clicked() {
+                            if out {
+                                self.screen_in(m);
+                            } else {
+                                self.screen_out(m);
+                            }
+                        }
                     }
                     for (side, icon) in [(Side::Right, Icon::DockRight), (Side::Bottom, Icon::DockBottom), (Side::Left, Icon::DockLeft)] {
                         let has = self.has_dock(side);

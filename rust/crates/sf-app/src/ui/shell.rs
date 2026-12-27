@@ -254,6 +254,23 @@ impl App {
                             }
                         }
                     });
+                    if self.own.native {
+                        if check(ui, self.own_on(), "Graphs and screens in windows of their own", "") {
+                            ui.close_menu();
+                            self.set_own(!self.own_on());
+                        }
+                        let open = self.own_list();
+                        if !open.is_empty() {
+                            ui.menu_button("Bring to the front", |ui| {
+                                for (name, v) in open {
+                                    if ui.button(name).clicked() {
+                                        ui.close_menu();
+                                        self.own.raise = Some(v);
+                                    }
+                                }
+                            });
+                        }
+                    }
                     ui.separator();
                     if self.look == theme::Look::StreamFlow && check(ui, self.nav_expanded, "Module names beside the icons", "") {
                         ui.close_menu();

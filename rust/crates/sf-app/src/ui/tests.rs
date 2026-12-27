@@ -11,8 +11,10 @@ use workstation::Tab;
 use crate::embed;
 use crate::layout_doc::LayerRole;
 
+#[path = "windows_tests.rs"]
+mod own_windows;
 #[path = "classic_tests.rs"]
-mod classic;
+pub(super) mod classic;
 
 fn app_with_sample() -> App {
     let mut app = App::new();

@@ -279,21 +279,25 @@ impl App {
         let screen = ctx.screen_rect();
         let normal = Rect::from_min_size(Pos2::new(100.0, 40.0), Vec2::new(1180.0f32.min(screen.width() - 120.0), (screen.height() - 90.0).clamp(420.0, 780.0)));
         let full = Rect::from_min_max(Pos2::new(screen.left() + 8.0, screen.top() + 44.0), Pos2::new(screen.right() - 8.0, screen.bottom() - 34.0));
-        let mut win = egui::Window::new("Compensation wizard").open(&mut open).collapsible(false).resizable(true).default_size(normal.size()).default_pos(normal.min);
         // maximised: the window is pinned to the screen; otherwise it is free (one fixed frame after a restore)
         let pinned = if wiz.maximized { Some(full) } else if wiz.resize { Some(normal) } else { None };
-        if let Some(r) = pinned {
-            win = win.current_pos(r.min).fixed_size(r.size() - Vec2::new(18.0, 46.0));
-        }
+        let shape = super::windows::shaped(|win| {
+            let win = win.collapsible(false).resizable(true).default_size(normal.size()).default_pos(normal.min);
+            match pinned {
+                Some(r) => win.current_pos(r.min).fixed_size(r.size() - Vec2::new(18.0, 46.0)),
+                None => win,
+            }
+        });
+        let own = self.own_on();
         wiz.resize = false;
         let (avail_w, avail_h) = if wiz.maximized { (full.width() - 18.0, full.height() - 46.0) } else { (normal.width() - 18.0, normal.height() - 46.0) };
-        win.show(ctx, |ui| {
-            let avail = Vec2::new(avail_w, avail_h);
+        super::windows::dialog(ctx, own, "wizard", "Compensation wizard", [1180.0, 780.0], &mut open, shape, |ui| {
+            let avail = if own { ui.available_size() } else { Vec2::new(avail_w, avail_h) };
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut wiz.page, Page::Setup, RichText::new("1  Controls and gates").size(13.5));
                 ui.selectable_value(&mut wiz.page, Page::Results, RichText::new("2  Matrix and quality").size(13.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(if wiz.maximized { "🗗 Restore" } else { "🗖 Maximize" }).on_hover_text("Make the wizard fill the window").clicked() {
+                    if !own && ui.button(if wiz.maximized { "🗗 Restore" } else { "🗖 Maximize" }).on_hover_text("Make the wizard fill the window").clicked() {
                         wiz.maximized = !wiz.maximized;
                         wiz.request_resize();
                     }

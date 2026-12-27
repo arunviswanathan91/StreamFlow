@@ -47,6 +47,7 @@ pub(super) struct Seen {
     pub map: Mapper,
     pub clip: Rect,
     pub layer: egui::LayerId,
+    pub window: egui::ViewportId,
 }
 
 /// A place in the app: what Backspace goes back to.
@@ -227,7 +228,7 @@ impl App {
     /// The graph whose plot is under a point, with nothing (a menu, a window) over it.
     pub(super) fn plot_at(&self, ctx: &egui::Context, p: Pos2) -> Option<(Seen, GraphWindow)> {
         let top = ctx.layer_id_at(p);
-        let s = *self.ws.explore.seen.iter().rev().find(|s| s.map.rect.contains(p) && s.clip.contains(p) && top.map_or(s.layer.order == egui::Order::Background, |t| t == s.layer))?;
+        let s = *self.ws.explore.seen.iter().rev().find(|s| s.window == self.own.here && s.map.rect.contains(p) && s.clip.contains(p) && top.map_or(s.layer.order == egui::Order::Background, |t| t == s.layer))?;
         Some((s, self.session.window(s.id)?.clone()))
     }
 
@@ -247,7 +248,7 @@ impl App {
     }
 
     /// Whether something is only being looked at, so that where the app is now is not a place to come back to.
-    fn looking(&self) -> bool {
+    pub(super) fn looking(&self) -> bool {
         self.ws.explore.inside.is_some() || self.ws.explore.before.is_some() || self.peeking() || self.ws.shared.across.is_some()
     }
 

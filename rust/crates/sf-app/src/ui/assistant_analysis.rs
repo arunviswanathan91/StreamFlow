@@ -752,6 +752,9 @@ impl App {
         let want = text(input, "module").ok_or("'module' is required")?.to_ascii_lowercase();
         let all: Vec<Module> = Module::GROUPS.iter().flat_map(|(_, i)| i.iter().copied()).collect();
         let m = all.iter().copied().find(|m| m.label().to_ascii_lowercase() == want).or_else(|| all.iter().copied().find(|m| m.label().to_ascii_lowercase().starts_with(&want))).ok_or_else(|| format!("no module \"{want}\"; modules: {}", all.iter().map(|m| m.label()).collect::<Vec<_>>().join(", ")))?;
+        // in the main window, where the agent's screenshot is taken
+        self.own.screens.retain(|x| *x != m);
+        self.own.asked = Some(m);
         self.set_module(m);
         Ok(format!("The app now shows {}.", m.label()))
     }

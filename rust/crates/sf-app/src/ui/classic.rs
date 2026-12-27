@@ -103,6 +103,8 @@ enum Do {
     Tile,
     Cascade,
     CloseAll,
+    /// Graphs and screens in windows of their own, or all in the main one.
+    Own,
     Theme(theme::Choice),
     Look,
     Keys,
@@ -183,6 +185,7 @@ const TABS: [(&str, &[Band]); 4] = [
             small(Icon::LayoutN4, "Side by side", Do::Tile, "Arrange the graph windows in rows, none over another where there is room"),
             small(Icon::LayoutTabs, "Cascade", Do::Cascade, "Stack the graph windows with every title in view"),
             small(Icon::Close, "Close all", Do::CloseAll, "Close every graph window"),
+            small(Icon::Detach, "Own windows", Do::Own, "Graphs and screens in windows of their own, to lay anywhere and on another monitor, or all inside this one"),
         ]),
         ("Files", &[small(Icon::Open, "Add a folder…", Do::AddFolder, "Load every FCS file of a folder"), small(Icon::Compensation, "Compensation wizard…", Do::Compensate, "From single-stain controls to an applied matrix")]),
         ("Help", &[big(Icon::Help, "Shortcuts", Do::Keys, "Keyboard shortcuts (F1)")]),
@@ -421,12 +424,15 @@ impl App {
             Do::Keywords | Do::Glance | Do::Boolean | Do::Groups => any,
             Do::Tile | Do::Cascade | Do::CloseAll => !self.session.windows.is_empty() && self.ws.shared.across.is_none(),
             Do::Side(s) => self.has_dock(s).is_some(),
+            Do::Own => self.own.native,
             _ => true,
         }
     }
 
     fn ribbon_on(&self, d: Do) -> bool {
         match d {
+            Do::Own => self.own_on(),
+            Do::Open(m) if m != Module::Workstation && self.own.screens.contains(&m) => true,
             Do::Open(m) => self.module == m && !(m == Module::Workstation && self.classic_glance()),
             Do::Screens(l) => l.contains(&self.module),
             Do::Theme(c) => self.theme_choice == c,
@@ -488,6 +494,7 @@ impl App {
                 self.arrange_windows(false);
             }
             Do::CloseAll => self.close_graphs(None),
+            Do::Own => self.set_own(!self.own_chosen()),
             Do::Theme(c) => self.set_theme(c),
             Do::Look => self.set_look(theme::Look::StreamFlow),
             Do::Keys => self.shortcuts_open = true,
@@ -517,7 +524,10 @@ impl App {
         if self.dock_open(Side::Left) {
             let wide = ui.available_width();
             let frame = egui::Frame::none().fill(theme::panel_2());
-            egui::SidePanel::left("classic_book").resizable(true).default_width((wide * 0.38).clamp(400.0, 560.0)).width_range(300.0..=(wide - 340.0).max(320.0)).frame(frame).show_inside(ui, |ui| {
+            // with every graph in a window of its own, the table gets the room they had
+            let out = !self.session.windows.is_empty() && !self.classic_glance() && self.session.windows.iter().all(|w| self.graph_is_out(w.id));
+            let (id, width, rest) = if out { ("classic_book_alone", (wide * 0.66).max(400.0), 200.0) } else { ("classic_book", (wide * 0.38).clamp(400.0, 560.0), 340.0) };
+            egui::SidePanel::left(id).resizable(true).default_width(width).width_range(300.0..=(wide - rest).max(320.0)).frame(frame).show_inside(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 egui::TopBottomPanel::top("classic_groups").resizable(true).default_height(106.0).height_range(46.0..=(ui.available_height() - 140.0).max(60.0)).frame(frame).show_inside(ui, |ui| self.groups_table(ui));
                 self.samples_table(ui, ctx);
@@ -535,7 +545,9 @@ impl App {
             self.dock(ui, Side::Bottom, 200.0, |app, ui| app.stats_dock(ui));
         }
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg())).show_inside(ui, |ui| self.graph_windows(ui, ctx));
-        self.trying_list(ctx);
+        if self.trying_in_main() {
+            self.trying_list(ctx);
+        }
     }
 
     fn head_cell(ui: &egui::Ui, r: Rect, text: &str) {
