@@ -166,7 +166,7 @@ pub(super) fn outline(xy: &[f64], which: &dyn Fn(usize) -> bool) -> Vec<Line> {
 
 /// Methods whose ten re-runs take seconds, so stability is worked out without being asked for.
 fn quick(m: ClusterMethod) -> bool {
-    matches!(m, ClusterMethod::FlowSom | ClusterMethod::KMeans | ClusterMethod::FlowGrid | ClusterMethod::FlowPeaks)
+    matches!(m, ClusterMethod::FlowSom | ClusterMethod::KMeans | ClusterMethod::EMeans | ClusterMethod::FlowGrid | ClusterMethod::FlowPeaks)
 }
 
 fn swatch(ui: &mut egui::Ui, c: usize) -> egui::Response {

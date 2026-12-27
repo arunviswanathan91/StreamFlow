@@ -912,7 +912,7 @@ fn bayesian_and_flowgrid_clustering_run_from_the_screen_and_say_what_they_decide
     app.set_module(Module::Clustering);
     settle(&mut app, &ctx);
     app.disc.per_sample = 1000;
-    for (method, word) in [(embed::ClusterMethod::Bayesian, "offered components"), (embed::ClusterMethod::FlowGrid, "noise"), (embed::ClusterMethod::Leiden, "every community is connected"), (embed::ClusterMethod::Hdbscan, "membership strength")] {
+    for (method, word) in [(embed::ClusterMethod::Bayesian, "offered components"), (embed::ClusterMethod::EMeans, "starts of 5 passes"), (embed::ClusterMethod::FlowGrid, "noise"), (embed::ClusterMethod::Leiden, "every community is connected"), (embed::ClusterMethod::Hdbscan, "membership strength")] {
         app.disc.cluster_method = method;
         app.disc.k = 4;
         app.disc.clus = None;

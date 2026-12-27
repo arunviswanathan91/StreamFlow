@@ -493,6 +493,9 @@ pub enum ClusterMethod {
     /// A mixture of t distributions (Lo, Brinkman & Gottardo 2008, `sf_core::tmix`): stretched clusters with heavy
     /// tails that a few stray events do not pull away; each event gets a confidence.
     TMix,
+    /// e-means (Bessa et al. 2026, `sf_core::emeans`): k-means that learns from small random batches with moving
+    /// averages, several starts, and ordinary full passes at the end.
+    EMeans,
 }
 
 /// The t mixture refits every event in every round: above this many pooled events it is refused.
@@ -515,7 +518,7 @@ pub const XSHIFT_MAX_EVENTS: usize = 20_000;
 pub const XSHIFT_KS: [usize; 7] = [80, 60, 45, 35, 25, 18, 12];
 
 impl ClusterMethod {
-    pub const ALL: [ClusterMethod; 9] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::Leiden, ClusterMethod::KMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid, ClusterMethod::Hdbscan, ClusterMethod::XShift, ClusterMethod::TMix];
+    pub const ALL: [ClusterMethod; 10] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::Leiden, ClusterMethod::KMeans, ClusterMethod::EMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid, ClusterMethod::Hdbscan, ClusterMethod::XShift, ClusterMethod::TMix];
     pub fn label(self) -> &'static str {
         match self {
             ClusterMethod::FlowSom => "FlowSOM",
@@ -529,6 +532,7 @@ impl ClusterMethod {
             ClusterMethod::FlowPeaks => "flowPeaks",
             ClusterMethod::ImmunoClust => "immunoClust",
             ClusterMethod::TMix => "t mixture",
+            ClusterMethod::EMeans => "e-means",
         }
     }
     /// PhenoGraph and FlowGrid choose their own number of clusters (Bayesian uses k as a guide: up to 2k).
@@ -557,7 +561,7 @@ pub struct ClusterRequest {
 pub enum Placer {
     /// The trained SOM and its metaclusters (FlowSOM).
     FlowSom(FlowSom),
-    /// The nearest cluster centre, `k x d` in the scaled space (k-means; the Bayesian mixture's component means).
+    /// The nearest cluster centre, `k x d` in the scaled space (k-means, e-means; the Bayesian mixture's component means).
     Centroids { centres: Vec<f64>, k: usize },
     /// A vote of the `k` nearest pooled events (graph and density methods, whose clusters need not be round):
     /// `points` is a thinned, evenly spread set of pooled events in the scaled space with their labels (`None` =
@@ -868,6 +872,18 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             let k = req.k.clamp(2, n.max(2));
             let r = kmeans(&x, n, d, k, 5, 100, req.seed)?;
             (r.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::Centroids { centres: r.centers.clone(), k } }))
+        }
+        ClusterMethod::EMeans => {
+            let k = req.k.clamp(2, n.max(2));
+            let p = sf_core::emeans::Params { seed: req.seed, ..Default::default() };
+            let r = sf_core::emeans::emeans(&x, n, d, k, &p)?;
+            notes.push(format!(
+                "e-means (Bessa et al. 2026): {} starts of {} passes in batches of {} events, the one with the lowest loss kept and settled with ordinary k-means passes",
+                p.starts,
+                p.passes,
+                sf_core::emeans::recipe(n, d, k, p.passes).0
+            ));
+            (r.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::Centroids { centres: r.centers, k } }))
         }
         ClusterMethod::PhenoGraph => {
             if n > sf_core::nndescent::EXACT_UP_TO {
