@@ -475,7 +475,7 @@ impl App {
     }
 
     /// The toolbar's Axes menu: transpose and step through the parameters (also Alt+T and Alt+arrows).
-    fn axes_menu(&mut self, ui: &mut egui::Ui, id: u64, w: &crate::session::GraphWindow) {
+    pub(super) fn axes_menu(&mut self, ui: &mut egui::Ui, id: u64, w: &crate::session::GraphWindow) {
         let hist = w.kind == PlotKind::Histogram;
         if ui.add_enabled(!hist, egui::Button::new("Transpose axes").shortcut_text("Alt+T")).clicked() {
             ui.close_menu();

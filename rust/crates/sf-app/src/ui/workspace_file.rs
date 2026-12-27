@@ -310,13 +310,13 @@ impl App {
         let ai = std::mem::take(&mut self.ai);
         // the panel being designed is not part of the workspace: it stays, and goes on being kept as it changes
         let pb = std::mem::take(&mut self.pb);
-        let theme = self.theme_choice;
+        let (theme, look) = (self.theme_choice, self.look);
         let export = self.pexp.defaults.take();
         self.drop_recovery(); // the work it held was saved or given up
         *self = App::new();
         self.ai = ai;
         self.pb = pb;
-        self.theme_choice = theme;
+        (self.theme_choice, self.look) = (theme, look);
         if let Some(p) = export {
             self.pexp.set = p.clone();
             self.pexp.defaults = Some(p);

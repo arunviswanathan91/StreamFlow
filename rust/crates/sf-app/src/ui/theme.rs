@@ -79,6 +79,81 @@ pub const LIGHT: Palette = Palette {
     dark: false,
 };
 
+/// The Classic look's own neutrals: greys without a tint, white tables, a teal only on icons and focus.
+pub const CLASSIC_LIGHT: Palette = Palette {
+    chrome: Color32::from_rgb(0xEC, 0xED, 0xED),
+    panel: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    canvas: Color32::from_rgb(0xD9, 0xDB, 0xDD),
+    hover: Color32::from_rgb(0xE2, 0xE9, 0xEC),
+    line: Color32::from_rgb(0xC3, 0xC7, 0xCB),
+    text: Color32::from_rgb(0x17, 0x19, 0x1C),
+    muted: Color32::from_rgb(0x47, 0x4D, 0x55),
+    faint: Color32::from_rgb(0x58, 0x5F, 0x68),
+    accent: Color32::from_rgb(0x1F, 0x66, 0x75),
+    accent_dim: Color32::from_rgb(0xCF, 0xDA, 0xDE),
+    ..LIGHT
+};
+
+pub const CLASSIC_DARK: Palette = Palette {
+    chrome: Color32::from_rgb(0x2A, 0x2B, 0x2D),
+    panel: Color32::from_rgb(0x1F, 0x20, 0x22),
+    canvas: Color32::from_rgb(0x14, 0x15, 0x16),
+    raised: Color32::from_rgb(0x2E, 0x30, 0x33),
+    hover: Color32::from_rgb(0x35, 0x39, 0x3F),
+    line: Color32::from_rgb(0x46, 0x49, 0x4D),
+    faint: Color32::from_rgb(0x99, 0xA0, 0xA8),
+    accent: Color32::from_rgb(0x7F, 0xC3, 0xD2),
+    accent_dim: Color32::from_rgb(0x41, 0x48, 0x50),
+    ..DARK
+};
+
+/// How the program is arranged. Both looks have the same screens, graphs, gates and results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    StreamFlow,
+    /// Tabs over a ribbon, one table of samples with their populations and statistics, and graph windows.
+    Classic,
+}
+
+impl Look {
+    pub const ALL: [Look; 2] = [Look::StreamFlow, Look::Classic];
+    pub fn label(self) -> &'static str {
+        match self {
+            Look::StreamFlow => "StreamFLOW",
+            Look::Classic => "Classic (sample table, graph windows)",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Look::StreamFlow => "streamflow",
+            Look::Classic => "classic",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Look> {
+        Look::ALL.into_iter().find(|l| l.key() == s.trim())
+    }
+}
+
+fn look_path() -> Option<std::path::PathBuf> {
+    pref_path().map(|p| p.with_file_name("look.txt"))
+}
+
+/// The saved look (StreamFLOW when none is saved). Tests always start with StreamFLOW's.
+pub fn load_look() -> Look {
+    if cfg!(test) {
+        return Look::StreamFlow;
+    }
+    look_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| Look::parse(&s)).unwrap_or(Look::StreamFlow)
+}
+
+pub fn save_look(l: Look) -> Result<(), String> {
+    let p = look_path().ok_or("no place to keep the preference")?;
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(p, l.key()).map_err(|e| e.to_string())
+}
+
 /// Gate outlines on plots: a data colour, the same in both themes.
 pub const GATE_RED: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x45);
 
@@ -111,7 +186,7 @@ impl Choice {
     }
 }
 
-// the theme in effect, read by every colour function: 0 = dark, 1 = light
+// the theme in effect, read by every colour function: 0 = dark, 1 = light, 2 and 3 the same in the Classic look
 #[cfg(not(test))]
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 // tests run many apps on parallel threads: each keeps its own theme, so one test switching to light cannot be
@@ -136,10 +211,11 @@ fn set_current(v: u8) {
 }
 
 pub fn palette() -> &'static Palette {
-    if current() == 1 {
-        &LIGHT
-    } else {
-        &DARK
+    match current() {
+        1 => &LIGHT,
+        2 => &CLASSIC_DARK,
+        3 => &CLASSIC_LIGHT,
+        _ => &DARK,
     }
 }
 pub fn is_dark() -> bool {
@@ -243,13 +319,20 @@ pub fn resolve(c: Choice, system: Option<egui::Theme>) -> bool {
     }
 }
 
-/// Put the theme into effect: the colour functions and egui's own widget colours. Fonts are set once.
+/// Put the theme into effect in the StreamFLOW look.
+#[cfg(test)]
 pub fn apply(ctx: &egui::Context, dark: bool) {
-    if !ctx.data(|d| d.get_temp::<bool>(egui::Id::new("sf_fonts")).unwrap_or(false)) {
-        add_symbol_font(ctx);
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("sf_fonts"), true));
+    apply_look(ctx, dark, Look::StreamFlow);
+}
+
+/// Put the theme into effect: the colour functions and egui's own widget colours. Fonts are set when the look changes.
+pub fn apply_look(ctx: &egui::Context, dark: bool, look: Look) {
+    let classic = look == Look::Classic;
+    if ctx.data(|d| d.get_temp::<Look>(egui::Id::new("sf_fonts"))) != Some(look) {
+        set_fonts(ctx, look);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("sf_fonts"), look));
     }
-    set_current(if dark { 0 } else { 1 });
+    set_current(if dark { 0 } else { 1 } + if classic { 2 } else { 0 });
     let p = palette();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = p.canvas;
@@ -266,7 +349,12 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     v.menu_rounding = Rounding::same(6.0);
     v.window_shadow = egui::epaint::Shadow { offset: egui::vec2(0.0, 6.0), blur: 20.0, spread: 0.0, color: Color32::from_black_alpha(if dark { 110 } else { 40 }) };
     v.popup_shadow = egui::epaint::Shadow { offset: egui::vec2(0.0, 4.0), blur: 12.0, spread: 0.0, color: Color32::from_black_alpha(if dark { 90 } else { 30 }) };
-    let r = Rounding::same(4.0);
+    if classic {
+        v.window_rounding = Rounding::same(2.0);
+        v.menu_rounding = Rounding::same(2.0);
+        v.faint_bg_color = if dark { Color32::from_rgb(0x26, 0x27, 0x2A) } else { Color32::from_rgb(0xF4, 0xF6, 0xF7) };
+    }
+    let r = Rounding::same(if classic { 2.0 } else { 4.0 });
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.rounding = r;
     }
@@ -296,6 +384,16 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         s.spacing.button_padding = Vec2::new(10.0, 5.0);
         s.spacing.interact_size.y = 26.0;
         s.spacing.window_margin = egui::Margin::same(12.0);
+        s.text_styles = egui::style::default_text_styles();
+        if classic {
+            s.spacing.item_spacing = Vec2::new(7.0, 4.0);
+            s.spacing.button_padding = Vec2::new(8.0, 3.0);
+            s.spacing.interact_size.y = 23.0;
+            s.spacing.window_margin = egui::Margin::same(9.0);
+            for t in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                s.text_styles.insert(t, egui::FontId::proportional(12.5));
+            }
+        }
     });
 }
 
@@ -310,19 +408,70 @@ pub fn keys(s: &str) -> std::borrow::Cow<'_, str> {
 
 /// egui built-in fonts lack many of the symbols the interface uses (▦ ⇄ ✺ ⬠ …). Where the OS ships a symbol
 /// font, add it as a FALLBACK so those glyphs render; without it the interface still works, with boxes for them.
-fn add_symbol_font(ctx: &egui::Context) {
+///
+/// The Classic look writes in the system's own interface font where there is one, so that its dense rows stay readable.
+fn set_fonts(ctx: &egui::Context, look: Look) {
+    let mut fonts = egui::FontDefinitions::default();
+    if look == Look::Classic {
+        for (name, paths) in [("ui", [r"C:\Windows\Fonts\segoeui.ttf", "/System/Library/Fonts/SFNS.ttf"]), ("ui-bold", [r"C:\Windows\Fonts\segoeuib.ttf", ""])] {
+            let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) else { continue };
+            fonts.font_data.insert(name.into(), egui::FontData::from_owned(bytes));
+            if name == "ui" {
+                fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, name.into());
+            }
+        }
+        let mut bold = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+        if fonts.font_data.contains_key("ui-bold") {
+            bold.insert(0, "ui-bold".into());
+        }
+        fonts.families.insert(egui::FontFamily::Name(BOLD.into()), bold);
+    }
+    let symbols = add_symbol_font(&mut fonts);
+    if look == Look::Classic || symbols || ctx.data(|d| d.get_temp::<Look>(egui::Id::new("sf_fonts")).is_some()) {
+        ctx.set_fonts(fonts);
+    }
+}
+
+/// The Classic look's bold letters. Only there once its fonts are in effect: ask [`bold`].
+const BOLD: &str = "classic-bold";
+
+/// Bold letters of this size where the font has them (the Classic look), else the usual ones.
+pub fn bold(ctx: &egui::Context, size: f32) -> egui::FontId {
+    let family = egui::FontFamily::Name(BOLD.into());
+    if ctx.fonts(|f| f.families().contains(&family)) {
+        egui::FontId::new(size, family)
+    } else {
+        egui::FontId::proportional(size)
+    }
+}
+
+fn add_symbol_font(fonts: &mut egui::FontDefinitions) -> bool {
     let candidates = [r"C:\Windows\Fonts\seguisym.ttf", "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf", "/System/Library/Fonts/Apple Symbols.ttf"];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert("symbols".into(), egui::FontData::from_owned(bytes));
-            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(fam).or_default().push("symbols".into());
+            for list in fonts.families.values_mut() {
+                list.push("symbols".into());
             }
-            ctx.set_fonts(fonts);
-            return;
+            return true;
         }
     }
+    false
+}
+
+// ---- colours only the Classic look has ------------------------------------------------------------------
+
+/// The selected row of a table.
+pub fn row_sel() -> Color32 {
+    if is_dark() { Color32::from_rgb(0x3C, 0x42, 0x48) } else { Color32::from_rgb(0xD3, 0xD7, 0xDB) }
+}
+/// The lower end of the ribbon's and the buttons' shading.
+pub fn ribbon_low() -> Color32 {
+    if is_dark() { Color32::from_rgb(0x30, 0x33, 0x36) } else { Color32::from_rgb(0xE3, 0xE5, 0xE6) }
+}
+/// The ruling of the tables.
+pub fn table_rule() -> Color32 {
+    if is_dark() { Color32::from_rgb(0x34, 0x43, 0x4A) } else { Color32::from_rgb(0xC9, 0xDF, 0xE6) }
 }
 
 /// A pill-shaped toggle button (selected = accent).

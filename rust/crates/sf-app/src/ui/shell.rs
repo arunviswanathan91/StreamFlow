@@ -41,16 +41,26 @@ impl Module {
 }
 
 /// A menu entry with its shortcut on the right; `enabled` greys it out.
-fn item(ui: &mut egui::Ui, enabled: bool, label: &str, key: &str) -> bool {
+pub(super) fn item(ui: &mut egui::Ui, enabled: bool, label: &str, key: &str) -> bool {
     let b = egui::Button::new(label).shortcut_text(theme::keys(key)).min_size(Vec2::new(230.0, 0.0));
     ui.add_enabled(enabled, b).clicked()
 }
 
 /// A checkable menu entry.
-fn check(ui: &mut egui::Ui, on: bool, label: &str, key: &str) -> bool {
+pub(super) fn check(ui: &mut egui::Ui, on: bool, label: &str, key: &str) -> bool {
     let b = egui::Button::new(format!("{}  {label}", if on { "✓" } else { "    " })).shortcut_text(theme::keys(key)).min_size(Vec2::new(230.0, 0.0));
     ui.add(b).clicked()
 }
+
+/// What the Classic look adds to the keys.
+const CLASSIC_KEYS: [(&str, &str); 6] = [
+    ("Samples table: open the row · rename it", "Enter · F2"),
+    ("Samples table: fold · unfold", "← · →"),
+    ("Close the active graph window", "Ctrl+W"),
+    ("Step the sample in every graph window", "Shift+click ‹ or ›"),
+    ("Make a graph window large, and back", "double-click its title"),
+    ("Fold the ribbon", "double-click a tab"),
+];
 
 impl App {
     /// The graph window the Workstation is showing, if any.
@@ -61,7 +71,7 @@ impl App {
         }
     }
 
-    fn set_tool(&mut self, id: u64, t: Tool) {
+    pub(super) fn set_tool(&mut self, id: u64, t: Tool) {
         if let Some(w) = self.session.window_mut(id) {
             w.tool = t;
             w.drawing.cancel();
@@ -236,8 +246,16 @@ impl App {
                             }
                         }
                     });
+                    ui.menu_button("Look", |ui| {
+                        for l in theme::Look::ALL {
+                            if ui.radio(self.look == l, l.label()).clicked() {
+                                ui.close_menu();
+                                self.set_look(l);
+                            }
+                        }
+                    });
                     ui.separator();
-                    if check(ui, self.nav_expanded, "Module names beside the icons", "") {
+                    if self.look == theme::Look::StreamFlow && check(ui, self.nav_expanded, "Module names beside the icons", "") {
                         ui.close_menu();
                         self.show_names(!self.nav_expanded);
                     }
@@ -596,7 +614,10 @@ impl App {
                     ("Left panel · right panel · bottom panel", "Ctrl+B · Ctrl+Alt+B · Ctrl+J"),
                     ("Focus on the results (every panel folded)", "F11 · Esc"),
                     ("This list", "F1"),
-                ] {
+                ]
+                .into_iter()
+                .chain(CLASSIC_KEYS.into_iter().filter(|_| self.look == theme::Look::Classic))
+                {
                     ui.label(what);
                     ui.label(RichText::new(theme::keys(key)).monospace());
                     ui.end_row();

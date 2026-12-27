@@ -71,6 +71,8 @@ pub struct State {
     pub shared: super::shared::State,
     /// Questions to the cells.
     pub asks: super::asks::State,
+    /// The Classic look: its table, ribbon and graph windows.
+    pub classic: super::classic::State,
 }
 
 impl Default for State {
@@ -89,6 +91,7 @@ impl Default for State {
             explore: Default::default(),
             shared: Default::default(),
             asks: Default::default(),
+            classic: Default::default(),
             detached: HashSet::new(),
             own_options: HashSet::new(),
             tab: Tab::Overview,
@@ -130,6 +133,7 @@ impl State {
         self.explore = Default::default();
         self.shared = Default::default();
         self.asks = Default::default();
+        self.classic.forget();
         self.maxed = None;
     }
 }
@@ -232,6 +236,9 @@ impl App {
             self.ws.tree_sample = 0;
         }
 
+        if self.look == theme::Look::Classic {
+            return self.classic_workstation(ui, ctx);
+        }
         self.dock(ui, super::docks::Side::Left, 300.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| app.populations_panel(ui));
         });
@@ -408,33 +415,9 @@ impl App {
             }
         }
         let name_color = if opened { theme::accent() } else { theme::text() };
-        if let Some((rs, rn, text)) = self.ws.rename.as_mut() {
-            if *rs == si && *rn == node {
-                let edit_rect = egui::Rect::from_min_max(egui::pos2(x0 + 16.0, rect.top() + 1.0), egui::pos2(rect.right() - 4.0, rect.bottom() - 1.0));
-                let r = ui.put(edit_rect, egui::TextEdit::singleline(text));
-                // Take the keyboard ONCE. Asking for it again every frame hides the moment it is given up, and
-                // Enter gives it up: the box then never closed and the name never changed.
-                let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-                let done = self.ws.rename_focused && (r.lost_focus() || !r.has_focus() || enter || escape);
-                if done {
-                    let new = text.trim().to_string();
-                    let (s, n) = (*rs, *rn);
-                    self.ws.rename = None;
-                    self.ws.rename_focused = false;
-                    // Enter or clicking elsewhere keeps the new name; Escape drops it
-                    if !escape && !new.is_empty() && new != name {
-                        match self.session.rename(s, n, &new) {
-                            Ok(()) => self.status = format!("Renamed '{name}' to '{new}'."),
-                            Err(e) => self.fail(e),
-                        }
-                    }
-                } else if r.has_focus() {
-                    self.ws.rename_focused = true;
-                } else {
-                    r.request_focus();
-                }
-                return;
-            }
+        let edit_rect = egui::Rect::from_min_max(egui::pos2(x0 + 16.0, rect.top() + 1.0), egui::pos2(rect.right() - 4.0, rect.bottom() - 1.0));
+        if self.rename_box(ui, edit_rect, si, node, &name) {
+            return;
         }
         // a gate is the same in every sample: only what departs from that is marked
         let shared = if node == GateTree::ROOT { None } else { self.shared_by(si, node) };
@@ -492,31 +475,60 @@ impl App {
                 self.fail(e);
             }
         }
-        resp.context_menu(|ui| {
-            if ui.button("Open in a tab").clicked() {
+        resp.context_menu(|ui| self.row_menu(ui, si, node, &name));
+    }
+
+    /// The box a population is renamed in, when it is this one; true while it is shown.
+    pub(super) fn rename_box(&mut self, ui: &mut egui::Ui, at: egui::Rect, si: usize, node: NodeId, name: &str) -> bool {
+        let Some((_, _, text)) = self.ws.rename.as_mut().filter(|r| r.0 == si && r.1 == node) else { return false };
+        let r = ui.put(at, egui::TextEdit::singleline(text));
+        // Take the keyboard ONCE. Asking for it again every frame hides the moment it is given up, and
+        // Enter gives it up: the box then never closed and the name never changed.
+        let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        let done = self.ws.rename_focused && (r.lost_focus() || !r.has_focus() || enter || escape);
+        if done {
+            let new = text.trim().to_string();
+            self.ws.rename = None;
+            self.ws.rename_focused = false;
+            // Enter or clicking elsewhere keeps the new name; Escape drops it
+            if !escape && !new.is_empty() && new != name {
+                match self.session.rename(si, node, &new) {
+                    Ok(()) => self.status = format!("Renamed '{name}' to '{new}'."),
+                    Err(e) => self.fail(e),
+                }
+            }
+        } else if r.has_focus() {
+            self.ws.rename_focused = true;
+        } else {
+            r.request_focus();
+        }
+        true
+    }
+
+    /// The right-click menu of a population's row.
+    pub(super) fn row_menu(&mut self, ui: &mut egui::Ui, si: usize, node: NodeId, name: &str) {
+        if ui.button(if self.look == theme::Look::Classic { "Open a graph" } else { "Open in a tab" }).clicked() {
+            ui.close_menu();
+            if let Err(e) = self.open_tab(si, node) {
+                self.fail(e);
+            }
+        }
+        if node != GateTree::ROOT {
+            if ui.button("Rename…").clicked() {
                 ui.close_menu();
-                if let Err(e) = self.open_tab(si, node) {
-                    self.fail(e);
-                }
+                self.start_rename(si, node);
             }
-            if node != GateTree::ROOT {
-                if ui.button("Rename…").clicked() {
-                    ui.close_menu();
-                    self.start_rename(si, node);
-                }
-                ui.menu_button("Apply gate → group", |ui| self.apply_group_menu(ui, si, node));
+            ui.menu_button("Apply gate → group", |ui| self.apply_group_menu(ui, si, node));
+        }
+        ui.menu_button(format!("Ask about {name}"), |ui| self.ask_items(ui, si, node));
+        self.tree_menu_items(ui, si, node);
+        if node != GateTree::ROOT {
+            ui.separator();
+            if ui.button(RichText::new("Delete").color(theme::GATE_RED)).clicked() {
+                ui.close_menu();
+                self.gate_delete(si, node);
             }
-            let asked = name.clone();
-            ui.menu_button(format!("Ask about {asked}"), |ui| self.ask_items(ui, si, node));
-            self.tree_menu_items(ui, si, node);
-            if node != GateTree::ROOT {
-                ui.separator();
-                if ui.button(RichText::new("Delete").color(theme::GATE_RED)).clicked() {
-                    ui.close_menu();
-                    self.gate_delete(si, node);
-                }
-            }
-        });
+        }
     }
 
     // ---- tabs -----------------------------------------------------------------------------------

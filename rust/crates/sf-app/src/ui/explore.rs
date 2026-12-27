@@ -354,7 +354,12 @@ impl App {
     /// Select a population: its row comes into view and its graph, when one is open, becomes the active one.
     pub(super) fn go_to(&mut self, s: usize, n: NodeId) {
         if s != self.ws.tree_sample {
-            self.show_sample(s);
+            // Classic: a graph window stays with its sample
+            if self.look == theme::Look::Classic && self.ws.shared.across.is_none() {
+                self.ws.tree_sample = s;
+            } else {
+                self.show_sample(s);
+            }
         }
         self.session.selected = Some((s, n));
         self.unfold_selected();
@@ -372,6 +377,9 @@ impl App {
     }
 
     fn walk_tree(&mut self, dir: i32) {
+        if self.look == theme::Look::Classic && self.ws.shared.across.is_none() {
+            return self.table_walk(dir);
+        }
         let s = self.ws.tree_sample;
         let rows: Vec<NodeId> = self.tree_rows(s).into_iter().map(|r| r.0).collect();
         let now = self.session.selected.filter(|x| x.0 == s).and_then(|x| rows.iter().position(|r| *r == x.1));

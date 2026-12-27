@@ -752,6 +752,13 @@ impl App {
         }
     }
 
+    /// `--look=classic` for screenshots: this run only.
+    pub fn look_for_this_run(&mut self, l: &str) {
+        if let Some(l) = theme::Look::parse(l) {
+            self.look = l;
+        }
+    }
+
     /// `--theme=light|dark` for screenshots: this run only, the saved preference is left alone.
     pub fn theme_for_this_run(&mut self, t: &str) {
         match t {

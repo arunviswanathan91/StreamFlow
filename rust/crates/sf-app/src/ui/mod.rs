@@ -1,6 +1,8 @@
 //! The egui front end: a left navigation rail (collapsible, like the original app's sidebar), a module
 //! host, and a status strip. All state lives in [`Session`]; each module draws it and forwards input.
 
+pub mod classic;
+mod classic_graph;
 mod comp_panels;
 mod comp_view;
 mod analysis_view;
@@ -272,7 +274,9 @@ pub struct App {
     /// The screen and the status line as the last frame ended (to tell a stale message from a new one).
     shown: (Module, String),
     /// The theme in effect (dark = true), once applied.
-    themed: Option<bool>,
+    themed: Option<(bool, theme::Look)>,
+    /// How the program is arranged (View > Look).
+    pub look: theme::Look,
     /// The user's theme preference (View ▸ Theme), saved between runs.
     pub theme_choice: theme::Choice,
     /// Help ▸ Keyboard shortcuts.
@@ -363,6 +367,7 @@ impl App {
             log_seen: 0,
             shown: (Module::Workstation, String::new()),
             themed: None,
+            look: theme::load_look(),
             theme_choice: theme::load_choice(),
             shortcuts_open: false,
             docks: Default::default(),
@@ -626,6 +631,17 @@ impl App {
         };
     }
 
+    /// Change how the program is arranged, now and for the next start. Nothing of the workspace changes.
+    pub fn set_look(&mut self, l: theme::Look) {
+        self.look = l;
+        self.ws.maxed = None;
+        let text = match l {
+            theme::Look::StreamFlow => "StreamFLOW look.",
+            theme::Look::Classic => "Classic look. View ▸ Look changes it back; gates and results are the same in both.",
+        };
+        self.status = if cfg!(test) { text.into() } else { theme::save_look(l).map_or_else(|e| format!("{text} It could not be saved for the next start: {e}"), |()| text.into()) };
+    }
+
     /// One frame of UI. Separate from `eframe::App::update` so it can be run headlessly in tests.
     pub fn show(&mut self, ctx: &egui::Context) {
         let status_at_start = self.status.clone();
@@ -645,10 +661,11 @@ impl App {
     fn show_frame(&mut self, ctx: &egui::Context) {
         // re-applied when the preference or the system's theme changes
         let dark = theme::resolve(self.theme_choice, ctx.input(|i| i.raw.system_theme));
-        if self.themed != Some(dark) {
-            theme::apply(ctx, dark);
-            self.themed = Some(dark);
+        if self.themed != Some((dark, self.look)) {
+            theme::apply_look(ctx, dark, self.look);
+            self.themed = Some((dark, self.look));
         }
+        let classic = self.look == theme::Look::Classic;
         self.linked_frame(ctx);
         self.look_frame(ctx);
         self.record_activity();
@@ -659,9 +676,15 @@ impl App {
         self.dock_shortcuts(ctx);
         self.shortcuts(ctx);
         self.menu_bar(ctx);
-        self.toolbar(ctx);
+        if classic {
+            self.ribbon(ctx);
+        }
+        // in the Classic look each graph window has its own tools
+        if !classic || self.module != Module::Workstation {
+            self.toolbar(ctx);
+        }
         self.status_bar(ctx);
-        if !self.focus {
+        if !self.focus && !classic {
             self.module_bar(ctx);
         }
         self.shortcuts_window(ctx);

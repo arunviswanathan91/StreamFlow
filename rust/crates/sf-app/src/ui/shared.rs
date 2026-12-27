@@ -707,18 +707,24 @@ impl App {
     // ---- other channels, tried by pointing at them --------------------------------------------------------------
 
     /// An axis name on a graph: a click opens the channels beside the graph.
-    pub(super) fn axis_name(&mut self, ui: &mut egui::Ui, id: u64, x_axis: bool, rect: Rect, w: &GraphWindow) {
+    pub(super) fn axis_name(&mut self, ui: &mut egui::Ui, id: u64, x_axis: bool, rect: Rect) {
         let r = ui.interact(rect.expand(2.0), egui::Id::new(("axis_name", id, x_axis)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to try other channels");
         if r.hovered() {
             ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], egui::Stroke::new(1.0_f32, Color32::from_gray(60)));
         }
         if r.clicked() {
-            let open = self.ws.shared.trying.as_ref().is_some_and(|t| t.id == id && t.x_axis == x_axis);
-            self.stop_trying();
-            if !open {
-                self.ws.tab = Tab::Graph(id);
-                self.ws.shared.trying = Some(Trying { id, x_axis, was: (w.x_chan.clone(), w.y_chan.clone(), w.x_scale.clone(), w.y_scale.clone()), at: self.ws.graphs.get(&id).and_then(|g| g.canvas_rect).unwrap_or(rect), fresh: true });
-            }
+            self.try_channels(id, x_axis, rect);
+        }
+    }
+
+    /// Open the channels of an axis beside the graph (or close them when they are open).
+    pub(super) fn try_channels(&mut self, id: u64, x_axis: bool, rect: Rect) {
+        let open = self.ws.shared.trying.as_ref().is_some_and(|t| t.id == id && t.x_axis == x_axis);
+        self.stop_trying();
+        if !open {
+            let Some(w) = self.session.window(id).cloned() else { return };
+            self.ws.tab = Tab::Graph(id);
+            self.ws.shared.trying = Some(Trying { id, x_axis, was: (w.x_chan.clone(), w.y_chan.clone(), w.x_scale.clone(), w.y_scale.clone()), at: self.ws.graphs.get(&id).and_then(|g| g.canvas_rect).unwrap_or(rect), fresh: true });
         }
     }
 
@@ -747,7 +753,7 @@ impl App {
         };
         let menu = self.param_menu(w.sample);
         let mine = if x_axis { &was.0 } else { &was.1 };
-        let (mut over, mut picked) = (None, None);
+        let (mut over, mut picked, mut to_hist) = (None, None, false);
         // beside the graph, so the graph stays in view
         let (room, wide) = (ctx.screen_rect().shrink(8.0), 230.0);
         let left = if at.right() + wide + 12.0 < room.right() { at.right() + 6.0 } else { (at.left() - wide - 12.0).max(room.left()) };
@@ -762,6 +768,10 @@ impl App {
                     ui.spacing_mut().interact_size.y = 20.0;
                     ui.spacing_mut().button_padding.y = 1.0;
                     ui.spacing_mut().item_spacing.y = 2.0;
+                    // Classic: the graph's own axis button stands for the plot type too
+                    if self.look == theme::Look::Classic && !x_axis && w.kind != PlotKind::Histogram && ui.add_sized([ui.available_width(), 20.0], egui::SelectableLabel::new(false, "Histogram of the X channel")).clicked() {
+                        to_hist = true;
+                    }
                     for (c, l) in menu.channels.iter().zip(&menu.labels) {
                         let r = ui.add_sized([ui.available_width(), 20.0], egui::SelectableLabel::new(c == mine, "")).on_hover_text(c);
                         if ui.is_rect_visible(r.rect) {
@@ -793,7 +803,14 @@ impl App {
         let show = picked.clone().or(over).unwrap_or_else(|| mine.clone());
         let axes = if show == *mine { was.clone() } else if x_axis { (show.clone(), was.1.clone(), menu.default_scale(&show), was.3.clone()) } else { (was.0.clone(), show.clone(), was.2.clone(), menu.default_scale(&show)) };
         self.show_axes(id, axes);
-        if picked.is_some() {
+        if to_hist {
+            self.ws.shared.trying = None;
+            self.set_plot_kind(id, PlotKind::Histogram);
+        } else if picked.is_some() {
+            // a channel for the Y axis of a histogram makes it a plot of two channels again
+            if !x_axis && w.kind == PlotKind::Histogram {
+                self.set_plot_kind(id, self.ws.graphs.get(&id).and_then(|g| g.last_2d).unwrap_or(PlotKind::Pseudocolor));
+            }
             self.ws.shared.trying = None;
             if show != *mine {
                 self.status = format!("{} axis: {}", if x_axis { "X" } else { "Y" }, self.session.channel_label(&show));
