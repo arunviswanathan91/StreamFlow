@@ -2951,7 +2951,8 @@ fn slow_work_shows_its_cue_for_two_frames_before_it_runs() {
 #[test]
 fn the_export_preference_is_saved_reloaded_and_used_by_quick_exports() {
     let path = std::env::temp_dir().join(format!("sf_export_prefs_{}.json", std::process::id()));
-    std::env::set_var("STREAMFLOW_EXPORT_PREFS", &path);
+    // SAFETY: a test; the environment is read only through std, which locks it
+    unsafe { std::env::set_var("STREAMFLOW_EXPORT_PREFS", &path) };
     let _ = std::fs::remove_file(&path);
     let ctx = egui::Context::default();
     let mut app = app_with_sample();
@@ -2990,7 +2991,8 @@ fn the_export_preference_is_saved_reloaded_and_used_by_quick_exports() {
     assert!(app3.pexp.defaults.is_none() && app3.status.contains("Ignored"));
     app2.reset_export_prefs();
     assert!(app2.pexp.defaults.is_none() && !path.exists());
-    std::env::remove_var("STREAMFLOW_EXPORT_PREFS");
+    // SAFETY: a test; the environment is read only through std, which locks it
+    unsafe { std::env::remove_var("STREAMFLOW_EXPORT_PREFS") };
 }
 
 #[test]
@@ -7033,7 +7035,7 @@ fn the_gate_review_tab_shows_the_numbers_of_review_gate_adapt_gate_and_check_rob
         assert!(tool.text.contains(&format!("plain copy {:.2}%, adapted {:.2}%", r.plain, r.adapted)), "{}", tool.text);
     }
     // the ticks are what adapt_gate with apply puts in place by default (confidence at least 0.5)
-    let ticked: Vec<usize> = a.rows.iter().zip(&app.ws.review.accept).filter(|(_, &t)| t).map(|(r, _)| r.sample).collect();
+    let ticked: Vec<usize> = a.rows.iter().zip(&app.ws.review.accept).filter(|&(_, &t)| t).map(|(r, _)| r.sample).collect();
     assert!(ticked.contains(&1) && ticked.contains(&2), "the clean shifts are ticked: {ticked:?}");
     // Accept N samples = adapt_gate apply on a twin workspace: the same gate in every sample
     assert_eq!(app.accept_adapted().unwrap(), ticked.len());

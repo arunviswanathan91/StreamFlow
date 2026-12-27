@@ -112,7 +112,8 @@ mod tests {
         std::fs::create_dir_all(d.join("a").join("b")).unwrap();
         std::fs::write(d.join("one.json"), "[]").unwrap();
         std::fs::write(d.join("a").join("b").join("deep.json"), "[]").unwrap();
-        std::env::set_var("SF_FOLDER_CACHE_TEST", &d);
+        // SAFETY: a test; the environment is read only through std, which locks it
+        unsafe { std::env::set_var("SF_FOLDER_CACHE_TEST", &d) };
         static C: FolderCache<usize> = FolderCache::new("SF_FOLDER_CACHE_TEST", "unused", 1, count);
         let (n, g1) = C.get();
         assert_eq!(*n, 1, "a/b/deep.json is two levels down, below depth 1");

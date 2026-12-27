@@ -819,7 +819,7 @@ pub fn dm_lrt(counts: &[Vec<u64>], group: &[usize]) -> Result<DmLrt, String> {
     let shared = dm_fit(counts)?;
     let mut per_group = Vec::with_capacity(g);
     for l in 0..g {
-        let sub: Vec<Vec<u64>> = counts.iter().zip(group).filter(|(_, &x)| x == l).map(|(r, _)| r.clone()).collect();
+        let sub: Vec<Vec<u64>> = counts.iter().zip(group).filter(|&(_, &x)| x == l).map(|(r, _)| r.clone()).collect();
         per_group.push(dm_fit(&sub).map_err(|e| format!("Group {l}: {e}"))?);
     }
     let statistic = (2.0 * (per_group.iter().map(|f| f.log_likelihood).sum::<f64>() - shared.log_likelihood)).max(0.0);

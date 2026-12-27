@@ -346,7 +346,7 @@ pub fn xshift(data: &[f64], n: usize, d: usize, p: &Params) -> Result<XShift, St
             }
         }
         loop {
-            let best = dm.iter().filter(|(_, &v)| v < p.mahalanobis).min_by(|x, y| x.1.partial_cmp(y.1).unwrap().then(x.0.cmp(y.0))).map(|(&k, _)| k);
+            let best = dm.iter().filter(|&(_, &v)| v < p.mahalanobis).min_by(|x, y| x.1.partial_cmp(y.1).unwrap().then(x.0.cmp(y.0))).map(|(&k, _)| k);
             let Some((a, b)) = best else { break };
             let (hi, lo) = if denser(density[candidates[a]], candidates[a], density[candidates[b]], candidates[b]) { (a, b) } else { (b, a) };
             let lm = mom[lo].take().unwrap();

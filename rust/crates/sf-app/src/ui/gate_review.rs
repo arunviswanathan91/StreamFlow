@@ -241,7 +241,7 @@ impl App {
                 self.ws.review.picked = Some(s);
             }
             if let Some(a) = &adapt {
-                let n = a.rows.iter().zip(&self.ws.review.accept).filter(|(r, &t)| t && !r.skipped && r.moved.is_some()).count();
+                let n = a.rows.iter().zip(&self.ws.review.accept).filter(|&(ref r, &t)| t && !r.skipped && r.moved.is_some()).count();
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(n > 0, egui::Button::new(RichText::new(format!("Accept {n} sample{}", if n == 1 { "" } else { "s" })).strong()).fill(theme::accent_dim())).on_hover_text("Put the adapted gate on the ticked samples: one undo step each.").clicked() {

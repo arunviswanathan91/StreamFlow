@@ -169,7 +169,7 @@ impl SpectralModel {
     }
     /// Fluorochromes whose signature is nearly explainable by the others (unmixing amplifies their noise).
     pub fn collinear(&self, limit: f64) -> Vec<(String, f64)> {
-        self.fluors.iter().zip(&self.qc.collinearity).filter(|(_, &c)| !(c < limit)).map(|(f, &c)| (f.clone(), c)).collect()
+        self.fluors.iter().zip(&self.qc.collinearity).filter(|&(_, &c)| !(c < limit)).map(|(f, &c)| (f.clone(), c)).collect()
     }
 }
 

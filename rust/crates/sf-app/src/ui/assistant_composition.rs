@@ -158,7 +158,7 @@ impl App {
         // zeros: log-ratios need them replaced; the counts models use the counts as they are
         let rep = replace_zeros(&counts, &ZeroHandling::default())?;
         if rep.zeros_replaced > 0 {
-            let worst: Vec<String> = rep.zeros_per_part.iter().enumerate().filter(|(_, &z)| z > 0).map(|(i, z)| format!("{} ({z})", names[i])).collect();
+            let worst: Vec<String> = rep.zeros_per_part.iter().enumerate().filter(|&(_, &z)| z > 0).map(|(i, z)| format!("{} ({z})", names[i])).collect();
             out.push_str(&format!("{} zero count(s) replaced for the log-ratio tests ({}): {}.\n", rep.zeros_replaced, rep.method, worst.join(", ")));
         }
 

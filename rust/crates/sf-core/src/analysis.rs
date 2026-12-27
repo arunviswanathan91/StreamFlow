@@ -314,7 +314,7 @@ pub fn cell_cycle(values: &[f64], model: CycleModel, opt: &CycleOptions) -> Resu
 
 #[derive(Debug, Clone)]
 pub struct Generation {
-    pub gen: usize,
+    pub number: usize,
     pub count: f64,
     pub pct: f64,
 }
@@ -407,7 +407,7 @@ pub fn proliferation(values: &[f64], max_generations: usize, bins: Option<usize>
     let divided_cells: f64 = gens.iter().filter(|&&g| g >= 1).map(|&g| areas[g]).sum();
     let ei = if sum_p > 0.0 { total_cells / sum_p } else { 1.0 };
     let ri = if sum_p_div > 0.0 { divided_cells / sum_p_div } else { 0.0 };
-    let generations = gens.iter().map(|&g| Generation { gen: g, count: (areas[g] / dx).round(), pct: 100.0 * areas[g] / total_cells }).collect();
+    let generations = gens.iter().map(|&g| Generation { number: g, count: (areas[g] / dx).round(), pct: 100.0 * areas[g] / total_cells }).collect();
     let mut total = vec![0.0; nbins];
     let curves: Vec<Vec<f64>> = gens
         .iter()
@@ -688,7 +688,7 @@ mod tests {
         assert!((r.pct_divided - 33.3).abs() < 3.0 && (r.pi - 2.5).abs() < 0.15 && (r.di - 0.833).abs() < 0.1, "divided {} PI {} DI {}", r.pct_divided, r.pi, r.di);
         // expansion 20000 / 7500, replication 15000 / 2500
         assert!((r.ei - 2.667).abs() < 0.15 && (r.ri - 6.0).abs() < 0.4, "EI {} RI {}", r.ei, r.ri);
-        assert_eq!(r.generations.iter().map(|g| g.gen).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(r.generations.iter().map(|g| g.number).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
         assert!(r.generations[1].pct < 2.0, "the depleted generation is reported as (nearly) empty: {}", r.generations[1].pct);
     }
 
@@ -783,11 +783,11 @@ mod tests {
     #[test]
     fn proliferation_finds_the_generations_and_the_precursor_corrected_indices() {
         let r = proliferation(&dye(3, 80_000), 8, None).unwrap();
-        let gens: Vec<usize> = r.generations.iter().map(|g| g.gen).collect();
+        let gens: Vec<usize> = r.generations.iter().map(|g| g.number).collect();
         assert_eq!(gens, vec![0, 1, 2, 3], "four contiguous generations");
         // observed fractions 1/15, 2/15, 4/15, 8/15
         for (g, want) in r.generations.iter().zip([1.0 / 15.0, 2.0 / 15.0, 4.0 / 15.0, 8.0 / 15.0]) {
-            assert!((g.pct / 100.0 - want).abs() < 0.03, "gen {} {:.3} vs {want:.3}", g.gen, g.pct / 100.0);
+            assert!((g.pct / 100.0 - want).abs() < 0.03, "gen {} {:.3} vs {want:.3}", g.number, g.pct / 100.0);
         }
         // equal precursor cohorts for g = 0..3: DI = (0+1+2+3)/4 = 1.5, PI = (1+2+3)/3 = 2, divided = 3/4
         assert!((r.di - 1.5).abs() < 0.12 && (r.pi - 2.0).abs() < 0.12 && (r.pct_divided - 75.0).abs() < 4.0, "DI {} PI {} divided {}", r.di, r.pi, r.pct_divided);

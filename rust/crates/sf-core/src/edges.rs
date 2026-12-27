@@ -49,7 +49,7 @@ impl Edges {
 }
 
 /// The two edge tests of one axis: `(at or below the low edge, beyond it, at or above the high edge, beyond it)`.
-fn tests(v: &[f64], lo: f64, hi: f64) -> impl Fn(f64) -> (bool, bool, bool, bool) {
+fn tests(v: &[f64], lo: f64, hi: f64) -> impl Fn(f64) -> (bool, bool, bool, bool) + use<> {
     let fin = v.iter().copied().filter(|x| x.is_finite());
     let (dmin, dmax) = fin.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
     let tol = (hi - lo).abs() * BAND;

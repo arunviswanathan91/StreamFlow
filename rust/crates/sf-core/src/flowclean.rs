@@ -98,7 +98,7 @@ pub fn clean(markers: &[Vec<f64>], o: &Options) -> Result<Cleaned, String> {
     for &c in &code {
         *total.entry(c).or_default() += 1;
     }
-    let mut tracked: Vec<u64> = total.iter().filter(|(_, &k)| k > o.n_cell_cutoff).map(|(&c, _)| c).collect();
+    let mut tracked: Vec<u64> = total.iter().filter(|&(_, &k)| k > o.n_cell_cutoff).map(|(&c, _)| c).collect();
     tracked.sort_unstable();
     if tracked.len() < o.min_phenotypes {
         return Err(format!("only {} phenotypes hold more than {} events; {} are needed", tracked.len(), o.n_cell_cutoff, o.min_phenotypes));

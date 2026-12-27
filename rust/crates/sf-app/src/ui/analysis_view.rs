@@ -1008,7 +1008,7 @@ impl App {
                 }
                 ui.end_row();
                 for g in &r.generations {
-                    ui.label(RichText::new(format!("● {}", g.gen)).color(GEN[g.gen % GEN.len()]));
+                    ui.label(RichText::new(format!("● {}", g.number)).color(GEN[g.number % GEN.len()]));
                     ui.label(format!("{:.0}", g.count));
                     ui.label(format!("{:.2}", g.pct));
                     ui.end_row();
@@ -1018,7 +1018,7 @@ impl App {
             if ui.button("Copy results").clicked() {
                 let mut t = format!("sample\t{label}\nDI\t{:.3}\nPI\t{:.3}\n% divided\t{:.2}\nEI\t{:.3}\nRI\t{:.3}\n", r.di, r.pi, r.pct_divided, r.ei, r.ri);
                 for g in &r.generations {
-                    t += &format!("generation {}\t{:.0}\t{:.2}\n", g.gen, g.count, g.pct);
+                    t += &format!("generation {}\t{:.0}\t{:.2}\n", g.number, g.count, g.pct);
                 }
                 ui.ctx().copy_text(t);
             }

@@ -1603,7 +1603,7 @@ pub fn approve_rules(session: &mut Session, input: &EmbedInput, rules: &[Rule], 
                 continue;
             }
             let rows: Vec<u32> = match scope {
-                Scope::Embedded => input.rows.iter().enumerate().filter(|(i, &(s, _))| s == si && member[ri][*i]).map(|(_, &(_, r))| r).collect(),
+                Scope::Embedded => input.rows.iter().enumerate().filter(|&(ref i, &(s, _))| s == si && member[ri][*i]).map(|(_, &(_, r))| r).collect(),
                 Scope::FullFile => {
                     let x = feature_matrix(session, si, &input.request.features, input.request.transform)?;
                     let n = x.len() / d;
@@ -1982,9 +1982,9 @@ mod tests {
         let rules = vec![Rule::new("Treg", &[("CD3", true), ("CD4", true), ("FoxP3", true)]), Rule::new("CD8 T", &[("CD3", true), ("CD8", true)])];
         let m = rule_membership(&input, &rules, &thr);
         let t: Vec<usize> = input.rows.iter().map(|&(si, r)| truth[si * 2000 + r as usize]).collect();
-        let (treg_true, hit): (usize, usize) = (t.iter().filter(|&&c| c == 2).count(), m[0].iter().zip(&t).filter(|(m, &c)| **m && c == 2).count());
+        let (treg_true, hit): (usize, usize) = (t.iter().filter(|&&c| c == 2).count(), m[0].iter().zip(&t).filter(|&(ref m, &c)| **m && c == 2).count());
         assert!(hit as f64 > 0.97 * treg_true as f64, "rule recall {hit}/{treg_true}");
-        assert!(m[0].iter().zip(&t).filter(|(m, &c)| **m && c != 2).count() < 10, "and almost no false positives");
+        assert!(m[0].iter().zip(&t).filter(|&(ref m, &c)| **m && c != 2).count() < 10, "and almost no false positives");
         // approving full-file rules gives populations evaluated on all 2000 events
         let a = approve_rules(&mut s, &input, &rules, &[true, true], &thr, Scope::FullFile).unwrap();
         assert_eq!((a.populations, a.samples), (2, 1));

@@ -1454,7 +1454,7 @@ impl App {
         Ok(Shape::Polygon(r.polygon))
     }
 
-    fn snapper(&self, id: u64, map: &Mapper, hist: bool) -> impl Fn((f64, f64)) -> (f64, f64) {
+    fn snapper(&self, id: u64, map: &Mapper, hist: bool) -> impl Fn((f64, f64)) -> (f64, f64) + use<> {
         let g = self.ws.graphs.get(&id);
         let on = g.map_or(false, |g| g.style.snap);
         let (vx, vy) = g.and_then(|g| g.quality.as_ref()).filter(|_| on).map(|q| (q.1.clone(), q.2.clone())).unwrap_or_default();

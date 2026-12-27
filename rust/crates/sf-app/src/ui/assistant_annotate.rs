@@ -464,7 +464,7 @@ impl App {
             };
             let r = sf_core::dafi::refine(&x, n, d, &settings, &inside)?;
             let in_gate: std::collections::HashSet<usize> = self.session.population_rows(si, gnode)?.into_iter().collect();
-            let kept_rows: Vec<usize> = rows.iter().zip(&r.kept).filter(|(_, &k)| k).map(|(&row, _)| row).collect();
+            let kept_rows: Vec<usize> = rows.iter().zip(&r.kept).filter(|&(_, &k)| k).map(|(&row, _)| row).collect();
             let both = kept_rows.iter().filter(|r| in_gate.contains(r)).count();
             let gained = kept_rows.len() - both;
             let lost = in_gate.len() - both;

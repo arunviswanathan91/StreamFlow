@@ -697,7 +697,7 @@ pub fn choose_af_count(unstained: &[f64], n: usize, d: usize, max_k: usize, seed
         let left: f64 = rows
             .iter()
             .zip(&energy)
-            .filter(|(_, &e)| e > 0.0)
+            .filter(|&(_, &e)| e > 0.0)
             .map(|(r, &e)| {
                 let best = units.iter().map(|u| r.iter().zip(u).map(|(x, w)| x.max(0.0) * w).sum::<f64>().max(0.0).powi(2)).fold(0.0, f64::max);
                 (e - best).max(0.0)

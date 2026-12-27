@@ -43,7 +43,7 @@ fn attach_console() {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn AttachConsole(process: u32) -> i32;
             fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
         }
