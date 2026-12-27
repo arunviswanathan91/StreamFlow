@@ -10963,7 +10963,7 @@ fn quick_nudges_are_one_undo_step_that_names_itself_and_an_open_end_stays() {
 /// Whole-window pictures of any files, off screen, so they never touch an open StreamFLOW or its saved state. SF_PIC
 /// names a JSON file: {"out": folder, "files": [..], "steps": [..]}, each step one of {"tool": name, "args": {..}},
 /// {"point" or "click": word on the window}, {"at": [graph, x, y]}, {"hold": "Space", "C", "X", "U", "Shift" or ""}, {"select": [path]},
-/// {"module": label}, {"open": [population path], "sample": n}, {"clean": method}, {"run": "cross" or "statistics"}, {"wall": [x, y], "pick": event}, {"docks": [left, right]} or
+/// {"module": label}, {"open": [population path], "sample": n}, {"clean": method}, {"run": "cross" or "statistics"}, {"look": "classic"}, {"wall": [x, y], "pick": event}, {"docks": [left, right]} or
 /// {"save": name} (written light and dark at twice the size: name-light.png, name-dark.png).
 #[test]
 #[ignore]
@@ -11076,6 +11076,14 @@ fn pictures_of_open_files() {
                 node = app.session.tree(sample).children(node).unwrap().iter().copied().find(|&c| app.session.tree(sample).name(c).unwrap() == name).unwrap();
             }
             app.open_tab(sample, node).unwrap();
+        } else if let Some(look) = text(step, "look") {
+            // {"look": "classic", "front": k}: the other arrangement, its graph windows side by side, the k-th in front
+            app.set_look(if look == "classic" { theme::Look::Classic } else { theme::Look::StreamFlow });
+            let _ = draw(&mut app, false, 6);
+            app.arrange_windows(true);
+            if let Some(k) = step.get("front").and_then(Json::as_f64) {
+                app.ws.tab = super::workstation::Tab::Graph(app.session.windows[k as usize].id);
+            }
         } else if let Some(what) = text(step, "run") {
             match what.as_str() {
                 "cross" => app.run_cross_sample(),
