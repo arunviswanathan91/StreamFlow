@@ -166,6 +166,7 @@ fn lloyd(data: &[f64], n: usize, d: usize, k: usize, max_iter: usize, mut center
                 sums[labels[i] * d + j] += data[i * d + j];
             }
         }
+        let mut taken: Vec<usize> = Vec::new(); // points that restart an empty cluster in this round: one each
         for c in 0..k {
             if counts[c] > 0 {
                 for j in 0..d {
@@ -174,11 +175,13 @@ fn lloyd(data: &[f64], n: usize, d: usize, k: usize, max_iter: usize, mut center
             } else {
                 // empty cluster: restart it at the point farthest from its own centre
                 let far = (0..n)
+                    .filter(|p| !taken.contains(p))
                     .max_by(|&p, &q| {
                         dist2(row(p), &centers[labels[p] * d..(labels[p] + 1) * d])
                             .total_cmp(&dist2(row(q), &centers[labels[q] * d..(labels[q] + 1) * d]))
                     })
                     .unwrap();
+                taken.push(far);
                 centers[c * d..(c + 1) * d].copy_from_slice(row(far));
             }
         }
@@ -233,5 +236,13 @@ mod tests {
         assert!(kmeans(&[1.0, 2.0], 2, 1, 3, 1, 10, 0).unwrap_err().contains("k"));
         assert!(kmeans(&[1.0, f64::NAN], 2, 1, 1, 1, 10, 0).unwrap_err().contains("NaN"));
         assert!(kmeans(&[1.0], 2, 1, 1, 1, 10, 0).is_err());
+    }
+
+    #[test]
+    fn two_empty_clusters_restart_at_two_points() {
+        // two centres far from every point are empty after the first round
+        let x = [0.0, 0.1, 0.2, 5.0, 9.0];
+        let r = lloyd(&x, 5, 1, 3, 1, vec![0.1, 1000.0, 2000.0], 1);
+        assert_ne!(r.centers[1], r.centers[2], "{:?}", r.centers);
     }
 }

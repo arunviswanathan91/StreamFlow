@@ -1505,6 +1505,20 @@ impl Ctx<'_> {
                     }
                 }
             }
+            // beyond a removed segment, a level that the kept states themselves come back to (a stretch as long as this
+            // one, anywhere from the reference to here) is the run's own up and down, not a further step
+            if let (Some((f, _, _)), false) = (best, only.is_empty()) {
+                let level = |a: usize, b: usize| {
+                    let r = range(f, a, b);
+                    (r[8] >= 3.0 && r[0] > 0.0).then(|| r[5] / r[0])
+                };
+                let (from, to) = (cuts[k.min(r)], cuts[k.max(r) + 1]);
+                let len = (ls.1 - ls.0).min(to - from);
+                let (lo, hi) = (from..=to - len).filter_map(|a| level(a, a + len)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+                if level(ls.0, ls.1).is_some_and(|v| v >= lo && v <= hi) {
+                    return None;
+                }
+            }
             best
         };
         let mut seg_rej: Vec<Option<(usize, f64, f64)>> = vec![None; ns];
@@ -1527,13 +1541,21 @@ impl Ctx<'_> {
         // across a rejected segment, a segment is compared with the last kept one only in the features that rejected
         // the segments between: a fault that lasts (a voltage step to the end) keeps the same channels, while a
         // segment beyond a short fault that differs in other channels differs by the slow wander of a run over the gap
+        // a gain change is judged on all features of its detector together, so right behind a removed segment all of
+        // them are carried on: with one alone, a second step of the same detector could not be judged, and both steps
+        // stayed in. Not across a stretch too short to judge: a level that lasts goes on without one, and in a channel
+        // that swings through the run every further swing would count as a step
+        let alike = |x: usize| (0..p).filter(move |&f| f == x || (feats[x].chan.is_some() && feats[f].chan == feats[x].chan));
         let mut kept = r;
         let mut gap: Vec<usize> = Vec::new();
+        let mut before = r;
         for s in r + 1..ns {
             if events(s) < min_events {
                 continue;
             }
-            match differ(kept, s, false, &gap) {
+            let only: Vec<usize> = if before + 1 == s { gap.iter().flat_map(|&x| alike(x)).collect() } else { gap.clone() };
+            before = s;
+            match differ(kept, s, false, &only) {
                 None => {
                     // like the kept state in the gap's channels: the comparison starts again from it
                     kept = s;
@@ -1546,6 +1568,7 @@ impl Ctx<'_> {
             }
         }
         kept = r;
+        before = r;
         gap.clear();
         // the start of a run: while the sample line flushes and the pressure settles, carryover from the last tube, an
         // unsteady stream and a rate that has not settled all sit in the first seconds. A first state holding at most
@@ -1557,7 +1580,9 @@ impl Ctx<'_> {
             if events(s) < min_events && !first {
                 continue;
             }
-            match differ(kept, s, first, &gap) {
+            let only: Vec<usize> = if s + 1 == before { gap.iter().flat_map(|&x| alike(x)).collect() } else { gap.clone() };
+            before = s;
+            match differ(kept, s, first, &only) {
                 None => {
                     kept = s;
                     gap.clear();
@@ -1740,5 +1765,33 @@ mod tests {
         assert!(removed(&r, 40_000..45_000) > 0.9, "caught {:.3}", removed(&r, 40_000..45_000));
         let good = (removed(&r, 0..40_000) * 40_000.0 + removed(&r, 45_000..100_000) * 55_000.0) / 95_000.0;
         assert!(good < 0.03, "lost {good:.3}: {:?}", r.stretches);
+    }
+
+    #[test]
+    fn a_gain_that_changes_twice_is_removed_from_the_first_step_on() {
+        // the voltage of B changed at 70 % and again at 85 % of the run
+        for seed in 11..=16 {
+            let (t, ch) = run(100_000, seed, |i, _, e| {
+                let g = if i >= 85_000 { 1.7 } else if i >= 70_000 { 1.3 } else { 1.0 };
+                e[1] = (g * e[1].sinh()).asinh();
+            });
+            let r = clean_of(&t, &ch, &Options::default());
+            assert!(removed(&r, 70_000..85_000) > 0.9 && removed(&r, 85_000..100_000) > 0.9, "seed {seed}: {:?}", r.stretches);
+        }
+    }
+
+    #[test]
+    fn a_channel_that_swings_through_the_run_is_not_cut_swing_by_swing() {
+        // B goes up and down: a swing at either end may pass for a lasting step, a second one behind it may not
+        for (n, swings, seed) in (1..=6).map(|s| (30_000, 6.0, s)).chain([2, 4, 12].map(|s| (100_000, 3.0, s))) {
+            let (t, ch) = run(n, seed, |i, _, e| {
+                e[1] = 0.6 * (i as f64 / n as f64 * swings * std::f64::consts::TAU).sin() + 0.5 * (e[1] - 1.8);
+            });
+            let r = clean_of(&t, &ch, &Options::default());
+            let last = r.stretches.iter().map(|s| s.end_bin).max().unwrap_or(0);
+            let steps: Vec<_> = r.stretches.iter().filter(|s| s.removed && s.cause.contains("lasting")).collect();
+            let early = steps.iter().filter(|s| s.first_bin + s.end_bin < last).count();
+            assert!(early < 2 && steps.len() - early < 2, "{n} events, seed {seed}: {steps:?}");
+        }
     }
 }

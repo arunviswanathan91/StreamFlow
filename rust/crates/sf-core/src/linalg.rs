@@ -404,8 +404,10 @@ pub fn nnls(a: &[f64], m: usize, n: usize, b: &[f64]) -> Result<Vec<f64>, LinAlg
             for j in 0..n {
                 x[j] += alpha * (s[j] - x[j]);
             }
+            // what counts as 0 is measured against the solution's own size, whatever the units of the matrix
+            let zero = 10.0 * f64::EPSILON * m.max(n) as f64 * x.iter().fold(0.0f64, |s, v| s.max(v.abs()));
             for j in 0..n {
-                if passive[j] && (j == first || x[j].abs() <= tol) {
+                if passive[j] && (j == first || x[j].abs() <= zero) {
                     passive[j] = false;
                     x[j] = 0.0;
                 }
@@ -510,5 +512,19 @@ mod tests {
         let a = [1.0, 0.0, 0.0, 1.0];
         near(&nnls(&a, 2, 2, &[3.0, -4.0]).unwrap(), &[3.0, 0.0], 1e-12);
         near(&nnls(&a, 2, 2, &[0.0, 0.0]).unwrap(), &[0.0, 0.0], 1e-12);
+    }
+
+    #[test]
+    fn nnls_does_not_depend_on_the_units_of_the_matrix() {
+        let a = [1.0, 0.9, 0.2, 0.8, 1.0, 0.3, 0.1, 0.5, 1.0, 0.3, 0.2, 0.9];
+        let mut r = crate::rng::Rng::new(9);
+        for _ in 0..300 {
+            let b: Vec<f64> = (0..4).map(|_| r.next_f64() * 2.0 - 0.7).collect();
+            let want = nnls(&a, 4, 3, &b).unwrap();
+            for s in [1e-8, 1e4, 1e8] {
+                let y = nnls(&a.map(|v| v * s), 4, 3, &b).unwrap();
+                near(&y.iter().map(|v| v * s).collect::<Vec<_>>(), &want, 1e-9);
+            }
+        }
     }
 }

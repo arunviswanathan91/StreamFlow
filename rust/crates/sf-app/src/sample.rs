@@ -292,7 +292,9 @@ impl LoadedSample {
     /// The matrix embedded in the file, if any.
     pub fn embedded_spillover(&self) -> Option<Result<CompInfo, String>> {
         // keys differ between writers (`$SPILLOVER`, `$SPILL`, `SPILL`, ...); match on the bare name
-        let v = self.keywords.iter().find(|(k, _)| matches!(k.trim().trim_start_matches('$'), "SPILLOVER" | "SPILL")).map(|(_, v)| v)?;
+        // a file with both: the FCS standard's $SPILLOVER, and always the same one
+        let bare = |k: &str| k.trim().trim_start_matches('$').to_string();
+        let v = self.keywords.iter().filter(|(k, _)| matches!(bare(k).as_str(), "SPILLOVER" | "SPILL")).min_by_key(|(k, _)| (bare(k) != "SPILLOVER", k.as_str())).map(|(_, v)| v)?;
         Some(parse_spillover(v).map(|(detectors, spill)| CompInfo { detectors, spill, source: "embedded $SPILLOVER".into() }))
     }
 

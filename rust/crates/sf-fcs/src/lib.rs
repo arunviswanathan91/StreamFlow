@@ -10,9 +10,9 @@
 //! channels) are decoded to linear values, 10^(decades * x / $PnR) * log0 (log0 = 0 read as 1, as the FCS standard
 //! says), the way FlowIO / FlowKit do; the parameter then reports the decoded range and `$PnE` 0,0, so a file
 //! written back is not decoded twice (the original keyword stays in `text`). Float data are never decoded: FCS 3.1
-//! requires `$PnE` 0,0 for them. `$PnG` gain is not applied: FlowKit divides by it, but BD files carry gain 0.01 on
-//! Time only, and dividing would undo the `$TIMESTEP` seconds that FlowJo shows; every other channel of every file
-//! seen (100 files) has gain 1. Errors carry a real message; nothing falls back silently.
+//! requires `$PnE` 0,0 for them. The gain `$PnG` of a linear channel is divided out, as the FCS standard defines its
+//! scale values; Time is left alone (BD files carry gain 0.01 there, and dividing would undo the `$TIMESTEP` seconds).
+//! Errors carry a real message; nothing falls back silently.
 
 use std::collections::HashMap;
 use std::fmt;

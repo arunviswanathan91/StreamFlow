@@ -737,7 +737,7 @@ pub fn cluster_stability(input: &EmbedInput, res: &ClusterResult, runs: usize, f
     }
     let k = res.n_clusters;
     let (mut jac_sum, mut jac_n, mut dissolved) = (vec![0.0; k], vec![0usize; k], vec![0usize; k]);
-    let mut ari_sum = 0.0;
+    let (mut ari_sum, mut ari_n) = (0.0, 0usize);
     for r in 0..runs {
         let mut pick = base.clone();
         let m = ((pick.len() as f64) * fraction).round() as usize;
@@ -779,9 +779,13 @@ pub fn cluster_stability(input: &EmbedInput, res: &ClusterResult, runs: usize, f
         }
         let both: Vec<(usize, usize)> = pick.iter().enumerate().filter_map(|(t, &i)| Some((res.labels[i]?, again.labels[t]?))).collect();
         let (la, lb): (Vec<usize>, Vec<usize>) = both.into_iter().unzip();
-        ari_sum += if la.len() >= 2 { sf_core::cluster::adjusted_rand_index(&la, &lb) } else { f64::NAN };
+        // a run that left fewer than two events in clusters says nothing about agreement
+        if la.len() >= 2 {
+            ari_sum += sf_core::cluster::adjusted_rand_index(&la, &lb);
+            ari_n += 1;
+        }
     }
-    Ok(Stability { jaccard: (0..k).map(|a| if jac_n[a] > 0 { jac_sum[a] / jac_n[a] as f64 } else { f64::NAN }).collect(), dissolved, ari: ari_sum / runs as f64, runs, n: base.len() })
+    Ok(Stability { jaccard: (0..k).map(|a| if jac_n[a] > 0 { jac_sum[a] / jac_n[a] as f64 } else { f64::NAN }).collect(), dissolved, ari: if ari_n > 0 { ari_sum / ari_n as f64 } else { f64::NAN }, runs, n: base.len() })
 }
 
 /// Mean silhouette of an even subsample of at most `max` clustered events (`x` is `n x d`).
