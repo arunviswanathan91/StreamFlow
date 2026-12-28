@@ -6117,7 +6117,9 @@ fn each_experiment_gets_its_own_workspace() {
     app.run_tool("new_workspace", &j(r#"{"discard_unsaved":true}"#));
     let w = app.run_tool("wait_for_job", &j("{}"));
     assert!(!w.text.contains("FlowSOM"), "{}", w.text);
-    let r = app.run_tool("open_workspace", &j(r#"{"path":"C:/x/a.wsp"}"#));
+    // a full path on the system the test runs on: only Windows has drive letters
+    let wsp = if cfg!(windows) { "C:/x/a.wsp" } else { "/x/a.wsp" };
+    let r = app.run_tool("open_workspace", &j(&format!(r#"{{"path":"{wsp}"}}"#)));
     assert!(r.is_error && r.text.contains("open_files"), "{}", r.text);
 
     let Ok(base) = std::env::var("STREAMFLOW_TEST_ASSETS") else { return };

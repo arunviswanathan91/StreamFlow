@@ -785,6 +785,8 @@ mod agent_open_tests {
         let n = bytes.len();
         bytes[n - 20] ^= 1;
         std::fs::write(&b, &bytes).unwrap();
+        // checksums are remembered by path, size and time: a change within one tick of the clock would keep all three
+        std::fs::File::options().write(true).open(&b).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2)).unwrap();
         let mut other = App::new();
         other.open_workspace_path(&w).unwrap();
         // known at once when the checksum was at hand, else once it is worked out; until then the overview says so
