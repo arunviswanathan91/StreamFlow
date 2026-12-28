@@ -1,4 +1,5 @@
-//! Populations as a tree on paper: a circle each, its area the number of cells, joined to the ones it is most like, and
+//! Populations as a tree on paper: a circle each, its area the number of cells (the rarest drawn just large enough to
+//! be seen), joined to the ones it is most like, and
 //! coloured by one number of each, named under the scale, on request.
 
 use crate::figure::{Align, Figure, Item, Stroke, Text, VAlign, BLACK};
@@ -10,10 +11,18 @@ pub struct Node {
     pub value: Option<f64>,
 }
 
+/// Radius of the largest circle, and the least a circle is drawn with (reached at about half a percent of the largest).
+const LARGEST: f64 = 22.0;
+const SEEN: f64 = 1.5;
+
+fn circle(cells: usize, most: f64) -> f64 {
+    (LARGEST * (cells as f64 / most).sqrt()).max(SEEN)
+}
+
 pub fn figure(nodes: &[Node], links: &[(usize, usize, f64)], at: &[(f64, f64)], color: Option<&str>) -> Figure {
     const UNIT: f64 = 62.0;
     let most = nodes.iter().map(|n| n.cells).max().unwrap_or(1).max(1) as f64;
-    let radius = |n: &Node| (4.0 + 18.0 * (n.cells as f64 / most).sqrt()) as f32;
+    let radius = |n: &Node| circle(n.cells, most) as f32;
     let label = |n: &Node| crate::figure::text_width(&n.name, 8.0, false);
     let span = |f: &dyn Fn(usize) -> (f64, f64)| (0..nodes.len()).map(f).fold((f64::INFINITY, f64::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)));
     let half = |i: usize| f64::from(radius(&nodes[i]).max(label(&nodes[i]) / 2.0));
@@ -56,4 +65,18 @@ pub fn figure(nodes: &[Node], links: &[(usize, usize, f64)], at: &[(f64, f64)], 
         fig.push(Item::Text(Text::new(bx + bw, by + 10.0, "highest", 7.5).align(Align::Right, VAlign::Top)));
     }
     fig
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_circles_area_is_its_share_of_the_cells() {
+        for share in [0.01, 0.1, 0.5, 1.0] {
+            let r = circle((share * 1e5) as usize, 1e5) / circle(100_000, 1e5);
+            assert!((r * r - share).abs() < 1e-9, "{share}: {}", r * r);
+        }
+        assert_eq!(circle(1, 1e6), SEEN);
+    }
 }

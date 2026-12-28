@@ -7,7 +7,8 @@ use crate::stats_table::{pop_label, Metric, Table};
 fn fmt_value(m: Metric, v: f64) -> String {
     match m {
         Metric::Count => format!("{v:.0}"),
-        Metric::PctParent | Metric::PctTotal | Metric::Cv | Metric::RobustCv => format!("{v:.2}"),
+        Metric::Correlation => format!("{v:.3}"),
+        Metric::PctParent | Metric::PctTotal | Metric::PctGrandparent | Metric::PctOf | Metric::Cv | Metric::RobustCv => format!("{v:.2}"),
         _ => format!("{v:.1}"),
     }
 }
@@ -110,6 +111,14 @@ mod tests {
             rows: (0..n).map(|i| Row { sample: format!("sample {i}.fcs"), population: if i % 3 == 0 { vec![] } else { vec!["Lymphocytes".into(), "CD3+".into()] }, values: vec![Some(1000.0 + i as f64), Some(45.678), if i % 5 == 0 { None } else { Some(12345.6) }] }).collect(),
             notes: vec!["geometric mean ignored 3 events".into()],
             headers: vec![],
+        }
+    }
+
+    #[test]
+    fn a_correlation_and_every_percentage_keep_their_digits() {
+        assert_eq!(fmt_value(Metric::Correlation, 0.8712), "0.871");
+        for m in [Metric::PctParent, Metric::PctTotal, Metric::PctGrandparent, Metric::PctOf] {
+            assert_eq!(fmt_value(m, 0.047), "0.05");
         }
     }
 

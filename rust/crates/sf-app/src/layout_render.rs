@@ -157,12 +157,13 @@ fn union_range(session: &mut Session, tile: &Tile, samples: &[usize]) -> Option<
     for &s in samples {
         let Some(node) = node_of(session, s, &tile.population) else { continue };
         let Ok(pts) = session.population_points(s, node, &ax.x_chan, &ax.y_chan, &ax.x_scale, &ax.y_scale) else { continue };
-        for (a, b) in pts.iter().filter(|p| p.0.is_finite() && p.1.is_finite()) {
-            x0 = x0.min(*a);
-            x1 = x1.max(*a);
-            y0 = y0.min(*b);
-            y1 = y1.max(*b);
+        let (xs, ys): (Vec<f64>, Vec<f64>) = pts.iter().filter(|p| p.0.is_finite() && p.1.is_finite()).copied().unzip();
+        if xs.is_empty() {
+            continue;
         }
+        // the same rule as the graph window: a few events far beyond the rest do not set the axis
+        let ((a, b), (c, d)) = (crate::session::axis_span(xs, session.robust_range), crate::session::axis_span(ys, session.robust_range));
+        (x0, x1, y0, y1) = (x0.min(a), x1.max(b), y0.min(c), y1.max(d));
     }
     if !(x1 > x0) {
         return None;
@@ -360,6 +361,26 @@ mod tests {
 
     fn texts(f: &Figure) -> Vec<String> {
         f.texts()
+    }
+
+    #[test]
+    fn one_far_event_does_not_stretch_locked_axes() {
+        let mut s = Session::new();
+        for name in ["a.fcs", "b.fcs"] {
+            let mut ev: Vec<f32> = (0..2000).flat_map(|i| [i as f32, 50.0 + (i % 100) as f32]).collect();
+            if name == "b.fcs" {
+                ev[1] = 1e6;
+            }
+            s.add_sample(LoadedSample::synthetic(name, &["FSC-A", "CD3-A"], vec![2e6, 2e6], ev));
+        }
+        let mut d = doc_with_tile(PlotKind::Density);
+        d.tiles[0].view = ViewMode::Lock;
+        let u = units(&s, &d).unwrap();
+        s.robust_range = true;
+        let r = locked_ranges(&mut s, &d, &u)[&d.tiles[0].id];
+        assert!(r.x1 < 300.0 && r.x0 <= 50.0 && r.x1 >= 149.0 && r.y1 > 1990.0, "{} {} {}", r.x0, r.x1, r.y1);
+        s.robust_range = false; // every event asked for: every event shown
+        assert!(locked_ranges(&mut s, &d, &u)[&d.tiles[0].id].x1 >= 1e6);
     }
 
     #[test]

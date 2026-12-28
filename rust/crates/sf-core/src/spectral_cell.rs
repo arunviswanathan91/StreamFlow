@@ -271,7 +271,7 @@ pub fn af_library_som(unstained: &[f64], n: usize, d: usize, m: &[f64], f: usize
 /// `|r - k_j r_j| / |r|  *  |w (x0 - k_j v_j)| / |w x0|`
 ///
 /// (how much unexplained signal is left, times how much dye signal is left, the dyes weighted by how much the
-/// library's spectra disagree about them, `w_f = SD over j of v_jf`). The lowest score wins; the cell's amounts
+/// library's spectra disagree about them, `w_f = SD over j of v_jf`; `|r|` is measured under `weights`, as in the fit). The lowest score wins; the cell's amounts
 /// are `x0 - k_j v_j` and its autofluorescence `k_j`. The amount is never negative, and a spectrum the panel
 /// can fully imitate cannot run away through a tiny `|r_j|`.
 ///
@@ -325,12 +325,13 @@ pub fn unmix_af_joint(events: &[f64], n: usize, d: usize, m: &[f64], f: usize, l
         for j in 0..d {
             res[j] = y[j] - model(&x0, j);
         }
-        let rn = norm(&res);
+        // what is left is measured as the fit measures it: a noisy detector counts for less here too
+        let rn = res.iter().zip(&iw).map(|(e, w)| e * e * w).sum::<f64>().sqrt();
         let xn = (0..f).map(|a| (w[a] * x0[a]).powi(2)).sum::<f64>().sqrt();
         let (mut best, mut best_k, mut best_score) = (0usize, 0.0f64, f64::INFINITY);
         for c in 0..k {
             let amount = dot(&rw[c], y).max(0.0) / r2[c].max(floor);
-            let left_r = if rn > 0.0 { (0..d).map(|j| (res[j] - amount * r[c][j]).powi(2)).sum::<f64>().sqrt() / rn } else { 1.0 };
+            let left_r = if rn > 0.0 { (0..d).map(|j| (res[j] - amount * r[c][j]).powi(2) * iw[j]).sum::<f64>().sqrt() / rn } else { 1.0 };
             let left_x = if xn > 0.0 { (0..f).map(|a| (w[a] * (x0[a] - amount * v[c][a])).powi(2)).sum::<f64>().sqrt() / xn } else { 1.0 };
             let score = left_r * left_x;
             if score < best_score {
