@@ -441,6 +441,11 @@ impl App {
                 let usable = |c: &String| !c.to_ascii_uppercase().contains("TIME") && !c.ends_with("Residual");
                 let mut f: Vec<(String, bool)> = all.iter().filter(|c| usable(c) && marks.contains(c)).map(|c| (c.clone(), true)).collect();
                 f.extend(all.iter().filter(|c| usable(c) && !marks.contains(c)).map(|c| (c.clone(), false)));
+                // ion counts need the small cofactor of mass cytometry; one typed by the user stays
+                let mass = f.iter().any(|x| crate::session::is_mass_channel(&x.0));
+                if mass && self.disc.cofactor == 150.0 && self.disc.cofactor_basis.is_none() {
+                    (self.disc.cofactor, self.disc.cofactor_basis) = (5.0, Some("the usual one for mass cytometry".into()));
+                }
                 self.disc.features = f;
             }
         }

@@ -216,6 +216,9 @@ impl App {
                 } else if resp.hovered() {
                     ui.painter().rect_filled(rect, 5.0, theme::raised());
                 }
+                if self.gate_over(ui, rect, i, sf_gating::GateTree::ROOT) {
+                    ui.painter().rect_stroke(rect.shrink(1.0), 5.0, egui::Stroke::new(1.5_f32, theme::accent()));
+                }
                 let stands_out = odd.contains(&i);
                 let (num, about) = match (&path, shares.get(i)) {
                     (Some(_), _) if live.is_some_and(|l| l.0 == i) => (live.map(|l| format!("{}{:.1}", if l.2 { "≈ " } else { "" }, l.1)).unwrap_or_default(), String::new()),

@@ -54,7 +54,7 @@ impl App {
         let chans = self.session.sample(self.s3d.sample).channels.clone();
         // default channels: the first three that are not scatter or time
         if self.s3d.chans.iter().any(|c| !chans.contains(c)) {
-            let pick: Vec<String> = chans.iter().filter(|c| { let u = c.to_ascii_uppercase(); !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME") }).take(3).cloned().collect();
+            let pick: Vec<String> = chans.iter().filter(|c| { let u = sf_core::paramclass::upper_name(c); !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME") }).take(3).cloned().collect();
             let fill: Vec<String> = pick.into_iter().chain(chans.iter().cloned()).take(3).collect();
             for (k, c) in fill.into_iter().enumerate() {
                 self.s3d.chans[k] = c;

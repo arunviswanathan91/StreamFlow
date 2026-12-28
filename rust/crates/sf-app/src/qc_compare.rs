@@ -46,14 +46,14 @@ pub struct BeforeAfter {
 
 /// Scatter, Time and pulse-width channels are not judged as fluorescence.
 pub fn is_scatter_or_time(c: &str) -> bool {
-    let u = c.to_ascii_uppercase();
+    let u = sf_core::paramclass::upper_name(c);
     u.contains("FSC") || u.contains("SSC") || u.contains("TIME") || u.ends_with("-W") || u.starts_with("MAP-")
 }
 
 /// The default pair for the two-channel plots: forward against side scatter (area), else the first two channels that
 /// are not Time.
 pub fn default_axes(s: &LoadedSample) -> Option<(String, String)> {
-    let find = |p: &dyn Fn(&str) -> bool| s.channels.iter().find(|c| p(&c.to_ascii_uppercase())).cloned();
+    let find = |p: &dyn Fn(&str) -> bool| s.channels.iter().find(|c| p(&sf_core::paramclass::upper_name(c))).cloned();
     let x = find(&|u| u == "FSC-A").or_else(|| find(&|u| u.starts_with("FSC")));
     let y = find(&|u| u == "SSC-A").or_else(|| find(&|u| u.starts_with("SSC") && u.ends_with("-A"))).or_else(|| find(&|u| u.starts_with("SSC")));
     match (x, y) {

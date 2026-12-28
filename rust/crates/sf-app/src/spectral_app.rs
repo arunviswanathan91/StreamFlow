@@ -57,7 +57,7 @@ pub fn spectral_detectors(s: &LoadedSample) -> Vec<String> {
     s.base_channels()
         .iter()
         .filter(|c| {
-            let u = c.to_ascii_uppercase();
+            let u = sf_core::paramclass::upper_name(c);
             u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME") && !matches!(classify(c, &cyt, false), ParamClass::Imaging | ParamClass::HwUnmixed)
         })
         .cloned()
@@ -134,7 +134,7 @@ pub const SIG_AF_MATCHED: &str = "median positive − autofluorescence-matched u
 /// granularity. Empty when either lacks them.
 fn shared_scatter(a: &LoadedSample, b: &LoadedSample) -> Vec<String> {
     let is_scatter = |c: &str| {
-        let u = c.to_ascii_uppercase();
+        let u = sf_core::paramclass::upper_name(c);
         (u.starts_with("FSC") || u.starts_with("SSC")) && u.ends_with("-A")
     };
     a.channels.iter().filter(|c| is_scatter(c) && b.channel_index(c).is_some()).cloned().collect()
@@ -173,16 +173,26 @@ impl SpectralModel {
     }
 }
 
+/// The events of each control to read, by sample number (the cells of a gate). A sample not listed is read whole.
+pub type CellRows = std::collections::BTreeMap<usize, Vec<usize>>;
+
 pub fn detector_matrix(s: &LoadedSample, detectors: &[String]) -> Result<Vec<f64>, String> {
+    detector_matrix_of(s, detectors, None)
+}
+
+pub fn detector_matrix_of(s: &LoadedSample, detectors: &[String], only: Option<&Vec<usize>>) -> Result<Vec<f64>, String> {
     let cols: Vec<usize> = detectors.iter().map(|d| s.channel_index(d).ok_or_else(|| format!("{}: has no detector '{d}'", s.name))).collect::<Result<_, _>>()?;
     let d = s.channels.len();
+    if let Some(rows) = only {
+        return Ok(rows.iter().flat_map(|&r| cols.iter().map(move |&c| s.events[r * d + c] as f64)).collect());
+    }
     Ok((0..s.n_events).flat_map(|r| cols.iter().map(move |&c| (r, c))).map(|(r, c)| s.events[r * d + c] as f64).collect())
 }
 
 /// Build the signature matrix. Controls that fail (too few positive events, ...) are listed in `rejected`;
 /// the model needs at least two good signatures.
 pub fn build_model(session: &Session, refs: &[Reference], unstained: Option<usize>, detectors: &[String], af_clusters: usize, seed: u64) -> Result<SpectralModel, String> {
-    build_model_with(session, refs, unstained, detectors, af_clusters, seed, SigMethod::default())
+    build_model_with(session, refs, unstained, detectors, af_clusters, seed, SigMethod::default(), &CellRows::new())
 }
 
 /// The dye spectra of a model as a library file (`.sfl`, JSON): the instrument they were measured on, the detectors,
@@ -312,74 +322,113 @@ fn control_crosstalk(ev: &[f64], n: usize, d: usize, m: &[f64], f: usize, own: u
     Some(100.0 * worst / own_med)
 }
 
-pub fn build_model_with(session: &Session, refs: &[Reference], unstained: Option<usize>, detectors: &[String], af_clusters: usize, seed: u64, how: SigMethod) -> Result<SpectralModel, String> {
+/// `work(0..n)` on up to four threads (each holds a copy of one tube's events), the results in order.
+pub(crate) fn side_by_side<T: Send>(n: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(4).min(n.max(1));
+    let mut out: Vec<(usize, T)> = std::thread::scope(|s| {
+        let hands: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            return mine;
+                        }
+                        mine.push((i, work(i)));
+                    }
+                })
+            })
+            .collect();
+        hands.into_iter().flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, t)| t).collect()
+}
+
+pub fn build_model_with(session: &Session, refs: &[Reference], unstained: Option<usize>, detectors: &[String], af_clusters: usize, seed: u64, how: SigMethod, only: &CellRows) -> Result<SpectralModel, String> {
     let d = detectors.len();
     if d < 2 {
         return Err("choose at least two detectors".into());
     }
     let baseline: Option<Vec<f64>> = match unstained {
         Some(u) => {
-            let us = session.sample(u);
-            let m = detector_matrix(us, detectors)?;
-            Some((0..d).map(|j| stats::median(&(0..us.n_events).map(|i| m[i * d + j]).collect::<Vec<_>>())).collect())
+            let m = detector_matrix_of(session.sample(u), detectors, only.get(&u))?;
+            Some((0..d).map(|j| stats::median(&(0..m.len() / d).map(|i| m[i * d + j]).collect::<Vec<_>>())).collect())
         }
         None => None,
     };
     let (mut rows, mut fluors, mut infos, mut rejected) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut kept: Vec<Vec<f64>> = Vec::new(); // detector values of every accepted control, for the crosstalk check
-    for r in refs {
-        let s = session.sample(r.sample);
-        if fluors.contains(&r.label) {
-            return Err(format!("two controls are both named '{}'", r.label));
-        }
-        let ev = detector_matrix(s, detectors)?;
+    let mut kept: Vec<usize> = Vec::new(); // the accepted controls (by number in `refs`), for the crosstalk check
+    // each control on its own (tubes: the samples themselves, the session is not shared between threads)
+    let tubes: Vec<&LoadedSample> = refs.iter().map(|r| session.sample(r.sample)).collect();
+    let bare: Option<&LoadedSample> = unstained.map(|u| session.sample(u));
+    let one = |i: usize| -> Result<Result<(Vec<f64>, SigInfo), String>, String> {
+        let (r, s) = (&refs[i], tubes[i]);
+        let rows = only.get(&r.sample);
+        let bare_rows = unstained.and_then(|u| only.get(&u));
+        let ev = detector_matrix_of(s, detectors, rows)?;
+        let n = ev.len() / d;
         let ceiling: Vec<f64> = detectors.iter().map(|det| s.range_of(det)).collect();
         // The method is fixed by what was provided, never chosen by which one happens to succeed: a control
         // that fails is rejected with its reason.
-        let (sig, method) = match (how, unstained) {
-            (SigMethod::Slope, _) => (sf_core::spectral_cell::build_signature_slope(&ev, s.n_events, d, 50, Some(&ceiling)), SIG_SLOPE),
-            (SigMethod::Brightest, Some(u)) => {
-                let us = session.sample(u);
-                let um = detector_matrix(us, detectors)?;
+        let (sig, method) = match (how, bare) {
+            (SigMethod::Slope, _) => (sf_core::spectral_cell::build_signature_slope(&ev, n, d, 50, Some(&ceiling)), SIG_SLOPE),
+            (SigMethod::Brightest, Some(us)) => {
+                let um = detector_matrix_of(us, detectors, bare_rows)?;
                 let scatter = shared_scatter(s, us);
-                let (sc, usc) = (detector_matrix(s, &scatter)?, detector_matrix(us, &scatter)?);
-                let sig = sf_core::spectral_cell::build_signature_brightest(&ev, s.n_events, d, &sc, scatter.len(), &um, us.n_events, &usc, Some(&ceiling));
+                let (sc, usc) = (detector_matrix_of(s, &scatter, rows)?, detector_matrix_of(us, &scatter, bare_rows)?);
+                let sig = sf_core::spectral_cell::build_signature_brightest(&ev, n, d, &sc, scatter.len(), &um, um.len() / d, &usc, Some(&ceiling));
                 (sig, if scatter.is_empty() { SIG_BRIGHTEST_NO_SCATTER } else { SIG_BRIGHTEST })
             }
             (SigMethod::Brightest, None) => return Err("the brightest-events method needs an unstained tube".into()),
-            (SigMethod::AfMatched, Some(u)) => {
-                let us = session.sample(u);
-                let um = detector_matrix(us, detectors)?;
-                (spectral::build_signature_af_matched(&ev, s.n_events, d, &um, us.n_events, 50, Some(&ceiling), 0.1, 5).0, SIG_AF_MATCHED)
+            (SigMethod::AfMatched, Some(us)) => {
+                let um = detector_matrix_of(us, detectors, bare_rows)?;
+                (spectral::build_signature_af_matched(&ev, n, d, &um, um.len() / d, 50, Some(&ceiling), 0.1, 5).0, SIG_AF_MATCHED)
             }
             (SigMethod::AfMatched, None) => return Err("autofluorescence-matched negatives need an unstained tube".into()),
-            (SigMethod::Medians, _) => (spectral::build_signature(&ev, s.n_events, d, baseline.as_deref(), 50, Some(&ceiling)), SIG_MEDIANS),
+            (SigMethod::Medians, _) => (spectral::build_signature(&ev, n, d, baseline.as_deref(), 50, Some(&ceiling)), SIG_MEDIANS),
         };
         if !sig.ok {
-            rejected.push(format!("{} ({}): {}", r.label, s.name, sig.reason));
-            continue;
+            return Ok(Err(format!("{} ({}): {}", r.label, s.name, sig.reason)));
         }
         let v = sig.signature.clone().unwrap();
-        let brightness_cosine = spectral::brightness_consistency(&ev, s.n_events, d, baseline.as_deref(), 50, Some(&ceiling)).map(|c| c.0);
-        infos.push(SigInfo { fluor: r.label.clone(), sample: s.name.clone(), peak_detector: detectors[sig.peak.unwrap_or(0)].clone(), n_pos: sig.n_pos, n_neg: sig.n_neg, n_saturated: sig.n_saturated, method, crosstalk: None, brightness_cosine });
-        kept.push(ev);
-        rows.extend(v);
-        fluors.push(r.label.clone());
+        let brightness_cosine = spectral::brightness_consistency(&ev, n, d, baseline.as_deref(), 50, Some(&ceiling)).map(|c| c.0);
+        let info = SigInfo { fluor: r.label.clone(), sample: s.name.clone(), peak_detector: detectors[sig.peak.unwrap_or(0)].clone(), n_pos: sig.n_pos, n_neg: sig.n_neg, n_saturated: sig.n_saturated, method, crosstalk: None, brightness_cosine };
+        Ok(Ok((v, info)))
+    };
+    for (i, (r, got)) in refs.iter().zip(side_by_side(refs.len(), one)).enumerate() {
+        if fluors.contains(&r.label) {
+            return Err(format!("two controls are both named '{}'", r.label));
+        }
+        match got? {
+            Err(why) => rejected.push(why),
+            Ok((v, info)) => {
+                rows.extend(v);
+                infos.push(info);
+                kept.push(i);
+                fluors.push(r.label.clone());
+            }
+        }
     }
     if fluors.len() < 2 {
         return Err(format!("need at least two usable single-stain controls (usable: {}; rejected: {})", fluors.len(), rejected.join("; ")));
     }
     let f = fluors.len();
     let qc = spectral::signature_qc(&rows, f, d);
-    for (k, ev) in kept.iter().enumerate() {
-        let info: &mut SigInfo = &mut infos[k];
-        info.crosstalk = control_crosstalk(ev, ev.len() / d, d, &rows, f, k);
+    // the values are read again for this: holding every control's at once takes gigabytes on large files
+    let cross = side_by_side(f, |k| {
+        let ev = detector_matrix_of(tubes[kept[k]], detectors, only.get(&refs[kept[k]].sample)).ok()?;
+        control_crosstalk(&ev, ev.len() / d, d, &rows, f, k)
+    });
+    for (info, c) in infos.iter_mut().zip(cross) {
+        info.crosstalk = c;
     }
     let af_library = match (unstained, af_clusters) {
         (Some(u), k) if k > 0 => {
-            let us = session.sample(u);
-            let m = detector_matrix(us, detectors)?;
-            match spectral::extract_af_library(&m, us.n_events, d, k, seed, 200) {
+            let m = detector_matrix_of(session.sample(u), detectors, only.get(&u))?;
+            match spectral::extract_af_library(&m, m.len() / d, d, k, seed, 200) {
                 Ok((lib, counts)) => Some((lib, counts)),
                 Err(e) => {
                     rejected.push(format!("autofluorescence library: {e}"));
@@ -394,11 +443,10 @@ pub fn build_model_with(session: &Session, refs: &[Reference], unstained: Option
 
 /// How many autofluorescence signatures the unstained tube needs (`sf_core::spectral::choose_af_count`, at most
 /// six, on up to 20000 evenly spaced events).
-pub fn auto_af_count(session: &Session, unstained: usize, detectors: &[String], seed: u64) -> Result<spectral::AfCount, String> {
-    let us = session.sample(unstained);
-    let m = detector_matrix(us, detectors)?;
+pub fn auto_af_count(session: &Session, unstained: usize, detectors: &[String], seed: u64, only: &CellRows) -> Result<spectral::AfCount, String> {
+    let m = detector_matrix_of(session.sample(unstained), detectors, only.get(&unstained))?;
     let d = detectors.len();
-    let (ev, n) = sf_core::spectral_compare::thin(&m, us.n_events, d, 20_000);
+    let (ev, n) = sf_core::spectral_compare::thin(&m, m.len() / d, d, 20_000);
     spectral::choose_af_count(&ev, n, d, 6, seed, 200).map_err(|e| e.to_string())
 }
 
@@ -517,10 +565,9 @@ pub fn unmix_sample(session: &mut Session, sample: usize, model: &SpectralModel,
 
 /// TRU-OLS cutoffs (Kmet & Novo 2025): each dye's 99.5th-percentile amount when the negative reference (the
 /// unstained tube) is unmixed with the full matrix by ordinary least squares.
-pub fn truols_cutoffs(session: &Session, reference: usize, model: &SpectralModel, percentile: f64) -> Result<sf_core::truols::Cutoffs, String> {
-    let s = session.sample(reference);
-    let ev = detector_matrix(s, &model.detectors)?;
-    sf_core::truols::cutoffs_from_reference(&ev, s.n_events, model.d(), &model.m, model.f(), None, percentile).map_err(|e| e.to_string())
+pub fn truols_cutoffs(session: &Session, reference: usize, model: &SpectralModel, percentile: f64, only: &CellRows) -> Result<sf_core::truols::Cutoffs, String> {
+    let ev = detector_matrix_of(session.sample(reference), &model.detectors, only.get(&reference))?;
+    sf_core::truols::cutoffs_from_reference(&ev, ev.len() / model.d().max(1), model.d(), &model.m, model.f(), None, percentile).map_err(|e| e.to_string())
 }
 
 /// Unmix one sample by TRU-OLS: each event with only the dyes whose full-model amount exceeds the cutoff (the
@@ -813,7 +860,7 @@ mod tests {
         assert_eq!(det.len(), 6, "{det:?}");
         // every method on the same real controls, for the record (run with --nocapture)
         for how in [SigMethod::Medians, SigMethod::Brightest, SigMethod::Slope, SigMethod::AfMatched] {
-            let Ok(m) = build_model_with(&s, &refs, Some(un), &det, 0, 1, how) else {
+            let Ok(m) = build_model_with(&s, &refs, Some(un), &det, 0, 1, how, &CellRows::new()) else {
                 eprintln!("{how:?}: could not build a model");
                 continue;
             };

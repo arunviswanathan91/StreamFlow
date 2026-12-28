@@ -96,7 +96,7 @@ impl App {
         }
         let chans = self.session.sample(0).channels.clone();
         if !chans.contains(&self.lay.plate.channel) {
-            self.lay.plate.channel = chans.iter().find(|c| c.eq_ignore_ascii_case("FSC-A")).or(chans.first()).cloned().unwrap_or_default();
+            self.lay.plate.channel = chans.iter().find(|c| sf_core::paramclass::is_channel(c, "FSC-A")).or(chans.first()).cloned().unwrap_or_default();
         }
         let p = &self.lay.plate;
         let key = Key { population: p.population.clone(), by: p.by, channel: p.channel.clone(), big: p.plate384, samples: (0..n).map(|i| (self.session.sample(i).name.clone(), self.session.version(i))).collect() };

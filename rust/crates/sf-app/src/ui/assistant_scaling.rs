@@ -23,9 +23,11 @@ impl App {
     /// Every sample's channels resolved by `rules` again (replacing what earlier rules gave); the lines say what.
     fn apply_rules_to_workspace(&mut self, rules: &[ScaleRule]) -> Vec<String> {
         self.session.scale_defaults.clear();
+        self.session.scale_guessed.clear();
         let mut lines = Vec::new();
-        for i in 0..self.session.samples().len() {
-            lines.extend(self.session.apply_scale_rules(rules, i, true));
+        let all: Vec<usize> = (0..self.session.samples().len()).collect();
+        for &i in &all {
+            lines.extend(self.session.apply_scale_rules(rules, i, &all));
         }
         self.session.scale_notes = lines.clone();
         lines
@@ -167,6 +169,7 @@ impl App {
             }
             "clear" => {
                 self.session.scale_defaults.clear();
+                self.session.scale_guessed.clear();
                 self.session.scale_notes.clear();
                 Ok("This workspace's channels open on the built-in scales again.".into())
             }
@@ -186,6 +189,7 @@ impl App {
                 let mut out = format!("{text}. Scale: {}.", spec.to_text());
                 if input.get("apply").and_then(Json::as_bool).unwrap_or(false) {
                     self.session.scale_defaults.insert(chan.clone(), spec.clone());
+                    self.session.scale_guessed.remove(&chan);
                     let ids: Vec<u64> = self.session.windows.iter().filter(|w| w.sample == si && (w.x_chan == chan || w.y_chan == chan)).map(|w| w.id).collect();
                     for id in &ids {
                         if let Some(w) = self.session.window_mut(*id) {

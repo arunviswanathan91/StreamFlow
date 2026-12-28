@@ -194,7 +194,7 @@ pub fn cytometer_from_keywords(name: &str, keyword: impl Fn(&str) -> Option<Stri
     let mut lasers: Vec<Laser> = Vec::new();
     let mut left: Vec<String> = Vec::new();
     for (i, full) in &names {
-        let up = full.to_ascii_uppercase();
+        let up = crate::paramclass::upper_name(full);
         let derived = ["COMP-", "FJCOMP-", "UNMIX-"].iter().any(|p| up.starts_with(p));
         if up.contains("FSC") || up.contains("SSC") || up.starts_with("TIME") || derived || up.ends_with("-H") || up.ends_with("-W") || (areas && !up.ends_with("-A")) {
             continue;

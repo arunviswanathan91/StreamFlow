@@ -98,12 +98,51 @@ pub fn is_raw_detector_name(name: &str) -> bool {
     lasers.iter().any(|l| letters.eq_ignore_ascii_case(l)) && !digits.is_empty() && digits.len() <= 2 && digits.chars().all(|c| c.is_ascii_digit())
 }
 
+/// The FSC / SSC spelling of a scatter channel that Beckman Coulter software calls FS or SS: `FS INT LIN` is `FSC-A`
+/// (the integral), `FS PEAK LIN` is `FSC-H`, `FS TOF LIN` is `FSC-W`; `FS`, `FS Lin` and `SS Log` say nothing of the
+/// pulse and count as the area. `None` for every other name.
+pub fn coulter_scatter(name: &str) -> Option<String> {
+    let up = name.to_ascii_uppercase();
+    let mut words = up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty());
+    let base = match words.next()? {
+        "FS" => "FSC",
+        "SS" => "SSC",
+        _ => return None,
+    };
+    let rest: Vec<&str> = words.collect();
+    let pulse = |w: &&str| match *w {
+        "INT" | "A" | "AREA" => Some('A'),
+        "PEAK" | "H" | "HEIGHT" => Some('H'),
+        "TOF" | "W" | "WIDTH" => Some('W'),
+        _ => None,
+    };
+    let kind = rest.iter().find_map(pulse).or_else(|| rest.iter().all(|w| matches!(*w, "LIN" | "LOG")).then_some('A'))?;
+    Some(format!("{base}-{kind}"))
+}
+
+/// A channel's name in capitals, a Beckman Coulter scatter channel under its usual FSC / SSC name: what every test
+/// for "is this scatter" looks at.
+pub fn upper_name(name: &str) -> String {
+    coulter_scatter(name).unwrap_or_else(|| name.to_ascii_uppercase())
+}
+
+/// Forward or side scatter, by its name.
+pub fn is_scatter(name: &str) -> bool {
+    let u = upper_name(name);
+    u.starts_with("FSC") || u.starts_with("SSC")
+}
+
+/// Whether a file's channel `name` is the one usually called `want` (`FSC-A`).
+pub fn is_channel(name: &str, want: &str) -> bool {
+    upper_name(name) == want.to_ascii_uppercase()
+}
+
 /// The class of a parameter named `name` in a file from instrument `cyt` (`$CYT`, may be empty). `file_unmixed` is
 /// true when the whole file was written unmixed by the vendor's software (a Cytek file whose embedded matrix is the
 /// identity over its dye channels).
 pub fn classify(name: &str, cyt: &str, file_unmixed: bool) -> ParamClass {
     let n = name.trim();
-    let up = n.to_ascii_uppercase();
+    let up = upper_name(n);
     if up.starts_with("IMGB") || up.starts_with("IMG-") {
         return ParamClass::Imaging;
     }
@@ -172,6 +211,18 @@ pub fn is_unmixing_detector(name: &str, cyt: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beckman_scatter_goes_by_its_usual_name() {
+        for (n, want) in [("FS INT LIN", "FSC-A"), ("SS INT LIN", "SSC-A"), ("FS PEAK LIN", "FSC-H"), ("FS TOF LIN", "FSC-W"), ("FS", "FSC-A"), ("SS Log", "SSC-A"), ("fs-h", "FSC-H"), ("FS Lin", "FSC-A")] {
+            assert_eq!(coulter_scatter(n).as_deref(), Some(want), "{n}");
+            assert!(is_scatter(n) && is_channel(n, want) && classify(n, "Navios", false) == ParamClass::Scatter, "{n}");
+        }
+        for n in ["FSC-A", "SSC-B-H", "FSX-A", "SSEA-4-A", "SS-dye", "FITC-A", "Comp-PE-A", "", "FL1 INT LOG"] {
+            assert_eq!(coulter_scatter(n), None, "{n}");
+        }
+        assert!(is_scatter("ssc-b-h") && !is_scatter("FL1 INT LOG") && !is_scatter("SSEA-4-A"));
+    }
 
     #[test]
     fn an_s8_files_parameters_fall_into_their_classes() {

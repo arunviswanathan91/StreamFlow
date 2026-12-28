@@ -1,6 +1,7 @@
 //! Longitudinal module: a population's statistic across timepoints, one line per subject (see `crate::longitudinal`).
 
-use super::analysis_view::{plot_area, Frame, GEN};
+use super::analysis_view::GEN;
+use super::plot_panel::{self, Frame};
 use super::{theme, App};
 use crate::longitudinal::{series, series_text, Assign, Series};
 use crate::stats_table::{pop_label, Metric};
@@ -127,13 +128,15 @@ impl App {
             if lines.is_empty() {
                 ui.label(RichText::new("Nothing to plot.").color(theme::warn()));
             } else {
-                let rect = plot_area(ui, 360.0);
+                {
+                let (lines, what) = (lines.clone(), what.clone());
+                plot_panel::show(ui, "longitudinal", &what.clone(), [560.0, 380.0], move |ui, rect| {
                 let pts = || lines.iter().flat_map(|s| s.points.iter());
                 let (t0, t1) = (pts().map(|p| p.time).fold(f64::INFINITY, f64::min), pts().map(|p| p.time).fold(f64::NEG_INFINITY, f64::max));
                 let (v0, v1) = (pts().map(|p| p.value).fold(f64::INFINITY, f64::min), pts().map(|p| p.value).fold(f64::NEG_INFINITY, f64::max));
                 let tp = ((t1 - t0) * 0.05).max(0.5);
                 let vp = ((v1 - v0) * 0.08).max(v1.abs() * 0.05).max(1e-9);
-                let frame = Frame::new(rect, t0 - tp, t1 + tp, (v0 - vp).min(0.0f64.max(v0 - vp)), v1 + vp);
+                let frame = Frame::new(rect, t0 - tp, t1 + tp, (v0 - vp).min(0.0f64.max(v0 - vp)), v1 + vp).titled("Timepoint", what.clone());
                 frame.draw_axes(ui);
                 for (k, s) in lines.iter().enumerate() {
                     let c = GEN[k % GEN.len()];
@@ -143,6 +146,8 @@ impl App {
                     for (a, b) in x.iter().zip(&y) {
                         ui.painter_at(frame.rect).circle(frame.to_screen(*a, *b), 3.5, c, Stroke::new(1.0_f32, Color32::WHITE));
                     }
+                }
+                });
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {

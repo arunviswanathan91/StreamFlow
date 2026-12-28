@@ -362,6 +362,11 @@ impl Fcs {
                 // multiplied in double precision, then stored: the same value FlowKit has, rounded once
                 events.iter_mut().skip(t).step_by(np).for_each(|v| *v = (*v as f64 * step) as f32);
                 params[t].range *= step; // the range is in the same unit as the values
+                // some instruments write a range of 1 or so for Time in float files; the last event says how far it goes
+                if kinds[t] != "I" {
+                    let last = events.iter().skip(t).step_by(np).copied().filter(|v| v.is_finite()).fold(0.0f32, f32::max) as f64;
+                    params[t].range = params[t].range.max(last);
+                }
             }
         }
         // log-amplified integer channels back to linear values

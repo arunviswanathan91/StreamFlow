@@ -300,7 +300,7 @@ impl LoadedSample {
     /// unmixed Aurora file); empty for raw data.
     pub fn precompensated(&self) -> Vec<String> {
         let fl = |c: &str| {
-            let u = c.to_ascii_uppercase();
+            let u = sf_core::paramclass::upper_name(c);
             !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
         };
         // a spectral cytometer's unmixed file names its channels by dye, with no prefix: all of them are unmixed

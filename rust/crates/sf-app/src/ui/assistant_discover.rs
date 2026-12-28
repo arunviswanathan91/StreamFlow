@@ -282,16 +282,17 @@ impl App {
                 "immunoclust" => ClusterMethod::ImmunoClust,
                 "kmeans" => ClusterMethod::KMeans,
                 "emeans" => ClusterMethod::EMeans,
+                "flowmeans" => ClusterMethod::FlowMeans,
                 "tmix" | "tmixture" | "flowclust" => ClusterMethod::TMix,
                 "bayesian" | "gmm" | "dpgmm" => ClusterMethod::Bayesian,
                 "flowgrid" => ClusterMethod::FlowGrid,
-                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, emeans, bayesian, flowgrid, hdbscan, xshift, flowpeaks, immunoclust or tmix, not '{m}'")),
+                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, emeans, flowmeans, bayesian, flowgrid, hdbscan, xshift, flowpeaks, immunoclust or tmix, not '{m}'")),
             };
         }
         match input.get("k") {
             Some(v) if v.as_str() == Some("auto") => {
                 if self.disc.cluster_method != ClusterMethod::FlowSom {
-                    return Err("k \"auto\" is for flowsom (phenograph, leiden, hdbscan, xshift, flowpeaks, immunoclust and flowgrid find their own number; give kmeans, emeans, bayesian and tmix a number)".into());
+                    return Err("k \"auto\" is for flowsom (phenograph, leiden, flowmeans, hdbscan, xshift, flowpeaks, immunoclust and flowgrid find their own number; give kmeans, emeans, bayesian and tmix a number)".into());
                 }
                 self.disc.k_auto = true;
             }
@@ -338,7 +339,7 @@ impl App {
         Ok(format!(
             "Started {}{} on {on}. Call wait_for_job, then describe_clusters.",
             self.disc.cluster_method.label(),
-            if self.disc.cluster_method == ClusterMethod::FlowSom && self.disc.k_auto { " (k chosen by consensus, 2 to 20)".to_string() } else if self.disc.cluster_method.uses_k() { format!(" (k {})", self.disc.k) } else { String::new() }
+            if self.disc.cluster_method == ClusterMethod::FlowSom && self.disc.k_auto { " (k chosen by consensus, 2 to 20)".to_string() } else if self.disc.cluster_method.uses_k() { format!(" (k {})", self.disc.k) } else if num(input, "k").is_some() { " (it finds the number of clusters itself; the k given is not used)".to_string() } else { String::new() }
         ))
     }
 
@@ -399,7 +400,7 @@ impl App {
         self.d_status()
     }
 
-    fn d_need_clusters(&self) -> R<()> {
+    pub(super) fn d_need_clusters(&self) -> R<()> {
         if self.disc.clus.is_none() {
             return Err("there are no clusters yet: run_clustering, then wait_for_job".into());
         }

@@ -298,7 +298,7 @@ pub fn map_quality(x: &[f64], dx: usize, y: &[f64], n: usize, labels: Option<&[u
     if preservation < (10.0 * chance).max(0.05) {
         notes.push(format!("Neighbourhoods are largely lost: only {:.0}% of each event's {K} nearest neighbours stay its neighbours on the map (random would be {:.1}%). Do not read structure from this map.", 100.0 * preservation, 100.0 * chance));
     } else if preservation < 0.35 {
-        notes.push(format!("{:.0}% of each event's {K} nearest neighbours stay neighbours on the map ({:.1}% by chance); this is usual for t-SNE/UMAP: islands are meaningful, exact positions inside them are not.", 100.0 * preservation, 100.0 * chance));
+        notes.push(format!("{:.0}% of each event's {K} nearest neighbours stay neighbours on the map ({:.1}% by chance); this is usual for such maps: islands are meaningful, exact positions inside them are not.", 100.0 * preservation, 100.0 * chance));
     }
     if trustworthiness < 0.85 {
         notes.push(format!("Trustworthiness {trustworthiness:.3} is LOW: the map puts unrelated cells side by side; clusters that touch on the map may not be similar."));

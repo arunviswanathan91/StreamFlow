@@ -368,7 +368,7 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "export_plot" => ("path", Write, &["png", "svg", "pdf"]),
         "qc_report" => ("path", Write, &["png", "svg", "pdf"]),
         "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv", "pzfx"]),
-        "save_analysis_log" => ("path", Write, &["md", "txt"]),
+        "save_analysis_log" => ("path", Write, &["md", "txt", "html"]),
         "save_certificate" => ("path", Write, &["json"]),
         "verify_certificate" => ("path", Read, &["json"]),
         "save_spectral_library" => ("path", Write, &["sfl"]),

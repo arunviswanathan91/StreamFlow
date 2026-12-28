@@ -6,7 +6,7 @@
 //! Auto (a percentile of the negative control, or a split method on the single stain). It cannot be applied
 //! without a negative control.
 
-use super::analysis_view::Frame;
+use super::plot_panel::{self, Frame};
 use super::{theme, App};
 use crate::embed::FeatureTransform;
 use crate::positivity::{self, Auto, Role, Trace};
@@ -18,8 +18,8 @@ use std::hash::{Hash, Hasher};
 const C_SINGLE: Color32 = Color32::from_rgb(0x00, 0xB4, 0xD8);
 const C_UNSTAINED: Color32 = Color32::from_rgb(0x9A, 0xA5, 0xB1);
 const C_FMO: Color32 = Color32::from_rgb(0xF2, 0xA9, 0x4B);
-const C_POOLED: Color32 = Color32::from_rgb(0xD8, 0xD8, 0xD8);
-const C_LINE: Color32 = Color32::from_rgb(0xFF, 0xE0, 0x66);
+const C_POOLED: Color32 = Color32::from_rgb(0x6E, 0x6E, 0x6E);
+const C_LINE: Color32 = Color32::from_rgb(0xC7, 0x7A, 0x00);
 
 fn role_colour(r: Role) -> Color32 {
     match r {
@@ -183,8 +183,8 @@ impl App {
                 ui.vertical(|ui| {
                     let p = &mut self.disc.pos;
                     let sets: Vec<&[f64]> = p.traces.iter().map(|t| t.values.as_slice()).chain(std::iter::once(pooled.as_slice())).collect();
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().clamp(420.0, 620.0), 300.0), Sense::click_and_drag());
-                    ui.painter().rect_filled(rect, 6.0, theme::input());
+                    let rect = plot_panel::room(ui, "threshold", egui::vec2(520.0, 340.0));
+                    let resp = ui.interact(rect.shrink(14.0), egui::Id::new("threshold line"), Sense::click_and_drag());
                     if let Some((lo, hi, curves)) = positivity::curves(&sets, 128) {
                         let f = Frame::new(rect, lo, hi, 0.0, 1.05);
                         p.plot_rect = Some(f.rect);
@@ -233,6 +233,7 @@ impl App {
                             ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
                     }
+                    plot_panel::grips(ui, "threshold", rect);
                     // legend
                     ui.horizontal_wrapped(|ui| {
                         for t in &p.traces {

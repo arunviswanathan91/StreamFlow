@@ -43,8 +43,8 @@ pub struct State {
     /// Every sample at a glance, in the windows' place.
     pub glance: bool,
     /// A row being dragged, and what it is over.
-    drag: Option<(usize, NodeId)>,
-    over: Option<Over>,
+    pub(super) drag: Option<(usize, NodeId)>,
+    pub(super) over: Option<Over>,
     /// Where each row and group was drawn last (for tests).
     pub rows: Vec<(Line, Rect)>,
     pub group_rects: Vec<(String, Rect)>,
@@ -52,7 +52,7 @@ pub struct State {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Over {
+pub(super) enum Over {
     Group(String),
     Row(usize, NodeId),
 }
@@ -993,7 +993,7 @@ impl App {
     pub(super) fn add_stat_dialog(&mut self, s: usize, n: NodeId) {
         let shown = self.session.windows.iter().find(|w| w.sample == s && w.node == n).map(|w| w.x_chan.clone());
         let all = &self.session.sample(s).channels;
-        let first = all.iter().find(|c| !c.starts_with("FSC") && !c.starts_with("SSC") && !c.eq_ignore_ascii_case("time")).or(all.first()).cloned();
+        let first = all.iter().find(|c| !sf_core::paramclass::is_scatter(c) && !c.eq_ignore_ascii_case("time")).or(all.first()).cloned();
         self.set_dialog("stat", s, n, &shown.or(first).unwrap_or_default());
     }
 
@@ -1039,7 +1039,7 @@ impl App {
     // ---- a row dragged onto a group or another row ------------------------------------------------------------------
 
     /// Whether dropping `from` on `to` makes a new gate: not where it already is, nor inside itself.
-    fn can_copy(&self, from: (usize, NodeId), to: (usize, NodeId)) -> bool {
+    pub(super) fn can_copy(&self, from: (usize, NodeId), to: (usize, NodeId)) -> bool {
         if from.1 == GateTree::ROOT || !self.session.gate_of(from.0, from.1).is_some_and(|g| !matches!(g.kind, GateKind::Indexed(_))) {
             return false;
         }
@@ -1047,7 +1047,7 @@ impl App {
         !(from.0 == to.0 && (up == Some(to.1) || self.session.tree(from.0).self_and_descendants(from.1).is_ok_and(|d| d.contains(&to.1))))
     }
 
-    fn drop_row(&mut self, ctx: &egui::Context) {
+    pub(super) fn drop_row(&mut self, ctx: &egui::Context) {
         let Some((s, n)) = self.ws.classic.drag else { return };
         if s >= self.session.samples().len() || !self.session.tree(s).is_alive(n) {
             self.ws.classic.drag = None;
@@ -1061,6 +1061,7 @@ impl App {
             Some(Over::Group(g)) if gate => format!("Share {name} with {g}"),
             Some(Over::Row(a, b)) => format!("Copy {name} to {}{}", self.short_sample(*a), if *b == GateTree::ROOT { String::new() } else { format!(" ▸ {}", self.pop_name(*a, *b)) }),
             _ if root => format!("{name}: drop it on a group"),
+            _ if gate && self.look != theme::Look::Classic => format!("{name}: drop it on a population or a sample"),
             _ if gate => format!("{name}: drop it on a group or a row"),
             _ => format!("{name} has no gate to copy"),
         };
@@ -1092,6 +1093,7 @@ impl App {
         let kept = (self.ws.gate_clip.take(), std::mem::take(&mut self.ws.gate_clip_below));
         self.gate_copy(s, n);
         self.gate_paste(a, b);
+        self.ws.collapsed.remove(&(a, b)); // the copy is in sight
         (self.ws.gate_clip, self.ws.gate_clip_below) = kept;
     }
 

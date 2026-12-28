@@ -112,6 +112,8 @@ pub struct Resolved {
     pub spec: ScaleSpec,
     /// Which rule (0-based).
     pub rule: usize,
+    /// The width was wanted from the data but these held too few negative values, so the usual one stands in.
+    pub guessed: bool,
     /// Anything worked out or assumed (W estimated, too few negatives, ...), for the user to read.
     pub notes: Vec<String>,
 }
@@ -243,7 +245,8 @@ pub fn resolve(rules: &[ScaleRule], channel: &str, cyt: &str, class: ParamClass,
         match r.make(range, values) {
             Ok((spec, mut notes)) => {
                 skipped.append(&mut notes);
-                return Some(Resolved { spec, rule: i, notes: skipped });
+                let guessed = matches!(r.transform, RuleTransform::Logicle { w: None, .. }) && skipped.iter().any(|n| n.starts_with("W: "));
+                return Some(Resolved { spec, rule: i, guessed, notes: skipped });
             }
             Err(e) => skipped.push(format!("rule {} skipped: {e}", i + 1)),
         }

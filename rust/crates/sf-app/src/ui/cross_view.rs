@@ -1,7 +1,8 @@
 //! Cross-Sample (population x sample matrix, consistency, radar, MFI drift) and Classifier (PCA biplot and
 //! Random Forest on per-sample population frequencies).
 
-use super::analysis_view::{plot_area, Frame, GEN};
+use super::analysis_view::GEN;
+use super::plot_panel::{self, Frame, GRID, INK, INK_SOFT};
 use super::{theme, App};
 use crate::cross_sample::{self, FreqMatrix};
 use crate::stats_table::pop_label;
@@ -319,15 +320,17 @@ impl App {
                     }
                     Some(r) => {
                         theme::caption(ui, "One polygon per sample; each axis is scaled so its largest value across samples reaches the rim (first 12 populations).");
-                        let rect = plot_area(ui, 460.0);
+                        let names = short_all(&m.sample_names);
+                        plot_panel::show(ui, "radar", "Populations of each sample", [480.0, 460.0], move |ui, rect| {
                         let p = ui.painter_at(rect);
+                        p.rect_filled(rect, 0.0, Color32::WHITE);
                         let (c, rad) = (rect.center() + egui::vec2(0.0, 6.0), (rect.height().min(rect.width()) / 2.0 - 56.0).max(40.0));
                         let k = r.axes.len();
                         let at = |ai: usize, f: f32| {
                             let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * ai as f32 / k as f32;
                             c + egui::vec2(rad * f * a.cos(), rad * f * a.sin())
                         };
-                        let grid = Stroke::new(1.0_f32, theme::plot_grid());
+                        let grid = Stroke::new(1.0_f32, GRID);
                         for ring in 1..=4 {
                             let pts: Vec<Pos2> = (0..k).map(|ai| at(ai, ring as f32 / 4.0)).collect();
                             p.add(Shape::closed_line(pts, grid));
@@ -335,7 +338,7 @@ impl App {
                         for ai in 0..k {
                             p.line_segment([c, at(ai, 1.0)], grid);
                             let lp = at(ai, 1.12);
-                            p.text(lp, Align2::CENTER_CENTER, short(&pop_label(&r.axes[ai])), FontId::proportional(10.5), theme::text());
+                            p.text(lp, Align2::CENTER_CENTER, short(&pop_label(&r.axes[ai])), FontId::proportional(10.5), INK);
                         }
                         for (si, fr) in r.fractions.iter().enumerate() {
                             let col = GEN[si % GEN.len()];
@@ -343,8 +346,9 @@ impl App {
                             p.add(Shape::convex_polygon(pts.clone(), Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 22), Stroke::NONE));
                             p.add(Shape::closed_line(pts, Stroke::new(1.6_f32, col)));
                         }
+                        });
                         ui.horizontal_wrapped(|ui| {
-                            for (si, n) in short_all(&m.sample_names).iter().enumerate().take(14) {
+                            for (si, n) in names.iter().enumerate().take(14) {
                                 ui.label(RichText::new(format!("● {n}")).size(11.0).color(GEN[si % GEN.len()]));
                             }
                         });
@@ -432,7 +436,12 @@ impl App {
             };
             super::theme::panel_scroll(ui, |ui| {
                 ui.label(RichText::new(format!("{} · {} samples × {} populations", r.method, r.n_samples, r.n_features)).strong());
-                let rect = plot_area(ui, 380.0);
+                let mut groups: Vec<String> = r.groups.iter().flatten().cloned().collect();
+                groups.sort();
+                groups.dedup();
+                {
+                let (r, groups) = (r.clone(), groups.clone());
+                plot_panel::show(ui, "sample map", "Samples by their populations", [480.0, 430.0], move |ui, rect| {
                 let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
                 for s in &r.scores {
                     let (a, b) = (s[0], s.get(1).copied().unwrap_or(0.0));
@@ -442,12 +451,10 @@ impl App {
                     y1 = y1.max(b);
                 }
                 let (px, py) = (((x1 - x0) * 0.15).max(0.5), ((y1 - y0) * 0.15).max(0.5));
-                let frame = Frame::new(rect, x0 - px, x1 + px, y0 - py, y1 + py);
+                let pc = |k: usize| r.var_explained.get(k).map_or(String::new(), |v| format!("PC{} ({:.1}%)", k + 1, 100.0 * v));
+                let frame = Frame::new(rect, x0 - px, x1 + px, y0 - py, y1 + py).titled(pc(0), pc(1));
                 frame.draw_axes(ui);
                 let p = ui.painter_at(frame.rect);
-                let mut groups: Vec<String> = r.groups.iter().flatten().cloned().collect();
-                groups.sort();
-                groups.dedup();
                 // loadings as arrows, scaled to the plot
                 let span = ((x1 - x0).max(y1 - y0) / 2.0).max(1.0);
                 for &j in &r.top_loading {
@@ -455,8 +462,8 @@ impl App {
                     let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
                     let end = frame.to_screen(cx + lx * span, cy + ly * span);
                     let o = frame.to_screen(cx, cy);
-                    p.line_segment([o, end], Stroke::new(1.0_f32, theme::plot_ink_soft()));
-                    p.text(end, Align2::LEFT_BOTTOM, short(&r.feature_names[j]), FontId::proportional(10.0), theme::muted());
+                    p.line_segment([o, end], Stroke::new(1.0_f32, INK_SOFT));
+                    p.text(end, Align2::LEFT_BOTTOM, short(&r.feature_names[j]), FontId::proportional(10.0), INK);
                 }
                 let short_labels = short_all(&r.sample_names);
                 for (i, s) in r.scores.iter().enumerate() {
@@ -467,8 +474,10 @@ impl App {
                     let at = frame.to_screen(s[0], s.get(1).copied().unwrap_or(0.0));
                     p.circle_filled(at, 5.0, col);
                     if r.scores.len() <= 12 {
-                        p.text(at + egui::vec2(6.0, -6.0), Align2::LEFT_BOTTOM, &short_labels[i], FontId::proportional(10.0), theme::text());
+                        p.text(at + egui::vec2(6.0, -6.0), Align2::LEFT_BOTTOM, &short_labels[i], FontId::proportional(10.0), INK);
                     }
+                }
+                });
                 }
                 ui.horizontal(|ui| {
                     ui.label(format!("PC1 {:.1}%", 100.0 * r.var_explained[0]));

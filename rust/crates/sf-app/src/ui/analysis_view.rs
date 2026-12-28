@@ -2,14 +2,16 @@
 //! channels with the ports in `sf_core::analysis`, shows the fit, and reports the numbers.
 
 use super::{theme, App};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke};
+use super::plot_panel::{self, Along, Frame, INK, INK_SOFT};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText};
 use sf_core::analysis::{apoptosis, apoptosis_with_control, cell_cycle, proliferation, ApoptosisResult, CycleModel, CycleOptions, CycleResult, ProliferationResult};
 use sf_gating::GateTree;
 
-const G1: Color32 = Color32::from_rgb(0x4C, 0xAF, 0x50);
-const S_PHASE: Color32 = Color32::from_rgb(0xF5, 0xA6, 0x23);
-const G2: Color32 = Color32::from_rgb(0xE0, 0x55, 0x55);
-const FIT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+// the fitted curves, on the white field
+const G1: Color32 = Color32::from_rgb(0x2E, 0x7D, 0x32);
+const S_PHASE: Color32 = Color32::from_rgb(0xC7, 0x7A, 0x00);
+const G2: Color32 = Color32::from_rgb(0xC6, 0x28, 0x28);
+const FIT: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
 pub(super) const GEN: [Color32; 8] = [
     Color32::from_rgb(0x1F, 0x77, 0xB4),
     Color32::from_rgb(0xFF, 0x7F, 0x0E),
@@ -54,7 +56,7 @@ pub struct State {
     pub control_percentile: f64,
     pub cycle: Option<(String, CycleResult)>,
     pub prolif: Option<(String, ProliferationResult)>,
-    pub apop: Option<(String, ApoptosisResult, Vec<(f64, f64)>)>,
+    pub apop: Option<(String, ApoptosisResult, std::sync::Arc<Vec<(f64, f64)>>)>,
     /// What the cell-cycle result was computed on (sample, population, DNA channel). The panel's choices can change
     /// after a run; anything that reuses the result (gates) must use these, not the current choices.
     pub cycle_src: Option<Source>,
@@ -79,7 +81,7 @@ pub struct State {
 pub(super) enum Kept {
     Cycle((String, CycleResult), Option<Source>),
     Prolif((String, ProliferationResult)),
-    Apop((String, ApoptosisResult, Vec<(f64, f64)>), Option<Source>),
+    Apop((String, ApoptosisResult, std::sync::Arc<Vec<(f64, f64)>>), Option<Source>),
 }
 
 /// The sample, population path and channels a result was computed on.
@@ -157,7 +159,7 @@ impl App {
             return;
         }
         let chans = self.session.sample(self.ana.sample).channels.clone();
-        let fluor: Vec<String> = chans.iter().filter(|c| !c.starts_with("FSC") && !c.starts_with("SSC") && c.as_str() != "Time" && !c.ends_with("-W") && !c.ends_with("-H")).cloned().collect();
+        let fluor: Vec<String> = chans.iter().filter(|c| !sf_core::paramclass::is_scatter(c) && c.as_str() != "Time" && !c.ends_with("-W") && !c.ends_with("-H")).cloned().collect();
         let fix = |cur: &mut String, hints: &[&str], fallback: Option<&String>| {
             if cur.is_empty() || !chans.contains(cur) {
                 *cur = guess_channel(&chans, hints).or_else(|| fallback.cloned()).unwrap_or_default();
@@ -369,10 +371,9 @@ impl App {
                 }
                 None => apoptosis(&a, &p, self.ana.cofactor)?,
             };
-            // an even stride through the finite events, at most 5000 points, for the picture
+            // every event with both values, as the graphs draw every event
             let pts: Vec<(f64, f64)> = a.iter().zip(&p).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (*x, *y)).collect();
-            let step = (pts.len() / 5000).max(1);
-            Ok((r, pts.into_iter().step_by(step).collect::<Vec<_>>()))
+            Ok((r, std::sync::Arc::new(pts)))
         });
         match res {
             Ok((r, pts)) => {
@@ -404,6 +405,13 @@ impl App {
                 self.ana.apop = Some((label, r, pts));
             }
             Err(e) => self.fail(e),
+        }
+    }
+
+    /// A threshold was dragged on the apoptosis plot: count every event again.
+    pub(super) fn apoptosis_dragged(&mut self, ctx: &egui::Context) {
+        if let Some((a, v)) = ctx.data_mut(|d| d.remove_temp::<(f64, f64)>(egui::Id::new(DRAGGED))) {
+            self.apoptosis_set_thresholds(a, v);
         }
     }
 
@@ -706,6 +714,7 @@ impl App {
                 si = first;
             }
         }
+        let mut out = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Gating").strong());
             super::theme::combo(("ana_live_sample", kind as u8)).width(320.0).selected_text(self.session.samples()[si].name.clone()).show_ui(ui, |ui| {
@@ -716,6 +725,7 @@ impl App {
                 }
             });
             ui.label(RichText::new("drag the gates; the numbers follow").size(11.0).color(theme::muted()));
+            out = super::icons::button(ui, super::icons::Icon::Detach, 22.0, false, "Open this graph in a window of its own").clicked();
         });
         self.ana.shown = Some(si);
         let id = match self.ana_live_window(kind, si) {
@@ -725,9 +735,20 @@ impl App {
                 return;
             }
         };
-        let width = ui.available_width().min(760.0).max(320.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 470.0), Sense::hover());
-        ui.painter().rect_filled(rect, 5.0, theme::panel_2());
+        if out {
+            self.ws.detached.insert(id);
+        }
+        if self.ws.detached.contains(&id) {
+            ui.horizontal(|ui| {
+                theme::caption(ui, "This graph is in a window of its own.");
+                if ui.small_button("Put it back").clicked() {
+                    self.ws.detached.remove(&id);
+                }
+            });
+            return;
+        }
+        let key = ["live cycle", "live proliferation", "live apoptosis"][kind as usize];
+        let rect = plot_panel::room(ui, key, egui::vec2(480.0, 470.0));
         // a press on the graph makes it the active graph, so Delete, Ctrl+Z and the arrow keys act on it
         if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) {
             self.ws.tab = super::workstation::Tab::Graph(id);
@@ -736,18 +757,7 @@ impl App {
         gui.set_clip_rect(rect.intersect(ui.clip_rect()));
         let ctx = ui.ctx().clone();
         self.graph_view(&mut gui, &ctx, id, false);
-        // this sample's numbers, read from its gates as they are now
-        if let Some((_, row)) = self.ana_gate_table(kind).into_iter().find(|(i, _)| *i == si) {
-            ui.add_space(6.0);
-            let colours = [G1, S_PHASE, G2, Color32::from_rgb(0x9B, 0x59, 0xB6)];
-            ui.horizontal(|ui| {
-                for (k, (name, v)) in Self::ana_gate_names(kind).iter().zip(row).enumerate() {
-                    if let Some(v) = v {
-                        phase_card(ui, name, v, colours[k % colours.len()], None);
-                    }
-                }
-            });
-        }
+        plot_panel::grips(ui, key, rect);
     }
 
     /// Show sample `i` in the Workstation on the axes the analysis' gates were made on.
@@ -926,45 +936,29 @@ impl App {
 
     pub(super) fn cell_cycle_screen(&mut self, ui: &mut egui::Ui) {
         self.ana_frame(ui, Kind::Cycle, |app, ui| {
-            let Some((label, r)) = app.ana.cycle.as_ref() else {
+            let channel = app.ana_result_source(Kind::Cycle).channels.first().map(|c| app.session.channel_label(c)).unwrap_or_default();
+            let Some((label, r)) = app.ana.cycle.clone() else {
                 ui.label(RichText::new("Pick the DNA channel and press Run.").color(theme::muted()));
                 return;
             };
-            ui.label(RichText::new(format!("{label} · {} events fitted", r.n)).strong());
-            let rect = plot_area(ui, 300.0);
-            let (x, hist) = (&r.x, &r.hist);
-            let ymax = hist.iter().cloned().fold(1.0, f64::max) * 1.08;
-            let frame = Frame::new(rect, x.first().copied().unwrap_or(0.0), x.last().copied().unwrap_or(1.0), 0.0, ymax);
-            frame.draw_axes(ui);
-            frame.bars(ui, x, hist, Color32::from_rgba_unmultiplied(0x60, 0x80, 0xA0, 150));
-            frame.line(ui, x, &r.g1, G1, 1.6);
-            frame.line(ui, x, &r.s, S_PHASE, 1.6);
-            frame.line(ui, x, &r.g2, G2, 1.6);
-            if r.debris_pct.is_some() {
-                frame.line(ui, x, &r.debris, egui::Color32::GRAY, 1.2);
-            }
-            frame.line(ui, x, &r.total, FIT, 1.8);
-            for b in [r.boundaries[1], r.boundaries[2]] {
-                frame.vline(ui, b, Color32::from_gray(150), "");
-            }
-            // each phase named inside its own part, so that a narrow S never runs into the next name
-            let (left, right) = (frame.x0, frame.x1);
-            for (a, b, name) in [(left, r.boundaries[1], "G0/G1"), (r.boundaries[1], r.boundaries[2], "S"), (r.boundaries[2], right, "G2/M")] {
-                let mid = frame.to_screen(((a.max(left) + b.min(right)) / 2.0).clamp(left, right), ymax);
-                let g = ui.painter().layout_no_wrap(name.to_string(), FontId::proportional(11.0), theme::plot_ink());
-                // the numbers under the plot name the phases too, so a part too narrow for its name goes without
-                if frame.to_screen(b.min(right), 0.0).x - frame.to_screen(a.max(left), 0.0).x > g.size().x + 6.0 {
-                    ui.painter().galley(mid + egui::vec2(-g.size().x / 2.0, 3.0), g, theme::plot_ink());
-                }
-            }
+            let shown = r.clone();
+            plot_panel::show(ui, "cell cycle", &format!("{label} · {} events fitted", r.n), [520.0, 400.0], move |ui, rect| draw_cycle(ui, rect, &shown, &channel));
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                phase_card(ui, "G0/G1", r.g1_pct, G1, Some(r.cv_g1));
-                phase_card(ui, "S", r.s_pct, S_PHASE, None);
-                phase_card(ui, "G2/M", r.g2_pct, G2, Some(r.cv_g2));
+            egui::Grid::new("cycle_tbl").num_columns(4).spacing([24.0, 4.0]).show(ui, |ui| {
+                for h in ["Phase", "% of cells", "Peak", "CV %"] {
+                    ui.label(RichText::new(h).color(theme::muted()));
+                }
+                ui.end_row();
+                for (name, pct, peak) in [("G0/G1", r.g1_pct, Some((r.mu_g1, r.cv_g1))), ("S", r.s_pct, None), ("G2/M", r.g2_pct, Some((r.mu_g2, r.cv_g2)))] {
+                    ui.label(name);
+                    ui.label(format!("{pct:.1}"));
+                    ui.label(peak.map(|p| format!("{:.0}", p.0)).unwrap_or_default());
+                    ui.label(peak.map(|p| format!("{:.1}", p.1)).unwrap_or_default());
+                    ui.end_row();
+                }
             });
-            ui.add_space(6.0);
-            ui.label(format!("G0/G1 peak {:.0} · G2/M peak {:.0} (ratio {:.2}) · R² {:.4} · RMSE {:.2}{}", r.mu_g1, r.mu_g2, r.ratio, r.r2, r.rmse, r.debris_pct.map(|d| format!(" · debris {d:.1} % of events, left out")).unwrap_or_default()));
+            ui.add_space(4.0);
+            ui.label(format!("G2/G1 ratio {:.2} · R² {:.4} · RMSE {:.2}{}", r.ratio, r.r2, r.rmse, r.debris_pct.map(|d| format!(" · debris {d:.1} % of events, left out")).unwrap_or_default()));
             if r.r2 < 0.8 {
                 ui.label(RichText::new(format!("Poor fit (R² {:.2}). This histogram does not look like a DNA-content distribution with a G0/G1 and a G2/M peak, so the phase percentages are not reliable. Check the channel, gate single cells first, or place the G0/G1 peak by hand.", r.r2)).color(theme::warn()));
             }
@@ -978,28 +972,24 @@ impl App {
 
     pub(super) fn proliferation_screen(&mut self, ui: &mut egui::Ui) {
         self.ana_frame(ui, Kind::Prolif, |app, ui| {
-            let Some((label, r)) = app.ana.prolif.as_ref() else {
+            let channel = app.ana_result_source(Kind::Prolif).channels.first().map(|c| app.session.channel_label(c)).unwrap_or_default();
+            let Some((label, r)) = app.ana.prolif.clone() else {
                 ui.label(RichText::new("Pick the dye channel and press Run.").color(theme::muted()));
                 return;
             };
-            ui.label(RichText::new(format!("{label} · {} events fitted", r.n)).strong());
-            let rect = plot_area(ui, 300.0);
-            let ymax = r.hist.iter().cloned().fold(1.0, f64::max) * 1.08;
-            let frame = Frame::new(rect, r.x.first().copied().unwrap_or(0.0), r.x.last().copied().unwrap_or(1.0), 0.0, ymax);
-            frame.draw_axes(ui);
-            frame.bars(ui, &r.x, &r.hist, Color32::from_rgba_unmultiplied(0x60, 0x80, 0xA0, 150));
-            frame.line(ui, &r.x, &r.total, FIT, 1.2);
-            for (k, c) in r.curves.iter().enumerate() {
-                frame.line(ui, &r.x, c, GEN[k % GEN.len()], 1.5);
-            }
-            ui.label(RichText::new("log10 of the dye signal; generation 0 (undivided) is the brightest peak on the right.").size(11.0).color(theme::muted()));
+            let shown = r.clone();
+            plot_panel::show(ui, "proliferation", &format!("{label} · {} events fitted", r.n), [520.0, 400.0], move |ui, rect| draw_generations(ui, rect, &shown, &channel));
+            theme::caption(ui, "Generation 0 (undivided) is the brightest peak, on the right.");
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                big_number(ui, "Division index", format!("{:.2}", r.di));
-                big_number(ui, "Proliferation index", format!("{:.2}", r.pi));
-                big_number(ui, "% divided", format!("{:.1}", r.pct_divided));
-                big_number(ui, "Expansion index", format!("{:.2}", r.ei));
-                big_number(ui, "Replication index", format!("{:.2}", r.ri));
+            egui::Grid::new("index_tbl").num_columns(5).spacing([24.0, 4.0]).show(ui, |ui| {
+                for h in ["Division index", "Proliferation index", "% divided", "Expansion index", "Replication index"] {
+                    ui.label(RichText::new(h).color(theme::muted()));
+                }
+                ui.end_row();
+                for v in [format!("{:.2}", r.di), format!("{:.2}", r.pi), format!("{:.1}", r.pct_divided), format!("{:.2}", r.ei), format!("{:.2}", r.ri)] {
+                    ui.label(v);
+                }
+                ui.end_row();
             });
             ui.add_space(8.0);
             egui::Grid::new("gen_tbl").num_columns(3).spacing([24.0, 4.0]).show(ui, |ui| {
@@ -1032,105 +1022,25 @@ impl App {
             let cof = app.ana.cofactor;
             let src = app.ana_result_source(Kind::Apoptosis);
             let (a_ch, p_ch) = (src.channels[0].clone(), src.channels[1].clone());
-            let Some((label, r, pts)) = app.ana.apop.as_ref() else {
+            let Some((label, r, pts)) = app.ana.apop.clone() else {
                 ui.label(RichText::new("Pick the two channels and press Run.").color(theme::muted()));
                 return;
             };
-            ui.label(RichText::new(format!("{label} · {} events", r.n)).strong());
             if have_gates {
+                ui.label(RichText::new(format!("{label} · {} events", r.n)).strong());
                 ui.label(RichText::new(format!("The fit put the thresholds at {a_ch} {:.1} and {p_ch} {:.1} ({} · {}). The gates started there; the graph and the numbers show them as they are now.", r.annexin_threshold, r.pi_threshold, r.annexin_basis.label(), r.pi_basis.label())).size(11.0).color(theme::muted()));
                 app.ana_gates_ui(ui, Kind::Apoptosis);
                 return;
             }
-            let rect = plot_area(ui, 380.0);
-            let tf = |v: f64| if cof > 0.0 { (v / cof).asinh() } else { v };
-            let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-            for (x, y) in pts {
-                let (a, b) = (tf(*x), tf(*y));
-                x0 = x0.min(a);
-                x1 = x1.max(a);
-                y0 = y0.min(b);
-                y1 = y1.max(b);
-            }
-            let mut frame = Frame::new(rect, x0, x1.max(x0 + 1e-9), y0, y1.max(y0 + 1e-9));
-            frame.cofactor = cof.max(0.0);
-            frame.titles = Some((app.session.channel_label(&a_ch), app.session.channel_label(&p_ch)));
-            frame.draw_axes(ui);
-            let (mut tx, mut ty) = (tf(r.annexin_threshold), tf(r.pi_threshold));
-            // the two threshold lines can be dragged; percentages are recomputed on all events on release
-            let resp = ui.interact(frame.rect, ui.id().with("apop_drag"), egui::Sense::drag());
-            let drag_id = ui.id().with("apop_which");
-            if resp.drag_started() {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    let (sx, sy) = (frame.to_screen(tx, ty).x, frame.to_screen(tx, ty).y);
-                    let which = if (p.x - sx).abs() <= 7.0 { Some(true) } else if (p.y - sy).abs() <= 7.0 { Some(false) } else { None };
-                    ui.data_mut(|d| d.insert_temp(drag_id, which));
-                }
-            }
-            let which: Option<bool> = ui.data(|d| d.get_temp(drag_id)).flatten();
-            let mut released = None;
-            if let (Some(on_x), Some(p)) = (which, resp.interact_pointer_pos()) {
-                let (dx, dy) = frame.to_data(p);
-                if on_x {
-                    tx = dx;
-                } else {
-                    ty = dy;
-                }
-                if resp.drag_stopped() {
-                    released = Some((tx, ty));
-                    ui.data_mut(|d| d.insert_temp::<Option<bool>>(drag_id, None));
-                }
-            }
-            if let Some(h) = resp.hover_pos() {
-                let s = frame.to_screen(tx, ty);
-                if (h.x - s.x).abs() <= 7.0 {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                } else if (h.y - s.y).abs() <= 7.0 {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                }
-            }
-            let painter = ui.painter_at(rect);
-            let inv = |t: f64| if cof > 0.0 { cof * t.sinh() } else { t };
-            let (ra, rp) = (inv(tx), inv(ty));
-            for (x, y) in pts {
-                let (a, b) = (*x >= ra, *y >= rp);
-                let c = match (a, b) {
-                    (false, false) => Color32::from_rgba_unmultiplied(0x4C, 0xAF, 0x50, 110),
-                    (true, false) => Color32::from_rgba_unmultiplied(0xF5, 0xA6, 0x23, 110),
-                    (true, true) => Color32::from_rgba_unmultiplied(0xE0, 0x55, 0x55, 110),
-                    (false, true) => Color32::from_rgba_unmultiplied(0x9B, 0x59, 0xB6, 110),
-                };
-                painter.circle_filled(frame.to_screen(tf(*x), tf(*y)), 1.3, c);
-            }
-            frame.vline(ui, tx, theme::plot_ink(), "");
-            frame.hline(ui, ty, theme::plot_ink());
             let q = r.quadrants;
-            for (txt, fx, fy) in [("Necrotic", 0.12, 0.08), ("Late apoptotic", 0.88, 0.08), ("Live", 0.12, 0.88), ("Early apoptotic", 0.88, 0.88)] {
-                let pct = match txt {
-                    "Necrotic" => q.necrotic,
-                    "Late apoptotic" => q.late,
-                    "Live" => q.live,
-                    _ => q.early,
-                };
-                painter.text(Pos2::new(rect.left() + fx * rect.width(), rect.top() + fy * rect.height()), Align2::CENTER_CENTER, format!("{txt}\n{pct:.1}%"), FontId::proportional(12.0), theme::plot_ink());
-            }
-            ui.label(RichText::new(format!("x: {a_ch}   y: {p_ch}   (arcsinh display, ticks in data values; {})", super::banner::subsample_text(pts.len(), r.n).unwrap_or_else(|| format!("all {} events drawn", pts.len())))).size(11.0).color(theme::muted()));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                phase_card(ui, "Live", q.live, G1, None);
-                phase_card(ui, "Early apoptotic", q.early, S_PHASE, None);
-                phase_card(ui, "Late apoptotic", q.late, G2, None);
-                phase_card(ui, "Necrotic", q.necrotic, Color32::from_rgb(0x9B, 0x59, 0xB6), None);
-            });
+            let shown = Quadrants { pts, thresholds: (r.annexin_threshold, r.pi_threshold), shares: [q.live, q.early, q.late, q.necrotic], cofactor: cof.max(0.0), titles: (app.session.channel_label(&a_ch), app.session.channel_label(&p_ch)) };
+            plot_panel::show(ui, "apoptosis", &format!("{label} · {} events", r.n), [480.0, 470.0], move |ui, rect| draw_quadrants(ui, rect, &shown));
+            theme::caption(ui, "Drag the two lines to move the thresholds.");
             ui.add_space(6.0);
             ui.label(format!("Thresholds (raw units): {a_ch} {:.1} · {p_ch} {:.1}", r.annexin_threshold, r.pi_threshold));
             ui.label(RichText::new(format!("{a_ch}: {} · {p_ch}: {}", r.annexin_basis.label(), r.pi_basis.label())).size(11.0).color(theme::muted()));
             if r.annexin_basis.is_doubtful() || r.pi_basis.is_doubtful() {
                 ui.label(RichText::new("At least one threshold is an automatic guess with weak support (the populations overlap, or there is only one). The percentages on that axis are not reliable: choose a negative control under 'Thresholds from', or move the gates by hand after making them.").color(theme::warn()));
-            }
-            if let Some((nx, ny)) = released {
-                app.apoptosis_set_thresholds(inv(nx), inv(ny));
-                return;
             }
             if ui.button("Copy results").clicked() {
                 let t = format!("sample\t{label}\nlive %\t{:.2}\nearly apoptotic %\t{:.2}\nlate apoptotic %\t{:.2}\nnecrotic %\t{:.2}\nannexin threshold\t{:.4}\t{}\nviability threshold\t{:.4}\t{}\nevents\t{}\n", q.live, q.early, q.late, q.necrotic, r.annexin_threshold, r.annexin_basis.label(), r.pi_threshold, r.pi_basis.label(), r.n);
@@ -1141,141 +1051,138 @@ impl App {
     }
 }
 
-fn big_number(ui: &mut egui::Ui, label: &str, value: String) {
-    egui::Frame::none().fill(theme::panel_2()).rounding(8.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(label).size(11.0).color(theme::muted()));
-            ui.label(RichText::new(value).strong().size(22.0));
-        });
-    });
+/// The DNA histogram, the fitted phases and their sum, with the phases named as gates are.
+fn draw_cycle(ui: &mut egui::Ui, rect: Rect, r: &CycleResult, channel: &str) {
+    let top = r.hist.iter().chain(&r.total).cloned().fold(1.0, f64::max) * 1.22;
+    let half = r.x.get(1).map_or(0.0, |b| (b - r.x[0]) / 2.0);
+    let f = Frame::new(rect, (r.x.first().copied().unwrap_or(0.0) - half).min(0.0), r.x.last().copied().unwrap_or(1.0) + half, 0.0, top).titled(channel, "Count");
+    f.draw_axes(ui);
+    f.histogram(ui, &r.x, &r.hist);
+    f.line(ui, &r.x, &r.g1, G1, 1.4);
+    f.line(ui, &r.x, &r.s, S_PHASE, 1.4);
+    f.line(ui, &r.x, &r.g2, G2, 1.4);
+    if r.debris_pct.is_some() {
+        f.line(ui, &r.x, &r.debris, INK_SOFT, 1.2);
+    }
+    f.line(ui, &r.x, &r.total, FIT, 1.4);
+    let [_, a, b, _] = r.boundaries;
+    f.vline(ui, a, INK_SOFT, "");
+    f.vline(ui, b, INK_SOFT, "");
+    // a phase is as wide as its peak on the far side, so its name stands over it and not over the empty end
+    let (g1_from, g2_to) = ((2.0 * r.mu_g1 - a).max(f.x0), (2.0 * r.mu_g2 - b).min(f.x1));
+    let (wide, px) = (f.x1 - f.x0, f.rect.width().max(1.0) as f64);
+    let least = 56.0 * wide / px;
+    f.part(ui, g1_from.min(a - least), a, "G0/G1", r.g1_pct);
+    f.part(ui, a, b, "S", r.s_pct);
+    f.part(ui, b, g2_to.max(b + least), "G2/M", r.g2_pct);
 }
 
-fn phase_card(ui: &mut egui::Ui, name: &str, pct: f64, colour: Color32, cv: Option<f64>) {
-    egui::Frame::none().fill(theme::panel_2()).rounding(8.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(format!("● {name}")).size(12.0).color(colour));
-            ui.label(RichText::new(format!("{pct:.1}%")).strong().size(22.0));
-            if let Some(cv) = cv {
-                ui.label(RichText::new(format!("CV {cv:.1}%")).size(11.0).color(theme::muted()));
-            }
-        });
-    });
-}
-
-pub(super) fn plot_area(ui: &mut egui::Ui, height: f32) -> Rect {
-    let w = ui.available_width().min(1400.0);
-    // Copy / Save above the plot (outside it, so they are never part of the picture)
-    let mut asked: Option<super::CaptureDest> = None;
-    ui.allocate_ui_with_layout(egui::vec2(w, 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if ui.small_button("Save PNG…").on_hover_text("Save this plot as a PNG, as shown on screen").clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name("plot.png").save_file() {
-                asked = Some(super::CaptureDest::File(p));
-            }
-        }
-        if ui.small_button("Copy image").on_hover_text("Copy this plot to the clipboard, as shown on screen").clicked() {
-            asked = Some(super::CaptureDest::Clipboard);
-        }
-    });
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, height), Sense::hover());
-    ui.painter().rect_filled(rect, 6.0, theme::input());
-    if let Some(dest) = asked {
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(super::PLOT_CAPTURE), std::sync::Arc::new(std::sync::Mutex::new(Some((rect, dest))))));
+/// The dye histogram with one curve per generation, numbered at its peak.
+fn draw_generations(ui: &mut egui::Ui, rect: Rect, r: &ProliferationResult, channel: &str) {
+    let top = r.hist.iter().chain(&r.total).cloned().fold(1.0, f64::max) * 1.12;
+    let mut f = Frame::new(rect, r.x.first().copied().unwrap_or(0.0), r.x.last().copied().unwrap_or(1.0), 0.0, top).titled(channel, "Count");
+    f.x = Along::Log10;
+    f.draw_axes(ui);
+    f.histogram(ui, &r.x, &r.hist);
+    f.line(ui, &r.x, &r.total, FIT, 1.4);
+    for (k, c) in r.curves.iter().enumerate() {
+        f.line(ui, &r.x, c, GEN[k % GEN.len()], 1.4);
     }
-    rect
-}
-
-/// Data-to-screen mapping for one plot, with a margin for the axis labels.
-pub(super) struct Frame {
-    pub(super) rect: Rect,
-    pub(super) x0: f64,
-    pub(super) x1: f64,
-    pub(super) y0: f64,
-    pub(super) y1: f64,
-    pub(super) x_ticks: bool,
-    /// The arcsinh cofactor the axes are drawn in (0 = linear): tick labels then show data values, not arcsinh
-    /// numbers (FR-19).
-    pub(super) cofactor: f64,
-    /// Axis titles (x, y), drawn under the x axis and beside the y axis.
-    pub(super) titles: Option<(String, String)>,
-}
-
-impl Frame {
-    pub(super) fn new(outer: Rect, x0: f64, x1: f64, y0: f64, y1: f64) -> Frame {
-        Frame { rect: Rect::from_min_max(Pos2::new(outer.left() + 46.0, outer.top() + 10.0), Pos2::new(outer.right() - 12.0, outer.bottom() - 24.0)), x0, x1, y0, y1, x_ticks: true, cofactor: 0.0, titles: None }
-    }
-    /// The data position of a screen point (the inverse of [`Frame::to_screen`]).
-    pub(super) fn to_data(&self, p: Pos2) -> (f64, f64) {
-        let fx = ((p.x - self.rect.left()) / self.rect.width()) as f64;
-        let fy = ((self.rect.bottom() - p.y) / self.rect.height()) as f64;
-        (self.x0 + fx * (self.x1 - self.x0), self.y0 + fy * (self.y1 - self.y0))
-    }
-
-    pub(super) fn to_screen(&self, x: f64, y: f64) -> Pos2 {
-        let fx = ((x - self.x0) / (self.x1 - self.x0)) as f32;
-        let fy = ((y - self.y0) / (self.y1 - self.y0)) as f32;
-        Pos2::new(self.rect.left() + fx * self.rect.width(), self.rect.bottom() - fy * self.rect.height())
-    }
-    pub(super) fn draw_axes(&self, ui: &egui::Ui) {
-        let p = ui.painter();
-        let grid = Stroke::new(1.0_f32, theme::plot_grid());
-        // ticks in data values: on an arcsinh axis, the value each grid line stands for
-        let value = |t: f64| if self.cofactor > 0.0 { self.cofactor * t.sinh() } else { t };
-        for k in 0..=4 {
-            let f = k as f32 / 4.0;
-            let (y, x) = (self.rect.bottom() - f * self.rect.height(), self.rect.left() + f * self.rect.width());
-            p.line_segment([Pos2::new(self.rect.left(), y), Pos2::new(self.rect.right(), y)], grid);
-            p.text(Pos2::new(self.rect.left() - 4.0, y), Align2::RIGHT_CENTER, short(value(self.y0 + (self.y1 - self.y0) * f as f64)), FontId::proportional(10.0), theme::muted());
-            if self.x_ticks {
-                p.text(Pos2::new(x, self.rect.bottom() + 3.0), Align2::CENTER_TOP, short(value(self.x0 + (self.x1 - self.x0) * f as f64)), FontId::proportional(10.0), theme::muted());
-            }
+    let p = ui.painter_at(f.rect);
+    for (k, c) in r.curves.iter().enumerate() {
+        let Some((i, h)) = c.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
+        if h > top * 0.02 {
+            // above the bars as well as the curve
+            let near = i.saturating_sub(4)..(i + 5).min(r.hist.len());
+            let h = r.hist[near].iter().cloned().fold(h, f64::max);
+            p.text(f.to_screen(r.x[i], h) - egui::vec2(0.0, 2.0), Align2::CENTER_BOTTOM, k.to_string(), FontId::proportional(12.0), INK);
         }
-        p.rect_stroke(self.rect, 0.0, Stroke::new(1.0_f32, theme::plot_axis()));
-        if let Some((xt, yt)) = &self.titles {
-            // inside the frame's corners: below the axis the tick labels take all the room there is
-            p.text(Pos2::new(self.rect.right() - 4.0, self.rect.bottom() - 3.0), Align2::RIGHT_BOTTOM, xt, FontId::proportional(11.0), theme::plot_ink());
-            p.text(Pos2::new(self.rect.left() + 4.0, self.rect.top() + 2.0), Align2::LEFT_TOP, yt, FontId::proportional(11.0), theme::plot_ink());
-        }
-    }
-    pub(super) fn bars(&self, ui: &egui::Ui, x: &[f64], y: &[f64], colour: Color32) {
-        let p = ui.painter_at(self.rect);
-        let w = ((self.rect.width() / x.len() as f32) - 0.5).max(1.0);
-        for (xv, yv) in x.iter().zip(y) {
-            let top = self.to_screen(*xv, *yv);
-            let base = self.to_screen(*xv, self.y0);
-            p.rect_filled(Rect::from_min_max(Pos2::new(top.x - w / 2.0, top.y), Pos2::new(top.x + w / 2.0, base.y)), 0.0, colour);
-        }
-    }
-    pub(super) fn line(&self, ui: &egui::Ui, x: &[f64], y: &[f64], colour: Color32, width: f32) {
-        let pts: Vec<Pos2> = x.iter().zip(y).map(|(a, b)| self.to_screen(*a, *b)).collect();
-        ui.painter_at(self.rect).add(Shape::line(pts, Stroke::new(width, colour)));
-    }
-    pub(super) fn vline(&self, ui: &egui::Ui, x: f64, colour: Color32, label: &str) {
-        if x < self.x0 || x > self.x1 {
-            return;
-        }
-        let (a, b) = (self.to_screen(x, self.y0), self.to_screen(x, self.y1));
-        let p = ui.painter_at(self.rect);
-        p.line_segment([a, b], Stroke::new(1.0_f32, colour));
-        if !label.is_empty() {
-            p.text(Pos2::new(a.x + 3.0, self.rect.top() + 2.0), Align2::LEFT_TOP, label, FontId::proportional(10.0), colour);
-        }
-    }
-    pub(super) fn hline(&self, ui: &egui::Ui, y: f64, colour: Color32) {
-        if y < self.y0 || y > self.y1 {
-            return;
-        }
-        let (a, b) = (self.to_screen(self.x0, y), self.to_screen(self.x1, y));
-        ui.painter_at(self.rect).line_segment([a, b], Stroke::new(1.0_f32, colour));
     }
 }
 
-fn short(v: f64) -> String {
-    if v.abs() >= 10_000.0 {
-        format!("{:.0}k", v / 1000.0)
-    } else if v.abs() >= 100.0 {
-        format!("{v:.0}")
-    } else {
-        format!("{v:.1}")
+struct Quadrants {
+    pts: std::sync::Arc<Vec<(f64, f64)>>,
+    thresholds: (f64, f64),
+    /// Live, early apoptotic, late apoptotic, necrotic, in percent.
+    shares: [f64; 4],
+    cofactor: f64,
+    titles: (String, String),
+}
+
+/// Where the apoptosis plot leaves the thresholds a drag ended at, in data values (the plot may be in another window).
+const DRAGGED: &str = "apoptosis thresholds dragged";
+
+/// The cells in the graphs' pseudocolour, and the two thresholds, which can be dragged.
+fn draw_quadrants(ui: &mut egui::Ui, rect: Rect, q: &Quadrants) {
+    use crate::density::{bin, render_kind, PlotKind, PlotStyle, Range};
+    let cof = q.cofactor;
+    let tf = |v: f64| if cof > 0.0 { (v / cof).asinh() } else { v };
+    let inv = |t: f64| if cof > 0.0 { cof * t.sinh() } else { t };
+    let ends = |v: &mut dyn Iterator<Item = f64>| v.filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+    let (mut tx, mut ty) = (tf(q.thresholds.0), tf(q.thresholds.1));
+    let (x0, x1) = ends(&mut q.pts.iter().map(|p| tf(p.0)).chain([tx]));
+    let (y0, y1) = ends(&mut q.pts.iter().map(|p| tf(p.1)).chain([ty]));
+    let (px, py) = (((x1 - x0) * 0.04).max(1e-6), ((y1 - y0) * 0.04).max(1e-6));
+    let mut f = Frame::new(rect, x0 - px, x1 + px, y0 - py, y1 + py).titled(q.titles.0.clone(), q.titles.1.clone());
+    (f.x, f.y) = (Along::Arcsinh(cof), Along::Arcsinh(cof));
+    f.draw_axes(ui);
+
+    // the picture is made once for each result and size
+    let grid = (((f.rect.width() / 2.0) as usize / 16 * 16).clamp(128, 512), ((f.rect.height() / 2.0) as usize / 16 * 16).clamp(128, 512));
+    let bits = |v: f64| v.to_bits();
+    let key = super::graph::hash_of((q.pts.len(), q.pts.first().map(|p| (bits(p.0), bits(p.1))), q.pts.last().map(|p| (bits(p.0), bits(p.1))), [f.x0, f.x1, f.y0, f.y1].map(bits), grid));
+    let slot = egui::Id::new("apoptosis picture");
+    let have: Option<(u64, egui::TextureHandle)> = ui.data(|d| d.get_temp(slot));
+    let tex = match have.filter(|h| h.0 == key) {
+        Some((_, t)) => t,
+        None => {
+            let g = bin(q.pts.iter().map(|p| (tf(p.0), tf(p.1))), Range { x0: f.x0, x1: f.x1, y0: f.y0, y1: f.y1 }, grid.0, grid.1);
+            let pixels = render_kind(&g, PlotKind::Pseudocolor, &PlotStyle::default()).into_iter().map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect();
+            let t = ui.ctx().load_texture("apoptosis", egui::ColorImage { size: [grid.0, grid.1], pixels }, egui::TextureOptions::NEAREST);
+            ui.data_mut(|d| d.insert_temp(slot, (key, t.clone())));
+            t
+        }
+    };
+    ui.painter_at(f.rect).image(tex.id(), f.rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+
+    let resp = ui.interact(f.rect, egui::Id::new("apoptosis thresholds"), egui::Sense::drag());
+    let (which_id, at) = (egui::Id::new("apoptosis threshold held"), f.to_screen(tx, ty));
+    let near = |p: Pos2| if (p.x - at.x).abs() <= 7.0 { Some(true) } else if (p.y - at.y).abs() <= 7.0 { Some(false) } else { None };
+    if resp.drag_started() {
+        // where the button went down, not where the pointer is once it counts as a drag
+        let from = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+        ui.data_mut(|d| d.insert_temp::<Option<bool>>(which_id, from.and_then(near)));
+    }
+    let held: Option<bool> = ui.data(|d| d.get_temp::<Option<bool>>(which_id)).flatten();
+    if let (Some(on_x), Some(p)) = (held, resp.interact_pointer_pos()) {
+        let (dx, dy) = f.to_data(p.clamp(f.rect.min, f.rect.max));
+        *(if on_x { &mut tx } else { &mut ty }) = if on_x { dx } else { dy };
+        if resp.drag_stopped() {
+            ui.data_mut(|d| {
+                d.insert_temp(egui::Id::new(DRAGGED), (inv(tx), inv(ty)));
+                d.insert_temp::<Option<bool>>(which_id, None);
+            });
+        }
+    }
+    match held.or_else(|| resp.hover_pos().and_then(near)) {
+        Some(true) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+        Some(false) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical),
+        None => {}
+    }
+    f.vline(ui, tx, INK, "");
+    f.hline(ui, ty, INK);
+    let p = ui.painter_at(f.rect);
+    let r = f.rect.shrink(6.0);
+    for (name, pct, at, align) in [
+        ("Live", q.shares[0], r.left_bottom(), Align2::LEFT_BOTTOM),
+        ("Early apoptotic", q.shares[1], r.right_bottom(), Align2::RIGHT_BOTTOM),
+        ("Late apoptotic", q.shares[2], r.right_top(), Align2::RIGHT_TOP),
+        ("Necrotic", q.shares[3], r.left_top() + egui::vec2(0.0, 14.0), Align2::LEFT_TOP),
+    ] {
+        let g = p.layout_no_wrap(format!("{name}\n{pct:.1}%"), FontId::proportional(12.0), INK);
+        let at = align.anchor_size(at, g.size());
+        p.rect_filled(at.expand(2.0), 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200));
+        p.galley(at.min, g, INK);
     }
 }
 

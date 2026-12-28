@@ -1,10 +1,11 @@
 //! Stats Comparison (groups of samples, one statistic of one population, the right test chosen automatically)
 //! and Kinetic (median signal against time per sample, averaged per group).
 
-use super::analysis_view::{plot_area, Frame, GEN};
+use super::analysis_view::GEN;
+use super::plot_panel::{self, Along, Frame, INK};
 use super::{theme, App};
 use crate::stats_table::{self, Metric};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, RichText};
+use eframe::egui::{self, Color32, FontId, RichText};
 use sf_core::htest::{compare_groups, kinetics, Comparison, KineticInput, KineticSeries};
 use sf_gating::GateTree;
 
@@ -67,7 +68,7 @@ impl App {
             return;
         }
         let chans = self.session.sample(0).channels.clone();
-        let fluor: Vec<String> = chans.iter().filter(|c| !c.starts_with("FSC") && !c.starts_with("SSC") && c.as_str() != "Time" && !c.ends_with("-W") && !c.ends_with("-H")).cloned().collect();
+        let fluor: Vec<String> = chans.iter().filter(|c| !sf_core::paramclass::is_scatter(c) && c.as_str() != "Time" && !c.ends_with("-W") && !c.ends_with("-H")).cloned().collect();
         // A choice is only replaced when it is empty or NO loaded sample has it (files were closed). A channel that
         // sample 0 lacks but the chosen samples have is kept: replacing it silently would measure another channel.
         // Samples that lack the chosen channel are reported as skipped by the run itself.
@@ -144,7 +145,7 @@ impl App {
         let raw: Vec<(String, Vec<f64>)> = order.into_iter().zip(vals).collect();
         match compare_groups(&raw, self.cmp.paired) {
             Ok(c) => {
-                self.status = format!("{}: p = {:.4} ({}).", c.test, c.p, c.stars);
+                self.status = format!("{}: p {} ({}).", c.test, sf_core::htest::p_text(c.p), c.stars);
                 let label = format!("{} · {}", stats_table::pop_label(&path), metric.label());
                 self.cmp.result = Some((label, c));
             }
@@ -330,49 +331,25 @@ impl App {
                     super::glance::ready(ui, "One number per sample, compared between groups with a test", &has, "Compare");
                     return;
                 };
-                ui.label(RichText::new(label).strong());
-                let rect = plot_area(ui, 320.0);
-                let all: Vec<f64> = c.groups.iter().flat_map(|g| g.values.iter().copied()).collect();
-                let (lo, hi) = (all.iter().cloned().fold(f64::INFINITY, f64::min), all.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
-                let pad = ((hi - lo) * 0.1).max(1e-9);
-                let k = c.groups.len();
-                let mut frame = Frame::new(rect, 0.0, k as f64, lo - pad, hi + pad);
-                frame.x_ticks = false;
-                frame.draw_axes(ui);
-                let painter = ui.painter_at(rect);
-                for (gi, g) in c.groups.iter().enumerate() {
-                    let colour = GEN[gi % GEN.len()];
-                    let cx = gi as f64 + 0.5;
-                    for (i, v) in g.values.iter().enumerate() {
-                        let jitter = ((i as f64 * 0.618_033_988_75) % 1.0 - 0.5) * 0.4;
-                        painter.circle_filled(frame.to_screen(cx + jitter, *v), 4.0, colour);
-                    }
-                    let (a, b) = (frame.to_screen(cx - 0.3, g.median), frame.to_screen(cx + 0.3, g.median));
-                    painter.line_segment([a, b], egui::Stroke::new(2.0_f32, theme::plot_ink()));
-                    painter.text(Pos2::new(frame.to_screen(cx, lo - pad).x, rect.bottom() - 2.0), Align2::CENTER_BOTTOM, format!("{} (n={})", g.name, g.n), FontId::proportional(11.0), theme::text());
-                }
+                let groups: Vec<(String, Vec<f64>, f64)> = c.groups.iter().map(|g| (format!("{} (n={})", g.name, g.n), g.values.clone(), g.median)).collect();
+                plot_panel::show(ui, "comparison", label, [(110.0 * groups.len() as f32 + 160.0).clamp(380.0, 900.0), 380.0], move |ui, rect| draw_groups(ui, rect, &groups));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    egui::Frame::none().fill(theme::panel_2()).rounding(8.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&c.test).size(12.0).color(theme::muted()));
-                            ui.label(RichText::new(format!("p = {:.4}   {}", c.p, c.stars)).strong().size(22.0));
-                            ui.label(RichText::new(format!("{} p-value", c.method)).size(11.0).color(theme::muted()));
-                        });
-                    });
-                });
+                ui.label(RichText::new(format!("{}: p {} {} ({} p-value)", c.test, sf_core::htest::p_text(c.p), c.stars, c.method)).strong());
                 if !c.dropped.is_empty() {
                     let d: Vec<String> = c.dropped.iter().map(|(g, n)| format!("{g}: {n}")).collect();
                     ui.label(RichText::new(format!("Left out because the value could not be computed (non-finite or missing population): {}", d.join(", "))).color(theme::warn()));
                 }
                 if !c.posthoc.is_empty() {
                     ui.add_space(6.0);
-                    theme::section(ui, "Dunn post-hoc (Bonferroni)");
+                    theme::section(ui, &format!("Between the groups: {}", c.test.split_once(" + ").map_or("post hoc", |t| t.1)));
                     egui::Grid::new("posthoc").num_columns(3).spacing([24.0, 4.0]).show(ui, |ui| {
                         for p in &c.posthoc {
                             ui.label(&p.pair);
                             ui.label(format!("{:.5}", p.p));
                             ui.label(p.stars);
+                            if let Some((d, ci)) = p.difference {
+                                ui.label(format!("difference {d:.4}{}", ci.map_or(String::new(), |c| format!(" ({:.4} to {:.4})", c.0, c.1)))).on_hover_text("Difference of the means, with the 95% interval that holds for all pairs together");
+                            }
                             ui.end_row();
                         }
                     });
@@ -402,7 +379,7 @@ impl App {
                 }
                 // the comparison as a summary graph for a paper (bar, box, dots, paired lines) with the test on it
                 let groups: Vec<crate::summary_plot::Group> = c.groups.iter().map(|g| crate::summary_plot::Group { name: g.name.clone(), values: g.values.iter().enumerate().map(|(i, v)| (format!("{}", i + 1), *v)).collect() }).collect();
-                let (title, note) = (label.clone(), format!("{}: p = {:.4} {}", c.test, c.p, c.stars));
+                let (title, note) = (label.clone(), format!("{}: p {} {}", c.test, sf_core::htest::p_text(c.p), c.stars));
                 let mut graph = app.cmp.graph.min(GRAPHS.len() - 1);
                 let mut save = false;
                 ui.add_space(6.0);
@@ -486,48 +463,13 @@ impl App {
                     ], "Plot kinetics");
                     return;
                 };
-                ui.label(RichText::new(format!("{} against time", run.channel)).strong());
-                let rect = plot_area(ui, 340.0);
-                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                for s in &run.series {
-                    for ((m, d), _) in s.mfi.iter().zip(&s.sd).zip(&s.times) {
-                        if m.is_finite() {
-                            lo = lo.min(m - d);
-                            hi = hi.max(m + d);
-                        }
-                    }
-                }
-                if !(lo.is_finite() && hi.is_finite()) {
+                let title = format!("{} against time", run.channel);
+                let (channel, series) = (run.channel.clone(), run.series.iter().map(|s| (s.times.clone(), s.mfi.clone(), s.sd.clone())).collect::<Vec<_>>());
+                if !series.iter().any(|s| s.1.iter().any(|m| m.is_finite())) {
                     ui.label("No bin has events.");
                     return;
                 }
-                let pad = ((hi - lo) * 0.08).max(1e-9);
-                let t = &run.series[0].times;
-                let frame = Frame::new(rect, t[0], *t.last().unwrap(), lo - pad, hi + pad);
-                frame.draw_axes(ui);
-                for (gi, s) in run.series.iter().enumerate() {
-                    let colour = GEN[gi % GEN.len()];
-                    let band = Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), 70);
-                    // break the line at empty bins instead of joining across a gap
-                    let mut start = 0;
-                    while start < s.mfi.len() {
-                        if s.mfi[start].is_nan() {
-                            start += 1;
-                            continue;
-                        }
-                        let mut end = start;
-                        while end < s.mfi.len() && !s.mfi[end].is_nan() {
-                            end += 1;
-                        }
-                        let (x, m) = (&s.times[start..end], &s.mfi[start..end]);
-                        let up: Vec<f64> = m.iter().zip(&s.sd[start..end]).map(|(a, b)| a + b).collect();
-                        let dn: Vec<f64> = m.iter().zip(&s.sd[start..end]).map(|(a, b)| a - b).collect();
-                        frame.line(ui, x, &up, band, 1.0);
-                        frame.line(ui, x, &dn, band, 1.0);
-                        frame.line(ui, x, m, colour, 2.0);
-                        start = end;
-                    }
-                }
+                plot_panel::show(ui, "kinetics", &title, [560.0, 380.0], move |ui, rect| draw_kinetics(ui, rect, &channel, &series));
                 ui.add_space(6.0);
                 for (gi, s) in run.series.iter().enumerate() {
                     ui.label(RichText::new(format!("● {}  ({} sample{})", s.group, s.n_samples, if s.n_samples == 1 { "" } else { "s" })).color(GEN[gi % GEN.len()]));
@@ -542,5 +484,64 @@ impl App {
                 ui.label(RichText::new("Gaps are bins with no events; the curve is broken there rather than drawn as zero.").size(11.0).color(theme::muted()));
             },
         );
+    }
+}
+
+/// One value per sample, side by side for each group, with the group's median.
+fn draw_groups(ui: &mut egui::Ui, rect: egui::Rect, groups: &[(String, Vec<f64>, f64)]) {
+    let all = groups.iter().flat_map(|g| g.1.iter().copied()).filter(|v| v.is_finite());
+    let (lo, hi) = all.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+    let pad = ((hi - lo) * 0.1).max(1e-9);
+    let mut f = Frame::new(rect, 0.0, groups.len() as f64, lo - pad, hi + pad);
+    f.x = Along::Bare;
+    f.draw_axes(ui);
+    let p = ui.painter_at(f.rect);
+    for (gi, (name, values, median)) in groups.iter().enumerate() {
+        let cx = gi as f64 + 0.5;
+        for (i, v) in values.iter().enumerate() {
+            let jitter = ((i as f64 * 0.618_033_988_75) % 1.0 - 0.5) * 0.4;
+            p.circle_filled(f.to_screen(cx + jitter, *v), 4.0, GEN[gi % GEN.len()]);
+        }
+        p.line_segment([f.to_screen(cx - 0.3, *median), f.to_screen(cx + 0.3, *median)], egui::Stroke::new(2.0_f32, INK));
+        let room = f.rect.width() / groups.len() as f32 - 6.0;
+        f.x_label(ui, cx, &theme::elide_middle(ui, name, &FontId::proportional(10.5), room));
+    }
+}
+
+/// A channel's median over the run, one line for each group, between its lines at one SD.
+fn draw_kinetics(ui: &mut egui::Ui, rect: egui::Rect, channel: &str, series: &[(Vec<f64>, Vec<f64>, Vec<f64>)]) {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (_, mfi, sd) in series {
+        for (m, d) in mfi.iter().zip(sd).filter(|(m, _)| m.is_finite()) {
+            lo = lo.min(m - d);
+            hi = hi.max(m + d);
+        }
+    }
+    let pad = ((hi - lo) * 0.08).max(1e-9);
+    let t = &series[0].0;
+    let f = Frame::new(rect, t[0], *t.last().unwrap(), lo - pad, hi + pad).titled("Time", channel);
+    f.draw_axes(ui);
+    for (gi, (times, mfi, sd)) in series.iter().enumerate() {
+        let colour = GEN[gi % GEN.len()];
+        let band = Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), 110);
+        // break the line at empty bins instead of joining across a gap
+        let mut start = 0;
+        while start < mfi.len() {
+            if mfi[start].is_nan() {
+                start += 1;
+                continue;
+            }
+            let mut end = start;
+            while end < mfi.len() && !mfi[end].is_nan() {
+                end += 1;
+            }
+            let (x, m) = (&times[start..end], &mfi[start..end]);
+            let up: Vec<f64> = m.iter().zip(&sd[start..end]).map(|(a, b)| a + b).collect();
+            let dn: Vec<f64> = m.iter().zip(&sd[start..end]).map(|(a, b)| a - b).collect();
+            f.line(ui, x, &up, band, 1.0);
+            f.line(ui, x, &dn, band, 1.0);
+            f.line(ui, x, m, colour, 1.8);
+            start = end;
+        }
     }
 }

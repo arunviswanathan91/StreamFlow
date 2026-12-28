@@ -22,20 +22,15 @@ use super::{theme, App};
 pub(super) enum Axis {
     Log(f64, f64),
     Root(f64, f64),
-    /// Percentiles: 90, 99 and 99.9 are equally far apart.
-    Tail,
     /// A channel's own display scale, between two ends on it.
     Scale(ScaleSpec, f64, f64),
 }
-
-const TAIL: (f64, f64) = (0.3, 4.0); // 50 to 99.99
 
 impl Axis {
     fn at(&self, v: f64) -> Option<f64> {
         let x = match self {
             Axis::Log(a, b) => (v.max(*a) / a).ln() / (b / a).ln(),
             Axis::Root(a, b) => (v.max(*a).sqrt() - a.sqrt()) / (b.sqrt() - a.sqrt()),
-            Axis::Tail => (-(1.0 - v.min(99.9999) / 100.0).log10() - TAIL.0) / (TAIL.1 - TAIL.0),
             Axis::Scale(s, a, b) => (s.build().ok()?.forward(v) - a) / (b - a),
         };
         x.is_finite().then(|| x.clamp(0.0, 1.0))
@@ -45,20 +40,16 @@ impl Axis {
         let v = match self {
             Axis::Log(a, b) => a * (b / a).powf(x),
             Axis::Root(a, b) => (a.sqrt() + x * (b.sqrt() - a.sqrt())).powi(2),
-            Axis::Tail => 100.0 * (1.0 - 10f64.powf(-(TAIL.0 + x * (TAIL.1 - TAIL.0)))),
             Axis::Scale(s, a, b) => s.build().ok()?.inverse(a + x * (b - a)),
         };
-        v.is_finite().then(|| tidy(v, matches!(self, Axis::Tail)))
+        v.is_finite().then(|| tidy(v))
     }
 }
 
 /// A dragged value without digits nobody chose.
-fn tidy(v: f64, tail: bool) -> f64 {
+fn tidy(v: f64) -> f64 {
     if v == 0.0 {
         return 0.0;
-    }
-    if tail {
-        return (v * 100.0).round() / 100.0;
     }
     let p = 10f64.powf(v.abs().log10().floor() - 2.0);
     (v / p).round() * p
@@ -916,11 +907,10 @@ mod tests {
 
     #[test]
     fn a_line_and_its_value_say_the_same_on_every_axis() {
-        for (a, v) in [(Axis::Log(5.0, 400.0), 30.0), (Axis::Root(0.0, 36000.0), 5000.0), (Axis::Tail, 99.5), (Axis::Scale(ScaleSpec::Linear { min: 0.0, max: 1000.0 }, 0.0, 1.0), 250.0)] {
+        for (a, v) in [(Axis::Log(5.0, 400.0), 30.0), (Axis::Root(0.0, 36000.0), 5000.0), (Axis::Scale(ScaleSpec::Linear { min: 0.0, max: 1000.0 }, 0.0, 1.0), 250.0)] {
             let back = a.value(a.at(v).unwrap()).unwrap();
             assert!((back - v).abs() <= v * 0.01, "{v} came back as {back}");
         }
-        assert!(Axis::Tail.at(100.0).is_some_and(|x| x == 1.0));
     }
 
     #[test]

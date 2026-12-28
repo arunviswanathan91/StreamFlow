@@ -592,7 +592,19 @@ impl App {
         self.ws.graphs.get(&id)?.label_rects.iter().rev().find(|(_, r)| r.contains(p)).map(|(k, _)| *k)
     }
 
+    /// The compensation editor goes back (or forward) with the sample when it held the sample's own matrix `was`;
+    /// a matrix that is only in the editor stays. With nothing applied any more, the editor keeps what it has.
+    fn editor_follows(&mut self, sample: usize, was: Option<crate::sample::CompInfo>) {
+        let now = self.session.sample(sample).comp.clone();
+        if let (Some(w), Some(n), Some(e)) = (was, now, self.comp.matrix.as_mut()) {
+            if e.detectors == w.detectors && e.spill == w.spill && n != w {
+                *e = n;
+            }
+        }
+    }
+
     pub(crate) fn do_undo(&mut self, sample: usize) {
+        let was = self.session.samples().get(sample).and_then(|s| s.comp.clone());
         let what = self.undo_name(sample, false).map_or("Undone.".into(), |n| format!("Undone: {n}."));
         self.status = match self.session.undo_linked(sample) {
             // a sample gated again since keeps its later work, so it also keeps this
@@ -600,9 +612,13 @@ impl App {
             Some(_) => what,
             None => "Nothing to undo.".into(),
         };
+        if was.is_some() {
+            self.editor_follows(sample, was);
+        }
     }
 
     pub(crate) fn do_redo(&mut self, sample: usize) {
+        let was = self.session.samples().get(sample).and_then(|s| s.comp.clone());
         let name = self.undo_name(sample, true);
         let what = name.as_ref().map_or("Redone.".into(), |n| format!("Redone: {n}."));
         let seen = self.session.undo_seq();
@@ -612,6 +628,9 @@ impl App {
         } else {
             "Nothing to redo.".into()
         };
+        if was.is_some() {
+            self.editor_follows(sample, was);
+        }
     }
 
     /// Transpose (`dir == 0`) or step an axis to its next/previous channel, then refit the view.

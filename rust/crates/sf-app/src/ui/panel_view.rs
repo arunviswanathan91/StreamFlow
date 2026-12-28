@@ -317,7 +317,7 @@ impl App {
                 let s = self.session.sample(0);
                 let cyt = s.keywords.get("$CYT").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
                 let fl = spectral_detectors(s).len();
-                let scatter: Vec<&str> = ["FSC", "SSC"].into_iter().filter(|p| s.base_channels().iter().any(|c| c.to_ascii_uppercase().starts_with(p))).collect();
+                let scatter: Vec<&str> = ["FSC", "SSC"].into_iter().filter(|p| s.base_channels().iter().any(|c| sf_core::paramclass::upper_name(c).starts_with(p))).collect();
                 theme::section(ui, "Cytometer");
                 egui::Grid::new("pd_cyt").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
                     ui.label(RichText::new("Instrument").color(theme::muted()));

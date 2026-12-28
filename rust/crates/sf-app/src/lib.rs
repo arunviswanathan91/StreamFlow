@@ -56,6 +56,8 @@ pub mod scatter3d;
 pub mod session;
 pub mod spectral_app;
 pub mod stats_table;
+pub mod relation_plot;
 pub mod summary_plot;
+pub mod tree_plot;
 pub mod table_export;
 pub mod ui;

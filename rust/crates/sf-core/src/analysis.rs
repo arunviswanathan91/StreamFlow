@@ -170,8 +170,20 @@ pub fn cell_cycle(values: &[f64], model: CycleModel, opt: &CycleOptions) -> Resu
     // twice, the tallest peak is G2/M and the one at half is G1. (The Python engine had only the first rule.)
     if opt.mu_g1_hint.is_none() && opt.mu_g2_hint.is_none() {
         let near = |target: f64| pk.indices.iter().copied().filter(|&p| p != g1_idx && (x[p] / target - 1.0).abs() < 0.1).min_by(|&a, &b| (x[a] - target).abs().total_cmp(&(x[b] - target).abs()));
-        if let (Some(half), None) = (near(x[g1_idx] / 2.0), near(x[g1_idx] * 2.0)) {
-            g1_idx = half;
+        match (near(x[g1_idx] / 2.0), near(x[g1_idx] * 2.0)) {
+            (Some(half), None) => g1_idx = half,
+            // A peak at half and one at twice: an arrested sample whose G2/M cells pair up (or are 8N) looks like
+            // this, and so does a cycling one with a sub-G1 peak. Both are fitted, and the half is G1 only where that
+            // explains the histogram clearly better.
+            (Some(half), Some(_)) => {
+                let at = |v: f64| cell_cycle(values, model, &CycleOptions { mu_g1_hint: Some(v), ..opt.clone() });
+                if let (Ok(low), Ok(high)) = (at(x[half]), at(x[g1_idx])) {
+                    if low.r2 > high.r2 + 0.05 {
+                        return Ok(low);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     let mut mu1_seed = x[g1_idx];
@@ -908,4 +920,32 @@ mod tests {
         let err = |r: &CycleResult| (r.g1_pct - 55.6).abs() + (r.s_pct - 24.4).abs() + (r.g2_pct - 20.0).abs();
         assert!(err(&r) < err(&plain), "full {:.2} vs plain {:.2}", err(&r), err(&plain));
     }
+
+    /// G1, S, G2/M and a peak at twice G2/M (pairs of G2/M cells, or 8N), in the given numbers of events.
+    fn dna_peaks(n: [usize; 4]) -> Vec<f64> {
+        let mut rng = crate::rng::Rng::new(9);
+        let mut normal = move || (-2.0 * rng.next_f64().max(1e-300).ln()).sqrt() * (2.0 * std::f64::consts::PI * rng.next_f64()).cos();
+        let mut v = Vec::new();
+        for (k, m) in [(0, 43_000.0), (2, 86_000.0), (3, 172_000.0)] {
+            v.extend((0..n[k]).map(|_| m * (1.0 + 0.08 * normal())));
+        }
+        v.extend((0..n[1]).map(|i| 43_000.0 * (1.0 + i as f64 / n[1] as f64)));
+        v
+    }
+
+    #[test]
+    fn a_g2_arrested_sample_with_pairs_of_cells_is_not_called_g1() {
+        let fit = |v: &[f64]| cell_cycle(v, CycleModel::DeanJettFox, &CycleOptions::default()).unwrap();
+        // the tallest peak is G2/M, with G1 at half and pairs at twice
+        let r = fit(&dna_peaks([2_200, 1_500, 6_000, 900]));
+        assert!((r.mu_g1 / 43_000.0 - 1.0).abs() < 0.05, "G1 at {}", r.mu_g1);
+        assert!(r.g2_pct > 50.0 && r.g1_pct < 35.0, "G1 {} G2 {}", r.g1_pct, r.g2_pct);
+        // a cycling sample with a sub-G1 peak at half keeps its G1
+        let mut v = dna_peaks([6_000, 1_500, 2_200, 0]);
+        v.extend(dna_peaks([700, 0, 0, 0]).iter().map(|x| x / 2.0));
+        let r = fit(&v);
+        assert!((r.mu_g1 / 43_000.0 - 1.0).abs() < 0.05, "G1 at {}", r.mu_g1);
+        assert!(r.g1_pct > 50.0, "{}", r.g1_pct);
+    }
+
 }

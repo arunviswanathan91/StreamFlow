@@ -75,7 +75,7 @@ impl App {
         };
         let all: Vec<f64> = {
             let s = self.session.sample(si);
-            let scatter: Vec<bool> = chans.iter().map(|c| ["FSC", "SSC"].iter().any(|p| c.to_ascii_uppercase().starts_with(p))).collect();
+            let scatter: Vec<bool> = chans.iter().map(|c| sf_core::paramclass::is_scatter(c)).collect();
             rows.iter()
                 .flat_map(|&r| (0..d).map(move |j| (r, j)))
                 .map(|(r, j)| {

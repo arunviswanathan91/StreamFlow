@@ -122,7 +122,7 @@ pub fn marker_in_name(name: &str) -> Option<String> {
 }
 
 fn is_scatter_or_time(c: &str) -> bool {
-    let u = c.to_ascii_uppercase();
+    let u = sf_core::paramclass::upper_name(c);
     ["FSC", "SSC", "TIME", "EVENT", "WIDTH"].iter().any(|p| u.starts_with(p))
 }
 

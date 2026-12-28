@@ -257,7 +257,7 @@ fn num(v: f32) -> String {
 
 // ---- SVG ------------------------------------------------------------------------------------------------------------
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '&' => "&amp;".to_string(),

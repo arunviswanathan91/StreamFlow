@@ -11,7 +11,7 @@ use sf_core::json::Json;
 type R<T> = Result<T, String>;
 
 pub(crate) fn is_scatter_or_time(c: &str) -> bool {
-    let u = c.to_ascii_uppercase();
+    let u = sf_core::paramclass::upper_name(c);
     ["FSC", "SSC", "TIME"].iter().any(|p| u.starts_with(p)) || u.contains("TIME")
 }
 
