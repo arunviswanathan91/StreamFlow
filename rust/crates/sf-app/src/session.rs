@@ -368,7 +368,7 @@ impl Session {
         default_scale(channel, range)
     }
 
-    /// Scatter under Beckman Coulter's names (0.10.0) and metals (0.10.0) stood on a logicle axis in earlier versions.
+    /// Metals, and scatter under Beckman Coulter's names, stood on a logicle axis before 0.11.0.
     /// Where the gates of a workspace were drawn on it, the channel keeps that axis there, so each gate stays in sight
     /// on its own plot and new gates join the old ones.
     pub fn keep_drawn_scales(&mut self) {

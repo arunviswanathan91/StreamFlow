@@ -1,0 +1,14 @@
+## What is new in 0.11.0
+
+Ready-made analyses are drawn as the classic plot, gates can be dragged from one population to another, and there are new analyses for the cell cycle, barcoded samples, singlets and trajectories.
+
+- **Drag a gate:** pull a population in the gating tree onto another population, or onto a sample in the list, and its gate and the gates below it are copied there. One Ctrl+Z takes it back.
+- **Ready-made plots:** cell cycle, apoptosis, proliferation and the other analyses use the same plot as the rest of the program. Drag it to the size you want, or put it in a window of its own.
+- **BrdU / EdU cell cycle:** DNA content against the label gives G0/G1, S and G2/M as ordinary gates, with S in parts and mitosis if you stained for it.
+- **Singlets, multiplets and debris** from the area and height of one pulse, as ordinary gates.
+- **Barcoded samples** pooled in one tube are told apart again (Zunder et al. 2015).
+- **Branching trajectories** over clusters (PAGA and Slingshot), a tree of populations, flowMeans clustering, and a check of how well clusters stand apart.
+- **Statistics:** Tukey and Dunnett comparisons, correlation with its graph, and violin plots.
+- **Report page:** the analysis log saved as .html is one page with the methods, every population's counts and the gating figures.
+- **Beckman Coulter files:** forward and side scatter are recognised under the names FS and SS and get a linear axis. Workspaces with gates drawn on the earlier axis keep it.
+- **Many large files:** plots on a shared axis appear several times sooner, with the same picture.

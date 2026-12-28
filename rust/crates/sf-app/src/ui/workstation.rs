@@ -248,6 +248,7 @@ impl App {
         self.dock(ui, super::docks::Side::Left, 300.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(10.0)).show(ui, |ui| app.populations_panel(ui));
         });
+        self.drop_row(ctx);
         self.linked_light(ctx);
         self.dock(ui, super::docks::Side::Right, 300.0, |app, ui| app.inspector(ui));
         self.dock(ui, super::docks::Side::Bottom, 200.0, |app, ui| app.stats_dock(ui));
@@ -327,6 +328,7 @@ impl App {
     }
 
     fn populations_panel(&mut self, ui: &mut egui::Ui) {
+        self.ws.classic.over = None;
         let n = self.session.samples().len();
         if n == 0 {
             ui.add_space(20.0);
@@ -341,9 +343,18 @@ impl App {
         theme::rule(ui);
         let si = self.ws.tree_sample;
         let rows = self.tree_rows(si);
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+        // a dragged gate reaches the rows above and below those in sight: near an edge the tree moves on
+        let seen = ui.available_rect_before_wrap();
+        let pull = self.ws.classic.drag.and(ui.input(|i| i.pointer.hover_pos())).filter(|p| seen.x_range().contains(p.x)).map_or(0.0, |p| {
+            if (seen.top()..seen.top() + 20.0).contains(&p.y) { 6.0 } else if (seen.bottom() - 20.0..seen.bottom()).contains(&p.y) { -6.0 } else { 0.0 }
+        });
+        egui::ScrollArea::both().auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
             for (node, depth) in rows {
                 self.tree_row(ui, si, node, depth);
+            }
+            if pull != 0.0 {
+                ui.scroll_with_delta(egui::vec2(0.0, pull));
+                ui.ctx().request_repaint();
             }
         });
     }
@@ -406,11 +417,15 @@ impl App {
         let selected = self.session.selected == Some((si, node));
         let opened = self.session.windows.iter().any(|w| w.sample == si && w.node == node);
         let row_h = 24.0;
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(260.0), row_h), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(260.0), row_h), Sense::click_and_drag());
+        let target = self.gate_over(ui, rect, si, node);
         if selected {
             ui.painter().rect_filled(rect, 6.0, theme::accent_dim());
-        } else if resp.hovered() {
+        } else if resp.hovered() || target {
             ui.painter().rect_filled(rect, 6.0, theme::raised());
+        }
+        if target {
+            ui.painter().rect_stroke(rect.shrink(1.0), 6.0, egui::Stroke::new(1.5_f32, theme::accent()));
         }
         if resp.hovered() {
             self.ws.linked.under = Some((si, node));
@@ -490,12 +505,26 @@ impl App {
         if resp.clicked() {
             self.session.selected = Some((si, node));
         }
+        if resp.drag_started() && node != GateTree::ROOT {
+            self.session.selected = Some((si, node));
+            self.ws.classic.drag = Some((si, node));
+        }
         if resp.double_clicked() {
             if let Err(e) = self.open_tab(si, node) {
                 self.fail(e);
             }
         }
         resp.context_menu(|ui| self.row_menu(ui, si, node, &name));
+    }
+
+    /// Whether the gate being dragged is over this row and may be dropped there; the row then outlines itself.
+    pub(super) fn gate_over(&mut self, ui: &egui::Ui, rect: egui::Rect, si: usize, node: NodeId) -> bool {
+        let Some(d) = self.ws.classic.drag else { return false };
+        let here = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p)) && self.can_copy(d, (si, node));
+        if here {
+            self.ws.classic.over = Some(super::classic::Over::Row(si, node));
+        }
+        here
     }
 
     /// The box a population is renamed in, when it is this one; true while it is shown.

@@ -12701,3 +12701,52 @@ fn analysis_plot_pictures() {
         shoot(&mut app, &ctx, &mut snap, "proliferation", None);
     }
 }
+
+#[test]
+fn a_gate_dragged_in_the_tree_is_copied_under_the_population_or_the_sample_it_is_dropped_on() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_sample();
+    let other: Vec<f32> = app.session.sample(0).events.to_vec();
+    app.session.add_sample(LoadedSample::synthetic("other.fcs", &["FSC-A", "SSC-A", "CD3-A", "CD4-A"], vec![262_144.0; 4], other));
+    let add = |app: &mut App, up: usize, name: &str, ch: &str, hi: f64| app.session.add_gate_set(0, up, vec![(name.to_string(), Gate::interval(ch, 0.0, hi).unwrap())]).unwrap()[0];
+    let cells = add(&mut app, GateTree::ROOT, "Lymphs", "FSC-A", 100_000.0);
+    let big = add(&mut app, GateTree::ROOT, "Monos", "SSC-A", 50_000.0);
+    let t = add(&mut app, cells, "Tcells", "CD3-A", 9000.0);
+    add(&mut app, t, "Helpers", "CD4-A", 9000.0);
+    settle(&mut app, &ctx);
+    let at = |app: &mut App, w: &str| left_text(app, &ctx, w) + egui::vec2(10.0, 0.0);
+    // onto a population: the gate and the one below it, and one Ctrl+Z takes them back
+    let (a, b) = (at(&mut app, "Tcells"), at(&mut app, "Monos"));
+    drag(&mut app, &ctx, a, b);
+    let made = app.session.tree(0).find(&["Monos", "Tcells"]).unwrap_or_else(|| panic!("{}", app.status));
+    assert!(app.session.tree(0).find(&["Monos", "Tcells", "Helpers"]).is_some() && app.session.tree(0).is_alive(t), "a copy, the first stays");
+    let want = app.session.sample(0).events.chunks(4).filter(|e| (0.0..50_000.0).contains(&e[1]) && (0.0..9000.0).contains(&e[2])).count();
+    assert_eq!(app.session.count(0, made), want, "the same limits on the other cells");
+    assert!(app.ws.gate_clip.is_none(), "the clipboard is left alone");
+    app.session.undo(0);
+    assert!(app.session.tree(0).find(&["Monos", "Tcells"]).is_none() && app.session.tree(0).find(&["Lymphs", "Tcells", "Helpers"]).is_some());
+    settle(&mut app, &ctx);
+    // onto its own parent or below itself nothing happens; Escape gives it up
+    let before = app.tree_rows(0).len();
+    let (a, own, below) = (at(&mut app, "Tcells"), at(&mut app, "Lymphs"), at(&mut app, "Helpers"));
+    drag(&mut app, &ctx, a, own);
+    drag(&mut app, &ctx, a, below);
+    assert_eq!(app.tree_rows(0).len(), before);
+    let b = at(&mut app, "Monos");
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(a)]);
+    pointer(&mut app, &ctx, vec![button(a, true)]);
+    pointer(&mut app, &ctx, vec![egui::Event::PointerMoved(b)]);
+    pointer(&mut app, &ctx, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    pointer(&mut app, &ctx, vec![button(b, false)]);
+    settle(&mut app, &ctx);
+    assert_eq!(app.tree_rows(0).len(), before, "{}", app.status);
+    // onto a sample of the list above the tree
+    let (a, b) = (at(&mut app, "Monos"), at(&mut app, "other"));
+    drag(&mut app, &ctx, a, b);
+    assert!(app.session.tree(1).find(&["Monos"]).is_some(), "{}", app.status);
+    assert!(app.session.tree(0).is_alive(big));
+    // a plain click still selects, a double click still opens
+    let c = at(&mut app, "Lymphs");
+    drag(&mut app, &ctx, c, c);
+    assert_eq!(app.session.selected, Some((0, cells)));
+}
