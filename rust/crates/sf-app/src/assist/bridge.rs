@@ -36,7 +36,7 @@ pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(30);
 /// 128 bits from the operating system's random number generator, as 32 hex digits.
 fn random_hex() -> Result<String, String> {
     let mut b = [0u8; 16];
-    getrandom::getrandom(&mut b).map_err(|e| format!("the operating system gave no random numbers: {e}"))?;
+    getrandom::fill(&mut b).map_err(|e| format!("the operating system gave no random numbers: {e}"))?;
     Ok(hex(&b))
 }
 
