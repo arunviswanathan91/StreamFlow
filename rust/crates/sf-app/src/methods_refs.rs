@@ -3,7 +3,7 @@
 //! A reference is listed only when the session shows the method was used (its name appears in the methods text:
 //! the gating hierarchy with its scales, the map description, the steps performed). Every DOI below was checked
 //! against PubMed on 2026-12-06; papers PubMed does not index (computer science) are cited without a DOI rather
-//! than with one that was not checked.
+//! than with one that was not checked (DeCAFS: checked at Crossref, 2026-12-29).
 
 use crate::session::Session;
 
@@ -25,6 +25,7 @@ pub const REFS: &[Ref] = &[
     Ref { triggers: &["flowsom"], citation: "Van Gassen S, Callebaut B, Van Helden MJ, Lambrecht BN, Demeester P, Dhaene T, Saeys Y. FlowSOM: Using self-organizing maps for visualization and interpretation of cytometry data. Cytometry A 2015;87(7):636-45.", doi: Some("10.1002/cyto.a.22625") },
     Ref { triggers: &["phenograph"], citation: "Levine JH, Simonds EF, Bendall SC, et al. Data-driven phenotypic dissection of AML reveals progenitor-like cells that correlate with prognosis. Cell 2015;162(1):184-97.", doi: Some("10.1016/j.cell.2015.05.047") },
     Ref { triggers: &["flowmeans"], citation: "Aghaeepour N, Nikolic R, Hoos HH, Brinkman RR. Rapid cell population identification in flow cytometry data. Cytometry A 2011;79A(1):6-13.", doi: Some("10.1002/cyto.a.21007") },
+    Ref { triggers: &["streamflow qc"], citation: "Romano G, Rigaill G, Runge V, Fearnhead P. Detecting abrupt changes in the presence of local fluctuations and autocorrelated noise. J Am Stat Assoc 2022;117(540):2147-2162.", doi: Some("10.1080/01621459.2021.1909598") },
     Ref { triggers: &["gate_cell_cycle", "dolbeare"], citation: "Dolbeare F, Gratzner H, Pallavicini MG, Gray JW. Flow cytometric measurement of total DNA content and incorporated bromodeoxyuridine. Proc Natl Acad Sci USA 1983;80(18):5573-5577.", doi: Some("10.1073/pnas.80.18.5573") },
     Ref { triggers: &["dip test", "check_cluster_separation"], citation: "Hartigan JA, Hartigan PM. The dip test of unimodality. Ann Stat 1985;13(1):70-84.", doi: Some("10.1214/aos/1176346577") },
     Ref { triggers: &["population_tree", "spanning tree"], citation: "Qiu P, Simonds EF, Bendall SC, et al. Extracting a cellular hierarchy from high-dimensional cytometry data with SPADE. Nat Biotechnol 2011;29(10):886-891.", doi: Some("10.1038/nbt.1991") },

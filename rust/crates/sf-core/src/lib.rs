@@ -19,6 +19,7 @@ pub mod compensation;
 pub mod compositional;
 pub mod correlate;
 pub mod crossentropy;
+pub mod decafs;
 pub mod debarcode;
 pub mod discovery;
 pub mod distrib;
