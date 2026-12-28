@@ -349,6 +349,8 @@ pub fn kruskal_wallis(groups: &[&[f64]]) -> Result<TestResult, String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PostHoc {
     pub pair: String,
+    /// Difference of the two means, with the interval that holds for all pairs together where the method gives one.
+    pub difference: Option<(f64, Option<(f64, f64)>)>,
     pub p: f64,
     pub stars: &'static str,
 }
@@ -375,7 +377,7 @@ pub fn dunn_bonferroni(groups: &[(String, Vec<f64>)]) -> Vec<PostHoc> {
             let sigma = ((n_total * (n_total + 1.0) / 12.0 - tie_term / (12.0 * (n_total - 1.0))) * (1.0 / na + 1.0 / nb)).sqrt();
             let p = if sigma == 0.0 { 1.0 } else { 2.0 * normal_sf((mean_ranks[a] - mean_ranks[b]).abs() / sigma) };
             let p_adj = (p * n_pairs).min(1.0);
-            out.push(PostHoc { pair: format!("{} vs {}", groups[a].0, groups[b].0), p: p_adj, stars: stars(p_adj) });
+            out.push(PostHoc { pair: format!("{} vs {}", groups[a].0, groups[b].0), difference: None, p: p_adj, stars: stars(p_adj) });
         }
     }
     out
@@ -436,6 +438,63 @@ impl Family {
             _ => None,
         }
     }
+}
+
+/// Comparisons decided on before the data were seen, after a one-way ANOVA with one common spread ([`crate::multcomp`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Planned {
+    /// Every pair.
+    Tukey,
+    /// Every group against the control.
+    Dunnett,
+    /// Every pair, or every group against the control when one is named, stepping down.
+    HolmSidak,
+}
+
+impl Planned {
+    pub fn parse(s: &str) -> Option<Planned> {
+        match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "tukey" | "tukey_kramer" => Some(Planned::Tukey),
+            "dunnett" => Some(Planned::Dunnett),
+            "holm_sidak" | "sidak" => Some(Planned::HolmSidak),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Planned::Tukey => "Tukey",
+            Planned::Dunnett => "Dunnett",
+            Planned::HolmSidak => "Holm-Sidak",
+        }
+    }
+}
+
+/// Three or more unpaired groups by one-way ANOVA and the planned comparisons, made whatever the ANOVA says (their
+/// p-values are adjusted by themselves). `control` names a group; Dunnett needs one.
+pub fn compare_planned(raw: &[(String, Vec<f64>)], planned: Planned, control: Option<&str>) -> Result<Comparison, String> {
+    use crate::{multcomp, ptest};
+    let mut c = compare_groups_with(raw, false, Family::Parametric)?;
+    if c.groups.len() < 3 {
+        return Err(format!("{} compares three or more groups; with two, the plain test already is the comparison", planned.label()));
+    }
+    let v: Vec<&[f64]> = c.groups.iter().map(|g| g.values.as_slice()).collect();
+    let at = control.map(|n| c.groups.iter().position(|g| g.name == n).ok_or(format!("the control \"{n}\" is not one of the groups with values: {}", c.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ")))).transpose()?;
+    let pairs = match planned {
+        Planned::Tukey => multcomp::tukey(&v, 0.95)?,
+        Planned::Dunnett => multcomp::dunnett(&v, at.ok_or("Dunnett's test needs the control group's name")?, 0.95)?,
+        Planned::HolmSidak => multcomp::holm_sidak(&v, at)?,
+    };
+    let f = ptest::anova_oneway(&v)?;
+    let spreads: Vec<f64> = v.iter().map(|g| crate::stats::sd(g)).collect();
+    let (lo, hi) = spreads.iter().fold((f64::INFINITY, 0.0f64), |a, s| (a.0.min(*s), a.1.max(*s)));
+    c.posthoc = pairs.iter().map(|p| PostHoc { pair: format!("{} vs {}", c.groups[p.a].name, c.groups[p.b].name), difference: Some((p.difference, p.ci)), p: p.p, stars: stars(p.p) }).collect();
+    c.test = format!("One-way ANOVA (F {:.0}, {:.0}) + {}", f.df1, f.df2, planned.label());
+    (c.statistic, c.p, c.stars) = (f.f, f.p, stars(f.p));
+    if hi > 2.0 * lo {
+        c.notes.push(format!("The groups' spreads differ {:.1}-fold; {} uses one spread for all of them. test 'parametric' without 'posthoc' (Welch) does not.", hi / lo.max(1e-300), planned.label()));
+    }
+    Ok(c)
 }
 
 /// Compare per-sample values between groups, choosing the test as the engine does. Non-finite values are removed
@@ -527,7 +586,7 @@ pub fn compare_groups_with(raw: &[(String, Vec<f64>)], paired: bool, family: Fam
                     }
                 }
                 for (pair, p) in names.into_iter().zip(ptest::p_adjust(&ps, ptest::Adjust::Holm)) {
-                    ph.push(PostHoc { pair, p, stars: stars(p) });
+                    ph.push(PostHoc { pair, difference: None, p, stars: stars(p) });
                 }
             }
             (format!("Welch's ANOVA (F {:.0}, {:.1}) + Welch t (Holm)", f.df1, f.df2), TestResult { statistic: f.f, p: f.p, method: "exact" }, ph)
@@ -676,6 +735,11 @@ pub fn kinetics(inputs: &[KineticInput], bins: usize) -> Result<Vec<KineticSerie
             KineticSeries { group, n_samples: samples.len(), times: mids.clone(), mfi, sd }
         })
         .collect())
+}
+
+/// A p-value as it is written after "p": "= 0.0123", or "< 0.0001" - never "= 0.0000", which no p-value is.
+pub fn p_text(p: f64) -> String {
+    if p < 0.00005 { "< 0.0001".to_string() } else { format!("= {p:.4}") }
 }
 
 #[cfg(test)]

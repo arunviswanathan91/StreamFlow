@@ -26,6 +26,7 @@ mod gate_tools;
 mod groups;
 mod naming;
 mod shared;
+mod shared_axes;
 pub mod legacy_gain;
 pub mod legacy_log;
 pub mod template;
@@ -53,15 +54,53 @@ pub fn short_name(channel: &str) -> String {
     c.strip_suffix("-A").or_else(|| c.strip_suffix("-H")).or_else(|| c.strip_suffix("-W")).unwrap_or(c).to_string()
 }
 
+/// A metal channel of a mass cytometer, by its name: `(Pd102)Di`, `Ir191Di`, `Yb176Dd`, `106Pd_S100B_(Pd106Di)`, or
+/// one of these compensated.
+pub fn is_mass_channel(channel: &str) -> bool {
+    let c = channel.strip_prefix(crate::sample::COMP_PREFIX).unwrap_or(channel);
+    // some programs write the marker first and the metal behind it in brackets
+    let c = c.strip_suffix(')').and_then(|c| c.rsplit_once('(')).map_or(c, |(_, metal)| metal).replace(['(', ')'], "");
+    let Some(c) = c.strip_suffix("Di").or_else(|| c.strip_suffix("Dd")) else { return false };
+    let mass = c.trim_start_matches(|x: char| x.is_ascii_alphabetic());
+    c.len() > mass.len() && (2..=3).contains(&mass.len()) && mass.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The scale a channel is shown on by default: scatter/time and numbers that name something (image and object
 /// numbers, a class) linear, fluorescence logicle.
 pub fn default_scale(channel: &str, range: f64) -> ScaleSpec {
-    let up = channel.to_ascii_uppercase();
+    let up = sf_core::paramclass::upper_name(channel);
+    if is_mass_channel(channel) {
+        return ScaleSpec::Arcsinh { cofactor: 5.0 }; // ion counts: the standard of the field (Bendall et al. 2011)
+    }
+    // what a mass cytometer writes about each ion cloud besides the metals
+    if matches!(up.as_str(), "EVENT_LENGTH" | "CENTER" | "OFFSET") {
+        return ScaleSpec::Identity;
+    }
+    // Beckman Coulter's "SS Log": the log detector is there to be read on a log axis
+    let log_scatter = sf_core::paramclass::coulter_scatter(channel).is_some() && channel.to_ascii_uppercase().contains("LOG");
+    if log_scatter {
+        return ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 };
+    }
     if matches!(up.as_str(), "IMAGE NUMBER" | "OBJECT NUMBER" | "CLASS") || up.starts_with("MAP-") || up.starts_with(&crate::imaging::IMG_PREFIX.to_ascii_uppercase()) || up.contains("FSC") || up.contains("SSC") || up.contains("TIME") || up.contains("WIDTH") || up.ends_with("-W") || up.ends_with("-H") && up.starts_with("FSC") {
         ScaleSpec::Identity
     } else {
         ScaleSpec::Logicle { t: range.max(262_144.0), w: 0.5, m: 4.5, a: 0.0 }
     }
+}
+
+/// The span an axis covers for the values on it (display units, finite, at least one). `robust`: the whole population
+/// except a few events far beyond the rest (FR-16: one event at -5.5 M squeezed every cell into a line), that is the
+/// 0.1..99.9 % range widened by half its span, capped at the real smallest and largest value.
+pub fn axis_span(mut v: Vec<f64>, robust: bool) -> (f64, f64) {
+    if !robust {
+        return v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+    }
+    let n = v.len();
+    let k = (n - 1) / 1000;
+    let mut nth = |i: usize| *v.select_nth_unstable_by(i, f64::total_cmp).1;
+    let (min, max, q0, q1) = (nth(0), nth(n - 1), nth(k), nth(n - 1 - k));
+    let span = (q1 - q0).max(f64::MIN_POSITIVE);
+    ((q0 - 0.5 * span).max(min), (q1 + 0.5 * span).min(max))
 }
 
 /// One undoable state of a sample's gating (tree plus per-population view data).
@@ -178,6 +217,8 @@ pub struct Session {
     /// Default scales the scaling rules gave channels of this workspace (plan I4), by channel name; saved with the
     /// workspace so it reopens the same whatever the rules are by then. A channel not here gets [`default_scale`].
     pub scale_defaults: BTreeMap<String, ScaleSpec>,
+    /// Channels of `scale_defaults` whose width had too few negatives to be measured: the next file may still set it.
+    pub scale_guessed: std::collections::BTreeSet<String>,
     /// What applying the rules worked out or assumed (W from the negatives, a rule skipped), for the user to read.
     pub scale_notes: Vec<String>,
     /// Fitting a plot uses the robust range (0.1-99.9 % of the events, widened) instead of every event's full extent:
@@ -239,7 +280,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Session {
-        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, expected: BTreeMap::new(), spans: Default::default(), load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, actions: Default::default(), images: Default::default(), scale_defaults: BTreeMap::new(), scale_notes: vec![], robust_range: true, about: vec![], waiting: BTreeMap::new() }
+        Session { samples: vec![], states: vec![], windows: vec![], next_window: 1, selected: None, log: vec![], fmo: BTreeMap::new(), markers: BTreeMap::new(), label_offsets: BTreeMap::new(), gate_stats: BTreeMap::new(), map_info: None, map_features: vec![], map_cofactor: 150.0, groups: vec![], applied: vec![], draw_target: DrawTarget::default(), all_synced: false, expected: BTreeMap::new(), spans: Default::default(), load_guard: None, norm: None, formulas: vec![], spread: None, undo_seq: 0, actions: Default::default(), images: Default::default(), scale_defaults: BTreeMap::new(), scale_guessed: Default::default(), scale_notes: vec![], robust_range: true, about: vec![], waiting: BTreeMap::new() }
     }
 
     pub fn samples(&self) -> &[LoadedSample] {
@@ -278,28 +319,39 @@ impl Session {
         // the user's scaling rules decide the default scale of channels this workspace has not seen yet
         let rules = crate::scale_rules::current();
         if !rules.is_empty() {
-            let notes = self.apply_scale_rules(&rules, i, true);
+            let notes = self.apply_scale_rules(&rules, i, &[i]);
             self.scale_notes.extend(notes);
         }
         i
     }
 
-    /// Apply scaling rules to sample `i`'s channels (only those without a decided default when `only_new`): the first
-    /// matching rule gives each its default scale (with W estimated from that sample's values when the rule asks).
-    /// Returns what was worked out, one line per channel.
-    pub fn apply_scale_rules(&mut self, rules: &[sf_core::scalerules::ScaleRule], i: usize, only_new: bool) -> Vec<String> {
+    /// Apply scaling rules to sample `i`'s channels that have no measured default yet: the first matching rule gives
+    /// each its default scale. A width the rule wants from the data is estimated from the samples of `pool` together
+    /// (sorted B cells hold no CD19-negative value; the other tubes do). Returns what was worked out, one line per channel.
+    pub fn apply_scale_rules(&mut self, rules: &[sf_core::scalerules::ScaleRule], i: usize, pool: &[usize]) -> Vec<String> {
         let s = &self.samples[i];
         let cyt = s.cytometer();
         let classes = s.param_classes();
-        let d = s.channels.len();
         let mut out = Vec::new();
         for (c, name) in s.channels.iter().enumerate() {
-            if only_new && self.scale_defaults.contains_key(name) {
+            let decided = self.scale_defaults.contains_key(name);
+            if decided && (pool.len() > 1 || !self.scale_guessed.contains(name)) {
                 continue;
             }
-            let values: Vec<f64> = (0..s.n_events).map(|r| s.events[r * d + c] as f64).collect();
+            // evenly spaced events, at most about 200,000 in all, so a large workspace stays quick
+            let from: Vec<(&LoadedSample, usize, usize)> = pool.iter().filter_map(|&k| self.samples.get(k)).filter_map(|x| Some((x, x.channels.iter().position(|n| n == name)?, x.channels.len()))).collect();
+            let step = from.iter().map(|f| f.0.n_events).sum::<usize>().div_ceil(200_000).max(1);
+            let values: Vec<f64> = from.iter().flat_map(|&(x, k, w)| (0..x.n_events).step_by(step).map(move |r| x.events[r * w + k] as f64)).collect();
             if let Some(r) = sf_core::scalerules::resolve(rules, name, &cyt, classes[c], s.ranges[c], Some(&values)) {
                 out.push(format!("{name}: rule {} -> {}{}", r.rule + 1, r.spec.to_text(), if r.notes.is_empty() { String::new() } else { format!(" ({})", r.notes.join("; ")) }));
+                if r.guessed {
+                    if decided {
+                        out.pop(); // still nothing to measure it from, and that was said before
+                    }
+                    self.scale_guessed.insert(name.clone());
+                } else {
+                    self.scale_guessed.remove(name);
+                }
                 self.scale_defaults.insert(name.clone(), r.spec);
             }
         }
@@ -314,6 +366,28 @@ impl Session {
         }
         let range = self.samples.get(i).map_or(262_144.0, |s| s.range_of(channel));
         default_scale(channel, range)
+    }
+
+    /// Scatter under Beckman Coulter's names (0.10.0) and metals (0.10.0) stood on a logicle axis in earlier versions.
+    /// Where the gates of a workspace were drawn on it, the channel keeps that axis there, so each gate stays in sight
+    /// on its own plot and new gates join the old ones.
+    pub fn keep_drawn_scales(&mut self) {
+        let mut drawn: BTreeMap<String, ScaleSpec> = BTreeMap::new();
+        for (i, st) in self.states.iter().enumerate() {
+            for n in st.tree.self_and_descendants(GateTree::ROOT).unwrap_or_default() {
+                let Ok(NodeKind::Gate(g)) = st.tree.kind(n) else { continue };
+                for (c, s) in std::iter::once((&g.x_chan, &g.x_scale)).chain(g.y_chan.as_ref().map(|y| (y, &g.y_scale))) {
+                    let was = matches!(s, ScaleSpec::Logicle { w, m, a, .. } if (*w, *m, *a) == (0.5, 4.5, 0.0));
+                    let moved = is_mass_channel(c) || sf_core::paramclass::coulter_scatter(c).is_some();
+                    if was && moved && self.samples[i].channel_index(c).is_some() && !drawn.contains_key(c) {
+                        drawn.insert(c.clone(), s.clone());
+                    }
+                }
+            }
+        }
+        for (c, s) in drawn {
+            self.scale_defaults.entry(c).or_insert(s);
+        }
     }
 
     /// A formula's reference as a column of sample `i`: a channel by name (any case), else the channel of that
@@ -612,25 +686,30 @@ impl Session {
             let s = &self.samples[sample];
             let view = EventView::new(&s.events, s.channels.len(), &s.channels).map_err(|e| e.to_string())?;
             let ev = self.states[sample].tree.evaluate(&view).map_err(|e| e.to_string())?;
-            for w in &ev.warnings {
-                self.log.push(format!("{}: {} — {}", self.samples[sample].name, w.name, w.message));
-            }
-            // percentile and tethered gates: keep the edges they have on this sample's parent in the gate, so it is
-            // drawn, hit-tested and exported where it really is (not a change of the gating: no version bump)
-            for (node, b) in ev.bounds.iter().enumerate() {
-                let Some((lo, hi)) = *b else { continue };
-                if let Ok(sf_gating::NodeKind::Gate(g)) = self.states[sample].tree.kind(node) {
-                    if g.xs != [lo, hi] {
-                        let mut g = g.clone();
-                        g.xs = vec![lo, hi];
-                        let _ = self.states[sample].tree.set_gate(node, g);
-                    }
-                }
-            }
-            let v = self.states[sample].version;
-            self.states[sample].cache = Some((v, ev));
+            self.keep_evaluation(sample, ev);
         }
         Ok(&self.states[sample].cache.as_ref().unwrap().1)
+    }
+
+    /// Keep the gates worked out for a sample as it is now.
+    fn keep_evaluation(&mut self, sample: usize, ev: Evaluation) {
+        for w in &ev.warnings {
+            self.log.push(format!("{}: {} — {}", self.samples[sample].name, w.name, w.message));
+        }
+        // percentile and tethered gates: keep the edges they have on this sample's parent in the gate, so it is
+        // drawn, hit-tested and exported where it really is (not a change of the gating: no version bump)
+        for (node, b) in ev.bounds.iter().enumerate() {
+            let Some((lo, hi)) = *b else { continue };
+            if let Ok(sf_gating::NodeKind::Gate(g)) = self.states[sample].tree.kind(node) {
+                if g.xs != [lo, hi] {
+                    let mut g = g.clone();
+                    g.xs = vec![lo, hi];
+                    let _ = self.states[sample].tree.set_gate(node, g);
+                }
+            }
+        }
+        let v = self.states[sample].version;
+        self.states[sample].cache = Some((v, ev));
     }
 
     pub fn count(&mut self, sample: usize, node: NodeId) -> usize {
@@ -650,7 +729,7 @@ impl Session {
     pub fn default_axes(&self, sample: usize) -> (String, String) {
         let s = &self.samples[sample];
         let pick = |want: &str, fallback: usize| {
-            s.channels.iter().find(|c| c.eq_ignore_ascii_case(want)).cloned().or_else(|| s.channels.get(fallback).cloned()).unwrap_or_default()
+            s.channels.iter().find(|c| sf_core::paramclass::is_channel(c, want)).cloned().or_else(|| s.channels.get(fallback).cloned()).unwrap_or_default()
         };
         (pick("FSC-A", 0), pick("SSC-A", 1.min(s.channels.len().saturating_sub(1))))
     }
@@ -842,17 +921,7 @@ impl Session {
         if finite.is_empty() {
             return None;
         }
-        // the whole population, except a few events far beyond the rest (FR-16: one event at -5.5 M squeezed every
-        // cell into a line): the 0.1..99.9 % range widened by half its span, capped at the real min and max
-        let robust = |mut v: Vec<f64>| -> (f64, f64) {
-            v.sort_by(f64::total_cmp);
-            let n = v.len();
-            let (q0, q1) = (v[(n - 1) / 1000], v[(n - 1) - (n - 1) / 1000]);
-            let span = (q1 - q0).max(f64::MIN_POSITIVE);
-            ((q0 - 0.5 * span).max(v[0]), (q1 + 0.5 * span).min(v[n - 1]))
-        };
-        let full = |v: Vec<f64>| -> (f64, f64) { v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x))) };
-        let fit = |v: Vec<f64>| if self.robust_range { robust(v) } else { full(v) };
+        let fit = |v: Vec<f64>| axis_span(v, self.robust_range);
         let (x0, x1) = fit(finite.iter().map(|p| p.0).collect());
         let (y0, y1) = fit(finite.iter().map(|p| p.1).collect());
         let pad = |lo: f64, hi: f64| {
@@ -2158,6 +2227,7 @@ impl Session {
         self.expected.clear();
         self.add_expected(doc);
         self.scale_defaults.clear();
+        self.scale_guessed.clear();
         if let Some(Json::Obj(sd)) = doc.get("scale_defaults") {
             for (ch, t) in sd {
                 match t.as_str().map(ScaleSpec::parse) {
@@ -2510,7 +2580,23 @@ mod tests {
     }
 
     #[test]
+    fn metal_channels_open_on_the_mass_cytometry_axis() {
+        for c in ["(Pd102)Di", "Ir191Di", "Yb176Dd", "BCKG190Di", "Comp-(Nd142)Di", "106Pd_S100B_(Pd106Di)", "113Cd_EGFR_D38B1_(Cd113Di)"] {
+            assert_eq!(default_scale(c, 5000.0), ScaleSpec::Arcsinh { cofactor: 5.0 }, "{c}");
+        }
+        for c in ["FITC-A", "Di", "CD45Dye", "V450Di5", "PE-Cy7-A", "CD3 (FITC)", "(BUV395)"] {
+            assert!(matches!(default_scale(c, 5000.0), ScaleSpec::Logicle { .. }), "{c}");
+        }
+        assert_eq!(default_scale("Event_length", 150.0), ScaleSpec::Identity);
+    }
+
+    #[test]
     fn default_scales_follow_the_channel_kind() {
+        // Beckman Coulter's names for scatter; its log side scatter stays on a log-like axis
+        for c in ["FS", "SS", "FS-A", "FS INT LIN", "SS INT LIN", "FS PEAK LIN", "FS TOF LIN", "FS Lin"] {
+            assert!(default_scale(c, 1_048_576.0).is_identity(), "{c}");
+        }
+        assert!(!default_scale("SS Log", 1024.0).is_identity() && !default_scale("FL1 INT LOG", 1024.0).is_identity());
         assert!(default_scale("FSC-A", 262144.0).is_identity() && default_scale("SSC-H", 1.0).is_identity() && default_scale("Time", 1.0).is_identity());
         assert!(matches!(default_scale("FITC-A", 262144.0), ScaleSpec::Logicle { .. }));
         assert!(default_scale("Image Number", 5e4).is_identity() && default_scale("Class", 7.0).is_identity() && default_scale("Object Number", 420.0).is_identity());
@@ -2669,6 +2755,33 @@ mod tests {
         let w4 = s3.apply_workspace_json(&Json::parse(&text).unwrap()).unwrap();
         assert!(w4.iter().any(|m| m.contains("a.fcs") && m.contains("not loaded")), "{w4:?}");
         assert!(s3.apply_workspace_json(&Json::parse("{}").unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_width_from_the_data_is_measured_where_the_negatives_are() {
+        // sorted B cells (every CD19 value high) are opened first, the tube with CD19 negatives second
+        let rules = sf_core::scalerules::rules_from_json(&Json::parse(r#"[{"condition":"contains","value":"BUV661","transform":{"kind":"logicle","w":"auto","m":"auto"}}]"#).unwrap()).unwrap();
+        let tube = |name: &str, f: &dyn Fn(usize) -> f32| crate::sample::LoadedSample::synthetic(name, &["BUV661-A"], vec![316_227.0], (0..2000).map(f).collect());
+        let width = |s: &Session| match s.scale_defaults["BUV661-A"] {
+            ScaleSpec::Logicle { w, .. } => w,
+            _ => panic!("not logicle"),
+        };
+        for together in [true, false] {
+            let mut s = Session::new();
+            let b = s.add_sample(tube("B.fcs", &|i| 20_000.0 + i as f32));
+            if !together {
+                assert_eq!(s.apply_scale_rules(&rules, b, &[b]).len(), 1);
+                assert_eq!(width(&s), 0.5, "nothing to measure it from yet");
+            }
+            let t = s.add_sample(tube("T.fcs", &|i| i as f32 - 1000.0));
+            let said = if together { s.apply_scale_rules(&rules, b, &[b, t]) } else { s.apply_scale_rules(&rules, t, &[t]) };
+            assert!(said.len() == 1 && said[0].contains("5th percentile"), "{said:?}");
+            let w = width(&s);
+            assert!(w > 0.9, "{w}");
+            // once measured, a later file leaves it alone
+            assert!(s.apply_scale_rules(&rules, b, &[b]).is_empty());
+            assert_eq!(width(&s), w);
+        }
     }
 
     #[test]

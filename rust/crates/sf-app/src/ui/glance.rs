@@ -397,7 +397,7 @@ impl App {
         let all = &menu.channels;
         let better = |c: &String| !c.contains('-') || !all.iter().any(|x| *x == format!("{}{c}", crate::sample::COMP_PREFIX));
         let mut list: Vec<&String> = all.iter().filter(|c| !c.to_ascii_uppercase().contains("TIME") && !c.ends_with("Residual") && better(c)).collect();
-        list.sort_by_key(|c| c.starts_with("FSC") || c.starts_with("SSC"));
+        list.sort_by_key(|c| sf_core::paramclass::is_scatter(c));
         let hist = w.kind == crate::density::PlotKind::Histogram;
         let (gap, row) = (16.0, 48.0);
         let cols = (((room.width() + gap) / (112.0 + gap)) as usize).max(1);

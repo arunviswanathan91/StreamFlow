@@ -288,6 +288,7 @@ impl App {
                 self.spec.roles[si as usize] = Assign::Unstained;
             }
         }
+        self.spec.population = super::assistant_tools::path_arg(input, "population")?;
         self.spec.sig = match text(input, "signature").unwrap_or("medians") {
             "medians" => crate::spectral_app::SigMethod::Medians,
             "slope" => crate::spectral_app::SigMethod::Slope,
@@ -324,7 +325,8 @@ impl App {
                 let u = self.spec.roles.iter().position(|r| *r == Assign::Unstained).ok_or("af_signatures auto needs an unstained tube (give 'unstained')")?;
                 let first = self.spec.roles.iter().position(|r| matches!(r, Assign::Single(_))).ok_or("no single-stain control")?;
                 let detectors = crate::spectral_app::spectral_detectors(self.session.sample(first));
-                let c = crate::spectral_app::auto_af_count(&self.session, u, &detectors, 42)?;
+                let only = self.spectral_cells()?;
+                let c = crate::spectral_app::auto_af_count(&self.session, u, &detectors, 42, &only)?;
                 self.spec.af_k = c.k;
                 af_note = format!("Autofluorescence: {} signature(s), chosen from the unstained tube (unexplained energy with 1, 2, ... signatures: {}).
 ", c.k, crate::spectral_app::misfit_text(&c));
@@ -338,6 +340,9 @@ impl App {
         self.spectral_build()?;
         let m = self.spec.model.clone().unwrap();
         let mut t = format!("Signatures of {} dyes over {} detectors; condition number {:.1} (lower is better; above ~10 the panel amplifies noise).\n", m.f(), m.d(), m.qc.condition);
+        if !self.spec.population.is_empty() {
+            t.push_str(&format!("The controls were read on {}.\n", self.spec.population.join(" > ")));
+        }
         t.push_str(&af_note);
         for (k, i) in m.infos.iter().enumerate() {
             t.push_str(&format!("  {}: from {}, peak {}, {} positive / {} negative events{}, collinearity {:.2}{}; {}\n", i.fluor, i.sample, i.peak_detector, i.n_pos, i.n_neg, if i.n_saturated > 0 { format!(", {} saturated", i.n_saturated) } else { String::new() }, m.qc.collinearity.get(k).copied().unwrap_or(f64::NAN), i.crosstalk.map(|c| format!(", crosstalk {c:.1}%")).unwrap_or_default() + &i.brightness_cosine.map(|c| format!(", dim/bright cosine {c:.3}")).unwrap_or_default(), i.method));
@@ -374,7 +379,8 @@ impl App {
         if truols {
             // TRU-OLS: cutoffs from the unstained tube, then every event with only the dyes it carries
             let reference = self.spec.roles.iter().position(|r| *r == Assign::Unstained).ok_or("TRU-OLS needs an unstained tube (give 'unstained'): its cutoffs say how much of each dye noise alone produces")?;
-            let cut = crate::spectral_app::truols_cutoffs(&self.session, reference, &m, 99.5)?;
+            let only = self.spectral_cells()?;
+            let cut = crate::spectral_app::truols_cutoffs(&self.session, reference, &m, 99.5, &only)?;
             t.push_str(&format!(
                 "TRU-OLS (Kmet & Novo 2025): a dye counts as present on an event only above the 99.5th percentile of its amount in the unstained tube ({} events): {}.\n",
                 cut.n_reference,
@@ -431,10 +437,11 @@ impl App {
         }
         let unstained = (0..n).find(|&i| self.spec.roles[i] == Assign::Unstained);
         let detectors = crate::spectral_app::spectral_detectors(self.session.sample(refs[0].sample));
+        let only = self.spectral_cells()?;
         let mut af_note = String::new();
         let af_k = match (input.get("af_signatures").and_then(Json::as_f64), unstained) {
             (Some(k), _) => k.clamp(1.0, 12.0) as usize,
-            (None, Some(u)) => match crate::spectral_app::auto_af_count(&self.session, u, &detectors, 42) {
+            (None, Some(u)) => match crate::spectral_app::auto_af_count(&self.session, u, &detectors, 42, &only) {
                 Ok(c) => {
                     af_note = format!("Autofluorescence: {} signature(s), chosen from the unstained tube (unexplained energy with 1, 2, ... signatures: {}; one more is added only while it removes at least 10% of what is left).
 ", c.k, crate::spectral_app::misfit_text(&c));
@@ -448,22 +455,22 @@ impl App {
             },
             (None, None) => 0,
         };
-        let model = crate::spectral_app::build_model_with(&self.session, &refs, unstained, &detectors, if unstained.is_some() { af_k } else { 0 }, 42, self.spec.sig)?;
+        let model = crate::spectral_app::build_model_with(&self.session, &refs, unstained, &detectors, if unstained.is_some() { af_k } else { 0 }, 42, self.spec.sig, &only)?;
         let (d, f) = (model.d(), model.f());
         let max_events = input.get("max_events").and_then(Json::as_f64).map(|v| v.clamp(200.0, 50_000.0) as usize).unwrap_or(3000);
         // the tubes: the unstained one (no dye) and every control whose signature was kept (only its own dye)
         let mut tubes_data: Vec<(String, Vec<f64>, usize, Vec<bool>)> = Vec::new();
         if let Some(u) = unstained {
             let s = self.session.sample(u);
-            let ev = crate::spectral_app::detector_matrix(s, &model.detectors)?;
-            let (t, k) = thin(&ev, s.n_events, d, max_events);
+            let ev = crate::spectral_app::detector_matrix_of(s, &model.detectors, only.get(&u))?;
+            let (t, k) = thin(&ev, ev.len() / d, d, max_events);
             tubes_data.push((s.name.clone(), t, k, vec![true; f]));
         }
         for r in &refs {
             let Some(k) = model.fluors.iter().position(|x| *x == r.label) else { continue };
             let s = self.session.sample(r.sample);
-            let ev = crate::spectral_app::detector_matrix(s, &model.detectors)?;
-            let (t, nk) = thin(&ev, s.n_events, d, max_events);
+            let ev = crate::spectral_app::detector_matrix_of(s, &model.detectors, only.get(&r.sample))?;
+            let (t, nk) = thin(&ev, ev.len() / d, d, max_events);
             tubes_data.push((s.name.clone(), t, nk, (0..f).map(|j| j != k).collect()));
         }
         let tubes: Vec<Tube> = tubes_data.iter().map(|(_, e, k, a)| Tube { events: e, n: *k, absent: a.clone() }).collect();

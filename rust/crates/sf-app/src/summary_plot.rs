@@ -23,6 +23,8 @@ pub enum Kind {
     Dot,
     Paired,
     Stacked,
+    /// The cells of each group as a shape, a point per sample ([`violin`]).
+    Violin,
 }
 
 impl Kind {
@@ -33,6 +35,7 @@ impl Kind {
             "dot" | "dots" | "scatter" | "scatter_bar" | "strip" => Kind::Dot,
             "paired" | "lines" | "before_after" => Kind::Paired,
             "stacked" | "composition" => Kind::Stacked,
+            "violin" => Kind::Violin,
             _ => return None,
         })
     }
@@ -43,6 +46,7 @@ impl Kind {
             Kind::Dot => "dot",
             Kind::Paired => "paired",
             Kind::Stacked => "stacked",
+            Kind::Violin => "violin",
         }
     }
 }
@@ -142,7 +146,40 @@ fn jitter(i: usize, n: usize, w: f32) -> f32 {
     (golden - 0.5) * w
 }
 
+/// What a violin adds: every group's cells on the plotted axis (as `spec.groups` holds the samples' medians), and that
+/// axis's ticks (position, label).
+pub struct Cells {
+    pub values: Vec<Vec<f64>>,
+    pub ticks: Vec<(f64, String)>,
+}
+
 pub fn figure(spec: &Spec) -> Figure {
+    draw(spec, None)
+}
+
+/// The cells of each group as a mirrored density, its quartiles as a thin box, and each sample's median as a point: the
+/// points, not the cells, are what a test between groups compares.
+pub fn violin(spec: &Spec, cells: &Cells) -> Figure {
+    draw(spec, Some(cells))
+}
+
+/// Density of `v` on `n` even steps of its 0.1-99.9 % range, the highest at 1: `(value, density)`.
+fn density(v: &[f64], n: usize) -> Vec<(f64, f64)> {
+    let (lo, hi) = (stats::percentile(v, 0.1), stats::percentile(v, 99.9));
+    if !(hi > lo) {
+        return Vec::new();
+    }
+    let mut h = vec![0.0f64; n];
+    v.iter().filter(|x| **x >= lo && **x <= hi).for_each(|x| h[(((x - lo) / (hi - lo) * n as f64) as usize).min(n - 1)] += 1.0);
+    // Silverman's width in steps, at least one
+    let sd = (stats::sd(v).min((stats::percentile(v, 75.0) - stats::percentile(v, 25.0)) / 1.34) * 0.9 * (v.len() as f64).powf(-0.2) / (hi - lo) * n as f64).max(1.0);
+    let s: Vec<f64> = (0..n).map(|i| (0..n).map(|j| h[j] * (-0.5 * ((i as f64 - j as f64) / sd).powi(2)).exp()).sum()).collect();
+    let top = s.iter().copied().fold(0.0, f64::max);
+    s.iter().enumerate().map(|(i, d)| (lo + (i as f64 + 0.5) / n as f64 * (hi - lo), d / top)).collect()
+}
+
+fn draw(spec: &Spec, cells: Option<&Cells>) -> Figure {
+    let shapes: Vec<Vec<(f64, f64)>> = cells.map_or_else(Vec::new, |c| c.values.iter().map(|v| density(v, 96)).collect());
     let k = spec.groups.len().max(1);
     let stacked = spec.kind == Kind::Stacked;
     let legend_w = if stacked { 18.0 + spec.parts.iter().map(|(n, _)| crate::figure::text_width(n, 8.0, false)).fold(0.0, f32::max) + 16.0 } else { 0.0 };
@@ -166,6 +203,7 @@ pub fn figure(spec: &Spec) -> Figure {
     if stacked {
         all.extend(sums.iter().copied());
     }
+    all.extend(shapes.iter().flatten().map(|p| p.0));
     for g in &spec.groups {
         if let Some(s) = summarise(&g.values.iter().map(|v| v.1).collect::<Vec<_>>()) {
             let e = if spec.error == ErrorBar::Sd { s.sd } else { s.sem };
@@ -177,7 +215,7 @@ pub fn figure(spec: &Spec) -> Figure {
     if !lo.is_finite() || !hi.is_finite() {
         (lo, hi) = (0.0, 1.0);
     }
-    if lo >= 0.0 {
+    if lo >= 0.0 && cells.is_none() {
         lo = 0.0;
     }
     let pad = (hi - lo).max(1e-9) * 0.08;
@@ -185,17 +223,21 @@ pub fn figure(spec: &Spec) -> Figure {
     if lo < 0.0 {
         lo -= pad;
     }
-    let ticks = nice_ticks(lo, hi);
-    let (lo, hi) = (lo.min(*ticks.first().unwrap_or(&lo)), hi.max(*ticks.last().unwrap_or(&hi)));
+    let ticks: Vec<(f64, String)> = match cells {
+        Some(c) => c.ticks.iter().filter(|t| t.0 >= lo && t.0 <= hi).cloned().collect(),
+        None => nice_ticks(lo, hi).into_iter().map(|t| (t, fmt_tick(t))).collect(),
+    };
+    let (lo, hi) = (lo.min(ticks.first().map_or(lo, |t| t.0)), hi.max(ticks.last().map_or(hi, |t| t.0)));
     let y = |v: f64| top + plot_h - ((v - lo) / (hi - lo)) as f32 * plot_h;
     let grey = [60, 60, 60, 255];
 
     // axes, ticks, labels
     fig.push(Item::Line { a: (left, top), b: (left, top + plot_h), stroke: Stroke::new(BLACK, 1.0) });
-    fig.push(Item::Line { a: (left, y(lo.max(0.0).min(hi))), b: (left + plot_w, y(lo.max(0.0).min(hi))), stroke: Stroke::new(BLACK, 1.0) });
-    for t in &ticks {
+    let base = if cells.is_some() { lo } else { lo.max(0.0).min(hi) };
+    fig.push(Item::Line { a: (left, y(base)), b: (left + plot_w, y(base)), stroke: Stroke::new(BLACK, 1.0) });
+    for (t, word) in &ticks {
         fig.push(Item::Line { a: (left - 4.0, y(*t)), b: (left, y(*t)), stroke: Stroke::new(BLACK, 0.8) });
-        fig.push(Item::Text(Text::new(left - 6.0, y(*t), fmt_tick(*t), 8.0).align(Align::Right, VAlign::Middle)));
+        fig.push(Item::Text(Text::new(left - 6.0, y(*t), word.clone(), 8.0).align(Align::Right, VAlign::Middle)));
     }
     fig.push(Item::Text(Text::new(16.0, top + plot_h / 2.0, spec.y_label.clone(), 9.0).vertical().align(Align::Center, VAlign::Middle)));
 
@@ -241,6 +283,17 @@ pub fn figure(spec: &Spec) -> Figure {
             }
             Kind::Dot | Kind::Paired => {
                 fig.push(Item::Line { a: (cx(gi) - half, y(s.median)), b: (cx(gi) + half, y(s.median)), stroke: Stroke::new(BLACK, 1.6) });
+            }
+            Kind::Violin => {
+                if let Some(shape) = shapes.get(gi).filter(|s| !s.is_empty()) {
+                    let side = |sign: f32| shape.iter().map(move |(v, d)| (cx(gi) + sign * half * *d as f32, y(*v)));
+                    let pts: Vec<(f32, f32)> = side(1.0).chain(side(-1.0).collect::<Vec<_>>().into_iter().rev()).collect();
+                    fig.push(Item::Poly { pts, closed: true, fill: Some(light), stroke: Some(Stroke::new(solid, 1.0)) });
+                }
+                if let Some(c) = cells.and_then(|c| summarise(&c.values[gi])) {
+                    fig.push(Item::Line { a: (cx(gi), y(c.q1)), b: (cx(gi), y(c.q3)), stroke: Stroke::new(BLACK, 3.0) });
+                    fig.push(Item::Line { a: (cx(gi) - 7.0, y(c.median)), b: (cx(gi) + 7.0, y(c.median)), stroke: Stroke::new(BLACK, 1.6) });
+                }
             }
             Kind::Stacked => {}
         }
@@ -415,6 +468,18 @@ mod tests {
             assert_eq!(dots, 6, "{kind:?}: one dot per sample");
             assert!(crate::figure::to_svg(&f).contains("Wilcoxon"));
         }
+    }
+
+    #[test]
+    fn a_violin_is_widest_where_the_cells_are_and_keeps_the_points() {
+        let two: Vec<f64> = (0..2000).map(|i| if i % 4 == 0 { 0.2 } else { 0.7 } + (i % 97) as f64 / 97.0 * 0.05).collect();
+        let d = density(&two, 96);
+        let widest = d.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0;
+        assert!((0.7..0.75).contains(&widest), "{widest}");
+        let spec = Spec { title: "CD25".into(), y_label: "CD25".into(), kind: Kind::Violin, error: ErrorBar::Sd, groups: vec![g("A", &[0.6, 0.7, 0.65]), g("B", &[0.7, 0.72])], parts: vec![], note: None };
+        let f = violin(&spec, &Cells { values: vec![two.clone(), two], ticks: vec![(0.0, "0".into()), (0.5, "10^3".into())] });
+        assert_eq!(f.items.iter().filter(|i| matches!(i, Item::Poly { closed: true, .. })).count(), 2 + 5, "a shape per group and a point per sample");
+        assert!(f.texts().iter().any(|t| t == "10^3"));
     }
 
     #[test]

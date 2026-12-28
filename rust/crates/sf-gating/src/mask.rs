@@ -28,6 +28,43 @@ impl Mask {
         m
     }
 
+    /// The events of `within` (every event when `None`) for which `f` holds, worked out side by side on several cores
+    /// when there are many. `f` is not asked about events outside `within`.
+    pub fn from_fn_within(len: usize, within: Option<&Mask>, f: impl Fn(usize) -> bool + Sync) -> Mask {
+        const LEAST: usize = 1 << 14;
+        let mut m = Mask::zeros(len);
+        let fill = |first: usize, words: &mut [u64]| {
+            for (w, out) in words.iter_mut().enumerate() {
+                let base = (first + w) * 64;
+                let mut left = match within {
+                    Some(p) => p.words[first + w],
+                    None => u64::MAX,
+                };
+                if len - base < 64 {
+                    left &= (1u64 << (len - base)) - 1;
+                }
+                while left != 0 {
+                    let b = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    *out |= u64::from(f(base + b)) << b;
+                }
+            }
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(8).min(len / LEAST);
+        if threads < 2 {
+            fill(0, &mut m.words);
+            return m;
+        }
+        let each = m.words.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            for (k, words) in m.words.chunks_mut(each).enumerate() {
+                let fill = &fill;
+                s.spawn(move || fill(k * each, words));
+            }
+        });
+        m
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -130,5 +167,15 @@ mod tests {
     #[should_panic(expected = "mask length mismatch")]
     fn mixing_lengths_is_a_bug_not_silent() {
         Mask::zeros(10).and(&Mask::zeros(11));
+    }
+
+    #[test]
+    fn asking_only_the_parents_events_on_several_cores_gives_the_same_population() {
+        for n in [0, 1, 63, 64, 65, 5_000, 200_003] {
+            let f = |i: usize| (i * 2_654_435_761) % 97 < 31;
+            let parent = Mask::from_fn(n, |i| i % 7 < 3 || i % 1000 > 900);
+            assert_eq!(Mask::from_fn_within(n, None, f), Mask::from_fn(n, f), "{n}");
+            assert_eq!(Mask::from_fn_within(n, Some(&parent), f), Mask::from_fn(n, f).and(&parent), "{n}");
+        }
     }
 }

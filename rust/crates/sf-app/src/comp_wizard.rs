@@ -187,7 +187,7 @@ fn column(s: &LoadedSample, c: usize) -> Vec<f64> {
 }
 
 fn scatter_channel(s: &LoadedSample, prefix: &str) -> Option<usize> {
-    let up = |c: &String| c.to_ascii_uppercase();
+    let up = |c: &String| sf_core::paramclass::upper_name(c);
     s.channels.iter().position(|c| up(c) == format!("{prefix}-A")).or_else(|| s.channels.iter().position(|c| up(c).starts_with(prefix) && up(c).ends_with("-A")))
 }
 

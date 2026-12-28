@@ -193,10 +193,10 @@ impl App {
         }
         let chans = self.session.sample(0).channels.clone();
         if !chans.contains(&self.lay.x_chan) {
-            self.lay.x_chan = chans.iter().find(|c| c.eq_ignore_ascii_case("FSC-A")).or(chans.first()).cloned().unwrap_or_default();
+            self.lay.x_chan = chans.iter().find(|c| sf_core::paramclass::is_channel(c, "FSC-A")).or(chans.first()).cloned().unwrap_or_default();
         }
         if !chans.contains(&self.lay.y_chan) {
-            self.lay.y_chan = chans.iter().find(|c| c.eq_ignore_ascii_case("SSC-A")).or(chans.get(1)).or(chans.first()).cloned().unwrap_or_default();
+            self.lay.y_chan = chans.iter().find(|c| sf_core::paramclass::is_channel(c, "SSC-A")).or(chans.get(1)).or(chans.first()).cloned().unwrap_or_default();
         }
     }
 

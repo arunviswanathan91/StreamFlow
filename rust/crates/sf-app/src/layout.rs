@@ -219,6 +219,7 @@ pub fn collect(session: &mut Session, req: &BatchRequest) -> Result<(PlotCommon,
     let refs: Vec<&str> = req.population.iter().map(String::as_str).collect();
     let pop = pop_label(&req.population);
     let mut cells = Vec::new();
+    session.evaluate_all(&req.samples);
     let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for &si in &req.samples {
         let name = session.sample(si).name.clone();
@@ -234,11 +235,11 @@ pub fn collect(session: &mut Session, req: &BatchRequest) -> Result<(PlotCommon,
         cell.parent_pct = 100.0 * cell.events as f64 / parent as f64;
         match session.population_points(si, node, &req.x_chan, &req.y_chan, &req.x_scale, &req.y_scale) {
             Ok(pts) => {
-                for (a, b) in pts.iter().filter(|p| p.0.is_finite() && p.1.is_finite()) {
-                    x0 = x0.min(*a);
-                    x1 = x1.max(*a);
-                    y0 = y0.min(*b);
-                    y1 = y1.max(*b);
+                let (xs, ys): (Vec<f64>, Vec<f64>) = pts.iter().filter(|p| p.0.is_finite() && p.1.is_finite()).copied().unzip();
+                if !xs.is_empty() && matches!(req.view, View::FitAll) {
+                    // the same rule as the graph window: a few events far beyond the rest do not set the axis
+                    let ((a, b), (c, d)) = (crate::session::axis_span(xs, session.robust_range), crate::session::axis_span(ys, session.robust_range));
+                    (x0, x1, y0, y1) = (x0.min(a), x1.max(b), y0.min(c), y1.max(d));
                 }
                 if req.show_gates {
                     let kids = session.tree(si).children(node).map(|c| c.to_vec()).unwrap_or_default();
@@ -424,5 +425,24 @@ mod tests {
         let (common, cells) = collect(&mut s, &request(vec![0, 1, 2])).unwrap();
         let pages = build_pages(&LayoutSpec { cols: 2, rows: 2, ..Default::default() }, &common, &cells).unwrap();
         assert_eq!(validate_pdf(&to_pdf(&pages, "batch")), Ok(1));
+    }
+
+    #[test]
+    fn a_few_events_far_beyond_the_rest_do_not_squeeze_the_cells_into_a_corner() {
+        let mut ev: Vec<f32> = (0..5000).flat_map(|i| [1000.0 + (i % 100) as f32 * 10.0, 2000.0 + (i % 37) as f32 * 10.0]).collect();
+        (ev[0], ev[3]) = (110_000_000.0, 55_000_000.0);
+        let mut s = Session::new();
+        let i = s.add_sample(LoadedSample::synthetic("x.fcs", &["X-A", "Y-A"], vec![262_144.0; 2], ev));
+        let r = collect(&mut s, &request(vec![i])).unwrap().0.range;
+        assert!(r.x1 < 4000.0 && r.y1 < 4000.0 && r.x0 <= 1000.0 && r.y0 <= 2000.0, "{r:?}");
+        // the graph window opens on the same axes
+        let w = s.open_population(i, GateTree::ROOT).unwrap();
+        let win = s.window_mut(w).unwrap();
+        (win.x_chan, win.y_chan, win.x_scale, win.y_scale) = ("X-A".into(), "Y-A".into(), ScaleSpec::Identity, ScaleSpec::Identity);
+        let own = s.auto_range(w).unwrap();
+        assert_eq!((r.x0, r.x1, r.y0, r.y1), (own.x0, own.x1, own.y0, own.y1));
+        // switched off for the workspace, every event is covered again
+        s.robust_range = false;
+        assert!(collect(&mut s, &request(vec![i])).unwrap().0.range.x1 > 100_000_000.0);
     }
 }

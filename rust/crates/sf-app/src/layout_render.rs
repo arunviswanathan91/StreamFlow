@@ -107,7 +107,7 @@ fn axes(session: &Session, tile: &Tile, first: Option<usize>) -> Axes {
         if !want.is_empty() {
             return want.to_string();
         }
-        s0.channels.iter().find(|c| c.eq_ignore_ascii_case(prefer)).or(s0.channels.get(alt)).or(s0.channels.first()).cloned().unwrap_or_default()
+        s0.channels.iter().find(|c| sf_core::paramclass::is_channel(c, prefer)).or(s0.channels.get(alt)).or(s0.channels.first()).cloned().unwrap_or_default()
     };
     let (x_chan, y_chan) = (pick(&tile.x_chan, "FSC-A", 0), pick(&tile.y_chan, "SSC-A", 1));
     Axes { x_scale: tile.x_scale.clone().unwrap_or_else(|| default_scale(&x_chan, s0.range_of(&x_chan))), y_scale: tile.y_scale.clone().unwrap_or_else(|| default_scale(&y_chan, s0.range_of(&y_chan))), x_chan, y_chan }

@@ -168,7 +168,7 @@ pub fn is_control_sample(s: &crate::sample::LoadedSample) -> bool {
         .base_channels()
         .iter()
         .filter(|c| {
-            let u = c.to_ascii_uppercase();
+            let u = sf_core::paramclass::upper_name(c);
             u.ends_with("-A") && !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME") && !c.starts_with(crate::sample::COMP_PREFIX)
         })
         .cloned()

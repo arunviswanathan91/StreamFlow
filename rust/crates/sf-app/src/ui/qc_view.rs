@@ -1149,7 +1149,7 @@ fn hash_of(v: &impl Hash) -> u64 {
 /// Forward scatter (area first), else the first channel there is.
 fn first_scatter(channels: &[String]) -> Option<String> {
     let c = |f: &dyn Fn(&String) -> bool| channels.iter().find(|c| f(c)).cloned();
-    c(&|c| c.eq_ignore_ascii_case("FSC-A")).or_else(|| c(&|c| c.to_ascii_uppercase().starts_with("FSC"))).or_else(|| channels.first().cloned())
+    c(&|c| sf_core::paramclass::is_channel(c, "FSC-A")).or_else(|| c(&|c| sf_core::paramclass::upper_name(c).starts_with("FSC"))).or_else(|| channels.first().cloned())
 }
 
 /// What the pointer does on the charts, or the stretch shown and the way back to the whole run.

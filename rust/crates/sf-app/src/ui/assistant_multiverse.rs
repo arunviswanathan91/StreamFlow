@@ -269,7 +269,7 @@ impl App {
         if !bad.is_empty() {
             out.push_str("Specifications that disagree:\n");
             for r in bad.iter().take(20) {
-                out.push_str(&format!("  {}: p = {:.4}{}\n", r.0, r.1, if sig0 && r.1 < alpha && r.2.signum() != d0.signum() { ", opposite direction" } else { "" }));
+                out.push_str(&format!("  {}: p {}{}\n", r.0, sf_core::htest::p_text(r.1), if sig0 && r.1 < alpha && r.2.signum() != d0.signum() { ", opposite direction" } else { "" }));
             }
             if bad.len() > 20 {
                 out.push_str(&format!("  ... and {} more\n", bad.len() - 20));

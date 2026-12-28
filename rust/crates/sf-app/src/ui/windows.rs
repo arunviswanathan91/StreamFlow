@@ -111,7 +111,7 @@ pub(super) fn screen_vid(m: Module) -> ViewportId {
     ViewportId::from_hash_of(("screen window", m.label()))
 }
 
-fn builder(title: &str, size: Vec2, least: [f32; 2]) -> ViewportBuilder {
+pub(super) fn builder(title: &str, size: Vec2, least: [f32; 2]) -> ViewportBuilder {
     let b = ViewportBuilder::default().with_title(title).with_inner_size(size).with_min_inner_size(least);
     match ICON.get() {
         Some(i) => b.with_icon(i.clone()),
@@ -567,7 +567,7 @@ impl App {
 
     /// The main window is photographed by the system layer; it does not do that for the others, so their pixels are
     /// read as the last thing drawn in them.
-    fn own_picture(&mut self, ctx: &egui::Context, v: ViewportId) {
+    pub(super) fn own_picture(&mut self, ctx: &egui::Context, v: ViewportId) {
         let got = self.own.pixels.lock().ok().and_then(|mut p| p.take());
         let mut ask = false;
         if let Some(c) = self.capture.as_mut().filter(|c| c.window == v) {

@@ -134,9 +134,14 @@ impl FeatureTransform {
 /// $CYT, or fluorescence channels with a range of millions. The cofactor is three times the spread of the negative
 /// values (1.4826 x their median distance below 0, a half-normal's SD), the median over the markers, to two
 /// significant digits, 150..20000; 6000 when too few negative values are there to measure.
+///
+/// Metal channels of a mass cytometer always get 5, the standard for ion counts.
 pub fn suggest_cofactor(samples: &[&LoadedSample], features: &[String]) -> Option<(f64, String)> {
+    if !features.is_empty() && features.iter().all(|f| crate::session::is_mass_channel(f)) {
+        return Some((5.0, "the usual one for mass cytometry".into()));
+    }
     let fluor = |c: &str| {
-        let u = c.to_ascii_uppercase();
+        let u = sf_core::paramclass::upper_name(c);
         !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
     };
     let spectral = samples.iter().any(|s| {
@@ -496,6 +501,9 @@ pub enum ClusterMethod {
     /// e-means (Bessa et al. 2026, `sf_core::emeans`): k-means that learns from small random batches with moving
     /// averages, several starts, and ordinary full passes at the end.
     EMeans,
+    /// flowMeans (Aghaeepour et al. 2011, `sf_core::flowmeans`): k-means with more centres than populations, the
+    /// closest merged by Mahalanobis distance until that distance jumps.
+    FlowMeans,
 }
 
 /// The t mixture refits every event in every round: above this many pooled events it is refused.
@@ -518,7 +526,7 @@ pub const XSHIFT_MAX_EVENTS: usize = 20_000;
 pub const XSHIFT_KS: [usize; 7] = [80, 60, 45, 35, 25, 18, 12];
 
 impl ClusterMethod {
-    pub const ALL: [ClusterMethod; 10] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::Leiden, ClusterMethod::KMeans, ClusterMethod::EMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid, ClusterMethod::Hdbscan, ClusterMethod::XShift, ClusterMethod::TMix];
+    pub const ALL: [ClusterMethod; 11] = [ClusterMethod::FlowSom, ClusterMethod::PhenoGraph, ClusterMethod::Leiden, ClusterMethod::KMeans, ClusterMethod::EMeans, ClusterMethod::FlowMeans, ClusterMethod::Bayesian, ClusterMethod::FlowGrid, ClusterMethod::Hdbscan, ClusterMethod::XShift, ClusterMethod::TMix];
     pub fn label(self) -> &'static str {
         match self {
             ClusterMethod::FlowSom => "FlowSOM",
@@ -533,11 +541,12 @@ impl ClusterMethod {
             ClusterMethod::ImmunoClust => "immunoClust",
             ClusterMethod::TMix => "t mixture",
             ClusterMethod::EMeans => "e-means",
+            ClusterMethod::FlowMeans => "flowMeans",
         }
     }
     /// PhenoGraph and FlowGrid choose their own number of clusters (Bayesian uses k as a guide: up to 2k).
     pub fn uses_k(self) -> bool {
-        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid | ClusterMethod::Leiden | ClusterMethod::Hdbscan | ClusterMethod::XShift | ClusterMethod::FlowPeaks | ClusterMethod::ImmunoClust)
+        !matches!(self, ClusterMethod::PhenoGraph | ClusterMethod::FlowGrid | ClusterMethod::Leiden | ClusterMethod::Hdbscan | ClusterMethod::XShift | ClusterMethod::FlowPeaks | ClusterMethod::ImmunoClust | ClusterMethod::FlowMeans)
     }
     /// The method of that name, as [`ClusterMethod::label`] writes it.
     pub fn from_label(l: &str) -> Option<ClusterMethod> {
@@ -885,6 +894,11 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
             ));
             (r.labels.iter().map(|&l| Some(l)).collect(), k, Some(ClusterModel { scaler: scaler.clone(), placer: Placer::Centroids { centres: r.centers, k } }))
         }
+        ClusterMethod::FlowMeans => {
+            let r = sf_core::flowmeans::flowmeans(&x, n, d, None, None, req.seed)?;
+            notes.push(format!("flowMeans (Aghaeepour et al. 2011): {} k-means centres, counted from the peaks of every marker, merged by Mahalanobis distance down to {}", r.start, r.k));
+            (r.labels.iter().map(|&l| Some(l)).collect(), r.k, None)
+        }
         ClusterMethod::PhenoGraph => {
             if n > sf_core::nndescent::EXACT_UP_TO {
                 notes.push(format!("the 30-nearest-neighbour graph uses {} ({n} events)", sf_core::nndescent::knn_method(n)));
@@ -1057,7 +1071,7 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
 
 /// Whether immunoClust fits an asinh scale for a channel (fluorescence) or leaves it linear (scatter, time).
 pub fn immunoclust_transformable(channel: &str) -> bool {
-    let u = channel.to_ascii_uppercase();
+    let u = sf_core::paramclass::upper_name(channel);
     !u.contains("FSC") && !u.contains("SSC") && !u.contains("TIME")
 }
 
@@ -2063,5 +2077,6 @@ mod tests {
         assert!(why.contains("spectral"), "{why}");
         let conv = LoadedSample::synthetic("y.fcs", &["FSC-A", "FITC-A"], vec![262_144.0; 2], vec![1.0; 4]);
         assert!(suggest_cofactor(&[&conv], &["FITC-A".to_string()]).is_none());
+        assert_eq!(suggest_cofactor(&[&conv], &["(Nd142)Di".to_string()]).unwrap().0, 5.0);
     }
 }

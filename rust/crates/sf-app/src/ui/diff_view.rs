@@ -4,7 +4,7 @@
 //! conditional_markers, compare_composition), so the numbers on screen are the tool's. The first question is the
 //! module's own comparison (compare_groups), left as it was.
 
-use super::analysis_view::{plot_area, Frame};
+use super::plot_panel::{self, Along, Frame, INK_SOFT, LINE};
 use super::{theme, App};
 use eframe::egui::{self, Align2, FontId, Pos2, RichText};
 use sf_core::json::Json;
@@ -430,48 +430,45 @@ fn volcano(ui: &mut egui::Ui, points: &[(f64, f64, f64)], alpha: f64, x_title: &
     }
     let xm = pts.iter().map(|p| p.0.abs()).fold(0.0f64, f64::max).max(1e-6) * 1.1;
     let ym = pts.iter().map(|p| p.1).fold(0.0f64, f64::max).max(1.0) * 1.1;
-    let rect = plot_area(ui, 234.0);
-    // a strip under the tick labels for the axis title
-    let frame = Frame::new(egui::Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - 14.0)), -xm, xm, 0.0, ym);
-    frame.draw_axes(ui);
-    frame.vline(ui, 0.0, theme::line(), "");
-    let painter = ui.painter_at(rect);
-    for &(x, y, hit) in &pts {
-        painter.circle_filled(frame.to_screen(x, y), if hit { 3.5 } else { 2.5 }, if hit { theme::accent() } else { theme::plot_ink_soft() });
-    }
-    painter.text(Pos2::new(rect.center().x, rect.bottom() - 2.0), Align2::CENTER_BOTTOM, x_title, FontId::proportional(11.0), theme::muted());
-    painter.text(Pos2::new(rect.left() + 4.0, rect.top() + 2.0), Align2::LEFT_TOP, "-log10 p", FontId::proportional(11.0), theme::muted());
+    let x_title = x_title.to_string();
+    plot_panel::show(ui, &format!("volcano {x_title}"), "Effect and p-value", [460.0, 340.0], move |ui, rect| {
+        let f = Frame::new(rect, -xm, xm, 0.0, ym).titled(x_title.clone(), "-log10 p");
+        f.draw_axes(ui);
+        f.vline(ui, 0.0, INK_SOFT, "");
+        let p = ui.painter_at(f.rect);
+        for &(x, y, hit) in &pts {
+            p.circle_filled(f.to_screen(x, y), if hit { 3.5 } else { 2.5 }, if hit { LINE } else { INK_SOFT });
+        }
+    });
 }
 
 /// One row per estimate with its 95% interval, around the line of no change.
 fn forest(ui: &mut egui::Ui, rows: &[(String, f64, f64, f64, bool)], x_title: &str) {
-    let rows: Vec<&(String, f64, f64, f64, bool)> = rows.iter().filter(|r| r.1.is_finite() && r.2.is_finite() && r.3.is_finite()).take(25).collect();
+    let rows: Vec<(String, f64, f64, f64, bool)> = rows.iter().filter(|r| r.1.is_finite() && r.2.is_finite() && r.3.is_finite()).take(25).cloned().collect();
     if rows.is_empty() {
         return;
     }
     let xm = rows.iter().map(|r| r.2.abs().max(r.3.abs())).fold(0.0f64, f64::max).max(1e-6) * 1.1;
-    let rect = plot_area(ui, 18.0 * rows.len() as f32 + 54.0);
-    let left = 150.0;
-    let inner = egui::Rect::from_min_max(Pos2::new(rect.left() + left, rect.top()), Pos2::new(rect.right(), rect.bottom() - 14.0));
-    let frame = Frame::new(inner, -xm, xm, rows.len() as f64, 0.0);
-    // x ticks only: the rows are labelled by name, not by number
-    let painter = ui.painter_at(rect);
-    for k in 0..=4 {
-        let x = -xm + 2.0 * xm * k as f64 / 4.0;
-        let s = frame.to_screen(x, 0.0);
-        painter.line_segment([Pos2::new(s.x, frame.rect.top()), Pos2::new(s.x, frame.rect.bottom())], egui::Stroke::new(1.0f32, theme::plot_grid()));
-        painter.text(Pos2::new(s.x, frame.rect.bottom() + 3.0), Align2::CENTER_TOP, format!("{x:.2}"), FontId::proportional(10.0), theme::muted());
-    }
-    painter.rect_stroke(frame.rect, 0.0, egui::Stroke::new(1.0f32, theme::plot_axis()));
-    frame.vline(ui, 0.0, theme::line(), "");
-    for (i, r) in rows.iter().enumerate() {
-        let y = i as f64 + 0.5;
-        let c = if r.4 { theme::accent() } else { theme::plot_ink_soft() };
-        painter.line_segment([frame.to_screen(r.2, y), frame.to_screen(r.3, y)], egui::Stroke::new(1.5f32, c));
-        painter.circle_filled(frame.to_screen(r.1, y), 3.5, c);
-        painter.text(Pos2::new(inner.left() - 8.0, frame.to_screen(0.0, y).y), Align2::RIGHT_CENTER, r.0.chars().take(22).collect::<String>(), FontId::proportional(11.0), theme::text());
-    }
-    painter.text(Pos2::new(inner.center().x, rect.bottom() - 2.0), Align2::CENTER_BOTTOM, x_title, FontId::proportional(11.0), theme::muted());
+    let x_title = x_title.to_string();
+    plot_panel::show(ui, &format!("forest {x_title}"), "Estimate and 95% interval", [520.0, 18.0 * rows.len() as f32 + 70.0], move |ui, rect| {
+        let names = (rect.width() * 0.3).min(150.0);
+        let inner = egui::Rect::from_min_max(Pos2::new(rect.left() + names - 40.0, rect.top()), rect.max);
+        let mut f = Frame::new(inner, -xm, xm, rows.len() as f64, 0.0).titled(x_title.clone(), "");
+        // the rows are labelled by name, not by number
+        f.y = Along::Bare;
+        f.draw_axes(ui);
+        f.vline(ui, 0.0, INK_SOFT, "");
+        let p = ui.painter_at(rect);
+        let font = FontId::proportional(11.0);
+        for (i, r) in rows.iter().enumerate() {
+            let y = i as f64 + 0.5;
+            let c = if r.4 { LINE } else { INK_SOFT };
+            p.line_segment([f.to_screen(r.2, y), f.to_screen(r.3, y)], egui::Stroke::new(1.5f32, c));
+            p.circle_filled(f.to_screen(r.1, y), 3.5, c);
+            let name = theme::elide_middle(ui, &r.0, &font, f.rect.left() - rect.left() - 12.0);
+            p.text(Pos2::new(f.rect.left() - 8.0, f.to_screen(0.0, y).y), Align2::RIGHT_CENTER, name, font.clone(), theme::text());
+        }
+    });
 }
 
 fn masc_panel(ui: &mut egui::Ui, r: &MascReport) {

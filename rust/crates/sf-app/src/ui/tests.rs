@@ -1171,7 +1171,7 @@ fn analysis_screens_run_on_the_real_annexin_and_dna_files_and_show_honest_result
     app.run_apoptosis();
     let (_, r, pts) = app.ana.apop.as_ref().expect(&app.status);
     assert!((r.quadrants.live - 78.32).abs() < 0.011 && (r.quadrants.necrotic - 14.84).abs() < 0.011, "{:?}", r.quadrants);
-    assert!(pts.len() <= 5000 && pts.len() >= 2500);
+    assert_eq!(pts.len(), r.n, "the plot shows every event, as the graphs do");
     settle(&mut app, &ctx); // the plot and tables draw
     // the same channel twice is refused with a message, not run
     app.ana.pi_channel = app.ana.annexin_channel.clone();
@@ -5132,6 +5132,20 @@ fn an_agent_computes_applies_checks_and_tunes_compensation_and_sees_it() {
     let em = app.comp.matrix.clone().unwrap();
     let (fi, pi) = (em.detectors.iter().position(|d| d == "FITC-A").unwrap(), em.detectors.iter().position(|d| d == "PE-A").unwrap());
     assert!((em.spill[fi * em.detectors.len() + pi] - 0.05).abs() < 1e-9);
+    // Undo takes the edit back in the editor too (applying it brought the undone value back); Redo puts it there again
+    app.do_undo(0);
+    assert_eq!(app.comp.matrix, app.session.sample(0).comp);
+    assert!((app.comp.matrix.as_ref().unwrap().spill[fi * n + pi] - 0.15).abs() < 0.01);
+    app.do_redo(0);
+    assert_eq!(app.comp.matrix.as_ref().unwrap().spill, em.spill);
+    // a matrix that is only in the editor is left alone
+    let mut own = em.clone();
+    own.spill[fi * n + pi] = 0.33;
+    app.comp.matrix = Some(own.clone());
+    app.do_undo(0);
+    assert_eq!(app.comp.matrix, Some(own));
+    app.do_redo(0);
+    app.comp.matrix = Some(em);
     let bad = app.run_tool("check_compensation", &j(r#"{"sample":0}"#)).text;
     assert!(bad.contains("FITC-A vs PE-A: r = +") && bad.contains("under-compensated"), "{bad}");
     // the value to try is worked back through the matrix (ALTRA-7): about the true 15 %, not 5 % plus a residual
@@ -6096,6 +6110,15 @@ fn each_experiment_gets_its_own_workspace() {
     let r = app.run_tool("new_workspace", &j(r#"{"discard_unsaved":true}"#));
     assert!(!r.is_error && r.text.contains("1 sample(s) closed"), "{}", r.text);
     assert!(app.session.samples().is_empty());
+    // the log of the new experiment holds nothing of the one before, and neither does the job report
+    let steps = app.steps_json().write();
+    assert!(!steps.contains("create_gate") && steps.contains("new_workspace"), "{steps}");
+    app.ai.job_note = Some("FlowSOM made 8 clusters.".into());
+    app.run_tool("new_workspace", &j(r#"{"discard_unsaved":true}"#));
+    let w = app.run_tool("wait_for_job", &j("{}"));
+    assert!(!w.text.contains("FlowSOM"), "{}", w.text);
+    let r = app.run_tool("open_workspace", &j(r#"{"path":"C:/x/a.wsp"}"#));
+    assert!(r.is_error && r.text.contains("open_files"), "{}", r.text);
 
     let Ok(base) = std::env::var("STREAMFLOW_TEST_ASSETS") else { return };
     let (wga, eos) = (std::path::Path::new(&base).join("FlowRepository_FR-FCM-ZZQ9_files").join("Specimen_003_8006wga_P1_010.fcs"), std::path::Path::new(&base).join("FlowRepository_FR-FCM-ZYNE_files").join("Patient_10_Baseline_None.fcs"));
@@ -7485,6 +7508,16 @@ fn an_agent_compares_unmixing_models_on_the_controls_without_changing_a_sample()
     let u = app.run_tool("spectral_unmix", &j(r#"{"af_signatures":"auto","samples":[7]}"#));
     assert!(u.text.contains("Autofluorescence: 3 signature(s), chosen from the unstained tube") && app.spec.af_k == 3, "{}", u.text);
     assert!(app.run_tool("spectral_unmix", &j(r#"{"af_signatures":0}"#)).is_error);
+    // the controls read on gated cells only: fewer events, and a control without the gate is named
+    let g = app.run_tool("create_gate", &j(r#"{"sample":0,"parent":[],"name":"Scatter","type":"rectangle","x_channel":"FSC-A","y_channel":"SSC-A","x_min":40000,"x_max":200000,"y_min":1000,"y_max":100000}"#));
+    assert!(!g.is_error, "{}", g.text);
+    let lone = app.run_tool("spectral_unmix", &j(r#"{"population":["Scatter"],"samples":[7]}"#));
+    assert!(lone.is_error && lone.text.contains("has no population Scatter"), "{}", lone.text);
+    app.run_tool("apply_to_samples", &j(r#"{"sample":0,"population":["Scatter"],"target":"all_samples"}"#));
+    let on = |t: &str| t.split(" positive / ").nth(1).and_then(|r| r.split(' ').next()).and_then(|v| v.parse::<usize>().ok()).unwrap();
+    let gated = app.run_tool("spectral_unmix", &j(r#"{"population":["Scatter"],"samples":[7]}"#));
+    assert!(gated.text.contains("read on Scatter") && on(&gated.text) < on(&u.text), "{}", gated.text);
+    assert!(app.run_tool("compare_unmixing", &j(r#"{"population":["Scatter"],"max_events":500}"#)).text.contains("Verdict:"));
     // autofluorescence-matched negatives: every control keeps a signature, named by its method
     let am = app.run_tool("spectral_unmix", &j(r#"{"signature":"af_matched","samples":[7]}"#));
     assert!(!am.is_error && am.text.contains("autofluorescence-matched unstained") && !am.text.contains("rejected"), "{}", am.text);
@@ -12547,5 +12580,124 @@ fn the_rehearsal_says_what_it_lacks_and_fits_every_width() {
                 assert!(t.angle != 0.0 || !(r.right() > c.clip_rect.right() + 2.0 && r.left() < c.clip_rect.right() - 2.0), "{wpx}: {:?} cut at {r:?}, area {:?}", t.galley.text(), c.clip_rect);
             }
         }
+    }
+}
+
+/// Frames with the pointer going down at `from`, moving to `to` and let go there.
+fn drag_pointer(app: &mut App, ctx: &egui::Context, from: Pos2, to: Pos2) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let steps = [vec![egui::Event::PointerMoved(from)], vec![button(from, true)], vec![egui::Event::PointerMoved(from + (to - from) * 0.5)], vec![egui::Event::PointerMoved(to)], vec![button(to, false)], vec![]];
+    for events in steps {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 1000.0))), events, ..Default::default() };
+        let _ = ctx.run(input, |c| app.show(c));
+    }
+}
+
+#[test]
+fn a_plot_of_an_analysis_screen_is_dragged_to_size_and_goes_into_a_window_that_outlives_its_screen() {
+    use super::plot_panel;
+    let ctx = egui::Context::default();
+    let mut app = two_sample_app();
+    app.ana.sample = 0;
+    app.ana.annexin_channel = "CD3-A".into();
+    app.ana.pi_channel = "CD4-A".into();
+    app.run_apoptosis();
+    app.module = Module::Apoptosis;
+    let still = |app: &mut App| drag_pointer(app, &ctx, Pos2::new(1.0, 1.0), Pos2::new(1.0, 1.0));
+    still(&mut app);
+
+    // it opens compact, never as wide as the screen
+    let r = plot_panel::last_rect(&ctx, "apoptosis").expect("the plot was drawn");
+    assert_eq!(r.size(), egui::vec2(480.0, 470.0));
+    let next: f32 = ctx.data(|d| d.get_temp(egui::Id::new(("next at", "apoptosis")))).unwrap();
+    assert!(next >= r.bottom(), "what follows the plot lies on it: {next} in {r:?}");
+    // the right edge changes the width alone, the bottom edge the height alone, the corner both
+    drag_pointer(&mut app, &ctx, Pos2::new(r.right() - 1.0, r.center().y), Pos2::new(r.right() + 119.0, r.center().y + 30.0));
+    let wide = plot_panel::last_rect(&ctx, "apoptosis").unwrap();
+    assert!((wide.width() - 600.0).abs() < 1.5 && wide.height() == 470.0, "{wide:?}");
+    drag_pointer(&mut app, &ctx, Pos2::new(wide.center().x, wide.bottom() - 1.0), Pos2::new(wide.center().x + 40.0, wide.bottom() - 101.0));
+    let low = plot_panel::last_rect(&ctx, "apoptosis").unwrap();
+    assert!((low.height() - 370.0).abs() < 1.5 && low.width() == wide.width(), "{low:?}");
+    drag_pointer(&mut app, &ctx, low.max - egui::vec2(4.0, 4.0), low.max - egui::vec2(104.0, 54.0));
+    let small = plot_panel::last_rect(&ctx, "apoptosis").unwrap();
+    assert!((small.width() - 500.0).abs() < 1.5 && (small.height() - 320.0).abs() < 1.5, "{small:?}");
+
+    // a threshold line is dragged on the plot, and every event is counted again
+    let was = app.ana.apop.as_ref().unwrap().1.annexin_threshold;
+    let f = plot_panel::last_field(&ctx, "apoptosis").unwrap();
+    let cof = app.ana.cofactor;
+    let x = f.to_screen((was / cof).asinh(), f.y0).x;
+    drag_pointer(&mut app, &ctx, Pos2::new(x, f.rect.top() + 60.0), Pos2::new(x + 40.0, f.rect.top() + 60.0));
+    let now = app.ana.apop.as_ref().unwrap().1.annexin_threshold;
+    let want = cof * f.to_data(Pos2::new(x + 40.0, f.rect.top())).0.sinh();
+    assert!((now - want).abs() < want.abs() * 0.02 + 1.0, "{was} -> {now}, wanted {want}; {} at {x} in {:?}", app.status, f.rect);
+
+    // out into its own window: it stays when another screen opens, and closes with the samples
+    plot_panel::take_out(&ctx, "apoptosis");
+    still(&mut app);
+    assert!(plot_panel::is_out(&ctx, "apoptosis"));
+    app.module = Module::Statistics;
+    still(&mut app);
+    assert!(plot_panel::is_out(&ctx, "apoptosis"));
+    app.session = crate::session::Session::new();
+    still(&mut app);
+    assert!(!plot_panel::is_out(&ctx, "apoptosis"));
+}
+
+/// Light and dark pictures of the analysis plots on real files (`SF_SNAPSHOT_DIR`; `SF_CYCLE_FCS` names a DNA-stained
+/// file with PI-A).
+#[test]
+#[ignore]
+fn analysis_plot_pictures() {
+    let out = std::env::var_os("SF_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sf-snapshots"));
+    std::fs::create_dir_all(&out).unwrap();
+    let dual = sf_fcs::test_assets().join("fcs/dual stain");
+    let stained: Vec<std::path::PathBuf> = ["Unstained.fcs", "dual-stain-pe-fitc.fcs", "annexin alone.fcs", "pe alone.fcs"].iter().map(|f| dual.join(f)).collect();
+    for dark in [false, true] {
+        let shoot = |app: &mut App, ctx: &egui::Context, snap: &mut super::snapshot::Snapshotter, name: &str, key: Option<&str>| {
+            app.theme_choice = if dark { theme::Choice::Dark } else { theme::Choice::Light };
+            for k in 0..14 {
+                if let (5, Some(key)) = (k, key) {
+                    super::plot_panel::take_out(ctx, key);
+                }
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0))), time: Some(1.0 + k as f64 * 0.05), ..Default::default() };
+                let o = ctx.run(input, |c| app.show(c));
+                snap.update(&o.textures_delta);
+                if k == 13 {
+                    super::snapshot::write_png(&out.join(format!("plot-{name}-{}.png", if dark { "dark" } else { "light" })), 1440, 900, &snap.render(ctx, &o, 1440, 900)).unwrap();
+                }
+            }
+        };
+        if let Some(file) = std::env::var_os("SF_CYCLE_FCS") {
+            let (ctx, mut snap, mut app) = (egui::Context::default(), super::snapshot::Snapshotter::default(), App::new());
+            crate::cli::load_inputs(&mut app, &[file.into()]).unwrap();
+            let a = app.run_tool("run_cell_cycle", &j(r#"{"sample":0,"channel":"PI-A"}"#));
+            assert!(!a.is_error, "{}", a.text);
+            shoot(&mut app, &ctx, &mut snap, "cycle", None);
+            shoot(&mut app, &ctx, &mut snap, "cycle-window", Some("cell cycle"));
+        }
+        if stained.iter().all(|f| f.is_file()) {
+            let (ctx, mut snap, mut app) = (egui::Context::default(), super::snapshot::Snapshotter::default(), App::new());
+            crate::cli::load_inputs(&mut app, &stained).unwrap();
+            assert!(!app.run_tool("run_apoptosis", &j(r#"{"sample":1,"annexin_channel":"FITC-A","viability_channel":"PE-A","control_sample":0}"#)).is_error);
+            shoot(&mut app, &ctx, &mut snap, "apoptosis", None);
+            app.run_tool("create_sample_group", &j(r#"{"name":"Stained","samples":[1,2]}"#));
+            app.run_tool("create_sample_group", &j(r#"{"name":"Other","samples":[0,3]}"#));
+            assert!(!app.run_tool("compare_groups", &j(r#"{"groups":["Stained","Other"],"metric":"median","channel":"FITC-A"}"#)).is_error);
+            app.set_module(Module::StatsComparison);
+            shoot(&mut app, &ctx, &mut snap, "compare", None);
+            assert!(!app.run_tool("run_kinetics", &j(r#"{"channel":"FITC-A"}"#)).is_error);
+            app.set_module(Module::Kinetic);
+            shoot(&mut app, &ctx, &mut snap, "kinetics", None);
+        }
+        // three divisions of a dye, made here
+        let mut rng = sf_core::rng::Rng::new(4);
+        let mut normal = move || (-2.0 * rng.next_f64().max(1e-300).ln()).sqrt() * (2.0 * std::f64::consts::PI * rng.next_f64()).cos();
+        let dye: Vec<f64> = (0..30_000).map(|i| (50_000.0 / 2f64.powi([0, 1, 1, 2, 2, 2, 3, 3, 4][i % 9])) * (0.14 * normal()).exp()).collect();
+        let (ctx, mut snap, mut app) = (egui::Context::default(), super::snapshot::Snapshotter::default(), two_sample_app());
+        app.ana.prolif_channel = "CD3-A".into();
+        app.ana.prolif = Some(("made for this picture".into(), sf_core::analysis::proliferation(&dye, 8, None).unwrap()));
+        app.module = Module::Proliferation;
+        shoot(&mut app, &ctx, &mut snap, "proliferation", None);
     }
 }

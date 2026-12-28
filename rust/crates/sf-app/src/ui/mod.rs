@@ -6,6 +6,7 @@ mod classic_graph;
 mod comp_panels;
 mod comp_view;
 mod analysis_view;
+mod plot_panel;
 mod assistant_adapt;
 mod assistant_analysis;
 mod assistant_panel;
@@ -49,6 +50,7 @@ mod assistant_indexsort;
 mod assistant_discover;
 mod assistant_export;
 mod assistant_modules;
+mod assistant_ready;
 mod assistant_scaling;
 mod assistant_hyperfinder;
 mod assistant_annotate;
@@ -100,6 +102,7 @@ mod graph;
 mod modules;
 mod spectral_view;
 mod strategy;
+mod report_page;
 mod stats_view;
 mod theme;
 pub mod icons;
@@ -715,6 +718,8 @@ impl App {
             self.own.floating = Self::dialog_shown(ctx);
         }
         self.own_windows(ctx);
+        self.plot_windows(ctx);
+        self.apoptosis_dragged(ctx);
         self.workspace_file_frame(ctx);
         self.plot_request(ctx);
         if self.has_keys() {
@@ -944,7 +949,8 @@ impl App {
         }
         let s = &self.session;
         let n = s.samples().len();
-        let mut out = format!("Flow cytometry data were analysed with StreamFLOW {}.\n\n", env!("CARGO_PKG_VERSION"));
+        let mass = n > 0 && s.samples().iter().all(|x| x.channels.iter().any(|c| crate::session::is_mass_channel(c)));
+        let mut out = format!("{} cytometry data were analysed with StreamFLOW {}.\n\n", if mass { "Mass" } else { "Flow" }, env!("CARGO_PKG_VERSION"));
         if n == 0 {
             out += "No samples are loaded.\n";
             return out;
@@ -1042,7 +1048,9 @@ impl App {
             }
         }
         // the papers behind the methods that were used (only those)
-        out += &crate::methods_refs::reference_list(&crate::methods_refs::used(&out));
+        let names: Vec<String> = self.session.samples().iter().map(|x| x.name.clone()).collect();
+        let done: String = out.lines().filter(|l| !l.contains(" → ERROR: ")).map(|l| format!("{l}\n")).collect();
+        out += &crate::methods_refs::reference_list(&crate::methods_refs::used(&crate::methods_refs::without_file_names(&done, &names)));
         out
     }
 
@@ -1059,8 +1067,8 @@ impl App {
                     ui.ctx().copy_text(t);
                     self.status = "Methods text copied.".into();
                 }
-                if ui.button("Save the whole log…").on_hover_text("Methods, every step, and the MIFlowCyt checklist. Its steps can be run again.").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Text", &["md", "txt"]).set_file_name("analysis log.md").save_file() {
+                if ui.button("Save the whole log…").on_hover_text("Methods, every step, and the MIFlowCyt checklist. Its steps can be run again. Saved as a web page (.html) it also shows the gates and every count, for a reader without StreamFLOW.").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Text", &["md", "txt"]).add_filter("Web page with the gates and counts", &["html"]).set_file_name("analysis log.md").save_file() {
                         let input = sf_core::json::Json::obj().with("path", sf_core::json::Json::Str(p.display().to_string())).with("overwrite", sf_core::json::Json::Bool(true));
                         let out = self.run_as_user("save_analysis_log", &input);
                         if out.is_error {
@@ -1173,7 +1181,7 @@ pub(crate) enum CaptureDest {
     Clipboard,
 }
 
-/// egui temp-data key where a plot's "Copy image" / "Save PNG…" leaves its request for the app (see `plot_area`).
+/// egui temp-data key where a plot's "Copy image" / "Save PNG…" leaves its request for the app (see `plot_panel`).
 pub(crate) const PLOT_CAPTURE: &str = "streamflow_plot_capture";
 type CaptureRequest = std::sync::Arc<std::sync::Mutex<Option<(egui::Rect, CaptureDest)>>>;
 

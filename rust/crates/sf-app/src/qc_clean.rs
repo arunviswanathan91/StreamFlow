@@ -58,7 +58,7 @@ pub fn keep_mask(s: &LoadedSample, spec: &CleanSpec) -> (Vec<bool>, Vec<(&'stati
     let mut keep = vec![true; n];
     let mut steps: Vec<(&'static str, usize)> = Vec::new();
     let col = |c: usize| -> Vec<f64> { (0..n).map(|r| s.events[r * d + c] as f64).collect() };
-    let find = |want: &str| s.channels.iter().take(s.n_base).position(|c| c.eq_ignore_ascii_case(want));
+    let find = |want: &str| s.channels.iter().take(s.n_base).position(|c| sf_core::paramclass::is_channel(c, want));
     let apply = |name: &'static str, drop: Vec<bool>, keep: &mut Vec<bool>, steps: &mut Vec<(&'static str, usize)>| {
         let mut removed = 0;
         for i in 0..n {
@@ -73,7 +73,7 @@ pub fn keep_mask(s: &LoadedSample, spec: &CleanSpec) -> (Vec<bool>, Vec<(&'stati
     if spec.margins {
         let mut drop = vec![false; n];
         for c in 0..s.n_base.min(d) {
-            let name = s.channels[c].to_ascii_uppercase();
+            let name = sf_core::paramclass::upper_name(&s.channels[c]);
             if name == "TIME" || name.ends_with("-W") {
                 continue;
             }

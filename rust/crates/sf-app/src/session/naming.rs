@@ -9,13 +9,12 @@ use crate::drawing::Shape;
 use sf_gating::NodeId;
 
 fn is_scatter(c: &str) -> bool {
-    let u = c.trim_start_matches(crate::sample::COMP_PREFIX).to_ascii_uppercase();
-    u.starts_with("FSC") || u.starts_with("SSC") || u.starts_with("FS ") || u.starts_with("SS ")
+    sf_core::paramclass::is_scatter(c.trim_start_matches(crate::sample::COMP_PREFIX))
 }
 
 fn scatter_kind(c: &str) -> (String, String) {
     // ("FSC", "A") from FSC-A, FSC-H, FSC-W
-    let u = c.to_ascii_uppercase();
+    let u = sf_core::paramclass::upper_name(c);
     let base = u.get(..3).unwrap_or("").to_string();
     let suffix = u.rsplit(['-', ' ']).next().unwrap_or("").to_string();
     (base, suffix)

@@ -618,10 +618,10 @@ impl App {
             }
             let channels = self.session.samples()[0].channels.clone();
             if self.ws.overview_x.is_empty() || !channels.contains(&self.ws.overview_x) {
-                self.ws.overview_x = channels.iter().find(|c| c.eq_ignore_ascii_case("FSC-A")).or(channels.first()).cloned().unwrap_or_default();
+                self.ws.overview_x = channels.iter().find(|c| sf_core::paramclass::is_channel(c, "FSC-A")).or(channels.first()).cloned().unwrap_or_default();
             }
             if self.ws.overview_y.is_empty() || !channels.contains(&self.ws.overview_y) {
-                self.ws.overview_y = channels.iter().find(|c| c.eq_ignore_ascii_case("SSC-A")).or(channels.get(1)).or(channels.first()).cloned().unwrap_or_default();
+                self.ws.overview_y = channels.iter().find(|c| sf_core::paramclass::is_channel(c, "SSC-A")).or(channels.get(1)).or(channels.first()).cloned().unwrap_or_default();
             }
             let sel = self.session.selected.filter(|(s, _)| *s < self.session.samples().len());
             let path = sel.map(|(s, n)| self.session.tree(s).path(n).unwrap_or_default()).unwrap_or_default();

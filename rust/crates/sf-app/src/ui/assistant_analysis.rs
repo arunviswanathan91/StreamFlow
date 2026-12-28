@@ -265,13 +265,22 @@ impl App {
         if let Some(strata) = input.get("strata").and_then(Json::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<String>>()) {
             return self.a_compare_stratified(&groups, &raw, &strata, paired, family, &table, &metric.label(), &path, &chan);
         }
-        let c = sf_core::htest::compare_groups_with(&raw, paired, family)?;
+        let c = match text(input, "posthoc").filter(|t| *t != "auto") {
+            None => sf_core::htest::compare_groups_with(&raw, paired, family)?,
+            Some(_) if paired => return Err("posthoc: Tukey, Dunnett and Holm-Sidak here compare separate samples, not the same subjects; leave out 'paired'".into()),
+            Some(t) => {
+                let planned = sf_core::htest::Planned::parse(t).ok_or(format!("posthoc '{t}': use auto, tukey, dunnett or holm_sidak"))?;
+                // the first group is the control unless one is named
+                let control = text(input, "control").or((planned == sf_core::htest::Planned::Dunnett).then_some(raw[0].0.as_str()));
+                sf_core::htest::compare_planned(&raw, planned, control)?
+            }
+        };
         // -0.0 prints as "-0.0000"
         let stat = if c.statistic == 0.0 { 0.0 } else { c.statistic };
-        let mut out = format!("{} of {}{}, per sample:\n{table}{}: statistic {:.4}, p = {:.4} {}.\n", metric.label(), if path.is_empty() { "All Events".to_string() } else { path.join(" > ") }, if chan.is_empty() { String::new() } else { format!(" ({chan})") }, c.test, stat, c.p, c.stars);
+        let mut out = format!("{} of {}{}, per sample:\n{table}{}: statistic {:.4}, p {} {}.\n", metric.label(), if path.is_empty() { "All Events".to_string() } else { path.join(" > ") }, if chan.is_empty() { String::new() } else { format!(" ({chan})") }, c.test, stat, sf_core::htest::p_text(c.p), c.stars);
         if let Some(s) = &c.secondary {
             let agree = (s.p < 0.05) == (c.p < 0.05);
-            out.push_str(&format!("  Also {}: statistic {:.4}, p = {:.4}{}.\n", s.test, if s.statistic == 0.0 { 0.0 } else { s.statistic }, s.p, if agree { "" } else { " (the two tests DISAGREE at 0.05: report both and look at the values)" }));
+            out.push_str(&format!("  Also {}: statistic {:.4}, p {}{}.\n", s.test, if s.statistic == 0.0 { 0.0 } else { s.statistic }, sf_core::htest::p_text(s.p), if agree { "" } else { " (the two tests DISAGREE at 0.05: report both and look at the values)" }));
         }
         for g in &c.groups {
             out.push_str(&format!("  {}: n = {}, median {:.4}\n", g.name, g.n, g.median));
@@ -297,7 +306,8 @@ impl App {
             }
         }
         for ph in &c.posthoc {
-            out.push_str(&format!("  post hoc {}: p = {:.4} {}\n", ph.pair, ph.p, ph.stars));
+            let by = ph.difference.map_or(String::new(), |(d, ci)| format!(", difference of means {d:.4}{}", ci.map_or(String::new(), |c| format!(" (95% CI {:.4} to {:.4}, holding for all these comparisons together)", c.0, c.1))));
+            out.push_str(&format!("  post hoc {}: p {} {}{by}\n", ph.pair, sf_core::htest::p_text(ph.p), ph.stars));
         }
         for (g, k) in &c.dropped {
             out.push_str(&format!("  {k} value(s) of {g} left out (population or channel missing)\n"));
@@ -318,7 +328,7 @@ impl App {
             self.cmp_show_values();
             self.cmp.result = Some((format!("{} · {}", crate::stats_table::pop_label(&path), metric.label()), c.clone()));
         }
-        self.status = format!("AI agent compared groups: {} p = {:.4}.", c.test, c.p);
+        self.status = format!("AI agent compared groups: {} p {}.", c.test, sf_core::htest::p_text(c.p));
         Ok(out.trim_end().to_string())
     }
 
@@ -359,12 +369,12 @@ impl App {
         let r = sf_core::htest::van_elteren(&pairs)?;
         let (ga, gb) = (&groups[0].0, &groups[1].0);
         let mut out = format!(
-            "{metric} of {}{}, per sample:\n{table}Van Elteren test ({ga} vs {gb}, Mann-Whitney within each of {} strata, combined): z = {:.4}, p = {:.4}{}.\n",
+            "{metric} of {}{}, per sample:\n{table}Van Elteren test ({ga} vs {gb}, Mann-Whitney within each of {} strata, combined): z = {:.4}, p {}{}.\n",
             if path.is_empty() { "All Events".to_string() } else { path.join(" > ") },
             if chan.is_empty() { String::new() } else { format!(" ({chan})") },
             strata.len(),
             r.statistic,
-            r.p,
+            sf_core::htest::p_text(r.p),
             if r.statistic > 0.0 { format!(" ({ga} higher)") } else if r.statistic < 0.0 { format!(" ({gb} higher)") } else { String::new() }
         );
         for (k, (a, b)) in per.iter().enumerate() {
@@ -372,14 +382,14 @@ impl App {
                 out.push_str(&format!("  {}: {} {ga} and {} {gb} value(s): left out, a stratum needs both groups\n", strata[k], a.len(), b.len()));
                 continue;
             }
-            let mw = sf_core::htest::mann_whitney_u(a, b).map(|t| format!("Mann-Whitney alone p = {:.4}", t.p)).unwrap_or_default();
+            let mw = sf_core::htest::mann_whitney_u(a, b).map(|t| format!("Mann-Whitney alone p {}", sf_core::htest::p_text(t.p))).unwrap_or_default();
             out.push_str(&format!("  {}: {ga} n = {}, median {:.4}; {gb} n = {}, median {:.4}; {mw}\n", strata[k], a.len(), sf_core::stats::median(a), b.len(), sf_core::stats::median(b)));
         }
         if !outside.is_empty() {
             out.push_str(&format!("  Left out, in no stratum: sample(s) {}\n", outside.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")));
         }
         out.push_str("  Normal approximation; with few samples per stratum read the per-stratum values too.\n");
-        self.status = format!("AI agent compared groups stratified by {}: van Elteren p = {:.4}.", strata.join(", "), r.p);
+        self.status = format!("AI agent compared groups stratified by {}: van Elteren p {}.", strata.join(", "), sf_core::htest::p_text(r.p));
         Ok(out.trim_end().to_string())
     }
 
@@ -525,14 +535,15 @@ impl App {
             return Err("No samples are loaded.".into());
         }
         let kind = match text(input, "kind") {
-            Some(k) => Kind::parse(k).ok_or(format!("kind must be bar, box, dot, paired or stacked, not '{k}'"))?,
+            Some(k) => Kind::parse(k).ok_or(format!("kind must be bar, box, dot, paired, violin or stacked, not '{k}'"))?,
             None => Kind::Bar,
         };
         let groups = self.parse_groups(input, 1)?;
-        let metric = super::assistant_tools::parse_metric(text(input, "metric").unwrap_or("pct_parent"))?;
+        // a violin shows a channel's values in the cells, and the samples' medians on them
+        let metric = super::assistant_tools::parse_metric(if kind == Kind::Violin { "median" } else { text(input, "metric").unwrap_or("pct_parent") })?;
         let chan = match text(input, "channel") {
             Some(c) => self.find_channel(groups[0].1[0], c)?,
-            None if metric.needs_channel() => return Err("this metric needs a 'channel'".into()),
+            None if metric.needs_channel() => return Err(if kind == Kind::Violin { "a violin needs a 'channel': it shows that channel's values in the cells" } else { "this metric needs a 'channel'" }.into()),
             None => String::new(),
         };
         let error = match text(input, "error").unwrap_or("sd") {
@@ -583,13 +594,13 @@ impl App {
         if kind != Kind::Stacked && spec_groups.len() >= 2 {
             let raw: Vec<(String, Vec<f64>)> = spec_groups.iter().map(|g| (g.name.clone(), g.values.iter().map(|v| v.1).collect())).collect();
             if let Ok(c) = sf_core::htest::compare_groups(&raw, paired) {
-                note = Some(format!("{}: p = {:.4} {}", c.test, c.p, c.stars));
+                note = Some(format!("{}: p {} {}", c.test, sf_core::htest::p_text(c.p), c.stars));
             }
         }
         let title = text(input, "title").map(str::to_string).unwrap_or_else(|| what.clone());
         let y_label = if kind == Kind::Stacked { metric.label() } else { format!("{}{}", metric.label(), if chan.is_empty() { String::new() } else { format!(" {}", self.session.channel_label(&chan)) }) };
         let spec = sp::Spec { title, y_label, kind, error, groups: spec_groups, parts, note: note.clone() };
-        let fig = sp::figure(&spec);
+        let fig = if kind == Kind::Violin { self.a_violin(&spec, &groups, &path_of(input, "population"), &chan)? } else { sp::figure(&spec) };
         let png = crate::raster::to_png(&crate::raster::rasterize(&fig, 150.0, false)?, 150.0)?;
         let numbers = sp::table(&spec);
         let mut out = format!("{} graph of {what}{}.\n{numbers}", kind.label(), note.as_ref().map_or(String::new(), |n| format!("; {n}")));
@@ -610,6 +621,37 @@ impl App {
             out.push_str(&format!("Saved {}.\n", path.display()));
         }
         Ok(ToolOutput { text: out.trim_end().to_string(), png: Some(png), is_error: false, data: None })
+    }
+
+    /// The violin of a channel: equal numbers of cells from every sample of a group (at most 5,000 each), so a large
+    /// sample does not decide its shape; the axis is the channel's plotted axis.
+    fn a_violin(&mut self, spec: &crate::summary_plot::Spec, groups: &[(String, Vec<usize>)], path: &[String], chan: &str) -> R<crate::figure::Figure> {
+        use crate::summary_plot as sp;
+        let t = self.session.default_scale_of(groups[0].1[0], chan).build()?;
+        let mut values = Vec::new();
+        for (name, members) in groups {
+            let mut each = Vec::new();
+            for &si in members {
+                if let Ok(node) = self.node_at(si, path) {
+                    each.push(self.session.population_values(si, node, chan)?);
+                }
+            }
+            let n = each.iter().map(Vec::len).filter(|n| *n > 0).min().unwrap_or(0).min(5000);
+            if n < 10 {
+                return Err(format!("group {name} has too few cells for a violin"));
+            }
+            let mut rng = sf_core::rng::Rng::new(1);
+            values.push(each.iter().filter(|v| !v.is_empty()).flat_map(|v| rng.choose_sorted(v.len(), n).into_iter().map(|i| t.forward(v[i])).collect::<Vec<_>>()).filter(|v| v.is_finite()).collect());
+        }
+        let mut shown = spec.clone();
+        shown.groups.iter_mut().flat_map(|g| &mut g.values).for_each(|v| v.1 = t.forward(v.1));
+        let linear = matches!(self.session.default_scale_of(groups[0].1[0], chan), sf_core::scale::ScaleSpec::Identity);
+        let ticks = if linear {
+            sp::nice_ticks(0.0, self.session.sample(groups[0].1[0]).range_of(chan)).into_iter().map(|v| (v, super::assistant_tools::fmt_val(v))).collect()
+        } else {
+            [(-1e3, "-10^3"), (0.0, "0"), (1e3, "10^3"), (1e4, "10^4"), (1e5, "10^5"), (1e6, "10^6")].into_iter().map(|(v, w)| (t.forward(v), w.to_string())).filter(|t| t.0.is_finite()).collect()
+        };
+        Ok(sp::violin(&shown, &sp::Cells { values, ticks }))
     }
 
     fn a_group(&mut self, input: &Json) -> R<String> {

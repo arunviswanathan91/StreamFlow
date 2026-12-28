@@ -33,6 +33,8 @@ pub struct State {
     /// How signatures are extracted from the controls.
     pub sig: SigMethod,
     pub af_k: usize,
+    /// The controls are read on these cells of each (empty = all events).
+    pub population: Vec<String>,
     pub unmix_sel: Vec<bool>,
     pub log: Vec<String>,
     /// Samples that were unmixed by the last run (each gets a "Show plot" button).
@@ -71,7 +73,7 @@ pub struct UnmixModelRow {
 
 impl Default for State {
     fn default() -> Self {
-        State { roles: vec![], model: None, method: Method::Wls, use_af: true, sig: SigMethod::default(), af_k: 4, unmix_sel: vec![], log: vec![], done: vec![], compare: None, panel_tab: false }
+        State { roles: vec![], model: None, method: Method::Wls, use_af: true, sig: SigMethod::default(), af_k: 4, population: vec![], unmix_sel: vec![], log: vec![], done: vec![], compare: None, panel_tab: false }
     }
 }
 
@@ -88,6 +90,26 @@ impl App {
             .collect();
     }
 
+    /// The rows of the chosen cells in every control and the unstained tube.
+    pub(super) fn spectral_cells(&mut self) -> Result<crate::spectral_app::CellRows, String> {
+        let mut out = crate::spectral_app::CellRows::new();
+        let path = self.spec.population.clone();
+        if path.is_empty() {
+            return Ok(out);
+        }
+        let names: Vec<&str> = path.iter().map(String::as_str).collect();
+        for i in (0..self.session.samples().len()).filter(|&i| self.spec.roles.get(i).is_some_and(|r| *r != Assign::None)) {
+            let name = self.session.sample(i).name.clone();
+            let node = self.session.tree(i).find(&names).ok_or(format!("control {i} ({name}) has no population {}; apply the gate to every control", path.join(" > ")))?;
+            let rows = self.session.population_rows(i, node)?;
+            if rows.is_empty() {
+                return Err(format!("{} holds no events in control {i} ({name})", path.join(" > ")));
+            }
+            out.insert(i, rows);
+        }
+        Ok(out)
+    }
+
     /// Build the signature model from the control table. Returns an error message, if any.
     pub fn spectral_build(&mut self) -> Result<(), String> {
         let n = self.session.samples().len();
@@ -97,7 +119,8 @@ impl App {
         }
         let unstained = (0..n).find(|&i| self.spec.roles[i] == Assign::Unstained);
         let detectors = spectral_detectors(self.session.sample(refs[0].sample));
-        let m = build_model_with(&self.session, &refs, unstained, &detectors, if unstained.is_some() { self.spec.af_k } else { 0 }, 42, self.spec.sig)?;
+        let only = self.spectral_cells()?;
+        let m = build_model_with(&self.session, &refs, unstained, &detectors, if unstained.is_some() { self.spec.af_k } else { 0 }, 42, self.spec.sig, &only)?;
         self.status = format!("Built {} signatures over {} detectors (condition number {:.1}).", m.f(), m.d(), m.qc.condition);
         self.spec.model = Some(m);
         Ok(())
@@ -218,6 +241,26 @@ impl App {
                         });
                     }
                 });
+                // the populations every control has, as in quick compensation
+                let ctrl: Vec<usize> = (0..n).filter(|&i| app.spec.roles[i] != Assign::None).collect();
+                let usable: Vec<Vec<String>> = ctrl.first().map_or(vec![], |&first| {
+                    let t = app.session.tree(first);
+                    let all: Vec<Vec<String>> = t.self_and_descendants(sf_gating::GateTree::ROOT).unwrap_or_default().into_iter().skip(1).filter_map(|k| t.path(k).ok()).collect();
+                    all.into_iter().filter(|p| { let r: Vec<&str> = p.iter().map(String::as_str).collect(); ctrl.iter().all(|&i| app.session.tree(i).find(&r).is_some()) }).collect()
+                });
+                if !app.spec.population.is_empty() && !usable.contains(&app.spec.population) {
+                    app.spec.population.clear();
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Read them on");
+                    let cur = if app.spec.population.is_empty() { "All events".to_string() } else { app.spec.population.join(" > ") };
+                    super::theme::combo("spec_population").width(170.0).selected_text(cur).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut app.spec.population, vec![], "All events");
+                        for p in &usable {
+                            ui.selectable_value(&mut app.spec.population, p.clone(), p.join(" > "));
+                        }
+                    });
+                }).response.on_hover_text("A gate drawn on every control, for example the cells on forward and side scatter: debris has its own light and would enter the spectra.");
                 theme::section(ui, "Autofluorescence");
                 ui.horizontal(|ui| {
                     ui.label("library clusters");

@@ -416,7 +416,7 @@ impl App {
         let Some(first) = names.first().cloned() else { return };
         let control = names.iter().find(|n| n.to_lowercase().contains("unstained")).cloned();
         let chans = self.session.sample(0).channels.clone();
-        let fluor: Vec<String> = chans.iter().filter(|c| !c.starts_with("FSC") && !c.starts_with("SSC") && c.as_str() != "Time" && !c.ends_with("-W") && !c.ends_with("-H") && !c.starts_with("Comp-") && !c.starts_with("Unmix-")).cloned().collect();
+        let fluor: Vec<String> = chans.iter().filter(|c| !sf_core::paramclass::is_scatter(c) && c.as_str() != "Time" && !c.ends_with("-W") && !c.ends_with("-H") && !c.starts_with("Comp-") && !c.starts_with("Unmix-")).cloned().collect();
         let doc = &mut self.lay.ed.doc;
         *doc = LayoutDoc::new("Demo layout");
         let a = doc.add_tile((230.0, 270.0), 330.0, 300.0);

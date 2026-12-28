@@ -24,6 +24,15 @@ pub const REFS: &[Ref] = &[
     Ref { triggers: &["nn-descent"], citation: "Dong W, Moses C, Li K. Efficient k-nearest neighbor graph construction for generic similarity measures. Proceedings of the 20th International Conference on World Wide Web (WWW '11), 2011:577-586.", doi: None },
     Ref { triggers: &["flowsom"], citation: "Van Gassen S, Callebaut B, Van Helden MJ, Lambrecht BN, Demeester P, Dhaene T, Saeys Y. FlowSOM: Using self-organizing maps for visualization and interpretation of cytometry data. Cytometry A 2015;87(7):636-45.", doi: Some("10.1002/cyto.a.22625") },
     Ref { triggers: &["phenograph"], citation: "Levine JH, Simonds EF, Bendall SC, et al. Data-driven phenotypic dissection of AML reveals progenitor-like cells that correlate with prognosis. Cell 2015;162(1):184-97.", doi: Some("10.1016/j.cell.2015.05.047") },
+    Ref { triggers: &["flowmeans"], citation: "Aghaeepour N, Nikolic R, Hoos HH, Brinkman RR. Rapid cell population identification in flow cytometry data. Cytometry A 2011;79A(1):6-13.", doi: Some("10.1002/cyto.a.21007") },
+    Ref { triggers: &["gate_cell_cycle", "dolbeare"], citation: "Dolbeare F, Gratzner H, Pallavicini MG, Gray JW. Flow cytometric measurement of total DNA content and incorporated bromodeoxyuridine. Proc Natl Acad Sci USA 1983;80(18):5573-5577.", doi: Some("10.1073/pnas.80.18.5573") },
+    Ref { triggers: &["dip test", "check_cluster_separation"], citation: "Hartigan JA, Hartigan PM. The dip test of unimodality. Ann Stat 1985;13(1):70-84.", doi: Some("10.1214/aos/1176346577") },
+    Ref { triggers: &["population_tree", "spanning tree"], citation: "Qiu P, Simonds EF, Bendall SC, et al. Extracting a cellular hierarchy from high-dimensional cytometry data with SPADE. Nat Biotechnol 2011;29(10):886-891.", doi: Some("10.1038/nbt.1991") },
+    Ref { triggers: &["cluster_paths", "paga"], citation: "Wolf FA, Hamey FK, Plass M, et al. PAGA: graph abstraction reconciles clustering with trajectory inference through a topology preserving map of single cells. Genome Biol 2019;20:59.", doi: Some("10.1186/s13059-019-1663-x") },
+    Ref { triggers: &["cluster_paths", "slingshot"], citation: "Street K, Risso D, Fletcher RB, et al. Slingshot: cell lineage and pseudotime inference for single-cell transcriptomics. BMC Genomics 2018;19:477.", doi: Some("10.1186/s12864-018-4772-0") },
+    Ref { triggers: &["tukey"], citation: "Kramer CY. Extension of multiple range tests to group means with unequal numbers of replications. Biometrics 1956;12(3):307-310.", doi: Some("10.2307/3001469") },
+    Ref { triggers: &["dunnett"], citation: "Dunnett CW. A multiple comparison procedure for comparing several treatments with a control. J Am Stat Assoc 1955;50(272):1096-1121.", doi: Some("10.1080/01621459.1955.10501294") },
+    Ref { triggers: &["debarcod"], citation: "Zunder ER, Finck R, Behbehani GK, et al. Palladium-based mass tag cell barcoding with a doublet-filtering scheme and single-cell deconvolution algorithm. Nat Protoc 2015;10(2):316-333.", doi: Some("10.1038/nprot.2015.020") },
     Ref { triggers: &["leiden"], citation: "Traag VA, Waltman L, van Eck NJ. From Louvain to Leiden: guaranteeing well-connected communities. Sci Rep 2019;9(1):5233.", doi: Some("10.1038/s41598-019-41695-z") },
     Ref { triggers: &["marker enrichment", "mem score", "mem label"], citation: "Diggins KE, Greenplate AR, Leelatian N, Wogsland CE, Irish JM. Characterizing cell subsets using marker enrichment modeling. Nat Methods 2017;14(3):275-278.", doi: Some("10.1038/nmeth.4149") },
     Ref { triggers: &["gatemeclass", "annotate_cells"], citation: "Caligola S, Giacobazzi L, Canè S, Vella A, Adamo A, Ugel S, Giugno R, Bronte V. GateMeClass: Gate Mining and Classification of cytometry data. Bioinformatics 2024;40(5):btae322.", doi: Some("10.1093/bioinformatics/btae322") },
@@ -34,6 +43,20 @@ pub const REFS: &[Ref] = &[
 /// The SHA-256 of a file as hex (plan E4), cached by path, size and modification time so a methods text for a big
 /// experiment reads each file once. `None` when the file cannot be read.
 pub fn file_sha256(path: &std::path::Path) -> Option<String> {
+    sha256_of(path, false)
+}
+
+/// [`file_sha256`] when it was already worked out for the file as it is now; never reads the file.
+pub fn known_sha256(path: &std::path::Path) -> Option<String> {
+    sha256_of(path, true)
+}
+
+/// Work out the checksums of `files` one after the other on a thread of their own, for [`known_sha256`].
+pub fn learn_sha256(files: Vec<std::path::PathBuf>) {
+    std::thread::spawn(move || files.iter().for_each(|f| drop(file_sha256(f))));
+}
+
+fn sha256_of(path: &std::path::Path, only_known: bool) -> Option<String> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
@@ -44,6 +67,9 @@ pub fn file_sha256(path: &std::path::Path) -> Option<String> {
     if let Some(h) = cache.lock().ok()?.get(&key) {
         return Some(h.clone());
     }
+    if only_known {
+        return None;
+    }
     let h = crate::assist::crypto::hex(&crate::assist::crypto::sha256(&std::fs::read(path).ok()?));
     cache.lock().ok()?.insert(key, h.clone());
     Some(h)
@@ -51,6 +77,29 @@ pub fn file_sha256(path: &std::path::Path) -> Option<String> {
 
 /// MIFlowCyt, always cited with the checklist.
 pub const MIFLOWCYT: Ref = Ref { triggers: &[], citation: "Lee JA, Spidlen J, Boyce K, et al. MIFlowCyt: the minimum information about a Flow Cytometry Experiment. Cytometry A 2008;73(10):926-30.", doi: Some("10.1002/cyto.a.20623") };
+
+/// `text` without the names of the data files and without file paths: a file called "Debarcoded_1.fcs" is no sign that
+/// the method was used.
+pub fn without_file_names(text: &str, files: &[String]) -> String {
+    let mut out = text.to_string();
+    let mut names: Vec<&str> = files.iter().flat_map(|f| [f.as_str(), f.rsplit_once('.').map_or(f.as_str(), |x| x.0)]).filter(|n| n.len() > 3).collect();
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    names.dedup();
+    for n in names {
+        out = out.replace(n, "");
+    }
+    // a path runs to the closing quote, the cut-off mark or the end of the line
+    let mut kept = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(i) = rest.find(":/").into_iter().chain(rest.find(":\\")).min() {
+        let start = rest[..i].char_indices().next_back().filter(|(_, c)| c.is_ascii_alphabetic()).map_or(i, |(k, _)| k);
+        kept.push_str(&rest[..start]);
+        rest = &rest[i + 2..];
+        rest = &rest[rest.find(['"', '\n', '\u{2026}']).unwrap_or(rest.len())..];
+    }
+    kept.push_str(rest);
+    kept
+}
 
 /// The references whose methods appear in `text`, in the order of [`REFS`].
 pub fn used(text: &str) -> Vec<&'static Ref> {
@@ -88,7 +137,7 @@ pub fn miflowcyt_checklist(session: &Session, methods: &str) -> String {
     let optics = n > 0 && session.sample(0).keywords.keys().any(|k| k.starts_with("$P") && (k.ends_with('L') || k.ends_with('F')) && k[2..k.len() - 1].chars().all(|c| c.is_ascii_digit()));
     item(optics, if optics { "3. Lasers and filters: per-channel $PnL / $PnF keywords are in the FCS files.".to_string() } else { "3. Lasers (wavelength, power) and optical filters per detector: not in the FCS files.".to_string() });
     // 4. reagents
-    let fluor: Vec<&String> = if n > 0 { session.sample(0).channels.iter().filter(|c| !c.starts_with(crate::sample::COMP_PREFIX) && !["FSC", "SSC", "TIME"].iter().any(|p| c.to_uppercase().starts_with(p))).collect() } else { vec![] };
+    let fluor: Vec<&String> = if n > 0 { session.sample(0).channels.iter().filter(|c| !c.starts_with(crate::sample::COMP_PREFIX) && !["FSC", "SSC", "TIME"].iter().any(|p| sf_core::paramclass::upper_name(c).starts_with(p))).collect() } else { vec![] };
     let named = fluor.iter().filter(|c| session.marker(c).is_some()).count();
     item(named > 0 && named == fluor.len(), format!("4. Reagents: {named} of {} fluorescence channel(s) carry a marker name.", fluor.len()));
     item(false, "4. For each reagent: clone, fluorochrome, manufacturer, catalogue number, amount; viability dye.".into());
@@ -107,6 +156,16 @@ pub fn miflowcyt_checklist(session: &Session, methods: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_name_or_a_path_is_no_method() {
+        let files = vec!["Tumour_Debarcoded_1.fcs".to_string()];
+        let log = "Data: Tumour_Debarcoded_1.fcs\n open_files {\"paths\":[\"C:/my tukey data/x.fcs\",\"C:\\\\leiden\\\\Docu\u{2026} \u{2192} Loaded\n Tumour_Debarcoded_1: gated\n Saved C:/umap/flowsom.sfw\n run_clustering {\"method\":\"phenograph\"}";
+        let t = without_file_names(log, &files);
+        assert!(t.contains("Loaded") && t.contains("gated") && t.contains("phenograph"), "{t}");
+        let c: Vec<&str> = used(&t).iter().map(|r| r.triggers[0]).collect();
+        assert_eq!(c, vec!["phenograph"], "{t}");
+    }
 
     #[test]
     fn only_methods_that_were_used_are_cited() {

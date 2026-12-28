@@ -23,6 +23,10 @@ pub(crate) fn channel_role(channel: &str, mass: bool) -> ChannelRole {
     let u = channel.to_ascii_uppercase();
     if u.starts_with(crate::sample::MAP_PREFIX.to_ascii_uppercase().as_str()) || super::assistant_beadqc::is_scatter_or_time(channel) || u.contains("WIDTH") || u.ends_with("-W") {
         ChannelRole::Linear
+    } else if crate::session::is_mass_channel(channel) {
+        ChannelRole::MassCytometry
+    } else if matches!(u.as_str(), "EVENT_LENGTH" | "CENTER" | "OFFSET") {
+        ChannelRole::Linear
     } else if mass {
         ChannelRole::MassCytometry
     } else {

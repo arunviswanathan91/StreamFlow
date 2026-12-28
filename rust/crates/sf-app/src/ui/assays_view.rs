@@ -2,7 +2,7 @@
 //! (absolute_counts), and in `measure_view` brightness (stain_index) and voltage (voltage_walk). The inputs dock builds each tool's input, the tool fills the report below and the screen only
 //! reads it, so its numbers are the tools'.
 
-use super::analysis_view::{plot_area, Frame};
+use super::plot_panel::{self, Along, Frame, GOOD, INK, INK_SOFT, LINE};
 use super::docks::Side;
 use super::{theme, App};
 use crate::stats_table::pop_label;
@@ -598,7 +598,8 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            dose_plot(ui, &r);
+            let shown = r.clone();
+            plot_panel::show(ui, "dose response", "Dose response", [480.0, 380.0], move |ui, rect| dose_plot(ui, rect, &shown));
             if f.ec50 < r.range.0 || f.ec50 > r.range.1 {
                 ui.label(RichText::new(format!("The EC50 lies outside the doses tested ({} to {}): it is an extrapolation.", g(r.range.0), g(r.range.1))).color(theme::warn()));
             }
@@ -678,7 +679,8 @@ impl App {
                 ui.label(RichText::new("The fit has not saturated within the range tested: a higher concentration may still separate better.").color(theme::warn()));
             }
             ui.add_space(6.0);
-            titr_plot(ui, &r);
+            let shown = r.clone();
+            plot_panel::show(ui, "titration", "Titration", [480.0, 380.0], move |ui, rect| titr_plot(ui, rect, &shown));
             match &r.fit {
                 Ok((smax, k, c90)) => theme::caption(ui, &format!("Saturation fit SI = SImax c / (K + c): SImax {smax:.2}, K {}, c90 {}. Highest SI {:.2} at {}.", g(*k), g(*c90), r.rows[r.best].si, g(r.rows[r.best].conc))),
                 Err(e) => theme::caption(ui, &format!("No saturation fit ({e}); highest SI {:.2} at {}.", r.rows[r.best].si, g(r.rows[r.best].conc))),
@@ -772,7 +774,7 @@ impl App {
 }
 
 /// Points, the fitted curve and the EC50 with its 95% CI, on a log dose axis; zero doses one decade below the lowest.
-fn dose_plot(ui: &mut egui::Ui, r: &DoseReport) {
+fn dose_plot(ui: &mut egui::Ui, rect: Rect, r: &DoseReport) {
     let (lo, hi) = r.range;
     if !(lo.is_finite() && hi > 0.0) {
         return;
@@ -786,19 +788,16 @@ fn dose_plot(ui: &mut egui::Ui, r: &DoseReport) {
     let ys = r.points.iter().map(|p| p.2).chain(curve_y.iter().copied()).filter(|v| v.is_finite());
     let (ymin, ymax) = ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
     let pad = ((ymax - ymin) * 0.08).max(1e-9);
-    let rect = plot_area(ui, 260.0);
-    let mut fr = Frame::new(rect, x0, x1, ymin - pad, ymax + pad);
-    fr.x_ticks = false;
+    let mut fr = Frame::new(rect, x0, x1, ymin - pad, ymax + pad).titled("Dose", "");
+    fr.x = Along::Bare;
     fr.draw_axes(ui);
     let p = ui.painter_at(rect);
     // decades, and "0" where the zero doses sit
     for k in (x0.ceil() as i32)..=(x1.floor() as i32) {
-        let s = fr.to_screen(k as f64, fr.y0);
-        p.text(Pos2::new(s.x, fr.rect.bottom() + 3.0), Align2::CENTER_TOP, g(10f64.powi(k)), FontId::proportional(10.0), theme::muted());
+        fr.x_label(ui, k as f64, &g(10f64.powi(k)));
     }
     if has_zero {
-        let s = fr.to_screen(zero_at, fr.y0);
-        p.text(Pos2::new(s.x, fr.rect.bottom() + 3.0), Align2::CENTER_TOP, "0", FontId::proportional(10.0), theme::muted());
+        fr.x_label(ui, zero_at, "0");
     }
     // the EC50's 95% CI (log scale) as a band, then the EC50
     let (cl, ch) = r.fit.ec50_ci_log;
@@ -806,21 +805,20 @@ fn dose_plot(ui: &mut egui::Ui, r: &DoseReport) {
         let a = fr.to_screen(if cl > 0.0 { cl.log10() } else { x0 }.max(x0), fr.y1);
         let b = fr.to_screen(ch.log10().min(x1), fr.y0);
         if b.x > a.x {
-            let c = theme::accent();
+            let c = LINE;
             p.rect_filled(Rect::from_min_max(a, b), 0.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 36));
         }
-        fr.vline(ui, r.fit.ec50.log10(), theme::accent(), &format!("EC50 {}", g(r.fit.ec50)));
+        fr.vline(ui, r.fit.ec50.log10(), LINE, &format!("EC50 {}", g(r.fit.ec50)));
     }
-    fr.line(ui, &curve_x, &curve_y, theme::accent(), 1.6);
+    fr.line(ui, &curve_x, &curve_y, LINE, 1.6);
     for (_, d, v) in &r.points {
         let s = fr.to_screen(lx(*d), *v);
-        p.circle_filled(s, 3.5, theme::plot_ink());
+        p.circle_filled(s, 3.5, INK);
     }
-    p.text(Pos2::new(fr.rect.right(), fr.rect.bottom() + 14.0), Align2::RIGHT_TOP, "dose (log)", FontId::proportional(10.0), theme::muted());
 }
 
 /// Stain index against concentration (log axis) with the saturation curve and the recommended concentration.
-fn titr_plot(ui: &mut egui::Ui, r: &TitrReport) {
+fn titr_plot(ui: &mut egui::Ui, rect: Rect, r: &TitrReport) {
     let conc: Vec<f64> = r.rows.iter().map(|x| x.conc).collect();
     let (lo, hi) = conc.iter().fold((f64::INFINITY, 0.0f64), |(a, b), &c| (a.min(c), b.max(c)));
     if !(lo > 0.0) {
@@ -836,32 +834,28 @@ fn titr_plot(ui: &mut egui::Ui, r: &TitrReport) {
         Err(_) => vec![],
     };
     let ymax = r.rows.iter().map(|x| x.si).chain(curve_y.iter().copied()).filter(|v| v.is_finite()).fold(0.0f64, f64::max);
-    let rect = plot_area(ui, 240.0);
-    let mut fr = Frame::new(rect, x0, x1, 0.0, (ymax * 1.1).max(1.0));
-    fr.x_ticks = false;
+    let mut fr = Frame::new(rect, x0, x1, 0.0, (ymax * 1.1).max(1.0)).titled("Concentration", "Stain index");
+    fr.x = Along::Bare;
     fr.draw_axes(ui);
     let p = ui.painter_at(rect);
     for k in (x0.ceil() as i32)..=(x1.floor() as i32) {
-        let s = fr.to_screen(k as f64, fr.y0);
-        p.text(Pos2::new(s.x, fr.rect.bottom() + 3.0), Align2::CENTER_TOP, g(10f64.powi(k)), FontId::proportional(10.0), theme::muted());
+        fr.x_label(ui, k as f64, &g(10f64.powi(k)));
     }
     if let Ok((smax, _, _)) = &r.fit {
         let y = 0.9 * smax;
         if y < fr.y1 {
             let (a, b) = (fr.to_screen(x0, y), fr.to_screen(x1, y));
-            p.add(egui::Shape::dashed_line(&[a, b], Stroke::new(1.0f32, theme::plot_ink_soft()), 4.0, 4.0));
-            p.text(Pos2::new(fr.rect.left() + 4.0, a.y - 2.0), Align2::LEFT_BOTTOM, "90% of SImax", FontId::proportional(10.0), theme::muted());
+            p.add(egui::Shape::dashed_line(&[a, b], Stroke::new(1.0f32, INK_SOFT), 4.0, 4.0));
+            p.text(Pos2::new(fr.rect.left() + 4.0, a.y - 2.0), Align2::LEFT_BOTTOM, "90% of SImax", FontId::proportional(10.0), INK);
         }
     }
     if !curve_y.is_empty() {
-        fr.line(ui, &curve_x, &curve_y, theme::accent(), 1.6);
+        fr.line(ui, &curve_x, &curve_y, LINE, 1.6);
     }
     let rec = &r.rows[r.rec];
-    fr.vline(ui, rec.conc.log10(), theme::good(), &format!("Use {}", g(rec.conc)));
+    fr.vline(ui, rec.conc.log10(), GOOD, &format!("Use {}", g(rec.conc)));
     for row in &r.rows {
         let s = fr.to_screen(row.conc.log10(), row.si);
-        p.circle_filled(s, 3.5, theme::plot_ink());
+        p.circle_filled(s, 3.5, INK);
     }
-    p.text(Pos2::new(fr.rect.right(), fr.rect.bottom() + 14.0), Align2::RIGHT_TOP, "concentration (log)", FontId::proportional(10.0), theme::muted());
-    p.text(Pos2::new(fr.rect.left() + 4.0, fr.rect.top() + 2.0), Align2::LEFT_TOP, "stain index", FontId::proportional(10.0), theme::muted());
 }

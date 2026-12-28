@@ -116,7 +116,7 @@ impl App {
     }
 
     /// The samples a command works on: 'samples' (a list, or "all"), else 'sample', else the one shown.
-    fn an_samples(&self, input: &Json) -> R<Vec<usize>> {
+    pub(super) fn an_samples(&self, input: &Json) -> R<Vec<usize>> {
         self.need_samples()?;
         let n = self.session.samples().len();
         match input.get("samples") {
@@ -143,7 +143,7 @@ impl App {
     }
 
     /// No event-set population may replace a hand-drawn gate of the same name.
-    fn an_free_name(&self, si: usize, parent: NodeId, name: &str) -> R<()> {
+    pub(super) fn an_free_name(&self, si: usize, parent: NodeId, name: &str) -> R<()> {
         let t = self.session.tree(si);
         for &k in t.children(parent).map_err(|e| e.to_string())? {
             if t.name(k).ok() == Some(name) && self.session.gate_of(si, k).is_some_and(|g| !matches!(g.kind, GateKind::Indexed(_))) {

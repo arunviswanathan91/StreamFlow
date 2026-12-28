@@ -16,7 +16,7 @@ pub(crate) fn peacoqc_channels(s: &crate::sample::LoadedSample) -> Vec<(String, 
     let col = |c: usize| -> Vec<f64> { (0..s.n_events).map(|i| s.events[i * nc + c] as f64).collect() };
     let mut out = Vec::new();
     for (c, name) in s.channels.iter().enumerate().take(s.n_base) {
-        let u = name.to_ascii_uppercase();
+        let u = sf_core::paramclass::upper_name(name);
         if u.contains("TIME") {
             continue;
         }
@@ -38,7 +38,7 @@ pub(crate) fn qc_fluor(s: &crate::sample::LoadedSample) -> Vec<(String, Vec<f64>
     let nc = s.channels.len();
     (0..s.n_base)
         .filter(|&c| {
-            let u = s.channels[c].to_ascii_uppercase();
+            let u = sf_core::paramclass::upper_name(&s.channels[c]);
             !u.contains("TIME") && !u.starts_with("FSC") && !u.starts_with("SSC")
         })
         .map(|c| {
@@ -79,7 +79,7 @@ pub(crate) fn streamflow_qc(s: &crate::sample::LoadedSample, kinetic: bool) -> R
 /// R660, UV395; Aurora raw detectors V1..V16) and a few dye families named by their laser.
 pub(crate) fn qc_laser(name: &str, aurora: bool) -> Option<u32> {
     let base = name.strip_prefix(crate::sample::COMP_PREFIX).or_else(|| name.strip_prefix("FJComp-")).unwrap_or(name);
-    let u = base.to_ascii_uppercase();
+    let u = sf_core::paramclass::upper_name(base);
     if u.starts_with("FSC") || u.starts_with("SSC-B") {
         return Some(488);
     }

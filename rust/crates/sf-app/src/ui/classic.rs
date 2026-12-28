@@ -993,7 +993,7 @@ impl App {
     pub(super) fn add_stat_dialog(&mut self, s: usize, n: NodeId) {
         let shown = self.session.windows.iter().find(|w| w.sample == s && w.node == n).map(|w| w.x_chan.clone());
         let all = &self.session.sample(s).channels;
-        let first = all.iter().find(|c| !c.starts_with("FSC") && !c.starts_with("SSC") && !c.eq_ignore_ascii_case("time")).or(all.first()).cloned();
+        let first = all.iter().find(|c| !sf_core::paramclass::is_scatter(c) && !c.eq_ignore_ascii_case("time")).or(all.first()).cloned();
         self.set_dialog("stat", s, n, &shown.or(first).unwrap_or_default());
     }
 

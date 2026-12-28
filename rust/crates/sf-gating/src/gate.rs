@@ -283,6 +283,11 @@ impl Gate {
     /// `Err(MissingChannel)`; the tree turns that into an empty population plus a warning, so one
     /// bad gate never aborts a whole evaluation (BUG-01).
     pub fn mask(&self, view: &EventView) -> Result<Mask, GateError> {
+        self.mask_of(view, None)
+    }
+
+    /// [`Gate::mask`] for the events of `within` alone; the others are not looked at and are left out.
+    fn mask_of(&self, view: &EventView, within: Option<&Mask>) -> Result<Mask, GateError> {
         let n = view.n_events();
         if let GateKind::Indexed(rows) = &self.kind {
             let mut m = Mask::zeros(n);
@@ -306,13 +311,13 @@ impl Gate {
             let rcx = tx.as_ref().map_or(self.xs[0], |t| t.inverse(self.xs[0]));
             let rcy = ty.as_ref().map_or(self.ys[0], |t| t.inverse(self.ys[0]));
             let (kx, ky) = (self.xs[1], self.ys[1]);
-            return Ok(Mask::from_fn(n, |r| {
+            return Ok(Mask::from_fn_within(n, within, |r| {
                 let (x, y) = (view.get(r, xc), view.get(r, yc));
                 let inside = x.is_finite() && y.is_finite() && quad_of(*q, curly_sides(x, y, rcx, rcy, kx, ky));
                 inside ^ self.invert
             }));
         }
-        Ok(Mask::from_fn(n, |r| {
+        Ok(Mask::from_fn_within(n, within, |r| {
             let x = view.get(r, xc);
             let x = tx.as_ref().map_or(x, |t| t.forward(x));
             let y = yc.map_or(0.0, |c| view.get(r, c));
@@ -424,10 +429,10 @@ impl Gate {
     }
 
     /// Membership within a parent population: dynamic gates take their edges from the parent's events, every other
-    /// gate is [`Gate::mask`]. Returns the dynamic gate's display bounds too.
+    /// gate is [`Gate::mask`]. What it says of events outside the parent means nothing. Returns the dynamic gate's display bounds too.
     pub fn mask_within(&self, view: &EventView, parent: &Mask) -> Result<(Mask, Option<(f64, f64)>), GateError> {
         if !self.is_dynamic() {
-            return Ok((self.mask(view)?, None));
+            return Ok((self.mask_of(view, Some(parent))?, None));
         }
         let n = view.n_events();
         let xc = view.col(&self.x_chan).ok_or_else(|| GateError::MissingChannel(self.x_chan.clone()))?;

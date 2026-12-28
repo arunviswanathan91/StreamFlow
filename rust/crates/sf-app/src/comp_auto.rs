@@ -85,13 +85,14 @@ pub fn detector_from_name(sample_name: &str, detectors: &[String]) -> Option<Str
 /// Fallback guess: the detector with the brightest top percentile (relative to its own median).
 pub fn detector_from_signal(s: &LoadedSample, detectors: &[String]) -> Option<String> {
     let d = s.channels.len();
-    detectors
-        .iter()
-        .filter_map(|det| {
+    crate::spectral_app::side_by_side(detectors.len(), |i| {
+            let det = &detectors[i];
             let c = s.channel_index(det)?;
             let col: Vec<f64> = (0..s.n_events).map(|r| s.events[r * d + c] as f64).collect();
             Some((det.clone(), stats::percentile(&col, 99.0) - stats::median(&col)))
         })
+        .into_iter()
+        .flatten()
         .filter(|(_, spread)| spread.is_finite())
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(d, _)| d)

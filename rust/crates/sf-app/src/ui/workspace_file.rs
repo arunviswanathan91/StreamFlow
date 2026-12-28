@@ -39,6 +39,14 @@ pub struct FileState {
     unsaved: Option<(PathBuf, std::fs::File)>,
     /// Recovery copies of work that was not saved, waiting for the user's answer.
     pub offers: Vec<Offer>,
+    /// Size and checksum of each data file as the workspace was last saved with it, by the file's path.
+    sums: std::collections::BTreeMap<String, (u64, Option<String>)>,
+    /// Whether the files' checksums are still to be compared with `sums`.
+    pub(super) compare_sums: bool,
+    /// Data files that are no longer what the workspace was saved with.
+    pub changed_files: Vec<String>,
+    /// For how many samples the checksums were asked for.
+    summed: usize,
     /// The workspace to open next, when it was dropped on the window or named at the start (else a dialog asks).
     pub(super) opening: Option<PathBuf>,
 }
@@ -86,8 +94,12 @@ fn left_behind(dir: &Path) -> Vec<Offer> {
 
 impl Default for FileState {
     fn default() -> Self {
-        FileState { path: None, saved_hash: hash_doc(&Json::obj()), pending: None, allow_close: false, autosave: true, last_autosave: 0.0, recovery: None, unsaved: None, offers: Vec::new(), opening: None }
+        FileState { path: None, saved_hash: hash_doc(&Json::obj()), pending: None, allow_close: false, autosave: true, last_autosave: 0.0, recovery: None, unsaved: None, offers: Vec::new(), sums: Default::default(), compare_sums: false, changed_files: Vec::new(), summed: 0, opening: None }
     }
+}
+
+pub(super) fn changed_text(files: &[String]) -> String {
+    format!("Changed since this workspace was saved: {}. The gates are as they were; the data under them may not be.", files.join(", "))
 }
 
 fn hash_doc(doc: &Json) -> u64 {
@@ -146,7 +158,7 @@ impl App {
 
     /// Write the workspace to `path`; on success it becomes the workspace's file and the recovery copy is removed.
     pub fn write_workspace(&mut self, path: &Path) -> Result<(), String> {
-        let doc = self.workspace_document();
+        let doc = self.workspace_document().with("checksums", self.checksums());
         // whole or not at all: a full disk or a crash half-way leaves the file as it was
         crate::assist::bridge::write_atomic(path, &doc.write()).map_err(|e| format!("could not save {}: {e}", path.display()))?;
         self.mark_saved();
@@ -154,6 +166,76 @@ impl App {
         self.file.path = Some(path.to_path_buf());
         self.status = format!("Saved {}", path.display());
         Ok(())
+    }
+
+    /// Size and SHA-256 of every data file, kept in the workspace file so that a file changed later is noticed. A
+    /// checksum not worked out yet is taken now for small files; a big one is left out rather than hold up the save.
+    fn checksums(&mut self) -> Json {
+        let mut left: u64 = 100 << 20;
+        let mut now = std::collections::BTreeMap::new();
+        for p in self.session.samples().iter().filter_map(|s| s.path.clone()) {
+            let Ok(size) = std::fs::metadata(&p).map(|m| m.len()) else { continue };
+            let sum = crate::methods_refs::known_sha256(&p).or_else(|| {
+                left = left.checked_sub(size)?;
+                crate::methods_refs::file_sha256(&p)
+            });
+            now.insert(p.display().to_string(), (size, sum));
+        }
+        // files that are missing now keep what was known of them
+        if !self.session.waiting_samples().is_empty() {
+            for (p, v) in &self.file.sums {
+                now.entry(p.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        self.file.sums = now;
+        self.file.changed_files.clear();
+        Json::Arr(self.file.sums.iter().map(|(p, (size, sum))| Json::obj().with("file", Json::Str(p.clone())).with("bytes", Json::num(*size as f64)).with("sha256", sum.clone().map_or(Json::Null, Json::Str))).collect())
+    }
+
+    /// Compare the data files with what the workspace was saved with. `wait`: work out what is not known yet; else
+    /// only what is known now is compared and the rest is asked for again later. Returns the files found changed.
+    pub(super) fn compare_checksums(&mut self, wait: bool) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut open = false;
+        for p in self.session.samples().iter().filter_map(|s| s.path.clone()) {
+            let name = p.display().to_string();
+            let Some((size, sum)) = self.file.sums.get(&name) else { continue };
+            let is = std::fs::metadata(&p).map(|m| m.len());
+            let differs = match (is, sum) {
+                (Ok(n), _) if n != *size => true,
+                (Ok(_), Some(want)) => match if wait { crate::methods_refs::file_sha256(&p) } else { crate::methods_refs::known_sha256(&p) } {
+                    Some(h) => h != *want,
+                    None => {
+                        open = true;
+                        false
+                    }
+                },
+                _ => false,
+            };
+            if differs && !self.file.changed_files.contains(&name) {
+                self.file.changed_files.push(name.clone());
+                found.push(p.file_name().map_or(name, |f| f.to_string_lossy().into_owned()));
+            }
+        }
+        self.file.compare_sums = open && !wait;
+        found
+    }
+
+    /// Once a frame: learn the checksums of newly opened files in the background, and say when one is not the file the
+    /// workspace was saved with.
+    fn checksum_frame(&mut self) {
+        let n = self.session.samples().len();
+        if n > self.file.summed {
+            crate::methods_refs::learn_sha256(self.session.samples()[self.file.summed..].iter().filter_map(|s| s.path.clone()).collect());
+        }
+        self.file.summed = n;
+        if self.file.compare_sums {
+            let found = self.compare_checksums(false);
+            if !found.is_empty() {
+                self.status = changed_text(&found);
+                self.session.log.push(self.status.clone());
+            }
+        }
     }
 
     fn drop_recovery(&mut self) {
@@ -268,9 +350,18 @@ impl App {
         let mut notes = self.load_workspace_samples(&j, path.parent());
         self.ws.reset();
         notes.extend(self.apply_workspace_document(&j)?);
+        self.session.keep_drawn_scales();
+        self.session.evaluate_all(&(0..self.session.samples().len()).collect::<Vec<_>>());
         self.reopen_graphs(&j);
         self.file.path = Some(path.to_path_buf());
         self.mark_saved();
+        self.file.changed_files.clear();
+        self.file.sums = j.get("checksums").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(|c| Some((c.get("file")?.as_str()?.to_string(), (c.get("bytes")?.as_f64()? as u64, c.get("sha256").and_then(Json::as_str).map(str::to_string))))).collect();
+        // a different size shows at once; the contents are compared as soon as they have been read
+        let found = self.compare_checksums(false);
+        if !found.is_empty() {
+            notes.push(changed_text(&found));
+        }
         Ok(notes)
     }
 
@@ -315,6 +406,9 @@ impl App {
         self.drop_recovery(); // the work it held was saved or given up
         *self = App::new();
         self.ai = ai;
+        // the recorded steps and the last job's report belong to the experiment that was closed
+        self.ai.steps.clear();
+        self.ai.job_note = None;
         self.pb = pb;
         (self.theme_choice, self.look) = (theme, look);
         if let Some(p) = export {
@@ -462,6 +556,7 @@ impl App {
             self.offer_dialog(ctx);
         }
         self.autosave_tick(ctx.input(|i| i.time));
+        self.checksum_frame();
     }
 
     /// Write a recovery copy when it is due and there is something unsaved. `now` is seconds (egui's clock).
@@ -668,6 +763,40 @@ mod agent_open_tests {
         assert!(again.open_workspace_path(&w).unwrap().is_empty());
         let n = again.session.tree(1).find(&["Cells"]).unwrap();
         assert_eq!(again.session.count(1, n), want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_data_file_changed_after_saving_is_noticed() {
+        let dir = scratch();
+        let (a, b, w) = (dir.join("a.fcs"), dir.join("b.fcs"), dir.join("w.sfw"));
+        write_fcs(&a, 1);
+        write_fcs(&b, 2);
+        let mut app = App::new();
+        app.load_files(&[a.clone(), b.clone()]);
+        app.write_workspace(&w).unwrap();
+        assert!(!app.has_unsaved_changes(), "the checksums are no change to the work");
+        assert_eq!(std::fs::read_to_string(&w).unwrap().matches("sha256").count(), 2);
+        let mut same = App::new();
+        assert!(same.open_workspace_path(&w).unwrap().is_empty());
+        assert!(same.compare_checksums(true).is_empty());
+        // other values, the same size
+        let mut bytes = std::fs::read(&b).unwrap();
+        let n = bytes.len();
+        bytes[n - 20] ^= 1;
+        std::fs::write(&b, &bytes).unwrap();
+        let mut other = App::new();
+        other.open_workspace_path(&w).unwrap();
+        // known at once when the checksum was at hand, else once it is worked out; until then the overview says so
+        let t = other.run_tool("get_overview", &j("{}")).text;
+        assert!(t.contains("still being compared") != t.contains("Changed since"), "{t}");
+        other.compare_checksums(true);
+        assert_eq!(other.file.changed_files, vec![b.display().to_string()]);
+        let t = other.run_tool("get_overview", &j("{}")).text;
+        assert!(t.contains("Changed since this workspace was saved: b.fcs"), "{t}");
+        // saved again, the file as it is now is the one meant
+        other.write_workspace(&w).unwrap();
+        assert!(App::new().open_workspace_path(&w).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

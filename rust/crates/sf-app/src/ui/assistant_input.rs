@@ -18,7 +18,7 @@ const SAMPLE_KEYS: [&str; 4] = ["sample", "unstained", "control_sample", "staine
 /// List-of-integer fields that hold sample numbers.
 const SAMPLE_LIST_KEYS: [&str; 3] = ["samples", "positive_controls", "negative_controls"];
 /// List-of-name fields that hold one population path.
-const PATH_KEYS: [&str; 7] = ["population", "parent", "positive", "negative", "drift_population", "control_population", "beads"];
+const PATH_KEYS: [&str; 8] = ["population", "y_population", "parent", "positive", "negative", "drift_population", "control_population", "beads"];
 
 impl App {
     /// The sample a name stands for: the exact name, then ignoring case, then without the .fcs extension, then a
@@ -118,6 +118,10 @@ impl App {
                 continue;
             }
             match out.get(k).cloned() {
+                // every sample, unless a file is really called "all"
+                Some(Json::Str(s)) if ["all", "all_samples"].contains(&s.trim().to_ascii_lowercase().as_str()) && !self.session.samples().iter().any(|f| f.name.to_ascii_lowercase().trim_end_matches(".fcs") == s.trim().to_ascii_lowercase()) => {
+                    out.insert(k.to_string(), Json::Arr((0..self.session.samples().len()).map(|i| Json::num(i as f64)).collect()));
+                }
                 Some(Json::Str(s)) => {
                     out.insert(k.to_string(), Json::Arr(vec![Json::num(self.sample_by_name(&s).map_err(|e| format!("{k}: {e}"))? as f64)]));
                 }

@@ -258,7 +258,7 @@ impl App {
         if let Some(out) = self.run_investigate_tool(name, input) {
             return out;
         }
-        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_refcheck_tool(name, input)).or_else(|| self.run_indexsort_tool(name, input)).or_else(|| self.run_edges_tool(name, input)).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_stain_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_deep_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_hyperfinder_tool(name, input)).or_else(|| self.run_scaling_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_beadarray_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)).or_else(|| self.run_annotate_tool(name, input)).or_else(|| self.run_autogate_tool(name, input)) {
+        if let Some(out) = self.run_comp_tool(name, input).or_else(|| self.run_refcheck_tool(name, input)).or_else(|| self.run_indexsort_tool(name, input)).or_else(|| self.run_edges_tool(name, input)).or_else(|| self.run_analysis_tool(name, input)).or_else(|| self.run_batch_tool(name, input)).or_else(|| self.run_composition_tool(name, input)).or_else(|| self.run_ot_tool(name, input)).or_else(|| self.run_adapt_tool(name, input)).or_else(|| self.run_panel_tool(name, input)).or_else(|| self.run_positivity_tool(name, input)).or_else(|| self.run_qc_tool(name, input)).or_else(|| self.run_pseudotime_tool(name, input)).or_else(|| self.run_ds_tool(name, input)).or_else(|| self.run_speclib_tool(name, input)).or_else(|| self.run_dose_tool(name, input)).or_else(|| self.run_stain_tool(name, input)).or_else(|| self.run_hyper_tool(name, input)).or_else(|| self.run_masc_tool(name, input)).or_else(|| self.run_counts_tool(name, input)).or_else(|| self.run_formula_tool(name, input)).or_else(|| self.run_imaging_tool(name, input)).or_else(|| self.run_deep_tool(name, input)).or_else(|| self.run_multiverse_tool(name, input)).or_else(|| self.run_wand_tool(name, input)).or_else(|| self.run_gatepath_tool(name, input)).or_else(|| self.run_hyperfinder_tool(name, input)).or_else(|| self.run_scaling_tool(name, input)).or_else(|| self.run_ep17_tool(name, input)).or_else(|| self.run_vfmo_tool(name, input)).or_else(|| self.run_beadqc_tool(name, input)).or_else(|| self.run_beadarray_tool(name, input)).or_else(|| self.run_cytoglm_tool(name, input)).or_else(|| self.run_gatingtree_tool(name, input)).or_else(|| self.run_discover_tool(name, input)).or_else(|| self.run_export_tool(name, input)).or_else(|| self.run_transform_tool(name, input)).or_else(|| self.run_plate_tool(name, input)).or_else(|| self.run_module_tool(name, input)).or_else(|| self.run_annotate_tool(name, input)).or_else(|| self.run_ready_tool(name, input)).or_else(|| self.run_autogate_tool(name, input)) {
             return out;
         }
         let r = match name {
@@ -435,6 +435,15 @@ impl App {
                 if groups.is_empty() { String::new() } else { format!(", groups: {}", groups.join(", ")) }
             ));
         }
+        // a data file that is not the one the workspace was saved with
+        self.compare_checksums(false);
+        if !self.file.changed_files.is_empty() {
+            let names: Vec<String> = self.file.changed_files.iter().map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f).to_string()).collect();
+            out.push_str(&format!("{}\n", super::workspace_file::changed_text(&names)));
+        }
+        if self.file.compare_sums {
+            out.push_str("The data files are still being compared with the ones this workspace was saved with; call get_overview again in a moment to see whether one changed.\n");
+        }
         // FlowJo applies a file's own $SPILLOVER on opening; StreamFLOW does not, so say so where it is seen first
         // files whose channels are already compensated or unmixed (FlowJo's FJComp- export) are not raw (ALTRA-2)
         let pre: Vec<usize> = (0..self.session.samples().len()).filter(|&i| self.session.sample(i).comp.is_none() && !self.session.sample(i).precompensated().is_empty()).collect();
@@ -451,6 +460,8 @@ impl App {
         // a sample made from images alone has no fluorescence to compensate
         let raw: Vec<usize> = (0..self.session.samples().len()).filter(|&i| self.session.sample(i).comp.is_none() && !self.session.sample(i).unmixed && !pre.contains(&i) && !self.session.sample(i).keywords.contains_key(crate::imaging::IMAGE_SOURCE_KEY)).collect();
         let with_matrix = raw.iter().filter(|&&i| matches!(self.session.sample(i).embedded_spillover(), Some(Ok(_)))).count();
+        // nor has a mass cytometer
+        let raw: Vec<usize> = raw.into_iter().filter(|&i| !self.session.sample(i).channels.iter().any(|c| crate::session::is_mass_channel(c))).collect();
         if !raw.is_empty() {
             out.push_str(&format!(
                 "NOT COMPENSATED: {} of {} sample(s) show raw fluorescence{}. Compensate before gating on fluorescence (apply_compensation embedded uses the files' own matrices; compute_compensation builds one from single-stain controls).\n",
@@ -567,7 +578,12 @@ impl App {
         let dpi = 130.0;
         let png = crate::raster::to_png(&crate::raster::rasterize(&fig, dpi, false)?, dpi)?;
         let gates = if cell.gates.is_empty() { "no gates drawn on these axes".to_string() } else { format!("gates shown: {}", cell.gates.iter().filter_map(|g| g.label.clone()).map(|l| l.replace('\n', " ")).collect::<Vec<_>>().join(", ")) };
-        let scale = |s: &ScaleSpec| if s.is_identity() { "linear" } else { "logicle" };
+        let scale = |s: &ScaleSpec| match s {
+            s if s.is_identity() => "linear",
+            ScaleSpec::Arcsinh { .. } => "arcsinh",
+            ScaleSpec::Log { .. } => "log",
+            _ => "logicle",
+        };
         let mut t = format!("Sample {si}, {}: {} events ({:.2}% of parent). ", path_text(&path), fmt_count(cell.events), cell.parent_pct);
         if hist {
             t.push_str(&format!("Histogram of {x} ({} axis). ", scale(&xs)));
@@ -622,9 +638,8 @@ impl App {
                 let step = with.len().div_ceil(24);
                 let mut pick: Vec<usize> = with.iter().step_by(step).copied().collect();
                 pick.push(si);
-                let all = BatchRequest { samples: pick.clone(), show_gates: false, show_fmo: false, ..req.clone() };
-                if let Ok((c, _)) = collect(&mut self.session, &all) {
-                    req.view = View::Fixed(c.range);
+                if let Some(r) = self.session.shared_range(&pick, &refs, (&x, &req.x_scale), (&yc, &req.y_scale)) {
+                    req.view = View::Fixed(r);
                     shared_note = format!(" Axes shared with {} other sample(s) of the workspace (axes \"own\" fits this sample alone).", pick.len() - 1);
                 }
             }
@@ -1467,6 +1482,7 @@ impl App {
         } else {
             (self.session.apply_to_group(si, node, &group)?, String::new(), vec![])
         };
+        self.session.evaluate_all(&self.session.member_indices(&group));
         let mut out = format!("Applied \"{}\"{what} to {n} sample(s) of {}.", path_text(path), if group == crate::session::ALL_SAMPLES { "all samples".to_string() } else { format!("group {group}") });
         if !skipped.is_empty() {
             out.push_str(&format!(" Not placed: {}.", skipped.join("; ")));
@@ -1853,6 +1869,9 @@ impl App {
         if self.has_unsaved_changes() {
             return Err("the open workspace has unsaved changes; save them first (save_workspace) or ask the user".into());
         }
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wsp")) {
+            return Err(format!("{} is a FlowJo workspace: load the FCS files it names and then it with open_files (paths: the .fcs files and the .wsp)", path.display()));
+        }
         // a file that cannot be read or is not a workspace leaves the open one as it was
         let text = std::fs::read_to_string(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
         super::workspace_file::readable_workspace(&text).map_err(|e| format!("could not open {}: {e}", path.display()))?;
@@ -1984,7 +2003,7 @@ impl App {
     }
 
     fn t_save_log(&mut self, input: &Json) -> R<String> {
-        let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.md or .txt)")?);
+        let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.md, .txt or .html)")?);
         let mut doc = String::from("StreamFLOW analysis log\n=======================\n\n");
         if !self.ai.clients.is_empty() {
             doc.push_str(&format!("AI agents in this session (as their MCP clients named themselves): {}\n\n", self.ai.clients.join(", ")));
@@ -1999,6 +2018,9 @@ impl App {
             }
         }
         doc.push_str(&self.steps_log_block());
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("html")) {
+            doc = self.report_page(&methods, &doc)?;
+        }
         std::fs::write(&path, &doc).map_err(|e| format!("could not write {}: {e}", path.display()))?;
         Ok(format!("Saved the analysis log ({} steps) to {}.", self.journal.len(), path.display()))
     }
