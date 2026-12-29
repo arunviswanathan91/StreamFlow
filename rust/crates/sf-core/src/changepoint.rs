@@ -180,13 +180,14 @@ pub fn pelt(x: &[f64], cost: Cost, penalty: Penalty, min_seg: usize) -> Result<V
     let mut f = vec![f64::INFINITY; n + 1];
     let mut last = vec![0usize; n + 1];
     f[0] = -beta;
-    let mut cands: Vec<usize> = vec![0];
+    // candidate starts, each with the first end point it is no longer needed for
+    let mut cands: Vec<(usize, usize)> = vec![(0, usize::MAX)];
     for t in min_seg..=n {
         // a candidate s is usable when the last segment s..t is long enough
         let mut best = f64::INFINITY;
         let mut arg = 0;
         let mut vals = Vec::with_capacity(cands.len());
-        for &s in &cands {
+        for &(s, _) in &cands {
             if t - s < min_seg {
                 vals.push(f64::NAN);
                 continue;
@@ -200,17 +201,19 @@ pub fn pelt(x: &[f64], cost: Cost, penalty: Penalty, min_seg: usize) -> Result<V
         }
         f[t] = best;
         last[t] = arg;
-        // prune: s can never be optimal again if F(s) + C(s..t) > F(t) (K = 0)
+        // prune: when F(s) + C(s..t) > F(t) (K = 0), a change at t beats s for every end point that leaves room for a
+        // segment from t, so from t + min_seg on; until then s is still needed
         let mut kept = Vec::with_capacity(cands.len() + 1);
-        for (k, &s) in cands.iter().enumerate() {
+        for (k, &(s, until)) in cands.iter().enumerate() {
             let v = vals[k];
-            if v.is_nan() || v - beta <= f[t] {
-                kept.push(s);
+            let until = if v.is_nan() || v - beta <= f[t] { until } else { until.min(t + min_seg) };
+            if until > t + 1 {
+                kept.push((s, until));
             }
         }
         // t becomes a candidate start once a segment from it can end at a later point
         if t + min_seg <= n && f[t].is_finite() {
-            kept.push(t);
+            kept.push((t, usize::MAX));
         }
         cands = kept;
     }
@@ -332,7 +335,7 @@ mod tests {
                 x.extend(noise(&mut r, len, level, 1.0));
             }
             x.truncate(n);
-            for &(cost, min_seg) in &[(Cost::Mean, 1usize), (Cost::Mean, 4), (Cost::MeanVar, 3)] {
+            for &(cost, min_seg) in &[(Cost::Mean, 1usize), (Cost::Mean, 4), (Cost::Mean, 12), (Cost::MeanVar, 3)] {
                 let beta = 2.0 * (n as f64).ln();
                 let got = pelt(&x, cost, Penalty::Manual(beta), min_seg).unwrap();
                 let (want, _) = optimal_partitioning(&x, cost, beta, min_seg.max(if cost == Cost::MeanVar { 2 } else { 1 }));
@@ -361,5 +364,18 @@ mod tests {
         let noise: Vec<f64> = (0..600).map(|_| normal(&mut r)).collect();
         assert!(binseg(&noise, Cost::MeanVar, Penalty::Manual(40.0), 5, 3).unwrap().is_empty());
         assert!(binseg(&[1.0, f64::NAN], Cost::Mean, Penalty::Bic, 1, 3).is_err());
+    }
+
+    #[test]
+    fn a_start_is_kept_until_the_better_one_has_room_for_a_segment() {
+        let x = [3.0, 2.0, 3.0, -5.0, -1.0, -6.0, 3.0, 3.0, 0.0, 1.0, -8.0, 4.0];
+        assert_eq!(pelt(&x, Cost::MeanSigma(1.0), Penalty::Manual(2.0), 5).unwrap(), vec![6]);
+        let mut r = Rng::new(5);
+        for _ in 0..400 {
+            let x: Vec<f64> = (0..12 + (r.next_f64() * 40.0) as usize).map(|_| r.next_f64() * 14.0 - 7.0).collect();
+            for min_seg in [1, 2, 5] {
+                assert_eq!(pelt(&x, Cost::MeanSigma(1.0), Penalty::Manual(8.0), min_seg).unwrap(), optimal_partitioning(&x, Cost::MeanSigma(1.0), 8.0, min_seg).0, "min_seg {min_seg} {x:?}");
+            }
+        }
     }
 }

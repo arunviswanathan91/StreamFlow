@@ -1,14 +1,15 @@
-"""Regenerate THIRD-PARTY-NOTICES.txt: the crates linked into the Windows release binary, with
-their licence texts (identical texts are printed once).
+"""Regenerate THIRD-PARTY-NOTICES.txt: the crates linked into the Windows, Mac and Linux
+programs, with their licence texts (identical texts are printed once).
 
     cd rust && cargo fetch --locked && python tools/gen_notices.py > ../THIRD-PARTY-NOTICES.txt
 """
 import glob, hashlib, os, re, subprocess, sys
 
-tree = subprocess.run(
-    ["cargo", "tree", "--locked", "-p", "sf-app", "--target", "x86_64-pc-windows-msvc", "-e", "normal",
+TARGETS = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
+tree = "".join(subprocess.run(
+    ["cargo", "tree", "--locked", "-p", "sf-app", "--target", t, "-e", "normal",
      "--prefix", "none", "--format", "{p}|{l}"],
-    capture_output=True, text=True, check=True).stdout
+    capture_output=True, text=True, encoding="utf-8", check=True).stdout for t in TARGETS)
 crates = {}
 for line in tree.splitlines():
     m = re.match(r"(\S+) v(\S+)[^|]*\|(.*)", line.replace(" (*)", ""))
@@ -35,13 +36,15 @@ for (name, ver), lic in sorted(crates.items()):
         texts[key][1].append(f"{name} {ver} ({os.path.basename(f)})")
 
 out = ["StreamFLOW - third-party notices", "",
-       "The StreamFLOW executable is built from the Rust crates listed below. Each remains under its own",
-       "licence; the licence texts shipped with those crates follow the list.", "",
-       f"{'crate':<34}{'version':<14}licence", "-" * 78]
-out += [f"{n:<34}{v:<14}{l}" for (n, v), l in sorted(crates.items())]
+       "The StreamFLOW programs for Windows, Mac and Linux are built from the Rust crates listed below (some are",
+       "in one of them only). Each remains under its own licence; the licence texts shipped with those crates",
+       "follow the list.", "",
+       f"{'crate':<34}{'version':<24}licence", "-" * 88]
+out += [f"{n:<34}{v:<24}{l}" for (n, v), l in sorted(crates.items())]
 if missing:
     out += ["", "Crates that ship no licence file (the licence named above applies): " + ", ".join(missing)]
 for key in order:
     body, users = texts[key]
     out += ["", "=" * 78, "Applies to: " + ", ".join(users), "=" * 78, "", body]
+sys.stdout.reconfigure(encoding="utf-8")
 sys.stdout.write("\n".join(out) + "\n")

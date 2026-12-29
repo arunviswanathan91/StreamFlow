@@ -58,7 +58,7 @@ pub fn apart(x: &[f64], d: usize, labels: &[Option<usize>], k: usize) -> Result<
 fn dip_sorted(x: &[f64]) -> f64 {
     let n = x.len();
     if n < 4 || x[0] == x[n - 1] {
-        return 1.0 / (2.0 * n.max(1) as f64);
+        return (1.0 / (2.0 * n.max(1) as f64)).min(0.25);
     }
     // in units of one event throughout; divided by 2n at the end
     let (mut lo, mut hi) = (0usize, n - 1);
@@ -155,6 +155,9 @@ pub fn dip(v: &[f64], null: &[f64]) -> Dip {
     let mut s: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
     s.sort_by(f64::total_cmp);
     let d = dip_sorted(&s);
+    if s.len() < 4 {
+        return Dip { dip: d, p: 1.0, n: s.len() }; // too few values to show two peaks
+    }
     let above = null.len() - null.partition_point(|&q| q < d);
     Dip { dip: d, p: (above + 1) as f64 / (null.len() + 1) as f64, n: s.len() }
 }
@@ -212,5 +215,14 @@ mod tests {
         let two: Vec<f64> = (0..500).map(|i| normal(&mut r) + if i % 2 == 0 { 4.0 } else { 0.0 }).collect();
         assert!(dip(&one, &null).p > 0.2, "{:?}", dip(&one, &null));
         assert!(dip(&two, &null).p < 0.01, "{:?}", dip(&two, &null));
+    }
+
+    #[test]
+    fn no_values_show_no_second_peak() {
+        let null = dip_null(63, 500, 3);
+        for v in [vec![], vec![f64::NAN; 9], vec![1.0], vec![1.0, 2.0]] {
+            let d = dip(&v, &null);
+            assert!(d.dip <= 0.25 && d.p == 1.0, "{v:?} {d:?}");
+        }
     }
 }

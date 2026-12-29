@@ -116,7 +116,7 @@ pub(crate) fn streamflow_detail(r: &sf_core::sfqc::QcResult) -> String {
     let st = |removed: bool| -> Vec<String> {
         r.stretches
             .iter()
-            .filter(|x| x.removed == removed)
+            .filter(|x| x.removed == removed && !x.cause.contains(sf_core::sfqc::GRADUAL))
             .map(|x| format!("{:.0}-{:.0} % of the run ({}, {:+.2})", pos(x.first_bin), pos(x.end_bin), x.cause, x.change))
             .collect()
     };
@@ -126,6 +126,15 @@ pub(crate) fn streamflow_detail(r: &sf_core::sfqc::QcResult) -> String {
     }
     if !small.is_empty() {
         out.push_str(&format!("; detected but too small to remove: {}", small.join(", ")));
+    }
+    let gradual: Vec<String> = r
+        .stretches
+        .iter()
+        .filter(|x| x.cause.contains(sf_core::sfqc::GRADUAL))
+        .map(|x| format!("{:.0}-{:.0} % of the run ({}, {:+.2})", pos(x.first_bin), pos(x.end_bin), x.cause, x.change))
+        .collect();
+    if !gradual.is_empty() {
+        out.push_str(&format!("; differs from the rest but came gradually, without a jump, so kept: {}", gradual.join(", ")));
     }
     if !r.rate_checked {
         out.push_str("; event rate not judged (no Time channel, or Time does not increase)");
@@ -355,7 +364,7 @@ impl App {
                 let kinetic = input.get("kinetic").and_then(Json::as_bool).unwrap_or(false);
                 let o = sf_core::sfqc::Options::default();
                 let head = format!(
-                    "Acquisition QC, StreamFLOW QC (StreamFLOW's own method, not a published one): bins of equal event count; per bin the event rate, each channel's level and, per population (k-means, re-centred in every bin), its share and its level on every channel; each against a baseline that follows slow drift (running median over {:.0} % of the run). Stretches that differ are found exactly (optimal partitioning; evidence summed so that one feature moving is enough) and removed only when the change matters: rate {:.0} %, a level {:.2} arcsinh units, a share {:.0} % and {:.0} point. Slow drift and a slowly changing sample are reported, not removed{}.\n",
+                    "Acquisition QC, StreamFLOW QC (StreamFLOW's own method, not a published one): bins of equal event count; per bin the event rate, each channel's level and, per population (k-means, re-centred in every bin), its share and its level on every channel; each against a baseline that follows slow drift (running median over {:.0} % of the run). Stretches that differ are found exactly (optimal partitioning; evidence summed so that one feature moving is enough) and removed only when the change matters: rate {:.0} %, a level {:.2} arcsinh units, a share {:.0} % and {:.0} point. A lasting change is removed only when it came with a sudden jump, which DeCAFS (Romano et al. 2022) must find too; otherwise it is kept and reported as gradual. Slow drift and a slowly changing sample are reported, not removed{}.\n",
                     100.0 * o.baseline_span,
                     100.0 * (o.rate_effect.exp() - 1.0),
                     o.level_effect,

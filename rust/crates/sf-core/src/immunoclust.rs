@@ -382,8 +382,12 @@ fn drop_small(m: Mixture, x: &[f64], n: usize, ridge: &[f64], min: usize) -> Res
             return Ok((mm, tau, ll, en, dropped));
         }
         let d = mm.d;
-        let keep: Vec<usize> = (0..k).filter(|c| !small.contains(c)).collect();
-        dropped += small.len();
+        let mut keep: Vec<usize> = (0..k).filter(|c| !small.contains(c)).collect();
+        if keep.is_empty() {
+            // all too small: one population, from the largest
+            keep.extend((0..k).max_by(|&a, &b| mm.weights[a].total_cmp(&mm.weights[b])));
+        }
+        dropped += k - keep.len();
         let tot: f64 = keep.iter().map(|&c| mm.weights[c]).sum();
         let w = keep.iter().map(|&c| mm.weights[c] / tot).collect();
         let mu = keep.iter().flat_map(|&c| mm.means[c * d..(c + 1) * d].to_vec()).collect();
@@ -953,5 +957,13 @@ mod tests {
         let s = [1.0, 0.2, 0.2, 2.0];
         assert!(log_bhattacharyya(&[1.0, 2.0], &s, &[1.0, 2.0], &s, 2).unwrap().abs() < 1e-12);
         assert!(log_bhattacharyya(&[1.0, 2.0], &s, &[4.0, 2.0], &s, 2).unwrap() < -0.5);
+    }
+
+    #[test]
+    fn components_that_are_all_too_small_become_one() {
+        let x: Vec<f64> = (0..50).map(|i| if i % 2 == 0 { 0.0 } else { 8.0 } + (i % 7) as f64 * 0.1).collect();
+        let m = Mixture::new(1, 5.0, vec![0.5, 0.5], vec![0.3, 8.3], vec![0.1, 0.1]).unwrap();
+        let (m, _, ll, _, dropped) = drop_small(m, &x, 50, &[1e-6], 30).unwrap();
+        assert!(m.k() == 1 && dropped == 1 && ll.is_finite(), "k {} dropped {dropped} ll {ll}", m.k());
     }
 }

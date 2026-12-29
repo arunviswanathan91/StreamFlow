@@ -71,7 +71,10 @@
 //!    of the run are removed: a state with kept states on both sides came back, and is a short fault's to judge. The
 //!    first state of the run, if it holds at most a tenth of the events, is removed when its stream stability differs
 //!    significantly whatever the size, or any other feature by enough to matter (the sample line flushing, carryover,
-//!    an unsteady start). Short faults
+//!    an unsteady start). A state goes only if it came suddenly: DeCAFS (Romano et al. 2022; `crate::decafs`), which
+//!    lets a level wander from bin to bin and looks for the jumps on top of that, must find a change of the same
+//!    detector at the same place too. Without one the channel swung or drifted there: the state is kept, reported as
+//!    a gradual change, and is what the next state is compared with. Short faults
 //!    are then searched again from the fluidic stretches and these states only, so the baseline no longer bends
 //!    towards a step. Laser dips are set aside before this stage with the fluidic stretches: left inside a state,
 //!    a dip reads as a step of the channels it dims.
@@ -119,6 +122,8 @@ use crate::stats;
 
 /// Fewest events of a population in a bin to measure its level there.
 const MIN_POP_EVENTS: usize = 20;
+/// In the cause of a state that differs from the rest of the run but came without a jump: reported, never removed.
+pub const GRADUAL: &str = "gradual change";
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -140,6 +145,8 @@ pub struct Options {
     pub kinetic: bool,
     /// Lasting steps: the run split at jumps, the state holding the most events kept, the others removed.
     pub steps: bool,
+    /// A lasting step is removed only where DeCAFS finds a sudden change of the same detector too.
+    pub sudden: bool,
     /// Stream stability: the spread of each event's common deviation from its population, as a feature.
     pub stability: bool,
     /// Channel levels as the shift within populations (composition-adjusted), not the bulk mean.
@@ -165,6 +172,7 @@ impl Default for Options {
             share_min_abs: 0.01,
             kinetic: false,
             steps: true,
+            sudden: true,
             stability: true,
             pooled_levels: true,
             stability_effect: 0.10,
@@ -846,9 +854,9 @@ pub fn clean(time: Option<&[f64]>, channels: &[Channel], opt: &Options) -> Resul
             }
             pass.removed_bins.iter_mut().zip(&rejected).for_each(|(a, b)| *a |= *b);
             pass.stretches.retain(|s| !(s.first_bin..s.end_bin).all(|b| rejected[b]));
-            pass.stretches.extend(step_stretches);
-            pass.stretches.sort_by_key(|s| s.first_bin);
         }
+        pass.stretches.extend(step_stretches);
+        pass.stretches.sort_by_key(|s| s.first_bin);
     }
     let mut keep = vec![true; n];
     for b in 0..nb {
@@ -1505,8 +1513,40 @@ impl Ctx<'_> {
                     }
                 }
             }
+            // beyond a removed segment, a level that the kept states themselves come back to (a stretch as long as this
+            // one, anywhere from the reference to here) is the run's own up and down, not a further step
+            if let (Some((f, _, _)), false) = (best, only.is_empty()) {
+                let level = |a: usize, b: usize| {
+                    let r = range(f, a, b);
+                    (r[8] >= 3.0 && r[0] > 0.0).then(|| r[5] / r[0])
+                };
+                let (from, to) = (cuts[k.min(r)], cuts[k.max(r) + 1]);
+                let len = (ls.1 - ls.0).min(to - from);
+                let (lo, hi) = (from..=to - len).filter_map(|a| level(a, a + len)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+                if level(ls.0, ls.1).is_some_and(|v| v >= lo && v <= hi) {
+                    return None;
+                }
+            }
             best
         };
+        // a second witness for a step: DeCAFS (`crate::decafs`), whose level may wander from bin to bin, finds a sudden
+        // change of one of the detector's features between the kept state `k` and state `s`, two bins either side.
+        // Bins set aside are not seen by it, so its change lies anywhere from the last bin it saw to the next
+        let mut series: Vec<Option<Vec<(usize, usize)>>> = vec![None; p];
+        let mut sudden = |f: usize, k: usize, s: usize| {
+            let (from, to) = if s > k { (cuts[k + 1], cuts[s]) } else { (cuts[s + 1], cuts[k]) };
+            !self.opt.sudden || (0..p).filter(|&g| g == f || (feats[f].chan.is_some() && feats[g].chan == feats[f].chan)).any(|g| {
+                series[g]
+                    .get_or_insert_with(|| {
+                        let at: Vec<usize> = (0..nb).filter(|&b| !transient[b] && feats[g].x[b].is_finite()).collect();
+                        let x: Vec<f64> = at.iter().map(|&b| feats[g].x[b]).collect();
+                        crate::decafs::decafs(&x).unwrap_or_default().into_iter().map(|i| (at[i - 1] + 1, at[i])).collect()
+                    })
+                    .iter()
+                    .any(|&(a, b)| b + 2 >= from && a <= to + 2)
+            })
+        };
+        let mut gradual: Vec<Option<(usize, f64, f64)>> = vec![None; ns];
         let mut seg_rej: Vec<Option<(usize, f64, f64)>> = vec![None; ns];
         let mut reject = |s: usize, x: (usize, f64, f64)| seg_rej[s] = Some(x);
         let mut emit = |s: usize, (f, change, zz): (usize, f64, f64)| {
@@ -1527,17 +1567,30 @@ impl Ctx<'_> {
         // across a rejected segment, a segment is compared with the last kept one only in the features that rejected
         // the segments between: a fault that lasts (a voltage step to the end) keeps the same channels, while a
         // segment beyond a short fault that differs in other channels differs by the slow wander of a run over the gap
+        // a gain change is judged on all features of its detector together, so right behind a removed segment all of
+        // them are carried on: with one alone, a second step of the same detector could not be judged, and both steps
+        // stayed in. Not across a stretch too short to judge: a level that lasts goes on without one, and in a channel
+        // that swings through the run every further swing would count as a step
+        let alike = |x: usize| (0..p).filter(move |&f| f == x || (feats[x].chan.is_some() && feats[f].chan == feats[x].chan));
         let mut kept = r;
         let mut gap: Vec<usize> = Vec::new();
+        let mut before = r;
         for s in r + 1..ns {
             if events(s) < min_events {
                 continue;
             }
-            match differ(kept, s, false, &gap) {
+            let only: Vec<usize> = if before + 1 == s { gap.iter().flat_map(|&x| alike(x)).collect() } else { gap.clone() };
+            before = s;
+            match differ(kept, s, false, &only) {
                 None => {
                     // like the kept state in the gap's channels: the comparison starts again from it
                     kept = s;
                     gap.clear();
+                }
+                Some(x) if gap.is_empty() && !sudden(x.0, kept, s) => {
+                    // it came gradually: the run's own wandering, and the state the next one is compared with
+                    gradual[s] = Some(x);
+                    kept = s;
                 }
                 Some(x) => {
                     gap.push(x.0);
@@ -1546,6 +1599,7 @@ impl Ctx<'_> {
             }
         }
         kept = r;
+        before = r;
         gap.clear();
         // the start of a run: while the sample line flushes and the pressure settles, carryover from the last tube, an
         // unsteady stream and a rate that has not settled all sit in the first seconds. A first state holding at most
@@ -1557,10 +1611,17 @@ impl Ctx<'_> {
             if events(s) < min_events && !first {
                 continue;
             }
-            match differ(kept, s, first, &gap) {
+            let only: Vec<usize> = if s + 1 == before { gap.iter().flat_map(|&x| alike(x)).collect() } else { gap.clone() };
+            before = s;
+            match differ(kept, s, first, &only) {
                 None => {
                     kept = s;
                     gap.clear();
+                }
+                Some(x) if gap.is_empty() && !sudden(x.0, kept, s) => {
+                    // it came gradually: the run's own wandering, and the state the next one is compared with
+                    gradual[s] = Some(x);
+                    kept = s;
                 }
                 Some(x) => {
                     gap.push(x.0);
@@ -1578,6 +1639,19 @@ impl Ctx<'_> {
             let from_start = (0..s).all(|q| seg_rej[q].is_some() || !judged(q));
             if to_end || from_start {
                 emit(s, x);
+            }
+        }
+        for s in 0..ns {
+            if let Some((f, change, zz)) = gradual[s] {
+                out.push(Stretch {
+                    first_bin: cuts[s],
+                    end_bin: cuts[s + 1],
+                    events: start[cuts[s + 1]] - start[cuts[s]],
+                    removed: false,
+                    cause: format!("{} ({GRADUAL})", feats[f].name),
+                    change,
+                    evidence: zz - bar,
+                });
             }
         }
         (rejected, out)
@@ -1740,5 +1814,56 @@ mod tests {
         assert!(removed(&r, 40_000..45_000) > 0.9, "caught {:.3}", removed(&r, 40_000..45_000));
         let good = (removed(&r, 0..40_000) * 40_000.0 + removed(&r, 45_000..100_000) * 55_000.0) / 95_000.0;
         assert!(good < 0.03, "lost {good:.3}: {:?}", r.stretches);
+    }
+
+    #[test]
+    fn a_gain_that_changes_twice_is_removed_from_the_first_step_on() {
+        // the voltage of B changed at 70 % and again at 85 % of the run
+        for seed in 11..=16 {
+            let (t, ch) = run(100_000, seed, |i, _, e| {
+                let g = if i >= 85_000 { 1.7 } else if i >= 70_000 { 1.3 } else { 1.0 };
+                e[1] = (g * e[1].sinh()).asinh();
+            });
+            let r = clean_of(&t, &ch, &Options::default());
+            assert!(removed(&r, 70_000..85_000) > 0.9 && removed(&r, 85_000..100_000) > 0.9, "seed {seed}: {:?}", r.stretches);
+        }
+    }
+
+    #[test]
+    fn a_channel_that_swings_through_the_run_is_not_cut_swing_by_swing() {
+        // B goes up and down: a swing at either end may pass for a lasting step, a second one behind it may not
+        for (n, swings, seed) in (1..=6).map(|s| (30_000, 6.0, s)).chain([2, 4, 12].map(|s| (100_000, 3.0, s))) {
+            let (t, ch) = run(n, seed, |i, _, e| {
+                e[1] = 0.6 * (i as f64 / n as f64 * swings * std::f64::consts::TAU).sin() + 0.5 * (e[1] - 1.8);
+            });
+            let r = clean_of(&t, &ch, &Options::default());
+            let last = r.stretches.iter().map(|s| s.end_bin).max().unwrap_or(0);
+            let steps: Vec<_> = r.stretches.iter().filter(|s| s.removed && s.cause.contains("lasting")).collect();
+            let early = steps.iter().filter(|s| s.first_bin + s.end_bin < last).count();
+            assert!(early < 2 && steps.len() - early < 2, "{n} events, seed {seed}: {steps:?}");
+        }
+    }
+
+    #[test]
+    fn a_gradual_swing_is_reported_and_kept_and_a_step_on_it_still_goes() {
+        // B swings twice over the run; the cells stay good
+        let swing = |i: usize| 0.3 * (i as f64 / 30_000.0 * 2.0 * std::f64::consts::TAU).sin();
+        let (mut lost, mut said, mut caught) = (0.0, 0, 0.0);
+        for seed in 1..=10 {
+            let (t, ch) = run(30_000, seed, |i, _, e| e[1] += swing(i));
+            let r = clean_of(&t, &ch, &Options::default());
+            lost += removed(&r, 0..30_000) / 10.0;
+            said += r.stretches.iter().any(|s| !s.removed && s.cause.contains(GRADUAL)) as usize;
+            // the same run with its voltage changed at 80 %
+            let (t, ch) = run(30_000, seed, |i, _, e| {
+                let g = if i >= 24_000 { 1.6 } else { 1.0 };
+                e[1] = (g * e[1].sinh()).asinh() + swing(i);
+            });
+            caught += removed(&clean_of(&t, &ch, &Options::default()), 24_000..30_000) / 10.0;
+            // without the second witness swings were cut out
+            let old = clean_of(&t, &ch, &Options { sudden: false, ..Default::default() });
+            assert!(old.stretches.iter().all(|s| !s.cause.contains(GRADUAL)));
+        }
+        assert!(lost < 0.05 && said >= 5 && caught > 0.8, "lost {lost:.3}, reported in {said} of 10, step caught {caught:.3}");
     }
 }

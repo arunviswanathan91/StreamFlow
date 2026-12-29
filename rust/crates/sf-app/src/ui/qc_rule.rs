@@ -16,7 +16,7 @@ pub(super) const TIPS: [&str; SCORE + 1] = [
     "flowAI (Monaco 2016): flow rate (clogs, bursts), signal (keeps the longest stretch with no shift in any channel) and dynamic range.",
     "flowCut (Meskas 2023): short, sharp disturbances in segments of 500 events; cleans only when the file fails its tests.",
     "flowClean (Fletez-Brant 2016): stretches where the mix of marker-high and marker-low cells shifts.",
-    "StreamFLOW QC (StreamFLOW's own): short faults (clogs, bubbles, bursts, laser dips) and lasting ones (a detector's gain changed, an unsteady start) from the rate, the cells' populations, the stream's steadiness and each channel's gain; slow drift is reported, not removed.",
+    "StreamFLOW QC (StreamFLOW's own): short faults (clogs, bubbles, bursts, laser dips) and lasting ones (a detector's gain changed, an unsteady start) from the rate, the cells' populations, the stream's steadiness and each channel's gain; slow drift, and a lasting change that came without a sudden jump, are reported, not removed.",
     "Score: removes events off scale on any detector (scatter included) and the flow-rate slices the ESD test flags, the two shares behind the Score view.",
 ];
 

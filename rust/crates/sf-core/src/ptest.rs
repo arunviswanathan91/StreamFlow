@@ -319,7 +319,7 @@ pub fn events_for_cv(cv_pct: f64) -> f64 {
 /// A standardized effect with its interval.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effect {
-    pub name: &'static str,
+    pub name: String,
     pub estimate: f64,
     pub ci: (f64, f64),
 }
@@ -338,7 +338,7 @@ pub fn hedges_g(x: &[f64], y: &[f64], level: f64) -> Result<Effect, String> {
     let j = (ln_gamma(df / 2.0) - (df / 2.0).sqrt().ln() - ln_gamma((df - 1.0) / 2.0)).exp();
     let se = ((n1 + n2) / (n1 * n2) + d * d / (2.0 * (n1 + n2))).sqrt();
     let z = norm_ppf(0.5 + level / 2.0);
-    Ok(Effect { name: "Hedges' g", estimate: d * j, ci: ((d - z * se) * j, (d + z * se) * j) })
+    Ok(Effect { name: "Hedges' g".into(), estimate: d * j, ci: ((d - z * se) * j, (d + z * se) * j) })
 }
 
 /// Cohen's d_z for paired values (mean difference / SD of differences).
@@ -356,7 +356,7 @@ pub fn cohen_dz(x: &[f64], y: &[f64], level: f64) -> Result<Effect, String> {
     let dz = mean(&d) / sd;
     let se = (1.0 / n + dz * dz / (2.0 * n)).sqrt();
     let z = norm_ppf(0.5 + level / 2.0);
-    Ok(Effect { name: "Cohen's d_z", estimate: dz, ci: (dz - z * se, dz + z * se) })
+    Ok(Effect { name: "Cohen's d_z".into(), estimate: dz, ci: (dz - z * se, dz + z * se) })
 }
 
 /// Hodges-Lehmann shift `x - y` (median of all pairwise differences) with the distribution-free interval
@@ -396,7 +396,7 @@ pub fn hodges_lehmann(x: &[f64], y: &[f64], level: f64) -> Result<Effect, String
     };
     let lo = d[(c - 1).min(mn - 1)];
     let hi = d[(mn - c).min(mn - 1)];
-    Ok(Effect { name: "Hodges-Lehmann shift", estimate: est, ci: (lo, hi) })
+    Ok(Effect { name: "Hodges-Lehmann shift".into(), estimate: est, ci: (lo, hi) })
 }
 
 /// Ratio of the geometric means of paired values `y / x`, from a t interval on `log2(y / x)`. Pairs where either
@@ -409,7 +409,7 @@ pub fn paired_ratio(x: &[f64], y: &[f64], level: f64) -> Result<(Effect, usize),
     let se = (var1(&l) / n).sqrt();
     let m = mean(&l);
     let q = t_ppf(0.5 + level / 2.0, n - 1.0);
-    Ok((Effect { name: "ratio of geometric means", estimate: m.exp2(), ci: ((m - q * se).exp2(), (m + q * se).exp2()) }, dropped))
+    Ok((Effect { name: "ratio of geometric means".into(), estimate: m.exp2(), ci: ((m - q * se).exp2(), (m + q * se).exp2()) }, dropped))
 }
 
 /// Seeded percentile bootstrap interval of `stat` over resamples of `v` (with replacement).
@@ -568,5 +568,21 @@ mod tests {
             assert!(t.p == 1.0 && t.t == 0.0 && t.df.is_finite() && t.ci == (0.0, 0.0), "{t:?}");
         }
         assert_eq!(welch_t(&[5.0; 3], &[6.0; 4], 0.95).unwrap().p, 0.0);
+    }
+
+    #[test]
+    fn two_group_estimates_name_their_direction() {
+        let g = |a: [f64; 4], b: [f64; 4]| vec![("before".to_string(), a.to_vec()), ("after".to_string(), b.to_vec())];
+        let c = crate::htest::compare_groups(&g([10.0, 20.0, 30.0, 42.0], [20.0, 41.0, 58.0, 85.0]), true).unwrap();
+        for e in &c.effects {
+            if e.name.starts_with("ratio") {
+                assert!(e.name.ends_with("after divided by before") && e.estimate > 1.9, "{e:?}");
+            } else {
+                assert!(e.name.ends_with("before minus after") && e.estimate < 0.0, "{e:?}");
+            }
+        }
+        assert_eq!(c.effects.len(), 3);
+        let c = crate::htest::compare_groups(&g([1.0, 2.0, 3.0, 4.0], [5.0, 6.5, 7.0, 8.0]), false).unwrap();
+        assert!(c.effects.len() == 3 && c.effects.iter().all(|e| e.name.ends_with("before minus after") && e.estimate < 0.0), "{:?}", c.effects);
     }
 }

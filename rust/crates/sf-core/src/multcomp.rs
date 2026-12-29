@@ -72,7 +72,11 @@ fn over_s(df: f64, mut f: impl FnMut(f64) -> f64) -> f64 {
     }
     let ln_c = std::f64::consts::LN_2 + 0.5 * df * (0.5 * df).ln() - ln_gamma(0.5 * df);
     let (lo, hi) = ((chi2_ppf(1e-13, df) / df).sqrt(), (chi2_ppf(1.0 - 1e-13, df) / df).sqrt());
-    integrate(lo.max(1e-12), hi, 10, |s| (ln_c + (df - 1.0) * s.ln() - 0.5 * df * s * s).exp() * f(s)).clamp(0.0, 1.0)
+    // in steps of ln s: far out in the tail everything comes from small spreads, which even steps of s pass over
+    integrate(lo.max(1e-12).ln(), hi.ln(), 24, |u| {
+        let s = u.exp();
+        (ln_c + df * u - 0.5 * df * s * s).exp() * f(s)
+    }).clamp(0.0, 1.0)
 }
 
 /// P(studentized range of `k` means with `df` degrees of freedom > `q`).
@@ -84,7 +88,7 @@ pub fn studentized_range_sf(q: f64, k: usize, df: f64) -> f64 {
     // the tail itself is averaged, so a small p is not lost in 1 - (nearly 1)
     over_s(df, |s| {
         let w = q * s;
-        (1.0 - integrate(-8.5, 8.5 + w.min(40.0), 14, |z| kf * phi(z) * (cdf(z) - cdf(z - w)).max(0.0).powf(kf - 1.0))).max(0.0)
+        (1.0 - integrate(-8.5, 8.5, 14, |z| kf * phi(z) * (cdf(z) - cdf(z - w)).max(0.0).powf(kf - 1.0))).max(0.0)
     })
 }
 
@@ -207,5 +211,22 @@ mod tests {
         assert!(tukey(&[&[1.0, 1.0], &[2.0, 2.0]], 0.95).is_err());
         assert!(dunnett(&[&[1.0, 2.0], &[2.0, 3.0]], 5, 0.95).is_err());
         assert!(holm_sidak(&[&[1.0, f64::NAN], &[2.0, 3.0]], None).is_err());
+    }
+
+    #[test]
+    fn the_studentized_range_matches_scipy_far_out_too() {
+        for (q, k, df, want) in [
+            (40.0, 10, 3.0, 0.0007543294474167128),
+            (40.0, 20, 3.0, 0.0012443099326229223),
+            (12.0, 5, 10.0, 5.348296428375754e-05),
+            (3.5, 3, 10.0, 0.07710331083841049),
+            (5.0, 20, 60.0, 0.07853608560867065),
+            (8.0, 10, 10.0, 0.004745753312469514),
+            (2.0, 3, 1000.0, 0.3339007688468001),
+        ] {
+            let p = studentized_range_sf(q, k, df);
+            assert!((p - want).abs() < 1e-9 + 1e-6 * want, "q {q} k {k} df {df}: {p} {want}");
+        }
+        assert!(studentized_range_sf(40.0, 20, 1000.0) < 1e-9);
     }
 }

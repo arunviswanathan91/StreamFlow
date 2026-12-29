@@ -42,7 +42,8 @@
 //! * Unmatched events stay "unassigned" unless the caller asks for the k-nearest-neighbour refinement (the R
 //!   default `reject_option = FALSE`); the mutual-nearest-neighbour reject option (batchelor, GPL-3) is not ported.
 //! * Optionally (`SplitRule::Bic`) a marker counts as split only when 2 components beat 1 on BIC, instead of the R
-//!   rule "both classes are occupied".
+//!   rule "both classes are occupied"; a marker with three levels then needs 3 components to beat both 2 and 1, and is
+//!   otherwise judged as one with two.
 
 use crate::mixture::{fit, Covariance, Settings as MixSettings};
 use crate::rng::Rng;
@@ -234,7 +235,7 @@ impl Pattern {
 pub enum SplitRule {
     /// GateMeClass's rule: the 2-component fit puts events in both classes.
     Occupied,
-    /// The 2-component fit must also have a lower BIC than one Gaussian.
+    /// The fit must also have a lower BIC than every fit with fewer components.
     Bic,
 }
 
@@ -336,7 +337,8 @@ fn split(values: &[f64], three: bool, s: &Settings, seed: u64) -> (Option<Vec<u8
                 let (labels, _) = f.model.predict(values, values.len());
                 let mut occupied = [false; 3];
                 labels.iter().for_each(|&l| occupied[l] = true);
-                if occupied.iter().filter(|&&o| o).count() == 2 {
+                let by_bic = s.split_rule == SplitRule::Bic && [1, 2].iter().any(|&k| fitk(k).is_ok_and(|g| g.bic <= f.bic));
+                if by_bic || occupied.iter().filter(|&&o| o).count() == 2 {
                     // GateMeClass: a 3-class fit that fills only two classes is fitted again with two
                     two(values)
                 } else {
@@ -732,5 +734,21 @@ mod tests {
         assert_eq!(refined.unassigned, 0);
         assert_eq!(refined.refined, plain.unassigned);
         assert_eq!(plain.counts.iter().sum::<usize>() + plain.unassigned, refined.counts.iter().sum::<usize>());
+    }
+
+    #[test]
+    fn the_bic_rule_holds_for_three_levels_too() {
+        let mut r = Rng::new(4);
+        let s = Settings { split_rule: SplitRule::Bic, ..Settings::default() };
+        let mut of = |centres: &[f64]| -> Vec<f64> { (0..3000).map(|i| centres[i % centres.len()] + 0.3 * normal(&mut r)).collect() };
+        let levels = |v: &[f64], s: &Settings| split(v, true, s, 1).0.map(|l| {
+            let mut u = l.clone();
+            u.sort();
+            u.dedup();
+            u.len()
+        });
+        let (one, two, three) = (of(&[1.0]), of(&[0.0, 3.0]), of(&[0.0, 2.5, 5.0]));
+        assert_eq!((levels(&one, &s), levels(&two, &s), levels(&three, &s)), (None, Some(2), Some(3)));
+        assert_eq!(levels(&three, &Settings::default()), Some(3));
     }
 }

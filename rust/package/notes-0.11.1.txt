@@ -1,0 +1,19 @@
+## What is new in 0.11.1
+
+flowMeans follows its authors' program step by step, and StreamFLOW QC keeps more of a run whose signal drifts or swings.
+
+**Results that can differ from 0.11.0 on the same data**
+
+- **flowMeans:** the number of populations is found the way the authors' R program finds it. Run flowMeans results made with 0.11.0 again. StreamFLOW uses the program's option `OrthagonalResiduals = FALSE`, which counted the cell types right in 37 of 41 mixtures of sorted blood cells; to compare with R, set the same option there, because `flowMeans()` has it on.
+- **StreamFLOW QC:** a lasting step is removed only where DeCAFS (Romano et al. 2022) finds a sudden change of the same detector at the same place. A state that came gradually is kept and reported. When the gain of a detector changes twice in a row, both stretches are now removed.
+- **Tukey comparisons:** more exact p values.
+- **Change points, names of effects and cluster agreement:** change points keep a least length, an effect's name says its direction, and agreement between cluster runs uses the runs that can be compared.
+- **Compensation in the file:** where a file holds both `$SPILLOVER` and `$SPILL`, `$SPILLOVER` is used.
+
+**Also in this version**
+
+- PDF tables keep three decimals for a correlation and two for a percentage.
+- One far event no longer stretches the locked axes of a layout.
+- The area of a circle in the population tree is its share of the cells.
+- Linux: the file dialogs use the system's libdbus, so the .deb package asks for `libdbus-1-3`.
+- Updated packages, and one licence list for the Windows, Mac and Linux programs.

@@ -737,7 +737,7 @@ pub fn cluster_stability(input: &EmbedInput, res: &ClusterResult, runs: usize, f
     }
     let k = res.n_clusters;
     let (mut jac_sum, mut jac_n, mut dissolved) = (vec![0.0; k], vec![0usize; k], vec![0usize; k]);
-    let mut ari_sum = 0.0;
+    let (mut ari_sum, mut ari_n) = (0.0, 0usize);
     for r in 0..runs {
         let mut pick = base.clone();
         let m = ((pick.len() as f64) * fraction).round() as usize;
@@ -779,9 +779,13 @@ pub fn cluster_stability(input: &EmbedInput, res: &ClusterResult, runs: usize, f
         }
         let both: Vec<(usize, usize)> = pick.iter().enumerate().filter_map(|(t, &i)| Some((res.labels[i]?, again.labels[t]?))).collect();
         let (la, lb): (Vec<usize>, Vec<usize>) = both.into_iter().unzip();
-        ari_sum += if la.len() >= 2 { sf_core::cluster::adjusted_rand_index(&la, &lb) } else { f64::NAN };
+        // a run that left fewer than two events in clusters says nothing about agreement
+        if la.len() >= 2 {
+            ari_sum += sf_core::cluster::adjusted_rand_index(&la, &lb);
+            ari_n += 1;
+        }
     }
-    Ok(Stability { jaccard: (0..k).map(|a| if jac_n[a] > 0 { jac_sum[a] / jac_n[a] as f64 } else { f64::NAN }).collect(), dissolved, ari: ari_sum / runs as f64, runs, n: base.len() })
+    Ok(Stability { jaccard: (0..k).map(|a| if jac_n[a] > 0 { jac_sum[a] / jac_n[a] as f64 } else { f64::NAN }).collect(), dissolved, ari: if ari_n > 0 { ari_sum / ari_n as f64 } else { f64::NAN }, runs, n: base.len() })
 }
 
 /// Mean silhouette of an even subsample of at most `max` clustered events (`x` is `n x d`).
@@ -896,7 +900,10 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
         }
         ClusterMethod::FlowMeans => {
             let r = sf_core::flowmeans::flowmeans(&x, n, d, None, None, req.seed)?;
-            notes.push(format!("flowMeans (Aghaeepour et al. 2011): {} k-means centres, counted from the peaks of every marker, merged by Mahalanobis distance down to {}", r.start, r.k));
+            notes.push(format!("flowMeans (Aghaeepour et al. 2011): {} k-means centres, counted from the peaks of every marker, merged by Mahalanobis distance down to {} (in R: flowMeans with OrthagonalResiduals = FALSE)", r.start, r.k));
+            if r.k == 1 {
+                notes.push("flowMeans joined everything into one population: the markers show too few peaks for it to tell more apart. Add markers or choose a method where you set the number".into());
+            }
             (r.labels.iter().map(|&l| Some(l)).collect(), r.k, None)
         }
         ClusterMethod::PhenoGraph => {
@@ -1868,6 +1875,17 @@ mod tests {
                 }
                 let purity = per_cluster_max.values().sum::<usize>() as f64 / l.len() as f64;
                 assert!(purity > 0.97, "{method:?} purity {purity}");
+            } else if method == ClusterMethod::FlowMeans {
+                // it counts the populations itself and may join two that lie close: the authors' R program gives the
+                // same 24 of 24 times on data like this (test-scores-2026-12-29/flowmeans). What it must not do is
+                // split a phenotype, or join them all
+                assert!((3..=4).contains(&res.counts.len()), "{} populations", res.counts.len());
+                for c in 0..4 {
+                    let mut per = vec![0usize; res.counts.len()];
+                    l.iter().zip(&tr).filter(|(_, t)| **t == c).for_each(|(a, _)| per[*a] += 1);
+                    let (most, all) = (*per.iter().max().unwrap(), per.iter().sum::<usize>());
+                    assert!(most as f64 > 0.97 * all as f64, "phenotype {c} is split: {per:?}");
+                }
             } else {
                 let ari = adjusted_rand_index(&l, &tr);
                 assert!(ari > 0.9, "{method:?}: ARI {ari}");

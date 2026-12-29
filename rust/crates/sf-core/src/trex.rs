@@ -40,7 +40,8 @@ pub struct Trex {
 pub const BIN_LABELS: [&str; 5] = ["[0,5]", "(5,15]", "(15,85)", "[85,95)", "[95,100]"];
 
 fn bin_of(p: f64) -> u8 {
-    let r = p.round();
+    // halves to the even number, as R rounds: 5.5 and 94.5 then fall in mirrored bins when the samples are swapped
+    let r = p.round_ties_even();
     if r <= 5.0 {
         0
     } else if r <= 15.0 {
@@ -164,5 +165,15 @@ mod tests {
         assert_eq!(bin_of(94.6), 4);
         assert_eq!(bin_of(85.0), 3);
         assert!(trex(&xy[..10], &second[..5], 2, 0.5, 1).is_err(), "unequal sides");
+    }
+
+    #[test]
+    fn swapping_the_samples_mirrors_the_bins() {
+        for k in 1..=1000 {
+            for c in 0..=k {
+                let of = |c: usize| bin_of(100.0 * c as f64 / k as f64);
+                assert_eq!(of(c), 4 - of(k - c), "{c} of {k}");
+            }
+        }
     }
 }

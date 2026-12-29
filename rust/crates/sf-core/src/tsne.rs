@@ -175,6 +175,7 @@ struct QNode {
 
 struct QuadTree {
     nodes: Vec<QNode>,
+    leaf_of: Vec<u32>, // the leaf each point ended in
 }
 
 impl QuadTree {
@@ -188,7 +189,7 @@ impl QuadTree {
         }
         let half = ((x1 - x0).max(y1 - y0) / 2.0).max(1e-12) * (1.0 + 1e-9);
         let mk = |cx, cy, half| QNode { cx, cy, half, sum_x: 0.0, sum_y: 0.0, count: 0, point: -1, child: [0; 4] };
-        let mut t = QuadTree { nodes: vec![mk((x0 + x1) / 2.0, (y0 + y1) / 2.0, half)] };
+        let mut t = QuadTree { nodes: vec![mk((x0 + x1) / 2.0, (y0 + y1) / 2.0, half)], leaf_of: vec![0; n] };
         for i in 0..n {
             t.insert(i as i32, y[2 * i], y[2 * i + 1], y, &mk);
         }
@@ -220,9 +221,11 @@ impl QuadTree {
             let has_children = self.nodes[at].child.iter().any(|&c| c != 0);
             if before == 0 {
                 self.nodes[at].point = p;
+                self.leaf_of[p as usize] = at as u32;
                 return;
             }
             if !has_children && depth >= CAP_DEPTH {
+                self.leaf_of[p as usize] = at as u32;
                 return; // coincident points share a leaf
             }
             if !has_children {
@@ -236,6 +239,7 @@ impl QuadTree {
                 self.nodes[c].sum_y += qy;
                 self.nodes[c].count = 1;
                 self.nodes[c].point = q;
+                self.leaf_of[q as usize] = c as u32;
             }
             let qd = Self::quadrant(&self.nodes[at], px, py);
             at = self.child_of(at, qd, mk);
@@ -254,7 +258,8 @@ impl QuadTree {
                 continue;
             }
             let leaf = nd.child.iter().all(|&c| c == 0);
-            if leaf && nd.count == 1 && nd.point == i as i32 {
+            let own = leaf && self.leaf_of[i] as usize == a;
+            if own && nd.count == 1 {
                 continue;
             }
             let c = nd.count as f64;
@@ -263,8 +268,8 @@ impl QuadTree {
             let d2 = dx * dx + dy * dy;
             let width = 2.0 * nd.half;
             if leaf || width * width < t2 * d2 {
-                // a coincident multi-point leaf that contains i itself: remove i's own (zero-distance) share
-                let cnt = if leaf && nd.count > 1 && d2 < 1e-24 { c - 1.0 } else { c };
+                // a leaf shared by several points, i among them: without i's own share
+                let cnt = if own { c - 1.0 } else { c };
                 let w = 1.0 / (1.0 + d2);
                 z += cnt * w;
                 fx += cnt * w * w * dx;
@@ -690,5 +695,19 @@ mod tests {
 
     fn kl_p(x: &[f64], n: usize, d: usize) -> Affinities {
         affinities(x, n, d, 20.0).unwrap()
+    }
+
+    #[test]
+    fn a_point_never_repels_itself() {
+        // two points that share the deepest leaf of a huge map, and one beside two coincident points of a small one
+        for y in [vec![0.1, 0.1, 0.1 + 1e-9, 0.1, 1e6, 1e6, -1e6, -1e6], vec![0.3, 0.3, 0.3, 0.3, 0.3 + 1e-13, 0.3, 10.0, 10.0, -10.0, -10.0]] {
+            let n = y.len() / 2;
+            let t = QuadTree::build(&y, n);
+            for i in 0..n {
+                let want: f64 = (0..n).filter(|&j| j != i).map(|j| 1.0 / (1.0 + (y[2 * i] - y[2 * j]).powi(2) + (y[2 * i + 1] - y[2 * j + 1]).powi(2))).sum();
+                let (z, _, _) = t.repulsion(i, (y[2 * i], y[2 * i + 1]), 0.0);
+                assert!((z - want).abs() < 1e-9, "point {i}: {z} {want}");
+            }
+        }
     }
 }

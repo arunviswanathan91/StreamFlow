@@ -113,7 +113,9 @@ pub fn project(high: &[f64], low: &[f64], nodes: usize, d: usize, data: &[f64], 
                         place[0] = (v1 * m22 - v2 * m12) / det;
                         place[1] = (m11 * v2 - m12 * v1) / det;
                     } else {
-                        let tot: f64 = score.iter().sum::<f64>().max(1e-300);
+                        // nodes all equally far away have no score: they count alike
+                        let score = if score.iter().sum::<f64>() > 0.0 { score } else { vec![1.0; k] };
+                        let tot: f64 = score.iter().sum::<f64>();
                         place[0] = near.iter().zip(&score).map(|(e, s)| s * low[e.1 * 2]).sum::<f64>() / tot;
                         place[1] = near.iter().zip(&score).map(|(e, s)| s * low[e.1 * 2 + 1]).sum::<f64>() / tot;
                         *sing += 1;
@@ -182,5 +184,12 @@ mod tests {
         let knn = crate::embedmetrics::knn_preservation(&x, 4, &e.embedding, 2, n, 10).unwrap();
         assert!(knn > 0.2, "neighbours kept {knn}");
         assert_eq!(embedsom(&x, n, 4, 10, 10, 10, 7, &EmbedSomParams::default()).unwrap().embedding, e.embedding, "seeded");
+    }
+
+    #[test]
+    fn an_event_equally_far_from_its_nodes_lands_between_them() {
+        let nodes = [0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 2.0, 2.0];
+        let (y, singular) = project(&nodes, &nodes, 4, 2, &[1.0, 1.0], 1, &EmbedSomParams { k: 4, ..Default::default() }).unwrap();
+        assert_eq!((y, singular), (vec![1.0, 1.0], 1));
     }
 }

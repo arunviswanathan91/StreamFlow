@@ -609,15 +609,18 @@ pub fn compare_groups_with(raw: &[(String, Vec<f64>)], paired: bool, family: Fam
     let mut effects = Vec::new();
     if groups.len() == 2 {
         let (a, b) = (&groups[0].1, &groups[1].1);
+        // every estimate says which group is taken from (or divided by) which
+        let minus = format!("{} minus {}", groups[0].0, groups[1].0);
+        let named = |e: ptest::Effect, way: &str| ptest::Effect { name: format!("{}, {way}", e.name), ..e };
         if paired {
             if let Ok(t) = ptest::paired_t(a, b, LEVEL) {
-                effects.push(ptest::Effect { name: "mean difference (paired)", estimate: t.estimate, ci: t.ci });
+                effects.push(ptest::Effect { name: format!("mean difference (paired), {minus}"), estimate: t.estimate, ci: t.ci });
             }
             if let Ok(e) = ptest::cohen_dz(a, b, LEVEL) {
-                effects.push(e);
+                effects.push(named(e, &minus));
             }
             if let Ok((e, left)) = ptest::paired_ratio(a, b, LEVEL) {
-                effects.push(e);
+                effects.push(named(e, &format!("{} divided by {}", groups[1].0, groups[0].0)));
                 if left > 0 {
                     notes.push(format!("{left} pair(s) with a value <= 0 were left out of the ratio of geometric means."));
                 }
@@ -626,13 +629,13 @@ pub fn compare_groups_with(raw: &[(String, Vec<f64>)], paired: bool, family: Fam
             notes.push(format!("{up} of {} pairs increased from {} to {}.", a.len(), groups[0].0, groups[1].0));
         } else {
             if let Ok(t) = ptest::welch_t(a, b, LEVEL) {
-                effects.push(ptest::Effect { name: "difference of means (Welch)", estimate: t.estimate, ci: t.ci });
+                effects.push(ptest::Effect { name: format!("difference of means (Welch), {minus}"), estimate: t.estimate, ci: t.ci });
             }
             if let Ok(e) = ptest::hodges_lehmann(a, b, LEVEL) {
-                effects.push(e);
+                effects.push(named(e, &minus));
             }
             if let Ok(e) = ptest::hedges_g(a, b, LEVEL) {
-                effects.push(e);
+                effects.push(named(e, &minus));
             }
         }
     }

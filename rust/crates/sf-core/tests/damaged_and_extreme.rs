@@ -16,6 +16,18 @@ fn weighted_joint_autofluorescence_leaves_a_pure_dye_alone() {
 }
 
 #[test]
+fn a_noisy_detector_does_not_choose_the_autofluorescence_spectrum() {
+    // the cell carries the first spectrum; the last detector is pure noise, and its weight says so
+    let dye = [1.0, 0.5, 0.0, 0.0, 0.0];
+    let af = [0.0, 0.2, 1.0, 0.3, 0.0, 0.0, 0.2, 0.3, 1.0, 0.8];
+    let mut y: Vec<f64> = (0..5).map(|j| 1000.0 * dye[j] + 100.0 * af[j]).collect();
+    y[4] += 500.0;
+    let r = spectral_cell::unmix_af_joint(&y, 1, 5, &dye, 1, &af, 2, Some(&[1.0, 1.0, 1.0, 1.0, 1e6])).unwrap();
+    assert_eq!(r.af_index, vec![0]);
+    assert!((r.abundances[0] - 1000.0).abs() < 1.0 && (r.abundances[1] - 100.0).abs() < 1.0, "{:?}", r.abundances);
+}
+
+#[test]
 fn nnls_is_the_same_fit_at_every_scale() {
     let mut rng = Rng::new(7);
     for case in 0..2000 {

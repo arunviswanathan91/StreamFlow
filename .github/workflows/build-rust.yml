@@ -192,3 +192,11 @@ jobs:
         run: |
           cargo install cargo-audit --locked --quiet
           cargo audit
+      # .cargo/audit.toml excuses the zbus notice for the screen-reader bridge alone: every path to zbus has to pass it
+      - name: zbus only through the screen-reader bridge
+        working-directory: rust
+        run: |
+          with=$(cargo tree -p sf-app --target x86_64-unknown-linux-gnu -e normal --prefix none | grep -c '^zbus v' || true)
+          tops=$(cargo tree -p sf-app --target x86_64-unknown-linux-gnu -e normal --prefix none --prune accesskit_unix | grep -c '^zbus v' || true)
+          echo "zbus in the Linux app: $with, outside accesskit_unix: $tops"
+          test "$tops" = 0

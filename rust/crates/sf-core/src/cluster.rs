@@ -323,6 +323,7 @@ pub fn consensus_k(x: &[f64], n: usize, d: usize, weights: Option<&[f64]>, k_max
             }
             prev = Some(v);
         }
+        a += (1.0 - prev.unwrap_or(1.0)).max(0.0) * cum; // from the highest value on, the CDF stays at the top
         let dl = match area.last() {
             None => a,
             Some(&prev_a) => if prev_a > 0.0 { (a - prev_a) / prev_a } else { 0.0 },
@@ -617,5 +618,25 @@ mod tests {
         assert!(flowsom(&[f64::NAN, 1.0], 1, 2, 2, 2, 2, 1, 0).is_err());
         assert!(flowsom(&[], 0, 2, 2, 2, 2, 1, 0).is_err());
         assert!(consensus_cluster(&[1.0, 2.0], 2, 1, 3, 10, 0.9, 0).is_err());
+    }
+
+    #[test]
+    fn the_consensus_area_runs_to_one() {
+        // the area under the CDF of values in 0..1 is one minus their mean, whatever the highest of them
+        let mut r = Rng::new(2);
+        let x: Vec<f64> = (0..60).map(|_| r.next_f64()).collect();
+        let ck = consensus_k(&x, 30, 2, None, 6, 40, 0.8, 3).unwrap();
+        let full = euclid_matrix(&x, 30, 2);
+        for (i, &k) in ck.ks.iter().enumerate() {
+            let c = consensus_from(&full, 30, k, 40, 0.8, 3 ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).unwrap();
+            let (mut sum, mut m) = (0.0, 0.0);
+            for a in 0..30 {
+                for b in a + 1..30 {
+                    sum += c[a * 30 + b];
+                    m += 1.0;
+                }
+            }
+            assert!((ck.area[i] - (1.0 - sum / m)).abs() < 1e-9, "k {k}: {} {}", ck.area[i], 1.0 - sum / m);
+        }
     }
 }
