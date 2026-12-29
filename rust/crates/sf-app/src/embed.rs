@@ -900,7 +900,7 @@ pub fn cluster(input: &EmbedInput, req: &ClusterRequest) -> Result<ClusterResult
         }
         ClusterMethod::FlowMeans => {
             let r = sf_core::flowmeans::flowmeans(&x, n, d, None, None, req.seed)?;
-            notes.push(format!("flowMeans (Aghaeepour et al. 2011): {} k-means centres, counted from the peaks of every marker, merged by Mahalanobis distance down to {}", r.start, r.k));
+            notes.push(format!("flowMeans (Aghaeepour et al. 2011): {} k-means centres, counted from the peaks of every marker, merged by Mahalanobis distance down to {} (in R: flowMeans with OrthagonalResiduals = FALSE)", r.start, r.k));
             if r.k == 1 {
                 notes.push("flowMeans joined everything into one population: the markers show too few peaks for it to tell more apart. Add markers or choose a method where you set the number".into());
             }

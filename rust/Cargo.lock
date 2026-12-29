@@ -6710,7 +6710,7 @@ dependencies = [
 
 [[package]]
 name = "sf-app"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -6730,11 +6730,11 @@ dependencies = [
 
 [[package]]
 name = "sf-core"
-version = "0.11.0"
+version = "0.11.1"
 
 [[package]]
 name = "sf-deep"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "burn",
  "sf-core",
@@ -6742,11 +6742,11 @@ dependencies = [
 
 [[package]]
 name = "sf-fcs"
-version = "0.11.0"
+version = "0.11.1"
 
 [[package]]
 name = "sf-gating"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "sf-core",
  "sf-fcs",
