@@ -1250,13 +1250,15 @@ impl App {
         let Some(a) = s.answer.as_mut() else { return };
         if a.tex.is_none() {
             if let Some((size, rgba)) = a.out.png.as_deref().and_then(|b| crate::imaging::picture(b).ok()) {
-                a.tex = Some(ui.ctx().load_texture("sheet_answer", egui::ColorImage::from_rgba_unmultiplied(size, &rgba), egui::TextureOptions::LINEAR));
+                a.tex = Some(super::picture::texture(ui.ctx(), "sheet_answer", egui::ColorImage::from_rgba_unmultiplied(size, &rgba), egui::TextureOptions::LINEAR));
             }
         }
         if let Some(t) = &a.tex {
             let size = t.size_vec2();
             let k = (ui.available_width() / size.x).min(1.0);
-            ui.add(egui::Image::new((t.id(), size * k)));
+            let from = super::picture::start(ui);
+            let r = ui.add(egui::Image::new((t.id(), size * k)));
+            super::picture::shown(ui, "answer", "Result", r.rect, from);
             ui.add_space(4.0);
         }
         if a.out.is_error {
@@ -1378,6 +1380,7 @@ impl App {
             ui.horizontal(|ui| {
                 for c in pair {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(wide, 150.0), Sense::hover());
+                    super::picture::here(ui, "sheet chart", "Result", r);
                     let plot = Rect::from_min_max(r.min + Vec2::new(8.0, 20.0), r.max - Vec2::new(8.0, 18.0));
                     let p = ui.painter_at(r);
                     p.text(r.left_top() + Vec2::new(8.0, 2.0), egui::Align2::LEFT_TOP, &c.name, FontId::proportional(12.5), theme::text());

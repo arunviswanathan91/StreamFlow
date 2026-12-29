@@ -359,6 +359,7 @@ impl App {
             let mut dots = false;
             let mut table = |ui: &mut egui::Ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(lw + cw * n as f32, hh + row_h * n as f32), Sense::hover());
+                super::picture::here(ui, "cut-offs", "How far each cut-off moves up", rect);
                 let p = ui.painter_at(rect);
                 for j in 0..n {
                     let t = theme::elide_middle(ui, &label(j).0, &font, hh - 4.0);
@@ -506,6 +507,7 @@ impl App {
     fn rh_plot(&mut self, ui: &mut egui::Ui, names: &[String; 2]) {
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, (w * 0.78).min(440.0)), Sense::hover());
+        super::picture::here(ui, "rehearsal", format!("{} and {}", names[0], names[1]), rect);
         let f = Rect::from_min_max(rect.min + Vec2::new(58.0, 12.0), rect.max - Vec2::new(12.0, 44.0));
         let (Some((_, Some(pair))), Some((bright, seen, dimmest))) = (&self.pb.reh.pair, &self.pb.reh.seen) else { return };
         let mids = pair.mids;

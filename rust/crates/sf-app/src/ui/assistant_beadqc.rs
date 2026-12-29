@@ -5,7 +5,7 @@
 use super::assistant_tools::{fmt_val, path_arg, path_text};
 use super::App;
 use crate::assist::ToolOutput;
-use sf_core::beadqc::{bead_peaks, mef_fit, noise_model, rejects, westgard};
+use sf_core::beadqc::{bead_groups, bead_peaks, mef_fit, noise_model, rejects, westgard};
 use sf_core::json::Json;
 
 type R<T> = Result<T, String>;
@@ -54,6 +54,10 @@ impl App {
                 }
             };
             out.push_str(&format!("{}: {} peak(s): {}\n", r.label, peaks.len(), peaks.iter().map(|p| if p.median.abs() > 3.0 * p.rsd { format!("{} ({:.1}%)", fmt_val(p.median), 100.0 * p.rcv) } else { format!("{} (SD {})", fmt_val(p.median), fmt_val(p.rsd)) }).collect::<Vec<_>>().join(", ")));
+            let cut: Vec<String> = peaks.iter().zip(&r.used).filter(|x| !x.1).map(|(p, _)| fmt_val(p.median)).collect();
+            if !cut.is_empty() {
+                out.push_str(&format!("  Left out of the fits: {} (at an end of the detector's range, so its median is not to be trusted)\n", cut.join(", ")));
+            }
             match r.model.as_ref().expect("a model for every channel with peaks") {
                 Ok(m) => out.push_str(&format!(
                     "  Q {} photoelectrons per unit, background {} units equivalent, background noise SD {}, CV floor {:.1}%\n",
@@ -66,11 +70,13 @@ impl App {
             }
             match &r.mef {
                 Some(Ok(f)) => out.push_str(&format!(
-                    "  MEF = 10^{:.4} x MFI^{:.4} (R^2 {:.4}; peaks off by {}; Castillo-Hair et al. 2016, doi:10.1021/acssynbio.5b00284). To make an MEF channel: create_formula_channel with that expression.\n",
+                    "  MEF = 10^{:.4} x MFI^{:.4}; the beads' own light is {} MEF, which cells do not have (R^2 {:.4}; peaks off by {}; Castillo-Hair et al. 2016, doi:10.1021/acssynbio.5b00284). To make an MEF channel, create_formula_channel with: {}\n",
                     f.intercept,
                     f.slope,
+                    fmt_val(f.autofluorescence),
                     f.r2,
-                    f.residual_pct.iter().filter(|r| r.is_finite()).map(|r| format!("{r:+.1}%")).collect::<Vec<_>>().join(", ")
+                    f.residual_pct.iter().filter(|r| r.is_finite()).map(|r| format!("{r:+.1}%")).collect::<Vec<_>>().join(", "),
+                    f.formula(&r.channel)
                 )),
                 Some(Err(e)) => out.push_str(&format!("  MEF: {e}\n")),
                 None => {}
@@ -90,18 +96,32 @@ impl App {
         for ch in channels {
             let v: Vec<f64> = self.session.population_values(si, node, ch)?.into_iter().filter(|x| x.is_finite()).collect();
             let label = self.session.channel_label(ch);
-            let peaks = bead_peaks(&v, expected);
-            let model = peaks.as_ref().ok().map(|p| noise_model(&p.iter().map(|p| (p.median, p.rsd)).collect::<Vec<_>>()));
             // MEF values for this channel's peaks, dimmest first (0 for a blank bead)
             let known = mef.and_then(|m| m.get(ch).or_else(|| m.get(ch.strip_prefix(crate::sample::COMP_PREFIX).unwrap_or(ch)))).and_then(Json::as_arr);
-            let fit = match (&peaks, known) {
-                (Ok(p), Some(k)) => {
+            // with the lot's values the number of groups is known, and they are found as FlowCal finds them
+            let (peaks, used, fit) = match known {
+                Some(k) => {
                     let vals: Vec<f64> = k.iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect();
-                    Some(mef_fit(&p.iter().map(|p| p.median).collect::<Vec<_>>(), &vals))
+                    if expected.is_some_and(|e| e != vals.len()) {
+                        return Err(format!("{label}: {} MEF values for {} peaks; give one per peak, dimmest first, 0 for a blank bead", vals.len(), expected.unwrap_or(0)));
+                    }
+                    match bead_groups(&v, vals.len(), self.session.sample(si).ends_of(ch), 1) {
+                        Ok(g) => {
+                            let vals: Vec<f64> = vals.iter().zip(&g.used).map(|(v, u)| if *u { *v } else { f64::NAN }).collect();
+                            let fit = mef_fit(&g.peaks.iter().map(|p| p.median).collect::<Vec<_>>(), &vals);
+                            (Ok(g.peaks), g.used, Some(fit))
+                        }
+                        Err(e) => (Err(e), Vec::new(), None),
+                    }
                 }
-                _ => None,
+                None => {
+                    let p = bead_peaks(&v, expected);
+                    let used = vec![true; p.as_ref().map_or(0, Vec::len)];
+                    (p, used, None)
+                }
             };
-            rows.push(BeadChannel { channel: ch.clone(), label, peaks, model, mef: fit });
+            let model = peaks.as_ref().ok().map(|p| noise_model(&p.iter().zip(&used).filter(|x| *x.1).map(|(p, _)| (p.median, p.rsd)).collect::<Vec<_>>()));
+            rows.push(BeadChannel { channel: ch.clone(), label, peaks, used, model, mef: fit });
         }
         Ok(rows)
     }
@@ -214,6 +234,8 @@ pub(crate) struct BeadChannel {
     pub channel: String,
     pub label: String,
     pub peaks: R<Vec<sf_core::beadqc::BeadPeak>>,
+    /// Not touching an end of the detector's range, so counted in the fits.
+    pub used: Vec<bool>,
     /// Fitted when peaks were found.
     pub model: Option<R<sf_core::beadqc::NoiseModel>>,
     /// Fitted when the bead's MEF values for this channel were given.

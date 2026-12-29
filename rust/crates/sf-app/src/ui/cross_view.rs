@@ -89,6 +89,7 @@ pub(super) fn heat_table(ui: &mut egui::Ui, id: &str, rows: &[String], cols: &[S
     super::theme::keep_scroll(ui, egui::ScrollArea::both().id_salt(id.to_string()).auto_shrink([false, false]), |ui| {
         let size = egui::vec2(lw + cw * cols.len() as f32, hh + rh * rows.len() as f32);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+        super::picture::here(ui, format!("table {id}"), "Table across samples", rect);
         let p = ui.painter_at(rect);
         for (c, name) in col_labels.iter().enumerate() {
             let mut job = egui::text::LayoutJob::simple(name.clone(), FontId::proportional(10.5), theme::muted(), cw - 6.0);

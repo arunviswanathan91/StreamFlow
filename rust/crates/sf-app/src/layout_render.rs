@@ -184,6 +184,9 @@ pub fn render_page(session: &mut Session, doc: &LayoutDoc, unit: Option<&Unit>, 
     let mut fig = Figure::new(p.width, p.height);
     let mut notes = Vec::new();
     let first_sample = unit.map(|u| u.samples[0]).or_else(|| doc.tiles.iter().flat_map(|t| t.layers.iter()).find_map(|l| sample_index(session, &l.sample)));
+    for q in &doc.pictures {
+        fig.push(Item::Image { x: q.x, y: q.y, w: q.w, h: q.h, px_w: q.px.0, px_h: q.px.1, rgb: q.rgb.to_vec() });
+    }
     for tile in &doc.tiles {
         let layers = resolve(session, tile, unit, &mut notes);
         let ax = axes(session, tile, layers.first().map(|r| r.sample).or(first_sample));
@@ -309,7 +312,7 @@ pub fn render_page(session: &mut Session, doc: &LayoutDoc, unit: Option<&Unit>, 
 
 /// Every page of a batch, and what could not be drawn.
 pub fn render_batch(session: &mut Session, doc: &LayoutDoc) -> Result<(Vec<Figure>, Vec<String>), String> {
-    if doc.tiles.is_empty() && doc.texts.is_empty() {
+    if doc.is_empty() {
         return Err("the layout is empty: drop a sample onto the canvas first".into());
     }
     let us = units(session, doc)?;

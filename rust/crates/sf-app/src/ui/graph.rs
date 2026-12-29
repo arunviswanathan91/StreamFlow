@@ -513,7 +513,11 @@ impl App {
         // Ctrl+C / Ctrl+V reach egui as Copy / Paste events, not as keys. Copy takes the selected gate on this plot, or the
         // plotted population's own gate; paste puts the copied gate (and the gates below it) under the plotted population.
         let (copy, paste) = ctx.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::Copy)), i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))));
-        if copy {
+        // a graph that was clicked is copied as a picture; its gate when one is selected, or the plotted population in the tree
+        let gate = selected_child.is_some() || self.session.selected == Some((w.sample, w.node));
+        let picture = !gate && self.pic.picked.iter().any(|k| *k == graph_key(id));
+        self.pic.gate_took |= copy && !picture;
+        if copy && !picture {
             let node = selected_child.unwrap_or(w.node);
             if node == GateTree::ROOT {
                 let line = self.result_line(w.sample, node);
@@ -996,6 +1000,8 @@ impl App {
             g.plot_rect = Some(plot);
             g.canvas_rect = Some(avail);
         }
+        let title = format!("{} {} {}", self.session.channel_label(&w.x_chan), if hist { String::new() } else { self.session.channel_label(&w.y_chan) }, self.session.sample(w.sample).name.trim_end_matches(".fcs"));
+        super::picture::mark(ui, graph_key(id), title, avail, 0, super::picture::What::Graph(id), true);
         painter.rect_filled(plot, 0.0, Color32::WHITE);
         self.paint_population(ctx, id, &w, &map, &painter);
         let curve = self.ws.graphs.get(&id).and_then(|g| g.curve.clone());
@@ -1298,29 +1304,18 @@ impl App {
     /// The graph window's Export menu: this plot as PDF / SVG (vector), or as the pixels shown (PNG / clipboard).
     pub(super) fn export_menu(&mut self, ui: &mut egui::Ui, id: u64, w: &GraphWindow) {
         let stem = format!("{}_{}_{}", w.x_chan, w.y_chan, self.session.sample(w.sample).name.trim_end_matches(".fcs")).replace(['/', '\\', ':', ' '], "_");
-        if ui.button("Plot as PDF…").on_hover_text("Vector graphics with live text; the current view, gates and FMO lines").clicked() {
-            ui.close_menu();
-            if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem}.pdf")).save_file() {
-                let set = super::plot_export::Settings { format: super::plot_export::Format::Pdf, ..self.quick_export_settings(id) };
-                self.status = match self.export_bytes(id, &set, &stem).and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())) {
-                    Ok(()) => format!("Saved the plot to {}.", p.display()),
-                    Err(e) => format!("Could not export the plot: {e}"),
-                };
+        use super::plot_export::Format;
+        for (f, why) in [
+            (Format::Pdf, "Vector graphics with live text; the current view, gates and FMO lines"),
+            (Format::Svg, "Vector graphics for Illustrator / Inkscape / PowerPoint"),
+            (Format::Png, "Saved at your export size and resolution"),
+            (Format::Tiff, "What most journals ask for; saved at your export size and resolution"),
+            (Format::Webp, "Small files for the web, without loss"),
+        ] {
+            if ui.button(format!("Plot as {}…", f.short())).on_hover_text(why).clicked() {
+                ui.close_menu();
+                self.quick_save_plot(id, f);
             }
-        }
-        if ui.button("Plot as SVG…").on_hover_text("Vector graphics for Illustrator / Inkscape / PowerPoint").clicked() {
-            ui.close_menu();
-            if let Some(p) = rfd::FileDialog::new().add_filter("SVG", &["svg"]).set_file_name(format!("{stem}.svg")).save_file() {
-                let set = super::plot_export::Settings { format: super::plot_export::Format::Svg, ..self.quick_export_settings(id) };
-                self.status = match self.export_bytes(id, &set, &stem).and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())) {
-                    Ok(()) => format!("Saved the plot to {}.", p.display()),
-                    Err(e) => format!("Could not export the plot: {e}"),
-                };
-            }
-        }
-        if ui.button("Plot as PNG…").on_hover_text("Saved at your export size and resolution").clicked() {
-            ui.close_menu();
-            self.quick_save_plot(id, super::plot_export::Format::Png);
         }
         ui.separator();
         if ui.button("Export editor…").on_hover_text("Choose the size, resolution, format and what appears on the plot, with a preview").clicked() {
@@ -1747,7 +1742,7 @@ impl App {
             let style = self.ws.graphs.get(&id).map(|g| g.plot.clone()).unwrap_or_default();
             let px = render_kind(&grid, w.kind, &style);
             let pixels: Vec<Color32> = px.into_iter().map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect();
-            StripThumb::Tex(ctx.load_texture(format!("strip{id}_{si}"), egui::ColorImage { size: [100, 75], pixels }, TextureOptions::NEAREST))
+            StripThumb::Tex(super::picture::texture(ctx, format!("strip{id}_{si}"), egui::ColorImage { size: [100, 75], pixels }, TextureOptions::NEAREST))
         };
         self.ws.graphs.get_mut(&id)?.strip.insert(si, (key, thumb.clone()));
         Some(thumb)
@@ -2092,7 +2087,7 @@ impl App {
                 let grid = bin(pts.iter().copied(), range, gw, gh);
                 let px = render_kind(&grid, w.kind, &g.plot);
                 let pixels: Vec<Color32> = px.into_iter().map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect();
-                let tex = ctx.load_texture(format!("graph{id}"), egui::ColorImage { size: [gw, gh], pixels }, TextureOptions::NEAREST);
+                let tex = super::picture::texture(ctx, format!("graph{id}"), egui::ColorImage { size: [gw, gh], pixels }, TextureOptions::NEAREST);
                 g.tex = Some(tex);
                 g.shown = grid.inside;
                 g.curve = None;
@@ -2153,7 +2148,7 @@ impl App {
                         pixels[cy * gw + cx] = super::linked::LIT;
                     }
                 }
-                Lit::Dots(ctx.load_texture(format!("lit{id}"), egui::ColorImage { size: [gw, gh], pixels }, TextureOptions::NEAREST))
+                Lit::Dots(super::picture::texture(ctx, format!("lit{id}"), egui::ColorImage { size: [gw, gh], pixels }, TextureOptions::NEAREST))
             };
             g.lit = Some((key, layer));
         }
@@ -2207,7 +2202,7 @@ impl App {
                 let cy = gh - 1 - ((((y - range.y0) / (range.y1 - range.y0)) * gh as f64) as usize).min(gh - 1);
                 pixels[cy * gw + cx] = c;
             }
-            let tex = ctx.load_texture(format!("backgate{id}"), egui::ColorImage { size: [gw, gh], pixels }, TextureOptions::NEAREST);
+            let tex = super::picture::texture(ctx, format!("backgate{id}"), egui::ColorImage { size: [gw, gh], pixels }, TextureOptions::NEAREST);
             if let Some(g) = self.ws.graphs.get_mut(&id) {
                 g.bg_tex = Some((key, tex));
                 g.bg_shown = shown;
@@ -2384,6 +2379,11 @@ fn draw_histogram(painter: &egui::Painter, map: &Mapper, c: &HistCurve, style: &
     if path.len() > 1 {
         painter.add(egui::Shape::line(path, Stroke::new(1.4_f32, Color32::from_rgb(style.hist_line[0], style.hist_line[1], style.hist_line[2]))));
     }
+}
+
+/// The name a graph window goes by among the plots that can be picked.
+pub(super) fn graph_key(id: u64) -> String {
+    format!("graph {id}")
 }
 
 /// Which axis labels to draw so none overlap: `items` are (position along the axis, text). Labels are taken in

@@ -767,7 +767,7 @@ impl App {
                 *p = Color32::WHITE;
             }
         }
-        let tex = ctx.load_texture(format!("thumb{si}_{node}"), egui::ColorImage { size: [88, 70], pixels }, TextureOptions::NEAREST);
+        let tex = super::picture::texture(ctx, format!("thumb{si}_{node}"), egui::ColorImage { size: [88, 70], pixels }, TextureOptions::NEAREST);
         self.ws.thumbs.insert((si, node as u64), (key, tex.clone()));
         Some(tex)
     }

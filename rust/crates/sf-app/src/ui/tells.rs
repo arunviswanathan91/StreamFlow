@@ -633,7 +633,7 @@ impl App {
 
     fn picture(&mut self, ctx: &egui::Context, key: String, make: impl FnOnce(&mut App) -> Option<(usize, usize, Vec<u8>, Vec<(String, bool)>)>) -> Option<Tell> {
         if self.tells.picture.as_ref().map_or(true, |p| p.0 != key) {
-            let made = make(self).map(|(w, h, rgba, say)| (ctx.load_texture("tell", egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba), egui::TextureOptions::LINEAR), say));
+            let made = make(self).map(|(w, h, rgba, say)| (super::picture::texture(ctx, "tell", egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba), egui::TextureOptions::LINEAR), say));
             self.tells.picture = Some((key, made));
         }
         let (tex, say) = self.tells.picture.as_ref()?.1.as_ref()?;

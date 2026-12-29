@@ -108,6 +108,64 @@ pub struct TextBox {
     pub italic: bool,
 }
 
+/// A picture pasted on the page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picture {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub px: (u32, u32),
+    pub rgb: std::sync::Arc<Vec<u8>>,
+}
+
+impl Picture {
+    pub fn contains(&self, p: (f32, f32)) -> bool {
+        p.0 >= self.x && p.0 <= self.x + self.w && p.1 >= self.y && p.1 <= self.y + self.h
+    }
+
+    fn to_json(&self) -> Json {
+        let rgba = self.rgb.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+        let png = crate::raster::to_png(&crate::raster::Raster { width: self.px.0, height: self.px.1, rgba }, 72.0).unwrap_or_default();
+        Json::obj().with("id", Json::num(self.id as f64)).with("x", Json::num(self.x as f64)).with("y", Json::num(self.y as f64)).with("w", Json::num(self.w as f64)).with("h", Json::num(self.h as f64)).with("png", Json::Str(crate::assist::base64(&png)))
+    }
+
+    fn from_json(j: &Json) -> Result<Picture, String> {
+        let f = |k: &str| j.get(k).and_then(Json::as_f64).filter(|v| v.is_finite()).map(|v| v as f32).ok_or_else(|| format!("layout: a picture is missing '{k}'"));
+        let png = unbase64(j.get("png").and_then(Json::as_str).unwrap_or("")).ok_or("layout: a picture cannot be read")?;
+        let (size, rgba) = crate::imaging::picture(&png).map_err(|e| format!("layout: a picture cannot be read: {e}"))?;
+        Ok(Picture { id: f("id")? as u32, x: f("x")?, y: f("y")?, w: f("w")?.max(4.0), h: f("h")?.max(4.0), px: (size[0] as u32, size[1] as u32), rgb: std::sync::Arc::new(rgba.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect()) })
+    }
+}
+
+/// The bytes of a base64 text (RFC 4648), or `None` when it is not one.
+fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let v = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for q in s.chunks(4) {
+        let mut n = 0u32;
+        for &c in q {
+            n = n << 6 | v(c)? as u32;
+        }
+        match q.len() {
+            4 => out.extend(&n.to_be_bytes()[1..]),
+            3 => out.extend(&(n << 6).to_be_bytes()[1..3]),
+            2 => out.push((n >> 4) as u8),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Iterate {
     /// One page per sample.
@@ -123,6 +181,8 @@ pub struct LayoutDoc {
     pub landscape: bool,
     pub tiles: Vec<Tile>,
     pub texts: Vec<TextBox>,
+    /// Pasted pictures; plots and texts lie over them.
+    pub pictures: Vec<Picture>,
     pub iterate: Iterate,
     /// Samples the batch runs over, by name; empty = every loaded sample.
     pub samples: Vec<String>,
@@ -131,7 +191,7 @@ pub struct LayoutDoc {
 
 impl LayoutDoc {
     pub fn new(name: &str) -> LayoutDoc {
-        LayoutDoc { name: name.to_string(), a4: false, landscape: true, tiles: vec![], texts: vec![], iterate: Iterate::Sample, samples: vec![], next_id: 1 }
+        LayoutDoc { name: name.to_string(), a4: false, landscape: true, tiles: vec![], texts: vec![], pictures: vec![], iterate: Iterate::Sample, samples: vec![], next_id: 1 }
     }
 
     pub fn page(&self) -> PageSetup {
@@ -158,6 +218,29 @@ impl LayoutDoc {
         let id = self.id();
         self.texts.push(TextBox { id, x: at.0, y: at.1, text: text.to_string(), size: 12.0, bold: false, italic: false });
         id
+    }
+
+    /// Put a picture in the middle of the page at its own size, made smaller when it is larger than the page.
+    pub fn add_picture(&mut self, px: (u32, u32), rgb: Vec<u8>, size: (f32, f32)) -> u32 {
+        let id = self.id();
+        let p = self.page();
+        let k = (0.9 * p.width / size.0.max(1.0)).min(0.9 * p.height / size.1.max(1.0)).min(1.0);
+        let (w, h) = ((size.0 * k).max(4.0), (size.1 * k).max(4.0));
+        // a second one does not hide the first
+        let off = 14.0 * (self.pictures.len() % 8) as f32;
+        let (x, y) = (((p.width - w) / 2.0 + off).min((p.width - w).max(0.0)), ((p.height - h) / 2.0 + off).min((p.height - h).max(0.0)));
+        self.pictures.push(Picture { id, x, y, w, h, px, rgb: std::sync::Arc::new(rgb) });
+        id
+    }
+
+    pub fn remove_picture(&mut self, id: u32) -> bool {
+        let n = self.pictures.len();
+        self.pictures.retain(|t| t.id != id);
+        self.pictures.len() != n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty() && self.texts.is_empty() && self.pictures.is_empty()
     }
 
     pub fn tile(&self, id: u32) -> Option<&Tile> {
@@ -252,6 +335,12 @@ impl LayoutDoc {
     // ---- JSON ------------------------------------------------------------------------------------------------
 
     pub fn to_json(&self) -> Json {
+        let j = self.outline();
+        if self.pictures.is_empty() { j } else { j.with("pictures", Json::Arr(self.pictures.iter().map(Picture::to_json).collect())) }
+    }
+
+    /// The layout without its pictures' pixels: enough to see that it changed.
+    pub fn outline(&self) -> Json {
         let tiles: Vec<Json> = self.tiles.iter().map(tile_json).collect();
         let texts: Vec<Json> = self
             .texts
@@ -296,7 +385,10 @@ impl LayoutDoc {
             let f = |k: &str| t.get(k).and_then(Json::as_f64).ok_or_else(|| format!("layout: text box is missing '{k}'"));
             doc.texts.push(TextBox { id: f("id")? as u32, x: f("x")? as f32, y: f("y")? as f32, text: t.get("text").and_then(Json::as_str).unwrap_or("").to_string(), size: f("size")? as f32, bold: t.get("bold").and_then(Json::as_bool).unwrap_or(false), italic: t.get("italic").and_then(Json::as_bool).unwrap_or(false) });
         }
-        let max_id = doc.tiles.iter().map(|t| t.id).chain(doc.texts.iter().map(|t| t.id)).max().unwrap_or(0);
+        for p in j.get("pictures").and_then(Json::as_arr).unwrap_or(&[]) {
+            doc.pictures.push(Picture::from_json(p)?);
+        }
+        let max_id = doc.tiles.iter().map(|t| t.id).chain(doc.texts.iter().map(|t| t.id)).chain(doc.pictures.iter().map(|t| t.id)).max().unwrap_or(0);
         doc.next_id = (j.get("next_id").and_then(Json::as_f64).unwrap_or(0.0) as u32).max(max_id + 1);
         Ok(doc)
     }

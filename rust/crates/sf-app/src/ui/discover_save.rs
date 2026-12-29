@@ -175,6 +175,7 @@ impl App {
                     .with("k", Json::num(q.k as f64))
                     .with("scale", Json::Str(SCALES.iter().find(|s| s.0 == q.scale).map_or("none", |s| s.1).into()))
                     .with("seed", Json::Str(q.seed.to_string()))
+                    .with("sigma", q.sigma.map_or(Json::Null, Json::Num))
                     .with("count", Json::num(c.n_clusters as f64))
                     .with("labels", Json::Str(encode_f32(c.labels.iter().map(|l| l.map_or(-1.0, |v| v as f32)))))
                     .with("medians", Json::Arr(c.medians.iter().map(|v| Json::num(*v)).collect()))
@@ -300,7 +301,7 @@ impl App {
                 separation: number(c, "separation").unwrap_or(f64::NAN),
                 confidence: column(c, "confidence").filter(|v| v.len() == n).map(|v| v.into_iter().map(f64::from).collect()),
                 notes: read_strs(c.get("notes")),
-                request: ClusterRequest { method, k: number(c, "k").ok_or_else(bad)? as usize, scale, seed: seed(c).ok_or_else(bad)? },
+                request: ClusterRequest { method, k: number(c, "k").ok_or_else(bad)? as usize, scale, seed: seed(c).ok_or_else(bad)?, sigma: number(c, "sigma") },
                 pac: c.get("consensus").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(|p| Some((p.as_arr()?.first()?.as_f64()? as usize, p.as_arr()?.get(1)?.as_f64()?))).collect(),
             });
         }
@@ -334,6 +335,7 @@ impl App {
             x.color = super::ColorBy::Cluster;
             x.cluster_method = c.actual;
             x.k = c.request.k;
+            x.sigma = c.request.sigma;
             (x.zscore, x.minmax) = (c.request.scale == Scale::ZScore, c.request.scale == Scale::MinMax);
         }
         x.clus = clus;

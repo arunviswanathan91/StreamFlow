@@ -130,7 +130,7 @@ fn no_object(img: &EventImage) -> bool {
 }
 
 fn texture(ctx: &egui::Context, name: String, n: usize, rgba: &[u8], smooth: bool) -> TextureHandle {
-    ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([n, n], rgba), options(smooth))
+    super::picture::texture(ctx, name, egui::ColorImage::from_rgba_unmultiplied([n, n], rgba), options(smooth))
 }
 
 /// A feature value the way the Inspector shows it.
@@ -689,6 +689,7 @@ impl App {
         let avail = ui.available_width();
         let side = crisp_side((avail * ppp).min(native as f32 * 4.0), native) / ppp;
         let (r, _) = ui.allocate_exact_size(Vec2::new(avail, side), Sense::hover());
+        super::picture::here(ui, "wall row", "Image Wall", r);
         let sq = Rect::from_min_size(Pos2::new(snap(r.left(), ppp), snap(r.top(), ppp)), Vec2::splat(side));
         ui.painter().rect_filled(sq, 0.0, Color32::BLACK);
         ui.painter().image(tex[big].id(), sq, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
@@ -865,7 +866,7 @@ impl App {
             let flat: Vec<ChannelDisplay> = disp.iter().map(|d| ChannelDisplay { smooth: false, ..d.clone() }).collect();
             // the engine's strip at the image's own size: overlay, then each channel alone
             let (bw, bh, rgba) = imaging::event_strip(&img, &flat, &ranges, n);
-            self.img.hover_tex = Some((tkey, ctx.load_texture("wall_hover", egui::ColorImage::from_rgba_unmultiplied([bw, bh], &rgba), options(false))));
+            self.img.hover_tex = Some((tkey, super::picture::texture(ctx, "wall_hover", egui::ColorImage::from_rgba_unmultiplied([bw, bh], &rgba), options(false))));
         }
         let Some((_, tex)) = &self.img.hover_tex else { return };
         let ppp = ctx.pixels_per_point();

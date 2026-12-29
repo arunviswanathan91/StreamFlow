@@ -106,6 +106,7 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(14.0))).show_inside(ui, |ui| {
             let side = ui.available_width().min(ui.available_height() - 30.0).max(200.0);
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), Sense::click_and_drag());
+            super::picture::here(ui, "3-D", "3-D plot", rect);
             self.s3d.rect = Some(rect);
             if resp.dragged() {
                 let d = resp.drag_delta();

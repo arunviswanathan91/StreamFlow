@@ -187,7 +187,7 @@ impl App {
                             q.cleaned.insert((id, m), Ok(Rc::new(c)));
                         }
                         (w @ Work::Figure(..), Ok(Done::Figure(pic, ba))) => {
-                            let tex = ctx.load_texture("qc-ba", egui::ColorImage::from_rgba_unmultiplied([pic.width as usize, pic.height as usize], &pic.rgba), TextureOptions::LINEAR);
+                            let tex = super::picture::texture(ctx, "qc-ba", egui::ColorImage::from_rgba_unmultiplied([pic.width as usize, pic.height as usize], &pic.rgba), TextureOptions::LINEAR);
                             q.figures.push(((id, w), Ok((tex, Rc::new(ba)))));
                             if q.figures.len() > FIGURES {
                                 let _old = q.figures.remove(0);
@@ -398,7 +398,7 @@ impl App {
         if self.qc.runs_kept.fields.get(name).map(|f| f.0) != Some(k) {
             let g = bin(pts, range, w, h);
             let px: Vec<Color32> = render_kind(&g, PlotKind::Pseudocolor, &PlotStyle::default()).into_iter().map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])).collect();
-            let tex = ui.ctx().load_texture(name, egui::ColorImage { size: [w, h], pixels: px }, TextureOptions::NEAREST);
+            let tex = super::picture::texture(ui.ctx(), name, egui::ColorImage { size: [w, h], pixels: px }, TextureOptions::NEAREST);
             self.qc.runs_kept.fields.insert(name, (k, tex));
         }
         p.image(self.qc.runs_kept.fields[name].1.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
@@ -478,6 +478,7 @@ impl App {
         let gap = 52.0;
         let side = ((ui.available_width() - 3.0 * gap) / 3.0).clamp(120.0, 300.0).floor();
         let (area, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), side + 40.0), Sense::hover());
+        super::picture::here(ui, "qc kept and removed", "Kept and removed events", area);
         // the moment pointed at: one stretch of the trace
         let half = 0.5 * step(&c.trace);
         let now: Vec<usize> = v.at.map_or(Vec::new(), |a| (0..pts.len()).filter(|&i| (pts[i].2 - a).abs() <= half).collect());
@@ -536,6 +537,7 @@ fn domain(t: &QcTrace, v: &View) -> (f64, f64) {
 /// The room of one chart: all of it, and the plot between the two columns.
 fn room(ui: &mut egui::Ui, h: f32, below: f32) -> (Rect, Rect) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h + below), Sense::hover());
+    super::picture::here(ui, "qc row", "QC", r);
     (r, Rect::from_min_max(Pos2::new(r.left() + LEFT, r.top()), Pos2::new((r.right() - RIGHT).max(r.left() + LEFT + 40.0), r.top() + h)))
 }
 

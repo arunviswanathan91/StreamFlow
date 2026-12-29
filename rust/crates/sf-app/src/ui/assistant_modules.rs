@@ -264,7 +264,7 @@ impl App {
     /// Spectral unmixing: signatures from single-stain controls (and an unstained tube for autofluorescence), their
     /// quality, then the samples unmixed into Unmix- channels.
     /// The control table for a spectral command: guessed from file names, then `controls` / `unstained` if given.
-    fn spectral_roles(&mut self, input: &Json) -> R<()> {
+    pub(super) fn spectral_roles(&mut self, input: &Json) -> R<()> {
         use super::spectral_view::Assign;
         let n = self.session.samples().len();
         if n == 0 {

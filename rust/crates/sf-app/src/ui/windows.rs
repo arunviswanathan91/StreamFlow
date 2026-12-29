@@ -8,7 +8,7 @@
 
 use super::classic_graph as cg;
 use super::workstation::Tab;
-use super::{docks, theme, App, Module, PLOT_CAPTURE};
+use super::{docks, theme, App, Module};
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -430,7 +430,7 @@ impl App {
                 self.floats_after(ctx);
                 self.own.floating = Self::dialog_shown(ctx);
             }
-            self.plot_request(ctx);
+            self.picture_frame(ctx);
             if self.has_keys() {
                 self.late_keys(ctx);
             }
@@ -598,14 +598,6 @@ impl App {
                     eprintln!("screenshot failed: {e}");
                 }
             });
-        }
-    }
-
-    /// A plot asked to be copied or saved (analysis screens).
-    pub(super) fn plot_request(&mut self, ctx: &egui::Context) {
-        let req: Option<super::CaptureRequest> = ctx.data_mut(|d| d.remove_temp(egui::Id::new(PLOT_CAPTURE)));
-        if let Some((rect, dest)) = req.and_then(|r| r.lock().ok().and_then(|mut g| g.take())) {
-            self.begin_capture(rect, dest);
         }
     }
 }

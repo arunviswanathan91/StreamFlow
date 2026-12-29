@@ -320,14 +320,16 @@ impl App {
         if self.ws.review.pic.as_ref().map(|p| p.0) != Some(key) {
             let gate = if adapted { moved.clone().unwrap() } else { rep.gate.clone() };
             let label = if adapted { "adapted" } else { "plain copy" };
-            let tex = self.gate_picture(t, path, &gate, label).map(|r| ui.ctx().load_texture(format!("review-{t}-{adapted}"), egui::ColorImage::from_rgba_unmultiplied([r.width as usize, r.height as usize], &r.rgba), TextureOptions::LINEAR));
+            let tex = self.gate_picture(t, path, &gate, label).map(|r| super::picture::texture(ui.ctx(), format!("review-{t}-{adapted}"), egui::ColorImage::from_rgba_unmultiplied([r.width as usize, r.height as usize], &r.rgba), TextureOptions::LINEAR));
             self.ws.review.pic = Some((key, tex));
         }
         match &self.ws.review.pic.as_ref().unwrap().1 {
             Ok(tex) => {
                 let w = ui.available_width().min(420.0);
                 let s = tex.size_vec2();
-                ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(w, w * s.y / s.x.max(1.0))));
+                let from = super::picture::start(ui);
+                let r = ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(w, w * s.y / s.x.max(1.0))));
+                super::picture::shown(ui, "gate review", "Gate review", r.rect, from);
             }
             Err(e) => theme::caption(ui, e.clone()),
         }

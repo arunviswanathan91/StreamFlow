@@ -60,8 +60,15 @@ impl Default for State {
     }
 }
 
-fn color(c: Rgba) -> Color32 {
-    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+/// A see-through colour that looks on the screen as it does in the saved file: egui's own conversion
+/// (`from_rgba_unmultiplied`) mixes in linear light and comes out much paler.
+pub(super) fn color(c: Rgba) -> Color32 {
+    let part = |v: u8| ((v as u32 * c[3] as u32 + 127) / 255) as u8;
+    Color32::from_rgba_premultiplied(part(c[0]), part(c[1]), part(c[2]), c[3])
+}
+
+fn see_through(w: u32, h: u32, rgba: &[u8]) -> egui::ColorImage {
+    egui::ColorImage { size: [w as usize, h as usize], pixels: rgba.chunks_exact(4).map(|p| color([p[0], p[1], p[2], p[3]])).collect() }
 }
 
 /// Draw a figure into `rect` (scaled to fit), taking each image's texture in order.
@@ -104,8 +111,16 @@ fn paint_items(painter: &egui::Painter, o: Pos2, s: f32, items: &[Item], texture
                     painter.add(if *closed { egui::Shape::closed_line(p, stroke(st)) } else { egui::Shape::line(p, stroke(st)) });
                 }
             }
-            Item::Text(t) => paint_text(painter, o, s, t),
-            Item::Image { x, y, w, h, .. } => {
+            Item::Text(t) => {
+                if let Some((c, w)) = t.halo {
+                    for k in 0..8 {
+                        let a = k as f32 * std::f32::consts::TAU / 8.0;
+                        paint_text(painter, o, s, &Text { x: t.x + w / 2.0 * a.cos(), y: t.y + w / 2.0 * a.sin(), color: c, halo: None, ..t.clone() });
+                    }
+                }
+                paint_text(painter, o, s, t)
+            }
+            Item::Image { x, y, w, h, .. } | Item::Pixels { x, y, w, h, .. } => {
                 if let Some(tex) = textures.get(*next) {
                     painter.image(tex.id(), Rect::from_min_size(pt(*x, *y), egui::vec2(w * s, h * s)), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 }
@@ -166,9 +181,24 @@ fn paint_text(painter: &egui::Painter, o: Pos2, s: f32, t: &Text) {
     painter.text(at, Align2([h, v]), &t.text, font, color(t.color));
 }
 
+/// The pictures inside a figure, for [`paint_figure`].
+pub(super) fn figure_textures(ctx: &egui::Context, name: &str, fig: &Figure) -> Vec<TextureHandle> {
+    let mut all = Vec::new();
+    collect_images(&fig.items, &mut all);
+    all.iter()
+        .enumerate()
+        .filter_map(|(k, i)| match i {
+            Item::Image { px_w, px_h, rgb, .. } => Some(egui::ColorImage::from_rgb([*px_w as usize, *px_h as usize], rgb)),
+            Item::Pixels { px_w, px_h, rgba, .. } => Some(see_through(*px_w, *px_h, rgba)),
+            _ => None,
+        }
+        .map(|im| ctx.load_texture(format!("{name} {k}"), im, TextureOptions::LINEAR)))
+        .collect()
+}
+
 fn image_count(items: &[Item]) -> usize {
     items.iter().map(|i| match i {
-        Item::Image { .. } => 1,
+        Item::Image { .. } | Item::Pixels { .. } => 1,
         Item::Clip { items, .. } => image_count(items),
         _ => 0,
     }).sum()
@@ -177,7 +207,7 @@ fn image_count(items: &[Item]) -> usize {
 fn collect_images<'a>(items: &'a [Item], out: &mut Vec<&'a Item>) {
     for i in items {
         match i {
-            Item::Image { .. } => out.push(i),
+            Item::Image { .. } | Item::Pixels { .. } => out.push(i),
             Item::Clip { items, .. } => collect_images(items, out),
             _ => {}
         }
@@ -303,7 +333,8 @@ impl App {
                 imgs.iter()
                     .enumerate()
                     .filter_map(|(k, it)| match it {
-                        Item::Image { px_w, px_h, rgb, .. } => Some(ctx.load_texture(format!("layout{pi}_{k}"), egui::ColorImage::from_rgb([*px_w as usize, *px_h as usize], rgb), TextureOptions::NEAREST)),
+                        Item::Image { px_w, px_h, rgb, .. } => Some(super::picture::texture(ctx, format!("layout{pi}_{k}"), egui::ColorImage::from_rgb([*px_w as usize, *px_h as usize], rgb), TextureOptions::NEAREST)),
+                        Item::Pixels { px_w, px_h, rgba, .. } => Some(super::picture::texture(ctx, format!("layout{pi}_{k}"), see_through(*px_w, *px_h, rgba), TextureOptions::NEAREST)),
                         _ => None,
                     })
                     .collect()
@@ -370,6 +401,8 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(page.width * scale, page.height * scale), Sense::hover());
             let tex = self.lay.textures.get(self.lay.page).cloned().unwrap_or_default();
             paint_figure(&ui.painter_at(rect), rect, &self.lay.pages[self.lay.page], &tex);
+            let page = self.lay.pages[self.lay.page].clone();
+            super::picture::mark(ui, "layout page", format!("Layout page {}", self.lay.page + 1), rect, 0, super::picture::What::Made(std::sync::Arc::new(move |_| page.clone())), false);
         });
     }
 

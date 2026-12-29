@@ -23,6 +23,7 @@ mod assistant_counts;
 mod assistant_input;
 mod assistant_formula;
 mod assistant_multiverse;
+mod assistant_spread;
 mod assistant_wand;
 mod assistant_transform;
 mod assistant_plate;
@@ -67,6 +68,8 @@ mod comp_wizard_view;
 mod compare_view;
 mod diff_view;
 mod cross_view;
+mod cluster_figure_view;
+pub(crate) mod picture;
 mod assays_view;
 mod measure_view;
 mod panel_builder;
@@ -297,6 +300,8 @@ pub struct App {
     pub file: workspace_file::FileState,
     shot: Option<Shot>,
     capture: Option<Capture>,
+    /// The plots picked with the mouse and the picture last copied.
+    pub(crate) pic: picture::State,
     /// The AI assistant: its panel, chat, settings and the Claude Desktop link.
     pub ai: assistant_view::State,
     /// The agent's Activity and Jobs tabs.
@@ -385,6 +390,7 @@ impl App {
             file: Default::default(),
             shot: None,
             capture: None,
+            pic: Default::default(),
             ai: assistant_view::State::default(),
             agent: agent_dock::State::default(),
             proposals: proposals::State::default(),
@@ -660,6 +666,11 @@ impl App {
     /// One frame of UI. Separate from `eframe::App::update` so it can be run headlessly in tests.
     pub fn show(&mut self, ctx: &egui::Context) {
         let status_at_start = self.status.clone();
+        // an approval goes on while another screen is open
+        if self.approval_waits() && !matches!(self.module, Module::DimReduction | Module::Clustering) {
+            self.remodel_step();
+            self.disc_background(ctx);
+        }
         self.show_frame(ctx);
         // a screen change with nothing new to say leaves no stale message behind: the message is cleared when it is
         // the one the previous screen ended with and nothing changed it since (an action that switched screens and
@@ -721,7 +732,7 @@ impl App {
         self.plot_windows(ctx);
         self.apoptosis_dragged(ctx);
         self.workspace_file_frame(ctx);
-        self.plot_request(ctx);
+        self.picture_frame(ctx);
         if self.has_keys() {
             self.late_keys(ctx);
         }
@@ -1153,10 +1164,6 @@ impl App {
                 Ok(()) => format!("Saved the plot as {} ({} x {} px, as shown on screen).", p.display(), region.width(), region.height()),
                 Err(e) => format!("Could not save the image: {e}"),
             },
-            CaptureDest::Clipboard => match copy_to_clipboard(&region) {
-                Ok(()) => format!("Copied the plot to the clipboard ({} x {} px).", region.width(), region.height()),
-                Err(e) => format!("Could not copy the image: {e}"),
-            },
         };
     }
 
@@ -1178,12 +1185,7 @@ pub(crate) struct BeadCurve {
 /// Where a captured region goes.
 pub(crate) enum CaptureDest {
     File(std::path::PathBuf),
-    Clipboard,
 }
-
-/// egui temp-data key where a plot's "Copy image" / "Save PNG…" leaves its request for the app (see `plot_panel`).
-pub(crate) const PLOT_CAPTURE: &str = "streamflow_plot_capture";
-type CaptureRequest = std::sync::Arc<std::sync::Mutex<Option<(egui::Rect, CaptureDest)>>>;
 
 struct Capture {
     rect: egui::Rect,
@@ -1192,16 +1194,6 @@ struct Capture {
     requested: bool,
     /// The window it is taken of.
     window: egui::ViewportId,
-}
-
-/// Put straight RGBA pixels on the clipboard as an image.
-pub(crate) fn copy_rgba_to_clipboard(width: usize, height: usize, rgba: &[u8]) -> Result<(), String> {
-    arboard::Clipboard::new().and_then(|mut c| c.set_image(arboard::ImageData { width, height, bytes: std::borrow::Cow::Borrowed(rgba) })).map_err(|e| e.to_string())
-}
-
-fn copy_to_clipboard(img: &egui::ColorImage) -> Result<(), String> {
-    let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-    arboard::Clipboard::new().and_then(|mut c| c.set_image(arboard::ImageData { width: img.width(), height: img.height(), bytes: std::borrow::Cow::Owned(bytes) })).map_err(|e| e.to_string())
 }
 
 impl eframe::App for App {

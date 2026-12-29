@@ -261,6 +261,16 @@ impl LoadedSample {
         level / self.gain(c) * (1.0 - 1e-6)
     }
 
+    /// The lowest and highest value the detector behind `name` can give: 0 to `$PnR`, or for a log-amplified channel
+    /// the decoded value of its first and last step.
+    pub fn ends_of(&self, name: &str) -> (f64, f64) {
+        let Some(c) = self.channel_index(name) else { return (0.0, 262_144.0) };
+        match self.log_decoding(c) {
+            Some((dec, log0, r)) => (log0 / self.gain(c), 10f64.powf(dec * (r - 1.0) / r) * log0 / self.gain(c)),
+            None => (0.0, self.ranges[c]),
+        }
+    }
+
     /// The amplifier gain (`$PnG`) the reader divided channel `c` by; 1 when it has none.
     pub fn gain(&self, c: usize) -> f64 {
         // only when the file's own parameter table describes this channel (same name at the same position)

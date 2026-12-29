@@ -30,7 +30,10 @@ pub struct Wand {
 
 /// Separable Gaussian smoothing of a `w x h` grid (edges clamped to zero).
 fn blur(g: &[f64], w: usize, h: usize, sigma: f64) -> Vec<f64> {
-    let r = (3.0 * sigma).ceil() as isize;
+    blur_to(g, w, h, sigma, (3.0 * sigma).ceil() as isize)
+}
+
+fn blur_to(g: &[f64], w: usize, h: usize, sigma: f64, r: isize) -> Vec<f64> {
     let k: Vec<f64> = (-r..=r).map(|i| (-(i * i) as f64 / (2.0 * sigma * sigma)).exp()).collect();
     let mut tmp = vec![0.0; w * h];
     for y in 0..h {
@@ -170,6 +173,89 @@ pub fn wand_2d(x: &[f64], y: &[f64], bounds: [f64; 4], start: Option<(f64, f64)>
     }
     let polygon = simple.into_iter().map(|(u, v)| (x0 + u * (x1 - x0), y0 + v * (y1 - y0))).collect();
     Ok(Wand { polygon, peak: (x0 + (ci as f64 + 0.5) * sx, y0 + (cj as f64 + 0.5) * sy), cells, saddle_cells })
+}
+
+/// The densest part of a plot.
+#[derive(Debug, Clone)]
+pub struct Densest {
+    /// Which events are in it (by the grid; the polygon's edge can differ by a few).
+    pub inside: Vec<bool>,
+    /// The outline of its largest piece, in display coordinates.
+    pub polygon: Vec<(f64, f64)>,
+    /// Events in each separate piece, most first.
+    pub pieces: Vec<usize>,
+}
+
+/// The smallest region that holds the share `keep` of the events: a fine histogram is smoothed, and its bins are taken
+/// from the densest down until enough events are in (`density2d` of FlowCal, Castillo-Hair et al. 2016, with its 1024
+/// bins and sigma 10; the tests hold it to FlowCal's own answer, event by event).
+pub fn densest(x: &[f64], y: &[f64], bounds: [f64; 4], keep: f64, bins: usize, sigma: f64) -> Result<Densest, String> {
+    let [x0, x1, y0, y1] = bounds;
+    if bounds.iter().any(|v| !v.is_finite()) || x1 <= x0 || y1 <= y0 || bins == 0 {
+        return Err("the plot range is empty".into());
+    }
+    if !(keep > 0.0 && keep <= 1.0) {
+        return Err("the share to keep is above 0 and at most 1".into());
+    }
+    let at = |v: f64, lo: f64, hi: f64| -> Option<usize> {
+        if v == hi {
+            return Some(bins - 1);
+        }
+        let b = ((v - lo) / (hi - lo) * bins as f64).floor();
+        (b >= 0.0 && b < bins as f64).then_some(b as usize)
+    };
+    let cell: Vec<Option<usize>> = x.iter().zip(y).map(|(&a, &b)| Some(at(b, y0, y1)? * bins + at(a, x0, x1)?)).collect();
+    let mut counts = vec![0.0; bins * bins];
+    cell.iter().flatten().for_each(|&c| counts[c] += 1.0);
+    let all = cell.iter().flatten().count();
+    if all < 20 {
+        return Err(format!("only {all} events on the plot: too few to find where they are dense"));
+    }
+    let want = (keep * all as f64).ceil();
+    let d = blur_to(&counts, bins, bins, sigma, (6.0 * sigma + 0.5) as isize);
+    let mut order: Vec<usize> = (0..bins * bins).filter(|&c| counts[c] > 0.0).collect();
+    order.sort_by(|&a, &b| d[b].total_cmp(&d[a]));
+    let (mut got, mut level) = (0.0, 0.0);
+    for &c in &order {
+        got += counts[c];
+        level = d[c];
+        if got >= want {
+            break;
+        }
+    }
+    let region: Vec<bool> = d.iter().map(|v| *v >= level).collect();
+    let inside = cell.iter().map(|c| c.is_some_and(|c| region[c])).collect();
+    // the separate pieces
+    let mut piece = vec![usize::MAX; bins * bins];
+    let mut held: Vec<usize> = Vec::new();
+    for s in 0..bins * bins {
+        if !region[s] || piece[s] != usize::MAX {
+            continue;
+        }
+        let me = held.len();
+        held.push(0);
+        piece[s] = me;
+        let mut stack = vec![s];
+        while let Some(k) = stack.pop() {
+            held[me] += counts[k] as usize;
+            let (i, j) = (k % bins, k / bins);
+            for n in [(i > 0).then(|| k - 1), (i + 1 < bins).then(|| k + 1), (j > 0).then(|| k - bins), (j + 1 < bins).then(|| k + bins)].into_iter().flatten() {
+                if region[n] && piece[n] == usize::MAX {
+                    piece[n] = me;
+                    stack.push(n);
+                }
+            }
+        }
+    }
+    let main = (0..held.len()).max_by_key(|&p| held[p]).ok_or("no dense region was found")?;
+    let ring = outline(&piece.iter().map(|&p| p == main).collect::<Vec<_>>(), bins);
+    let pts: Vec<(f64, f64)> = ring.iter().map(|&(i, j)| (i as f64 / bins as f64, j as f64 / bins as f64)).collect();
+    let polygon: Vec<(f64, f64)> = rdp_closed(&pts, 0.002).into_iter().map(|(u, v)| (x0 + u * (x1 - x0), y0 + v * (y1 - y0))).collect();
+    if polygon.len() < 3 {
+        return Err("the region is too small to outline".into());
+    }
+    held.sort_unstable_by_key(|h| std::cmp::Reverse(*h));
+    Ok(Densest { inside, polygon, pieces: held })
 }
 
 /// The outside boundary of a region of grid cells, as grid corners in order (counter-clockwise). Edges are directed

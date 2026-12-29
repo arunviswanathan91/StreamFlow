@@ -16,6 +16,7 @@ use std::collections::HashMap;
 pub enum Sel {
     Tile(u32),
     Text(u32),
+    Picture(u32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +87,7 @@ fn collect_images(items: &[Item], out: &mut Vec<(u32, u32, Vec<u8>)>) {
     for i in items {
         match i {
             Item::Image { px_w, px_h, rgb, .. } => out.push((*px_w, *px_h, rgb.clone())),
+            Item::Pixels { px_w, px_h, rgba, .. } => out.push((*px_w, *px_h, rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect())),
             Item::Clip { items, .. } => collect_images(items, out),
             _ => {}
         }
@@ -95,7 +97,7 @@ fn collect_images(items: &[Item], out: &mut Vec<(u32, u32, Vec<u8>)>) {
 fn textures_for(ctx: &egui::Context, fig: &Figure, tag: &str) -> Vec<TextureHandle> {
     let mut imgs = Vec::new();
     collect_images(&fig.items, &mut imgs);
-    imgs.into_iter().enumerate().map(|(k, (w, h, rgb))| ctx.load_texture(format!("{tag}{k}"), egui::ColorImage::from_rgb([w as usize, h as usize], &rgb), TextureOptions::NEAREST)).collect()
+    imgs.into_iter().enumerate().map(|(k, (w, h, rgb))| super::picture::texture(ctx, format!("{tag}{k}"), egui::ColorImage::from_rgb([w as usize, h as usize], &rgb), TextureOptions::NEAREST)).collect()
 }
 
 impl App {
@@ -140,6 +142,9 @@ impl App {
             Some(Sel::Text(id)) => {
                 self.lay.ed.doc.remove_text(id);
             }
+            Some(Sel::Picture(id)) => {
+                self.lay.ed.doc.remove_picture(id);
+            }
             None => {}
         }
     }
@@ -164,6 +169,7 @@ impl App {
         let keep = match ed.selected {
             Some(Sel::Tile(id)) => ed.doc.tile(id).is_some(),
             Some(Sel::Text(id)) => ed.doc.texts.iter().any(|t| t.id == id),
+            Some(Sel::Picture(id)) => ed.doc.pictures.iter().any(|t| t.id == id),
             None => true,
         };
         if !keep {
@@ -229,7 +235,7 @@ impl App {
             }
             None => false,
         };
-        let unsaved = !kept && (!self.lay.ed.doc.tiles.is_empty() || !self.lay.ed.doc.texts.is_empty());
+        let unsaved = !kept && !self.lay.ed.doc.is_empty();
         let ed = &mut self.lay.ed;
         ed.doc = next;
         ed.selected = None;
@@ -373,6 +379,14 @@ impl App {
                 let Some(t) = doc.texts.iter().find(|t| t.id == id) else { return theme::caption(ui, "Select a plot or text on the page to edit it.") };
                 vec![("Text", t.text.lines().next().unwrap_or("").to_string()), ("Position", format!("x {} · y {}", pct(t.x, p.width), pct(t.y, p.height)))]
             }
+            Some(Sel::Picture(id)) => {
+                let Some(t) = doc.pictures.iter().find(|t| t.id == id) else { return };
+                vec![
+                    ("Picture", format!("{} × {} px, {:.0} dpi here", t.px.0, t.px.1, 72.0 * t.px.0 as f32 / t.w)),
+                    ("Position", format!("x {} · y {}", pct(t.x, p.width), pct(t.y, p.height))),
+                    ("Size", format!("{} × {}", pct(t.w, p.width), pct(t.h, p.height))),
+                ]
+            }
             None => return,
         };
         theme::section(ui, "Selection");
@@ -464,6 +478,9 @@ impl App {
                 let id = self.lay.ed.doc.add_text((30.0, 24.0), "[File_Name]");
                 self.lay.ed.selected = Some(Sel::Text(id));
             }
+            if ui.button("Paste picture").on_hover_text("A plot copied anywhere in StreamFLOW, or a picture from another program (Ctrl+V)").clicked() {
+                self.editor_paste();
+            }
             if ui.add_enabled(self.lay.ed.selected.is_some(), egui::Button::new("Delete")).on_hover_text("Delete key").clicked() {
                 self.editor_delete_selected();
             }
@@ -490,7 +507,8 @@ impl App {
         match self.lay.ed.selected {
             Some(Sel::Tile(id)) => self.tile_properties(ui, id),
             Some(Sel::Text(id)) => self.text_properties(ui, id),
-            None => theme::caption(ui, "Select a plot or text on the page to edit it."),
+            Some(Sel::Picture(_)) => {}
+            None => theme::caption(ui, "Select a plot, text or picture on the page to edit it."),
         }
         theme::section(ui, "Page and batch");
         let doc = &mut self.lay.ed.doc;
@@ -710,10 +728,11 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(fig.width * scale, fig.height * scale), Sense::hover());
             let tex = self.lay.ed.batch_textures.get(i).cloned().unwrap_or_default();
             paint_figure(&ui.painter_at(rect), rect, &fig, &tex);
+            super::picture::mark(ui, "layout page", format!("{} page {}", self.lay.ed.doc.name, i + 1), rect, 0, super::picture::What::Made(std::sync::Arc::new(move |_| fig.clone())), false);
             return;
         }
         // the editor view: the document as the first page would be drawn, refreshed when anything changes
-        let key = hash_of((self.lay.ed.doc.to_json().write(), (0..self.session.samples().len()).map(|i| self.session.version(i)).sum::<u64>(), format!("{:?}", self.session.fmo_all())));
+        let key = hash_of((self.lay.ed.doc.outline().write(), self.lay.ed.doc.pictures.iter().map(|p| (p.id, [p.x, p.y, p.w, p.h].map(f32::to_bits), std::sync::Arc::as_ptr(&p.rgb) as usize)).collect::<Vec<_>>(), (0..self.session.samples().len()).map(|i| self.session.version(i)).sum::<u64>(), format!("{:?}", self.session.fmo_all())));
         if self.lay.ed.fig.as_ref().map_or(true, |(k, _)| *k != key) {
             let (fig, notes) = render_page(&mut self.session, &self.lay.ed.doc, None, &HashMap::new(), 1, 1);
             self.lay.ed.textures = textures_for(ctx, &fig, "editor");
@@ -747,6 +766,12 @@ impl App {
                 painter.rect_filled(Rect::from_min_size(corner, egui::vec2(side, side)), 1.0, theme::accent());
             }
         }
+        if let Some(Sel::Picture(id)) = self.lay.ed.selected {
+            if let Some(t) = self.lay.ed.doc.pictures.iter().find(|t| t.id == id) {
+                painter.rect_stroke(Rect::from_min_max(to_screen(t.x, t.y), to_screen(t.x + t.w, t.y + t.h)), 0.0, Stroke::new(1.5_f32, theme::accent()));
+                painter.rect_filled(Rect::from_center_size(to_screen(t.x + t.w, t.y + t.h) - egui::vec2(4.5, 4.5), egui::vec2(9.0, 9.0)), 1.0, theme::accent());
+            }
+        }
         if let Some(Sel::Text(id)) = self.lay.ed.selected {
             if let Some(t) = self.lay.ed.doc.texts.iter().find(|t| t.id == id) {
                 let w = crate::figure::text_width(&t.text, t.size, t.bold).max(20.0);
@@ -774,10 +799,11 @@ impl App {
                 let at = to_page(o);
                 let origin_of = |s: Sel| match s {
                     Sel::Tile(id) => doc_tiles.iter().find(|t| t.id == id).map_or((0.0, 0.0), |t| (t.x, t.y)),
-                    Sel::Text(_) => (0.0, 0.0),
+                    Sel::Text(_) | Sel::Picture(_) => (0.0, 0.0),
                 };
                 let handle = match self.lay.ed.selected {
                     Some(Sel::Tile(id)) => doc_tiles.iter().find(|t| t.id == id).filter(|t| (to_screen(t.x + t.w, t.y + t.h) - o).length() <= 9.0).map(|_| Drag { sel: Sel::Tile(id), resize: true, origin: origin_of(Sel::Tile(id)), press: o }),
+                    Some(Sel::Picture(id)) => self.lay.ed.doc.pictures.iter().find(|t| t.id == id).filter(|t| (to_screen(t.x + t.w, t.y + t.h) - o).length() <= 12.0).map(|_| Drag { sel: Sel::Picture(id), resize: true, origin: (0.0, 0.0), press: o }),
                     _ => None,
                 };
                 self.lay.ed.drag = handle.or_else(|| self.hit(at).map(|s| Drag { sel: s, resize: false, origin: origin_of(s), press: o }));
@@ -805,6 +831,17 @@ impl App {
                     self.lay.ed.guides = guides;
                 }
                 (Sel::Tile(id), true) => self.lay.ed.doc.resize_tile(id, dl.x, dl.y),
+                (Sel::Picture(id), resize) => {
+                    if let Some(t) = self.lay.ed.doc.pictures.iter_mut().find(|t| t.id == id) {
+                        if resize {
+                            // the shape stays
+                            let k = ((t.w + dl.x) / t.w).max((t.h + dl.y) / t.h).max(12.0 / t.w.min(t.h));
+                            (t.w, t.h) = (t.w * k, t.h * k);
+                        } else {
+                            (t.x, t.y) = (t.x + dl.x, t.y + dl.y);
+                        }
+                    }
+                }
                 (Sel::Text(id), _) => {
                     if let Some(t) = self.lay.ed.doc.texts.iter_mut().find(|t| t.id == id) {
                         t.x += dl.x;
@@ -897,6 +934,7 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !ctx.wants_keyboard_input() {
             self.editor_delete_selected();
         }
+        self.editor_clipboard(ctx, &fig);
         // undo / redo of the document: one step per settled change (a whole drag, a whole typed title)
         let typing = ctx.wants_keyboard_input();
         self.lay.ed.history.observe(&self.lay.ed.doc, self.lay.ed.drag.is_none() && !typing);
@@ -911,7 +949,7 @@ impl App {
                 self.editor_undo(!undo);
             }
         }
-        if self.lay.ed.doc.tiles.is_empty() && self.lay.ed.doc.texts.is_empty() {
+        if self.lay.ed.doc.is_empty() {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Drag a sample from the list onto the page", egui::FontId::proportional(15.0), Color32::from_gray(150));
         }
         let _ = MIN_TILE;
@@ -925,7 +963,63 @@ impl App {
         }) {
             return Some(Sel::Text(t.id));
         }
-        self.lay.ed.doc.tile_at(at).map(Sel::Tile)
+        self.lay.ed.doc.tile_at(at).map(Sel::Tile).or_else(|| self.lay.ed.doc.pictures.iter().rev().find(|t| t.contains(at)).map(|t| Sel::Picture(t.id)))
+    }
+
+    /// Ctrl+C copies what is selected on the page, or the page; Ctrl+V puts the picture on the clipboard on the page.
+    fn editor_clipboard(&mut self, ctx: &egui::Context, page: &crate::figure::Figure) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+            self.pic.gate_took = true;
+            let doc = &self.lay.ed.doc;
+            let part = match self.lay.ed.selected {
+                Some(Sel::Tile(id)) => doc.tile(id).map(|t| (t.x, t.y, t.w, t.h)),
+                Some(Sel::Picture(id)) => doc.pictures.iter().find(|t| t.id == id).map(|t| (t.x, t.y, t.w, t.h)),
+                _ => None,
+            };
+            let (what, fig) = match part {
+                Some((x, y, w, h)) => {
+                    let mut f = crate::figure::Figure::new(w, h);
+                    f.place(page.clone(), -x, -y);
+                    ("the plot", f)
+                }
+                None => ("the page", page.clone()),
+            };
+            let (set, name) = (self.picture_set(), doc.name.clone());
+            self.status = match self.copy_figure(&fig, &set, &name) {
+                Ok(how) => format!("Copied {what} {how}."),
+                Err(e) => format!("Could not copy: {e}"),
+            };
+        }
+        // the program hears of Ctrl+V only when the clipboard holds text; with a picture on it, all that arrives is
+        // the V key going up without having gone down
+        let id = egui::Id::new("V went down");
+        let mut down = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let mut paste = false;
+        ctx.input(|i| {
+            for e in &i.events {
+                if let egui::Event::Key { key: egui::Key::V, pressed, .. } = e {
+                    paste |= !pressed && !down;
+                    down = *pressed;
+                }
+            }
+        });
+        ctx.data_mut(|d| d.insert_temp(id, down));
+        if paste {
+            self.editor_paste();
+        }
+    }
+
+    pub(crate) fn editor_paste(&mut self) {
+        let Some(c) = self.clipboard_picture() else {
+            self.status = "There is no picture on the clipboard. Click a plot anywhere in StreamFLOW and press Ctrl+C.".into();
+            return;
+        };
+        let id = self.lay.ed.doc.add_picture(c.px, c.rgb, c.size);
+        self.lay.ed.selected = Some(Sel::Picture(id));
+        self.status = "Pasted the picture on the page. Drag it, or its corner to change its size; Delete removes it.".into();
     }
 }
 

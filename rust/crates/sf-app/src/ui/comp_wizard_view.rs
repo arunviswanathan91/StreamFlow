@@ -969,6 +969,7 @@ fn strongest_spill(r: &WizardResult, det: &str) -> Option<String> {
 /// place (the nearer one follows the pointer).
 fn hist_editor(ui: &mut egui::Ui, c: &Cached, row: &mut WizRow, size: Vec2, id: (&str, usize)) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    super::picture::here(ui, format!("wizard a {id:?}"), "Single-stain control", rect);
     let _ = id;
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 4.0, Color32::WHITE);
@@ -1024,6 +1025,7 @@ fn hist_editor(ui: &mut egui::Ui, c: &Cached, row: &mut WizRow, size: Vec2, id: 
 /// move it, on an edge or corner to resize it.
 pub(super) fn scatter_editor(ui: &mut egui::Ui, pts: &[(f32, f32, bool)], range: [(f32, f32); 2], size: Vec2, xl: &str, yl: &str, mut gate: Option<&mut Option<[f64; 4]>>) {
     let (rect, resp) = ui.allocate_exact_size(size, if gate.is_some() { Sense::click_and_drag() } else { Sense::hover() });
+    super::picture::here(ui, format!("wizard b {:?}", rect.min), "Compensation", rect);
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 3.0, Color32::WHITE);
     let plot = Rect::from_min_max(Pos2::new(rect.left() + 6.0, rect.top() + 6.0), Pos2::new(rect.right() - 6.0, rect.bottom() - 16.0));
@@ -1234,6 +1236,7 @@ pub(super) fn matrix_table(ui: &mut egui::Ui, id: &str, det: &[String], m: &[f64
     let max_h = avail_h.max(size.y.min(620.0) + 14.0);
     egui::ScrollArea::both().id_salt(id).auto_shrink([false, true]).max_height(max_h).show(ui, |ui| {
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+        super::picture::here(ui, format!("wizard c {:?}", rect.min), "Compensation", rect);
         let p = ui.painter_at(rect);
         let origin = rect.min + Vec2::new(label_w, header_h);
         let hover = resp.hover_pos().and_then(|q| {

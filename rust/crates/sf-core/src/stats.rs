@@ -221,7 +221,7 @@ pub fn mode(v: &[f64]) -> f64 {
     lo + (peak as f64 + 0.5) / scale
 }
 
-pub(crate) fn sorted(v: &[f64]) -> Vec<f64> {
+pub fn sorted(v: &[f64]) -> Vec<f64> {
     let mut s = v.to_vec();
     s.sort_by(|a, b| a.total_cmp(b));
     s

@@ -82,6 +82,92 @@ pub fn to_png(r: &Raster, dpi: f32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The picture on white paper, three bytes per pixel.
+fn on_white(r: &Raster) -> Vec<u8> {
+    r.rgba.chunks_exact(4).flat_map(|p| [0, 1, 2].map(|k| ((p[k] as u32 * p[3] as u32 + 255 * (255 - p[3] as u32) + 127) / 255) as u8)).collect()
+}
+
+/// Encode as TIFF (LZW, without loss), recording the resolution. Journals ask for plain RGB: the transparency channel is
+/// written only where something is transparent.
+pub fn to_tiff(r: &Raster, dpi: f32) -> Result<Vec<u8>, String> {
+    use tiff::encoder::{colortype, Compression, Predictor, Rational, TiffEncoder};
+    use tiff::tags::{ExtraSamples, ResolutionUnit};
+    let mut out = std::io::Cursor::new(Vec::new());
+    let e = |e: tiff::TiffError| e.to_string();
+    let res = Rational { n: (dpi * 100.0).round() as u32, d: 100 };
+    {
+        let solid = r.rgba.chunks_exact(4).all(|p| p[3] == 255);
+        // the library's predictor does not count the transparency channel
+        let mut enc = TiffEncoder::new(&mut out).map_err(e)?.with_compression(Compression::Lzw).with_predictor(if solid { Predictor::Horizontal } else { Predictor::None });
+        if solid {
+            let mut im = enc.new_image::<colortype::RGB8>(r.width, r.height).map_err(e)?;
+            im.resolution(ResolutionUnit::Inch, res);
+            im.write_data(&on_white(r)).map_err(e)?;
+        } else {
+            let mut im = enc.new_image::<colortype::RGB8>(r.width, r.height).map_err(e)?;
+            im.resolution(ResolutionUnit::Inch, res);
+            im.extra_samples(&[ExtraSamples::UnassociatedAlpha]).map_err(e)?;
+            im.write_data(&r.rgba).map_err(e)?;
+        }
+    }
+    Ok(out.into_inner())
+}
+
+/// The longest side a WebP picture can have.
+pub const WEBP_MOST: u32 = 16_383;
+
+/// Encode as WebP without loss, with the resolution in its Exif record.
+pub fn to_webp(r: &Raster, dpi: f32) -> Result<Vec<u8>, String> {
+    if r.width.max(r.height) > WEBP_MOST {
+        return Err(format!("a WebP picture is at most {WEBP_MOST} pixels on a side and this one is {} x {}; lower the resolution or save it as TIFF or PNG", r.width, r.height));
+    }
+    // an Exif record of three entries: X and Y resolution, in inches
+    let mut exif: Vec<u8> = b"II*\0\x08\0\0\0\x03\0".to_vec();
+    let after = 8 + 2 + 3 * 12 + 4u32;
+    for (tag, kind, value) in [(0x011Au16, 5u16, after), (0x011B, 5, after), (0x0128, 3, 2)] {
+        exif.extend(tag.to_le_bytes());
+        exif.extend(kind.to_le_bytes());
+        exif.extend(1u32.to_le_bytes());
+        exif.extend(value.to_le_bytes());
+    }
+    exif.extend(0u32.to_le_bytes());
+    exif.extend(((dpi * 100.0).round() as u32).to_le_bytes());
+    exif.extend(100u32.to_le_bytes());
+    let mut out = Vec::new();
+    let mut enc = image_webp::WebPEncoder::new(&mut out);
+    enc.set_exif_metadata(exif);
+    let clear = r.rgba.chunks_exact(4).any(|p| p[3] < 255);
+    let (data, kind) = if clear { (r.rgba.clone(), image_webp::ColorType::Rgba8) } else { (on_white(r), image_webp::ColorType::Rgb8) };
+    enc.encode(&data, r.width, r.height, kind).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// The Windows clipboard's own picture (a device-independent bitmap on white), with its size on paper.
+#[cfg(windows)]
+pub fn to_dib(r: &Raster, dpi: f32) -> Vec<u8> {
+    let (w, h) = (r.width as usize, r.height as usize);
+    let line = (w * 3).div_ceil(4) * 4;
+    let ppm = (dpi / 0.0254).round() as i32;
+    let mut out = Vec::with_capacity(40 + line * h);
+    out.extend(40u32.to_le_bytes());
+    out.extend((w as i32).to_le_bytes());
+    out.extend((h as i32).to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(24u16.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(((line * h) as u32).to_le_bytes());
+    out.extend(ppm.to_le_bytes());
+    out.extend(ppm.to_le_bytes());
+    out.extend([0u8; 8]);
+    let rgb = on_white(r);
+    for y in (0..h).rev() {
+        let at = out.len();
+        out.extend(rgb[y * w * 3..(y + 1) * w * 3].chunks_exact(3).flat_map(|p| [p[2], p[1], p[0]]));
+        out.resize(at + line, 0);
+    }
+    out
+}
+
 struct Fonts {
     regular: Option<std::rc::Rc<Vec<u8>>>,
 }
@@ -163,6 +249,22 @@ impl Canvas {
                             let k = (v * *px_w as usize + u) * 3;
                             if k + 2 < rgb.len() {
                                 self.blend(px, py, [rgb[k], rgb[k + 1], rgb[k + 2], 255], 1.0, clip);
+                            }
+                        }
+                    }
+                }
+                Item::Pixels { x, y, w, h, px_w, px_h, rgba } => {
+                    let (x0, y0, x1, y1) = (x * s, y * s, (x + w) * s, (y + h) * s);
+                    let (ix0, iy0) = ((x0.round() as i32).max(clip.0), (y0.round() as i32).max(clip.1));
+                    let (ix1, iy1) = ((x1.round() as i32).min(clip.2), (y1.round() as i32).min(clip.3));
+                    let iy1 = if *px_w == 0 || *px_h == 0 { iy0 } else { iy1 };
+                    for py in iy0..iy1 {
+                        let v = ((py as f32 + 0.5 - y0) / (y1 - y0) * *px_h as f32).floor().clamp(0.0, *px_h as f32 - 1.0) as usize;
+                        for px in ix0..ix1 {
+                            let u = ((px as f32 + 0.5 - x0) / (x1 - x0) * *px_w as f32).floor().clamp(0.0, *px_w as f32 - 1.0) as usize;
+                            let k = (v * *px_w as usize + u) * 4;
+                            if let Some(&[r, g, b, a]) = rgba.get(k..k + 4) {
+                                self.blend(px, py, [r, g, b, a], 1.0, clip);
                             }
                         }
                     }
@@ -262,6 +364,13 @@ impl Canvas {
     }
 
     fn text(&mut self, t: &Text, clip: Clip) {
+        if let Some((c, w)) = t.halo {
+            // the letters in the rim's colour all around, then the letters themselves
+            for k in 0..12 {
+                let a = k as f32 * std::f32::consts::TAU / 12.0;
+                self.text(&Text { x: t.x + w / 2.0 * a.cos(), y: t.y + w / 2.0 * a.sin(), color: c, halo: None, ..t.clone() }, clip);
+            }
+        }
         let Some(bytes) = self.fonts.regular.clone() else { return };
         let Ok(font) = FontRef::try_from_slice(&bytes) else { return };
         let em = t.size * self.scale;

@@ -7,6 +7,7 @@ pub mod batch_norm;
 pub mod cli;
 pub mod carry;
 pub mod cif;
+pub mod cluster_figure;
 pub mod comp_auto;
 pub mod comp_check;
 pub mod comp_wizard;

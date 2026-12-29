@@ -11,6 +11,8 @@ use workstation::Tab;
 use crate::embed;
 use crate::layout_doc::LayerRole;
 
+#[path = "picture_tests.rs"]
+mod pictures;
 #[path = "windows_tests.rs"]
 mod own_windows;
 #[path = "classic_tests.rs"]
@@ -281,22 +283,6 @@ fn the_longitudinal_screen_plots_one_line_per_subject() {
     app.long.channel.clear();
     app.run_longitudinal();
     assert!(app.status.contains("Choose a channel"), "{}", app.status);
-}
-
-#[test]
-fn a_plot_asks_to_be_copied_and_the_app_captures_exactly_its_rectangle() {
-    let ctx = egui::Context::default();
-    let mut app = app_with_sample();
-    settle(&mut app, &ctx);
-    assert!(app.capture.is_none());
-    let rect = Rect::from_min_size(Pos2::new(100.0, 120.0), egui::vec2(400.0, 300.0));
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(super::PLOT_CAPTURE), std::sync::Arc::new(std::sync::Mutex::new(Some((rect, super::CaptureDest::Clipboard))))));
-    frame(&mut app, &ctx);
-    let c = app.capture.as_ref().expect("the request became a capture");
-    assert_eq!(c.rect, rect);
-    // the request is used once
-    frame(&mut app, &ctx);
-    assert!(ctx.data_mut(|d| d.get_temp::<super::CaptureRequest>(egui::Id::new(super::PLOT_CAPTURE))).is_none());
 }
 
 #[test]
@@ -748,6 +734,87 @@ fn dim_reduction_runs_in_the_background_colours_clusters_and_approves_population
     app.disc.picked = vec![false; 4];
     app.disc_approve_clusters(embed::Scope::Embedded);
     assert!(app.status.contains("Tick the clusters"));
+}
+
+/// How long the window stands still while the clusters of a real saved experiment are approved (STREAMFLOW_APPROVE_SFW).
+#[test]
+#[ignore = "needs a saved experiment with clusters"]
+fn the_longest_frame_while_approving() {
+    let Ok(path) = std::env::var("STREAMFLOW_APPROVE_SFW") else { return };
+    let ctx = egui::Context::default();
+    let mut app = App::new();
+    app.set_headless();
+    app.open_workspace_path(std::path::Path::new(&path)).unwrap();
+    app.set_module(Module::DimReduction);
+    let step = |app: &mut App, worst: &mut f64| {
+        let t = std::time::Instant::now();
+        frame(app, &ctx);
+        *worst = worst.max(t.elapsed().as_secs_f64() * 1e3);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let mut open = 0.0;
+    (0..5).for_each(|_| step(&mut app, &mut open));
+    let all: Vec<usize> = (0..app.disc.clus.as_ref().unwrap().n_clusters).collect();
+    let t0 = std::time::Instant::now();
+    app.approve_soon(all.clone());
+    let press = t0.elapsed().as_secs_f64() * 1e3;
+    let (mut wait, mut last) = (0.0f64, 0.0f64);
+    while app.approval_waits() {
+        wait = wait.max(last);
+        last = 0.0;
+        step(&mut app, &mut last);
+    }
+    let total = t0.elapsed().as_secs_f64();
+    let mut after = 0.0;
+    (0..20).for_each(|_| step(&mut app, &mut after));
+    eprintln!("first frames {open:.0} ms; press {press:.1} ms; longest frame while waiting {wait:.0} ms; frame that adds them {last:.0} ms; longest after {after:.0} ms; all done after {total:.1} s; {}", app.status);
+    assert!(app.status.contains("whole files"));
+}
+
+/// The Approve button never holds the window: the whole files are placed on another thread, the populations come when
+/// that is done, and they are the ones a direct approval gives.
+#[test]
+fn the_approve_button_places_whole_files_in_the_background() {
+    let ctx = egui::Context::default();
+    let mut app = marker_app();
+    app.set_module(Module::DimReduction);
+    settle(&mut app, &ctx);
+    app.disc.per_sample = 600;
+    app.disc_run_embedding();
+    wait_for(&mut app, &ctx, "the embedding", |a| a.disc.emb.is_some());
+    app.disc.k = 4;
+    app.disc.cluster_method = embed::ClusterMethod::PhenoGraph;
+    app.disc_run_clustering();
+    let n = |a: &App| a.session.tree(0).children(GateTree::ROOT).unwrap().len();
+    wait_for(&mut app, &ctx, "the clustering", |a| a.disc.clus.is_some());
+    // pressed before a single file is placed: nothing happens yet, and Stop leaves it at that
+    let all: Vec<usize> = (0..app.disc.clus.as_ref().unwrap().n_clusters).collect();
+    app.disc.look.forget_whole();
+    app.approve_soon(all.clone());
+    assert!(app.approval_waits() && n(&app) == 0);
+    app.disc.look.stop_waiting();
+    wait_for(&mut app, &ctx, "the files", |a| a.whole_ready());
+    settle(&mut app, &ctx);
+    assert_eq!(n(&app), 0, "stopped");
+    // the same again, looking at another screen meanwhile
+    app.disc.look.forget_whole();
+    app.approve_soon(all.clone());
+    assert!(app.approval_waits() && n(&app) == 0);
+    app.set_module(Module::Workstation);
+    wait_for(&mut app, &ctx, "the approval", |a| !a.approval_waits());
+    let rows = |a: &mut App| -> Vec<Vec<usize>> {
+        let kids = a.session.tree(0).children(GateTree::ROOT).unwrap().to_vec();
+        kids.into_iter().map(|k| a.session.population_rows(0, k).unwrap().into_iter().collect()).collect()
+    };
+    let soon = rows(&mut app);
+    assert_eq!(soon.len(), all.len(), "{}", app.status);
+    assert!(app.status.contains("whole files"), "{}", app.status);
+    assert!(app.session.undo(0));
+    assert_eq!(n(&app), 0, "one Undo takes them back");
+    app.disc.look.placed.fill(None);
+    app.disc.look.forget_whole();
+    assert!(app.approve_now(&all, embed::Scope::FullFile), "{}", app.status);
+    assert_eq!(rows(&mut app), soon);
 }
 
 #[test]
@@ -7283,7 +7350,8 @@ fn an_agent_reads_detector_quality_from_beads_and_follows_a_qc_bead_over_runs() 
     let q: f64 = r.text.split("  Q ").nth(1).and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).expect("a Q value");
     assert!((q / 0.5 - 1.0).abs() < 0.25, "Q {q}: {}", r.text);
     // MEF = 3 x MFI: intercept log10(3) = 0.477, slope 1 (the medians are measured, so not exactly)
-    let after = |key: &str| -> f64 { r.text.split(key).nth(1).and_then(|s| s.split(|c: char| c == ' ' || c == ')').next()).and_then(|s| s.parse().ok()).unwrap_or(f64::NAN) };
+    let after = |key: &str| -> f64 { r.text.split(key).nth(1).and_then(|s| s.split([' ', ')', ';']).next()).and_then(|s| s.parse().ok()).unwrap_or(f64::NAN) };
+    assert!(!r.text.contains("Left out"), "the blank lies around 0, not at an end: {}", r.text);
     assert!((after("MEF = 10^") - 3f64.log10()).abs() < 0.02 && (after("x MFI^") - 1.0).abs() < 0.01, "{}", r.text);
     assert!(r.text.contains("0.134 (SD") || r.text.contains("(SD "), "a blank peak shows its SD, not a CV: {}", r.text);
     assert!(app.run_tool("bead_qc", &j(r#"{"population":[],"peaks":12}"#)).is_error, "12 peaks are not there");
@@ -12751,4 +12819,54 @@ fn a_gate_dragged_in_the_tree_is_copied_under_the_population_or_the_sample_it_is
     let c = at(&mut app, "Lymphs");
     drag(&mut app, &ctx, c, c);
     assert_eq!(app.session.selected, Some((0, cells)));
+}
+
+#[test]
+fn the_densest_share_of_a_smear_is_gated() {
+    let mut app = App::new();
+    let mut rng = Rng::new(5);
+    let mut g = move || (-2.0 * rng.next_f64().max(1e-300).ln()).sqrt() * (2.0 * std::f64::consts::PI * rng.next_f64()).cos();
+    let ev: Vec<f32> = (0..8000).flat_map(|_| { let a = g(); [(60_000.0 + 15_000.0 * a) as f32, (40_000.0 + 8_000.0 * a + 5_000.0 * g()) as f32] }).collect();
+    app.session.add_sample(LoadedSample::synthetic("coli.fcs", &["FSC-A", "SSC-A"], vec![262_144.0; 2], ev));
+    let r = app.run_tool("gate_densest", &j(r#"{"sample":0,"name":"Core","x_channel":"FSC-A","y_channel":"SSC-A","keep_percent":50}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let n = app.session.count(0, app.session.tree(0).find(&["Core"]).unwrap());
+    assert!((3900..=4150).contains(&n), "{n}: {}", r.text);
+    assert!(app.run_tool("gate_densest", &j(r#"{"sample":0,"name":"Core","x_channel":"FSC-A","y_channel":"SSC-A"}"#)).is_error, "the name is taken");
+    assert!(app.run_tool("gate_densest", &j(r#"{"sample":0,"name":"All","x_channel":"FSC-A","y_channel":"SSC-A","keep_percent":0}"#)).is_error);
+}
+
+/// Three dyes on five detectors, counting noise and cells that differ in their emission: the width predicted from the
+/// single stains is the one the stained sample has.
+#[test]
+fn spread_measured_on_single_stains_predicts_a_stained_sample() {
+    let sig = [[1.0, 0.5, 0.1, 0.0, 0.0], [0.4, 1.0, 0.5, 0.1, 0.0], [0.0, 0.1, 0.5, 1.0, 0.3]];
+    let mut rng = Rng::new(8);
+    let mut g = move || (-2.0 * rng.next_f64().max(1e-300).ln()).sqrt() * (2.0 * std::f64::consts::PI * rng.next_f64()).cos();
+    let mut app = App::new();
+    let mut tube = |app: &mut App, name: &str, amount: &dyn Fn(usize) -> [f64; 3]| {
+        let ev: Vec<f32> = (0..6000)
+            .flat_map(|i| {
+                let a = amount(i);
+                let mut row = vec![50_000.0f32, 20_000.0];
+                for j in 0..5 {
+                    let light: f64 = (0..3).map(|k| a[k] * sig[k][j]).sum();
+                    row.push((light + (400.0 + 4.0 * light).sqrt() * g()) as f32);
+                }
+                row
+            })
+            .collect();
+        app.session.add_sample(LoadedSample::synthetic(name, &["FSC-A", "SSC-A", "V1-A", "V2-A", "V3-A", "V4-A", "V5-A"], vec![4_194_304.0; 7], ev));
+    };
+    for k in 0..3 {
+        tube(&mut app, &format!("{} alone.fcs", ["BV421", "BV510", "BV605"][k]), &|i| { let mut a = [0.0; 3]; if i % 2 == 0 { a[k] = 2_000.0 + 10.0 * (i % 3000) as f64; } a });
+    }
+    tube(&mut app, "stained.fcs", &|_| [20_000.0, 0.0, 5_000.0]);
+    let r = app.run_tool("measure_spread", &j(r#"{"controls":[{"sample":0,"dye":"BV421"},{"sample":1,"dye":"BV510"},{"sample":2,"dye":"BV605"}],"sample":3}"#));
+    assert!(!r.is_error, "{}", r.text);
+    let l = r.text.lines().find(|l| l.starts_with("  BV510: median")).unwrap();
+    let num = |key: &str| -> f64 { l.split(key).nth(1).unwrap().trim().split([',', ' ']).next().unwrap().replace('k', "e3").parse().unwrap() };
+    let (p, s) = (num("predicted SD "), num("seen "));
+    assert!((p / s - 1.0).abs() < 0.1 && l.contains("mostly from BV421"), "{l}");
+    assert!(app.run_tool("measure_spread", &j(r#"{"controls":[{"sample":0,"dye":"BV421"}]}"#)).is_error);
 }

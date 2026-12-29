@@ -450,8 +450,8 @@ impl App {
                         Ok((raw, comp)) => {
                             let (a, b) = before_after_images(&raw, &comp, 180);
                             let ctx = ui.ctx().clone();
-                            let ta = ctx.load_texture("comp_before", a, egui::TextureOptions::NEAREST);
-                            let tb = ctx.load_texture("comp_after", b, egui::TextureOptions::NEAREST);
+                            let ta = super::picture::texture(&ctx, "comp_before", a, egui::TextureOptions::NEAREST);
+                            let tb = super::picture::texture(&ctx, "comp_after", b, egui::TextureOptions::NEAREST);
                             app.comp.prev_tex = Some((pkey, ta, tb));
                         }
                         Err(e) => {
@@ -467,6 +467,7 @@ impl App {
                                 ui.set_max_width(px);
                                 ui.add(egui::Label::new(RichText::new(title).size(11.0).color(theme::muted())).truncate());
                                 let (rect, _) = ui.allocate_exact_size(egui::vec2(px, px), egui::Sense::hover());
+                                super::picture::here(ui, format!("comp {}", rect.left() as i32), "Compensation", rect);
                                 ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
                                 ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
                                 ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, Color32::from_gray(150)));

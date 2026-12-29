@@ -194,6 +194,7 @@ impl App {
         if let Some(on_a) = pr::told_by_a(&self.pb.markers, &self.pb.pairs, s) {
             let (hi, lo) = if on_a { (n(s.a), n(s.b)) } else { (n(s.b), n(s.a)) };
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 168.0), Sense::hover());
+            super::picture::here(ui, "room", "Panel", rect);
             let p = ui.painter_at(rect);
             let ink = Color32::from_gray(34);
             p.rect(rect, 4.0_f32, Color32::WHITE, Stroke::new(1.0_f32, theme::line()));

@@ -361,13 +361,13 @@ pub fn file_arg(tool: &str) -> Option<FileArg> {
         "apply_gating_template" => ("path", Read, &["sfg", "xml"]),
         "save_workspace" => ("path", Write, &["sfw"]),
         "export_statistics" => ("path", Write, &["csv", "xlsx"]),
-        "gating_strategy" => ("path", Write, &["png", "svg", "pdf"]),
+        "gating_strategy" => ("path", Write, &["png", "tiff", "tif", "webp", "svg", "pdf"]),
         "save_gating_template" => ("path", Write, &["sfg"]),
         "export_flowjo_workspace" => ("path", Write, &["wsp"]),
-        "export_map" => ("path", Write, &["csv", "png", "svg", "pdf"]),
-        "export_plot" => ("path", Write, &["png", "svg", "pdf"]),
-        "qc_report" => ("path", Write, &["png", "svg", "pdf"]),
-        "summary_plot" => ("path", Write, &["png", "svg", "pdf", "csv", "pzfx"]),
+        "export_map" => ("path", Write, &["csv", "png", "tiff", "tif", "webp", "svg", "pdf"]),
+        "export_plot" => ("path", Write, &["png", "tiff", "tif", "webp", "svg", "pdf"]),
+        "qc_report" => ("path", Write, &["png", "tiff", "tif", "webp", "svg", "pdf"]),
+        "summary_plot" => ("path", Write, &["png", "tiff", "tif", "webp", "svg", "pdf", "csv", "pzfx"]),
         "save_analysis_log" => ("path", Write, &["md", "txt", "html"]),
         "save_certificate" => ("path", Write, &["json"]),
         "verify_certificate" => ("path", Read, &["json"]),
@@ -767,6 +767,6 @@ mod tests {
                 assert!(r.contains(&format!("{t} ")), "{t} missing from the rules agents are told: {r}");
             }
         }
-        assert!(r.contains("summary_plot writes .png/.svg/.pdf/.csv/.pzfx") && r.contains("create_sample_group reads .csv/.tsv/.txt"), "{r}");
+        assert!(r.contains("summary_plot writes .png/.tiff/.tif/.webp/.svg/.pdf/.csv/.pzfx") && r.contains("create_sample_group reads .csv/.tsv/.txt"), "{r}");
     }
 }

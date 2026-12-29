@@ -54,11 +54,13 @@ pub struct Text {
     pub italic: bool,
     /// Read bottom-to-top (a y-axis label); `x` is then the centre line and `align` runs along the text.
     pub vertical: bool,
+    /// A rim in this colour and width behind the letters, so a name reads on top of a cloud of points.
+    pub halo: Option<(Rgba, f32)>,
 }
 
 impl Text {
     pub fn new(x: f32, y: f32, text: impl Into<String>, size: f32) -> Text {
-        Text { x, y, text: text.into(), size, color: BLACK, align: Align::Left, valign: VAlign::Bottom, bold: false, italic: false, vertical: false }
+        Text { x, y, text: text.into(), size, color: BLACK, align: Align::Left, valign: VAlign::Bottom, bold: false, italic: false, vertical: false, halo: None }
     }
     pub fn align(mut self, a: Align, v: VAlign) -> Text {
         self.align = a;
@@ -75,6 +77,10 @@ impl Text {
     }
     pub fn italic(mut self) -> Text {
         self.italic = true;
+        self
+    }
+    pub fn halo(mut self, c: Rgba, width: f32) -> Text {
+        self.halo = Some((c, width));
         self
     }
     pub fn vertical(mut self) -> Text {
@@ -94,6 +100,8 @@ pub enum Item {
     Text(Text),
     /// `rgb` is `px_w * px_h * 3` bytes, row 0 at the top, drawn without smoothing.
     Image { x: f32, y: f32, w: f32, h: f32, px_w: u32, px_h: u32, rgb: Vec<u8> },
+    /// The same with transparency: `rgba` is `px_w * px_h * 4` bytes, straight (not premultiplied).
+    Pixels { x: f32, y: f32, w: f32, h: f32, px_w: u32, px_h: u32, rgba: Vec<u8> },
     /// Everything inside is clipped to the rectangle.
     Clip { x: f32, y: f32, w: f32, h: f32, items: Vec<Item> },
 }
@@ -101,7 +109,7 @@ pub enum Item {
 impl Item {
     fn translate(&mut self, dx: f32, dy: f32) {
         match self {
-            Item::Rect { x, y, .. } | Item::Image { x, y, .. } => {
+            Item::Rect { x, y, .. } | Item::Image { x, y, .. } | Item::Pixels { x, y, .. } => {
                 *x += dx;
                 *y += dy;
             }
@@ -123,6 +131,39 @@ impl Item {
                 *x += dx;
                 *y += dy;
                 items.iter_mut().for_each(|i| i.translate(dx, dy));
+            }
+        }
+    }
+
+    /// Everything `k` times as large, from the origin.
+    fn scale(&mut self, k: f32) {
+        let line = |s: &mut Option<Stroke>| {
+            if let Some(s) = s {
+                s.width *= k;
+                s.dash = s.dash.map(|(a, b)| (a * k, b * k));
+            }
+        };
+        match self {
+            Item::Rect { x, y, w, h, stroke, .. } => {
+                [x, y, w, h].into_iter().for_each(|v| *v *= k);
+                line(stroke);
+            }
+            Item::Image { x, y, w, h, .. } | Item::Pixels { x, y, w, h, .. } => [x, y, w, h].into_iter().for_each(|v| *v *= k),
+            Item::Line { a, b, stroke } => {
+                [&mut a.0, &mut a.1, &mut b.0, &mut b.1, &mut stroke.width].into_iter().for_each(|v| *v *= k);
+                stroke.dash = stroke.dash.map(|(a, b)| (a * k, b * k));
+            }
+            Item::Poly { pts, stroke, .. } => {
+                pts.iter_mut().for_each(|p| *p = (p.0 * k, p.1 * k));
+                line(stroke);
+            }
+            Item::Text(t) => {
+                [&mut t.x, &mut t.y, &mut t.size].into_iter().for_each(|v| *v *= k);
+                t.halo = t.halo.map(|(c, w)| (c, w * k));
+            }
+            Item::Clip { x, y, w, h, items } => {
+                [x, y, w, h].into_iter().for_each(|v| *v *= k);
+                items.iter_mut().for_each(|i| i.scale(k));
             }
         }
     }
@@ -148,6 +189,14 @@ impl Figure {
     pub fn place(&mut self, mut sub: Figure, x: f32, y: f32) {
         sub.items.iter_mut().for_each(|i| i.translate(x, y));
         self.items.extend(sub.items);
+    }
+
+    /// The same figure at another size: everything on it grows or shrinks with it.
+    pub fn scaled(mut self, k: f32) -> Figure {
+        self.items.iter_mut().for_each(|i| i.scale(k));
+        self.width *= k;
+        self.height *= k;
+        self
     }
 
     /// Number of items, counting those inside clips.
@@ -288,16 +337,20 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 fn png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+    png_of(w, h, rgb, png::ColorType::Rgb)
+}
+
+fn png_of(w: u32, h: u32, px: &[u8], kind: png::ColorType) -> Vec<u8> {
     if w == 0 || h == 0 {
-        return png_rgb(1, 1, &[255; 3]); // a PNG has at least one pixel
+        return png_of(1, 1, &[255; 3], png::ColorType::Rgb); // a PNG has at least one pixel
     }
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w, h);
-        enc.set_color(png::ColorType::Rgb);
+        enc.set_color(kind);
         enc.set_depth(png::BitDepth::Eight);
         let mut wr = enc.write_header().expect("png header");
-        wr.write_image_data(rgb).expect("png data");
+        wr.write_image_data(px).expect("png data");
     }
     out
 }
@@ -343,6 +396,7 @@ fn svg_items(items: &[Item], out: &mut String, clip_id: &mut usize) {
                     Align::Center => bx + w / 2.0,
                     Align::Right => bx + w,
                 };
+                let rim = t.halo.map(|(c, w)| format!(" stroke=\"{}\" stroke-width=\"{}\" stroke-linejoin=\"round\"", rgb_hex(c), num(w)));
                 let style = format!("font-family=\"Helvetica, Arial, sans-serif\" font-size=\"{}\"{} fill=\"{}\" text-anchor=\"{anchor}\"", num(t.size), if t.bold { " font-weight=\"bold\"" } else { "" }, rgb_hex(t.color)) + if t.italic { " font-style=\"italic\"" } else { "" };
                 if t.vertical {
                     out.push_str(&format!("<text transform=\"translate({},{}) rotate(-90)\" x=\"0\" y=\"0\" {style}>{}</text>\n", num(bx), num(by), xml_escape(&t.text)));
@@ -352,11 +406,19 @@ fn svg_items(items: &[Item], out: &mut String, clip_id: &mut usize) {
                     out.truncate(last);
                     out.push_str(&fixed);
                 } else {
+                    // the rim is a text of its own below: programs that ignore paint-order would draw it over the letters
+                    if let Some(r) = rim {
+                        out.push_str(&format!("<text x=\"{}\" y=\"{}\" {style}{r}>{}</text>\n", num(ax), num(by), xml_escape(&t.text)));
+                    }
                     out.push_str(&format!("<text x=\"{}\" y=\"{}\" {style}>{}</text>\n", num(ax), num(by), xml_escape(&t.text)));
                 }
             }
             Item::Image { x, y, w, h, px_w, px_h, rgb } => {
                 let png = png_rgb(*px_w, *px_h, rgb);
+                out.push_str(&format!("<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" image-rendering=\"pixelated\" href=\"data:image/png;base64,{}\"/>\n", num(*x), num(*y), num(*w), num(*h), base64(&png)));
+            }
+            Item::Pixels { x, y, w, h, px_w, px_h, rgba } => {
+                let png = png_of(*px_w, *px_h, rgba, png::ColorType::Rgba);
                 out.push_str(&format!("<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" image-rendering=\"pixelated\" href=\"data:image/png;base64,{}\"/>\n", num(*x), num(*y), num(*w), num(*h), base64(&png)));
             }
             Item::Clip { x, y, w, h, items } => {
@@ -372,7 +434,15 @@ fn svg_items(items: &[Item], out: &mut String, clip_id: &mut usize) {
 
 /// The figure as a standalone SVG document.
 pub fn to_svg(fig: &Figure) -> String {
-    let mut out = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}pt\" height=\"{h}pt\" viewBox=\"0 0 {w} {h}\">\n<rect width=\"{w}\" height=\"{h}\" fill=\"#ffffff\"/>\n", w = num(fig.width), h = num(fig.height));
+    svg_on(fig, true)
+}
+
+/// The same, on white paper or on nothing.
+pub fn svg_on(fig: &Figure, paper: bool) -> String {
+    let mut out = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}pt\" height=\"{h}pt\" viewBox=\"0 0 {w} {h}\">\n", w = num(fig.width), h = num(fig.height));
+    if paper {
+        out.push_str(&format!("<rect width=\"{}\" height=\"{}\" fill=\"#ffffff\"/>\n", num(fig.width), num(fig.height)));
+    }
     let mut clip_id = 0;
     svg_items(&fig.items, &mut out, &mut clip_id);
     out.push_str("</svg>\n");
@@ -479,8 +549,13 @@ fn pdf_items(items: &[Item], cx: &mut PageCtx, objs: &mut Vec<Vec<u8>>) {
                     (false, true) => "F3",
                     (true, true) => "F4",
                 };
-                cx.content.push_str(&format!("BT\n/{font} {} Tf\n{}{}\n(", num(t.size), PageCtx::rg(t.color, false), tm));
                 let esc = pdf_escape(&bytes);
+                if let Some((c, w)) = t.halo {
+                    cx.content.push_str(&format!("BT\n/{font} {} Tf\n{} w 1 j 1 Tr\n{}{}\n(", num(t.size), num(w), PageCtx::rg(c, true), tm));
+                    cx.content.extend(esc.iter().map(|&b| b as char));
+                    cx.content.push_str(") Tj\n0 Tr\nET\n");
+                }
+                cx.content.push_str(&format!("BT\n/{font} {} Tf\n{}{}\n(", num(t.size), PageCtx::rg(t.color, false), tm));
                 // the content stream is bytes; WinAnsi bytes above 127 are kept as Latin-1 chars and re-encoded on write
                 cx.content.extend(esc.iter().map(|&b| b as char));
                 cx.content.push_str(") Tj\nET\nQ\n");
@@ -491,6 +566,22 @@ fn pdf_items(items: &[Item], cx: &mut PageCtx, objs: &mut Vec<Vec<u8>>) {
                 body.extend(&z);
                 body.extend(b"\nendstream");
                 objs.push(body);
+                let id = objs.len();
+                let n = cx.images.len() + 1;
+                cx.images.push((n, id));
+                cx.content.push_str(&format!("q\n{} 0 0 {} {} {} cm\n/Im{n} Do\nQ\n", num(*w), num(*h), num(*x), cx.y(*y + *h)));
+            }
+            Item::Pixels { x, y, w, h, px_w, px_h, rgba } => {
+                let plane = |data: Vec<u8>, space: &str, more: String| {
+                    let z = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+                    let mut body = format!("<< /Type /XObject /Subtype /Image /Width {px_w} /Height {px_h} /ColorSpace /{space} /BitsPerComponent 8 /Interpolate false {more}/Filter /FlateDecode /Length {} >>\nstream\n", z.len()).into_bytes();
+                    body.extend(&z);
+                    body.extend(b"\nendstream");
+                    body
+                };
+                objs.push(plane(rgba.chunks_exact(4).map(|p| p[3]).collect(), "DeviceGray", String::new()));
+                let mask = objs.len();
+                objs.push(plane(rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(), "DeviceRGB", format!("/SMask {mask} 0 R ")));
                 let id = objs.len();
                 let n = cx.images.len() + 1;
                 cx.images.push((n, id));

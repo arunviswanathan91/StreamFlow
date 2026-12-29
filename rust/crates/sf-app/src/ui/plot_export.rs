@@ -1,5 +1,6 @@
 //! The plot export editor: size (in, cm, mm, pt or pixels), resolution, format, what appears on the plot, and a live
-//! preview, before saving as PNG / PDF / SVG or copying the image to the clipboard.
+//! preview, before saving as PNG / TIFF / WebP / PDF / SVG or copying the picture. Graph windows and every other plot of
+//! the program ([`super::picture`]) use the same editor.
 
 use super::{theme, App};
 use crate::density::PlotStyle;
@@ -9,15 +10,19 @@ use eframe::egui::{self, RichText, TextureHandle, TextureOptions};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Png,
+    Tiff,
+    Webp,
     Pdf,
     Svg,
 }
 
 impl Format {
-    pub const ALL: [Format; 3] = [Format::Png, Format::Pdf, Format::Svg];
+    pub const ALL: [Format; 5] = [Format::Png, Format::Tiff, Format::Webp, Format::Pdf, Format::Svg];
     pub fn label(self) -> &'static str {
         match self {
             Format::Png => "PNG image",
+            Format::Tiff => "TIFF image",
+            Format::Webp => "WebP image",
             Format::Pdf => "PDF (vector)",
             Format::Svg => "SVG (vector)",
         }
@@ -25,8 +30,31 @@ impl Format {
     pub fn ext(self) -> &'static str {
         match self {
             Format::Png => "png",
+            Format::Tiff => "tiff",
+            Format::Webp => "webp",
             Format::Pdf => "pdf",
             Format::Svg => "svg",
+        }
+    }
+    /// Its name alone.
+    pub fn short(self) -> &'static str {
+        match self {
+            Format::Png => "PNG",
+            Format::Tiff => "TIFF",
+            Format::Webp => "WebP",
+            Format::Pdf => "PDF",
+            Format::Svg => "SVG",
+        }
+    }
+    /// Made of pixels, so it has a resolution.
+    pub fn pixels(self) -> bool {
+        !matches!(self, Format::Pdf | Format::Svg)
+    }
+    /// The format a file name asks for.
+    pub fn of_path(p: &std::path::Path) -> Option<Format> {
+        match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "tif" => Some(Format::Tiff),
+            e => Format::ALL.into_iter().find(|f| f.ext() == e),
         }
     }
 }
@@ -200,10 +228,50 @@ impl Settings {
     }
 }
 
-#[derive(Default)]
+/// A figure as the bytes of a file in the format of `set`; `made` saves drawing the pixels twice.
+pub fn picture_bytes(fig: &Figure, made: Option<&crate::raster::Raster>, set: &Settings, title: &str) -> Result<Vec<u8>, String> {
+    let drawn;
+    let r = match (set.format, made) {
+        (Format::Pdf, _) => return Ok(crate::figure::to_pdf(std::slice::from_ref(fig), title)),
+        (Format::Svg, _) => return Ok(crate::figure::svg_on(fig, !set.transparent).into_bytes()),
+        (_, Some(r)) => r,
+        _ => {
+            drawn = crate::raster::rasterize(fig, set.dpi, set.transparent)?;
+            &drawn
+        }
+    };
+    match set.format {
+        Format::Tiff => crate::raster::to_tiff(r, set.dpi),
+        Format::Webp => crate::raster::to_webp(r, set.dpi),
+        _ => crate::raster::to_png(r, set.dpi),
+    }
+}
+
+/// Write a figure to a file; the file name's ending chooses the format.
+pub fn save_figure(fig: &Figure, path: &std::path::Path, dpi: f32, title: &str) -> Result<(), String> {
+    let format = Format::of_path(path).ok_or_else(|| format!("{}: the name must end in .png, .tiff, .webp, .svg or .pdf", path.display()))?;
+    let set = Settings { format, dpi, transparent: false, ..Settings::default() };
+    std::fs::write(path, picture_bytes(fig, None, &set, title)?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A save dialog's list of picture formats, the first one chosen.
+pub(super) fn picture_filters(mut d: rfd::FileDialog, first: Format) -> rfd::FileDialog {
+    d = d.add_filter(first.label(), &[first.ext()]);
+    for f in Format::ALL.into_iter().filter(|f| *f != first) {
+        d = d.add_filter(f.label(), &[f.ext()]);
+    }
+    d
+}
+
 pub struct State {
     /// The plot window being exported, while the dialog is open.
     pub open: Option<u64>,
+    /// Or the plots taken from another screen.
+    pub(crate) taken: Option<super::picture::Taken>,
+    /// Several plots are saved as a file each instead of one picture.
+    pub(crate) each: bool,
+    /// The format and resolution of copied pictures.
+    pub(crate) copy_as: (Format, f32),
     pub set: Settings,
     /// The saved export preference: used by every quick Copy image / Export of a plot window and as the
     /// starting point of the editor. `None` until one is saved.
@@ -212,12 +280,29 @@ pub struct State {
     preview: Option<(String, TextureHandle)>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        State { open: None, taken: None, each: false, copy_as: (Format::Png, 300.0), set: Settings::default(), defaults: None, fig: None, preview: None }
+    }
+}
+
 impl App {
     /// Read the saved export preference (called once at start-up; tests do not call it, so they never depend on a
     /// real user file).
     pub fn load_export_prefs(&mut self) {
         let Some(p) = prefs_path() else { return };
-        let Ok(text) = std::fs::read_to_string(&p) else { return };
+        self.load_defaults(&p);
+        if let Some(d) = &self.pexp.defaults {
+            self.pexp.copy_as = (d.format, d.dpi);
+        }
+        // the choice made at a plot comes after the saved preference
+        if let Some((f, d)) = std::fs::read_to_string(p.with_file_name("copy_as.txt")).ok().and_then(|t| { let (f, d) = t.trim().split_once(' ')?; Some((Format::from_key(f)?, d.parse::<f32>().ok()?)) }) {
+            self.pexp.copy_as = (f, if d.is_finite() { d.clamp(10.0, 1200.0) } else { 300.0 });
+        }
+    }
+
+    fn load_defaults(&mut self, p: &std::path::Path) {
+        let Ok(text) = std::fs::read_to_string(p) else { return };
         match sf_core::json::Json::parse(&text).map_err(|e| e.to_string()).and_then(|j| Settings::from_json(&j)) {
             Ok(s) => {
                 self.pexp.set = s.clone();
@@ -230,10 +315,12 @@ impl App {
     /// Keep these settings as the export preference, here and in the preference file.
     pub fn save_export_prefs(&mut self, set: &Settings) -> Result<(), String> {
         self.pexp.defaults = Some(set.clone());
+        self.pexp.copy_as = (set.format, set.dpi);
         let Some(p) = prefs_path() else { return Err("no place to keep the preference".into()) };
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
+        let _ = std::fs::remove_file(p.with_file_name("copy_as.txt"));
         std::fs::write(&p, set.to_json().write()).map_err(|e| format!("could not write {}: {e}", p.display()))
     }
 
@@ -242,7 +329,9 @@ impl App {
         self.pexp.defaults = None;
         self.pexp.set = Settings::default();
         self.pexp.fig = None;
+        self.pexp.copy_as = (Format::Png, 300.0);
         if let Some(p) = prefs_path() {
+            let _ = std::fs::remove_file(p.with_file_name("copy_as.txt"));
             let _ = std::fs::remove_file(p);
         }
     }
@@ -258,7 +347,8 @@ impl App {
 
     /// Copy the plot to the clipboard as an image with the export preference.
     pub fn quick_copy_plot(&mut self, id: u64) {
-        let set = Settings { format: Format::Png, ..self.quick_export_settings(id) };
+        let (format, dpi) = self.pexp.copy_as;
+        let set = Settings { format, dpi, ..self.quick_export_settings(id) };
         self.export_copy(id, &set);
     }
 
@@ -272,7 +362,25 @@ impl App {
     pub fn open_plot_export(&mut self, id: u64) {
         self.pexp.set = self.quick_export_settings(id);
         self.pexp.fig = None;
+        self.pexp.taken = None;
         self.pexp.open = Some(id);
+    }
+
+    /// Open the export editor for plots taken from any screen, at the size they have there.
+    pub(crate) fn open_taken_export(&mut self, t: super::picture::Taken) {
+        self.pexp.set = Settings { width_pt: t.width, height_pt: t.height, lock_aspect: true, ..self.picture_set() };
+        self.pexp.fig = None;
+        self.pexp.open = None;
+        self.pexp.each = false;
+        self.pexp.taken = Some(t);
+    }
+
+    fn target_figure(&mut self, set: &Settings) -> Result<Figure, String> {
+        match (self.pexp.open, self.pexp.taken.clone()) {
+            (Some(id), _) => self.export_figure(id, set),
+            (None, Some(t)) => self.taken_figure(&t, set.width_pt, 200.0),
+            _ => Err("nothing to export".into()),
+        }
     }
 
     /// The figure for the current settings (cached until something that changes it is edited).
@@ -281,20 +389,24 @@ impl App {
     }
 
     pub(crate) fn plot_export_window(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.pexp.open else { return };
-        if self.session.window(id).is_none() {
+        if self.pexp.open.is_some_and(|id| self.session.window(id).is_none()) {
             self.pexp.open = None;
+        }
+        let graph = self.pexp.open;
+        if graph.is_none() && self.pexp.taken.is_none() {
             return;
         }
+        let several = self.pexp.taken.as_ref().filter(|_| graph.is_none()).map_or(1, |t| t.count());
         let mut open = true;
         let mut set = self.pexp.set.clone();
-        let (kind, mut act): (_, Option<&'static str>) = (self.session.window(id).unwrap().kind, None);
+        let mut each = self.pexp.each;
+        let (kind, mut act): (_, Option<&'static str>) = (graph.and_then(|id| self.session.window(id)).map(|w| w.kind), None);
         super::windows::dialog(ctx, self.own_on(), "export", "Export plot", [960.0, 680.0], &mut open, |w| w.collapsible(false).resizable(true).default_width(760.0).default_pos([180.0, 90.0]), |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
                     ui.label(RichText::new("Format").strong().size(12.0).color(theme::muted()));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for f in Format::ALL {
                             ui.selectable_value(&mut set.format, f, f.label());
                         }
@@ -319,11 +431,16 @@ impl App {
                         } else if ch {
                             set.set_height(u.to_points(h, dpi));
                         }
-                        ui.checkbox(&mut set.lock_aspect, "Lock shape").on_hover_text("Keep the shape when one side changes");
+                        // a plot taken as it is keeps its shape
+                        ui.add_enabled(kind.is_some(), egui::Checkbox::new(&mut set.lock_aspect, "Lock shape")).on_hover_text("Keep the shape when one side changes");
                     });
                     super::theme::combo("pe_preset").width(240.0).selected_text("Size presets…").show_ui(ui, |ui| {
                         for (name, w, h) in PRESETS {
                             if ui.selectable_label(false, name).clicked() {
+                                if kind.is_none() {
+                                    set.set_width(w);
+                                    continue;
+                                }
                                 set.width_pt = w;
                                 set.height_pt = h;
                             }
@@ -331,7 +448,7 @@ impl App {
                     });
                     ui.add_space(6.0);
                     ui.label(RichText::new("Resolution").strong().size(12.0).color(theme::muted()));
-                    ui.add_enabled_ui(set.format == Format::Png, |ui| {
+                    ui.add_enabled_ui(set.format.pixels(), |ui| {
                         ui.horizontal(|ui| {
                             for d in DPI_CHOICES {
                                 if ui.selectable_label((set.dpi - d).abs() < 0.5, format!("{d:.0}")).clicked() {
@@ -341,7 +458,7 @@ impl App {
                             ui.add(egui::DragValue::new(&mut set.dpi).range(10.0..=1200.0).speed(1.0).suffix(" dpi"));
                         });
                     });
-                    if set.format == Format::Png {
+                    if set.format.pixels() {
                         let (pw, ph) = set.pixels();
                         let big = pw as u64 * ph as u64 > crate::raster::MAX_PIXELS;
                         let text = format!("{pw} × {ph} px  ({:.1} × {:.1} in)", set.width_pt / 72.0, set.height_pt / 72.0);
@@ -350,6 +467,13 @@ impl App {
                     } else {
                         ui.label(RichText::new("Vector formats have no resolution; they scale without loss.").color(theme::muted()).size(11.5));
                     }
+                    if several > 1 {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("{several} plots")).strong().size(12.0).color(theme::muted()));
+                        ui.radio_value(&mut each, false, "One picture, placed as on the screen");
+                        ui.radio_value(&mut each, true, "A file for each plot");
+                    }
+                    let Some(kind) = kind else { return };
                     ui.add_space(6.0);
                     ui.label(RichText::new("On the plot").strong().size(12.0).color(theme::muted()));
                     ui.checkbox(&mut set.gates, "Gates");
@@ -393,12 +517,12 @@ impl App {
                             act = Some("reset");
                         }
                     });
-                    theme::caption(ui, if is_default { "These are your default export settings." } else if self.pexp.defaults.is_some() { "Your saved default differs from what is shown." } else { "No default saved yet: copies use the plot own style." });
+                    theme::caption(ui, if is_default { "These are your default export settings." } else if self.pexp.defaults.is_some() { "Your saved default differs from what is shown." } else { "No default saved yet: copies use the plot's own style." });
                     ui.horizontal(|ui| {
                         if ui.button(RichText::new("Save…").strong()).clicked() {
                             act = Some("save");
                         }
-                        if ui.add_enabled(set.format == Format::Png, egui::Button::new("Copy image")).on_hover_text("Copy the picture, at this size and resolution, to the clipboard to paste into a slide or document").clicked() {
+                        if ui.button("Copy image").on_hover_text("Copy the picture in this format, size and resolution, to paste into a slide, a document or a folder").clicked() {
                             act = Some("copy");
                         }
                         if ui.button("Close").clicked() {
@@ -411,7 +535,7 @@ impl App {
         // rebuild the figure and preview when something that changes them was edited
         let key = set.figure_key();
         if self.pexp.fig.as_ref().map_or(true, |f| f.0 != key) {
-            let r = self.export_figure(id, &set);
+            let r = self.target_figure(&set);
             self.pexp.fig = Some((key.clone(), r));
             self.pexp.preview = None;
         }
@@ -422,18 +546,30 @@ impl App {
                 let dpi = (430.0 * 72.0 / fig.width).clamp(72.0, 200.0).max(96.0);
                 if let Ok(r) = crate::raster::rasterize(fig, dpi, set.transparent) {
                     let img = egui::ColorImage::from_rgba_unmultiplied([r.width as usize, r.height as usize], &r.rgba);
-                    self.pexp.preview = Some((pkey, ctx.load_texture("plot_export_preview", img, TextureOptions::LINEAR)));
+                    self.pexp.preview = Some((pkey, super::picture::texture(ctx, "plot_export_preview", img, TextureOptions::LINEAR)));
                 }
             }
         }
         self.pexp.set = set.clone();
+        self.pexp.each = each;
         if !open {
             act = Some("close");
         }
         match act {
-            Some("close") => self.pexp.open = None,
-            Some("save") => self.export_save(id, &set),
-            Some("copy") => self.export_copy(id, &set),
+            Some("close") => {
+                self.pexp.open = None;
+                self.pexp.taken = None;
+            }
+            Some("save") => match (graph, self.pexp.taken.clone()) {
+                (Some(id), _) => self.export_save(id, &set),
+                (None, Some(t)) => self.save_taken(&t, &set, each),
+                _ => {}
+            },
+            Some("copy") => match (graph, self.pexp.taken.clone()) {
+                (Some(id), _) => self.export_copy(id, &set),
+                (None, Some(t)) => self.copy_taken(&t, &set),
+                _ => {}
+            },
             Some("default") => {
                 self.status = match self.save_export_prefs(&set) {
                     Ok(()) => "Saved as your default: Copy image and quick Export of any plot now use these settings.".into(),
@@ -451,14 +587,38 @@ impl App {
     /// Render the plot with these settings and return the file bytes.
     pub fn export_bytes(&mut self, id: u64, set: &Settings, title: &str) -> Result<Vec<u8>, String> {
         let fig = self.export_figure(id, set)?;
-        match set.format {
-            Format::Pdf => Ok(crate::figure::to_pdf(&[fig], title)),
-            Format::Svg => Ok(crate::figure::to_svg(&fig).into_bytes()),
-            Format::Png => {
-                let r = crate::raster::rasterize(&fig, set.dpi, set.transparent)?;
-                crate::raster::to_png(&r, set.dpi)
-            }
+        picture_bytes(&fig, None, set, title)
+    }
+
+    /// Save taken plots: one file, or one for each plot in a folder.
+    fn save_taken(&mut self, t: &super::picture::Taken, set: &Settings, each: bool) {
+        let stem = super::picture::file_stem(&t.title);
+        if each && t.count() > 1 {
+            let Some(dir) = rfd::FileDialog::new().set_title("Folder for the pictures").pick_folder() else { return };
+            self.status = match self.save_each(t, set, &dir) {
+                Ok(n) => format!("Saved {n} {} files to {}.", set.format.short(), dir.display()),
+                Err(e) => format!("Could not export every plot: {e}"),
+            };
+            return;
         }
+        let Some(p) = rfd::FileDialog::new().add_filter(set.format.label(), &[set.format.ext()]).set_file_name(format!("{stem}.{}", set.format.ext())).save_file() else { return };
+        self.status = match self.taken_figure(t, set.width_pt, set.dpi).and_then(|f| picture_bytes(&f, None, set, &t.title)).and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())) {
+            Ok(()) => format!("Saved {} ({:.1} x {:.1} in{}).", p.display(), set.width_pt / 72.0, set.height_pt / 72.0, if set.format.pixels() { format!(", {:.0} dpi", set.dpi) } else { String::new() }),
+            Err(e) => format!("Could not export the plot: {e}"),
+        };
+    }
+
+    /// Each taken plot as a file of its own, all enlarged alike. A file that is already there is kept.
+    pub(crate) fn save_each(&mut self, t: &super::picture::Taken, set: &Settings, dir: &std::path::Path) -> Result<usize, String> {
+        let k = set.width_pt / t.width;
+        let all = t.each();
+        for one in &all {
+            let f = self.taken_figure(one, one.width * k, set.dpi)?;
+            let stem = super::picture::file_stem(&one.title);
+            let path = (1..).map(|n| dir.join(if n == 1 { format!("{stem}.{}", set.format.ext()) } else { format!("{stem}_{n}.{}", set.format.ext()) })).find(|p| !p.exists()).ok_or("no free file name")?;
+            std::fs::write(&path, picture_bytes(&f, None, set, &one.title)?).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(all.len())
     }
 
     pub(crate) fn export_save(&mut self, id: u64, set: &Settings) {
@@ -467,7 +627,7 @@ impl App {
         let Some(p) = rfd::FileDialog::new().add_filter(set.format.label(), &[set.format.ext()]).set_file_name(format!("{stem}.{}", set.format.ext())).save_file() else { return };
         self.status = match self.export_bytes(id, set, &stem).and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())) {
             Ok(()) => match set.format {
-                Format::Png => format!("Saved {} ({} x {} px at {:.0} dpi).", p.display(), set.pixels().0, set.pixels().1, set.dpi),
+                f if f.pixels() => format!("Saved {} ({} x {} px at {:.0} dpi).", p.display(), set.pixels().0, set.pixels().1, set.dpi),
                 _ => format!("Saved {} ({:.1} x {:.1} in).", p.display(), set.width_pt / 72.0, set.height_pt / 72.0),
             },
             Err(e) => format!("Could not export the plot: {e}"),
@@ -475,8 +635,9 @@ impl App {
     }
 
     pub(crate) fn export_copy(&mut self, id: u64, set: &Settings) {
-        self.status = match self.export_figure(id, set).and_then(|f| crate::raster::rasterize(&f, set.dpi, set.transparent)).and_then(|r| super::copy_rgba_to_clipboard(r.width as usize, r.height as usize, &r.rgba)) {
-            Ok(()) => format!("Copied the plot to the clipboard ({} x {} px).", set.pixels().0, set.pixels().1),
+        let title = self.session.window(id).map_or("plot".to_string(), |w| format!("{}_{}_{}", w.x_chan, w.y_chan, self.session.sample(w.sample).name.trim_end_matches(".fcs")));
+        self.status = match self.export_figure(id, set).and_then(|f| self.copy_figure(&f, set, &title)) {
+            Ok(how) => format!("Copied the plot to the clipboard {how}."),
             Err(e) => format!("Could not copy the image: {e}"),
         };
     }
@@ -531,21 +692,31 @@ impl App {
         let have = !pages.is_empty() && current < pages.len();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Image").size(12.0).color(theme::muted()));
-            ui.add(egui::DragValue::new(&mut self.pexp.set.dpi).range(72.0..=600.0).speed(1.0).suffix(" dpi"));
-            if ui.add_enabled(have, egui::Button::new("This page as PNG…")).clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name(format!("{stem}.png")).save_file() {
+            ui.add(egui::DragValue::new(&mut self.pexp.set.dpi).range(72.0..=1200.0).speed(1.0).suffix(" dpi"));
+            let mut f = if self.pexp.set.format.pixels() { self.pexp.set.format } else { Format::Png };
+            theme::combo("page_format").width(64.0).selected_text(f.short()).show_ui(ui, |ui| {
+                for x in Format::ALL.into_iter().filter(|x| x.pixels()) {
+                    ui.selectable_value(&mut f, x, x.short());
+                }
+            });
+            if self.pexp.set.format.pixels() || f != Format::Png {
+                self.pexp.set.format = f;
+            }
+            let ext = f.ext();
+            if ui.add_enabled(have, egui::Button::new("Save this page…")).clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter(f.label(), &[ext]).set_file_name(format!("{stem}.{ext}")).save_file() {
                     self.status = match self.save_page_png(&pages[current], &p) {
                         Ok(m) => m,
                         Err(e) => format!("Could not save: {e}"),
                     };
                 }
             }
-            if ui.add_enabled(pages.len() > 1, egui::Button::new("All pages as PNG…")).clicked() {
+            if ui.add_enabled(pages.len() > 1, egui::Button::new("Save all pages…")).clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     let mut done = 0;
                     let mut err = None;
                     for (i, f) in pages.iter().enumerate() {
-                        match self.save_page_png(f, &dir.join(format!("{stem}_{:03}.png", i + 1))) {
+                        match self.save_page_png(f, &dir.join(format!("{stem}_{:03}.{ext}", i + 1))) {
                             Ok(_) => done += 1,
                             Err(e) => {
                                 err = Some(e);
@@ -554,7 +725,7 @@ impl App {
                         }
                     }
                     self.status = match err {
-                        None => format!("Saved {done} PNG page(s) to {}.", dir.display()),
+                        None => format!("Saved {done} page(s) to {}.", dir.display()),
                         Some(e) => format!("Saved {done} page(s), then: {e}"),
                     };
                 }
@@ -568,20 +739,21 @@ impl App {
                 }
             }
             if ui.add_enabled(have, egui::Button::new("Copy page")).on_hover_text("Copy this page as a picture to paste into a slide or document").clicked() {
-                self.status = match crate::raster::rasterize(&pages[current], self.pexp.set.dpi, false).and_then(|r| super::copy_rgba_to_clipboard(r.width as usize, r.height as usize, &r.rgba).map(|_| (r.width, r.height))) {
-                    Ok((w, h)) => format!("Copied the page to the clipboard ({w} x {h} px)."),
+                let set = Settings { format: f, dpi: self.pexp.set.dpi, transparent: false, ..Settings::default() };
+                self.status = match self.copy_figure(&pages[current], &set, stem) {
+                    Ok(how) => format!("Copied the page to the clipboard {how}."),
                     Err(e) => format!("Could not copy the page: {e}"),
                 };
             }
         });
     }
 
-    /// Rasterise a figure at the chosen resolution and write it as a PNG that records that resolution.
+    /// Write a figure at the chosen resolution, which the file records; the name's ending chooses the format.
     pub fn save_page_png(&self, fig: &Figure, path: &std::path::Path) -> Result<String, String> {
         let dpi = self.pexp.set.dpi;
         let r = crate::raster::rasterize(fig, dpi, false)?;
-        let png = crate::raster::to_png(&r, dpi)?;
-        std::fs::write(path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+        let set = Settings { format: Format::of_path(path).unwrap_or(Format::Png), dpi, ..Settings::default() };
+        std::fs::write(path, picture_bytes(fig, Some(&r), &set, "StreamFLOW")?).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(format!("Saved {} ({} x {} px at {dpi:.0} dpi).", path.display(), r.width, r.height))
     }
 }

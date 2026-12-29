@@ -283,16 +283,17 @@ impl App {
                 "kmeans" => ClusterMethod::KMeans,
                 "emeans" => ClusterMethod::EMeans,
                 "flowmeans" => ClusterMethod::FlowMeans,
+                "samspectral" => ClusterMethod::SamSpectral,
                 "tmix" | "tmixture" | "flowclust" => ClusterMethod::TMix,
                 "bayesian" | "gmm" | "dpgmm" => ClusterMethod::Bayesian,
                 "flowgrid" => ClusterMethod::FlowGrid,
-                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, emeans, flowmeans, bayesian, flowgrid, hdbscan, xshift, flowpeaks, immunoclust or tmix, not '{m}'")),
+                _ => return Err(format!("method must be flowsom, phenograph, leiden, kmeans, emeans, flowmeans, bayesian, flowgrid, hdbscan, xshift, flowpeaks, immunoclust, tmix or samspectral, not '{m}'")),
             };
         }
         match input.get("k") {
             Some(v) if v.as_str() == Some("auto") => {
                 if self.disc.cluster_method != ClusterMethod::FlowSom {
-                    return Err("k \"auto\" is for flowsom (phenograph, leiden, flowmeans, hdbscan, xshift, flowpeaks, immunoclust and flowgrid find their own number; give kmeans, emeans, bayesian and tmix a number)".into());
+                    return Err("k \"auto\" is for flowsom (phenograph, leiden, flowmeans, hdbscan, xshift, flowpeaks, immunoclust, samspectral and flowgrid find their own number; give kmeans, emeans, bayesian and tmix a number)".into());
                 }
                 self.disc.k_auto = true;
             }
@@ -303,6 +304,12 @@ impl App {
             }
             None => {}
         }
+        self.disc.sigma = match num(input, "sigma") {
+            Some(_) if self.disc.cluster_method != ClusterMethod::SamSpectral => return Err("sigma is for samspectral".into()),
+            Some(v) if v > 0.0 => Some(v),
+            Some(_) => return Err("sigma must be above 0".into()),
+            None => None,
+        };
         match text(input, "scale") {
             Some("zscore") => (self.disc.zscore, self.disc.minmax) = (true, false),
             Some("minmax") => (self.disc.zscore, self.disc.minmax) = (false, true),
@@ -954,8 +961,15 @@ impl App {
     /// The map as a picture (png/svg/pdf), or every pooled event as CSV: sample, row, map position, cluster, markers.
     fn d_export(&mut self, input: &Json) -> R<String> {
         self.d_status();
-        let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.csv, .png, .svg or .pdf)")?);
+        let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.csv, .png, .tiff, .webp, .svg or .pdf)")?);
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if text(input, "picture") == Some("cluster_figure") {
+            let f = self.cluster_figure().ok_or("there are no clusters yet; run_clustering first")?;
+            let fig = f.whole(1600.0, Default::default(), 2.0).scaled(super::picture::PAPER);
+            let dpi = super::assistant_export::max_dpi(fig.width, fig.height).min(300.0).floor().max(10.0);
+            super::plot_export::save_figure(&fig, &path, dpi, "StreamFLOW clusters")?;
+            return Ok(format!("Saved the cluster figure to {} ({} clusters in tree order, {} markers, {} samples).", path.display(), f.names.len(), f.markers.len(), f.samples.len()));
+        }
         if ext != "csv" {
             if self.disc.emb.is_none() {
                 return Err("there is no map yet".into());

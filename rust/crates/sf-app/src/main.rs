@@ -64,6 +64,12 @@ fn main() -> eframe::Result<()> {
             app.set_module(found);
         }
     }
+    // the clusters of the opened workspace as a figure
+    app.show_cluster_figure(args.iter().any(|a| a == "--figure"));
+    // for screenshots: plots picked as with the mouse (names separated by |), and the export editor on them
+    if let Some(keys) = flag("pick") {
+        app.pick_plots(keys.split('|').map(str::to_string).collect(), args.iter().any(|a| a == "--export-picked"));
+    }
     if let Some(dir) = flag("load-dir") {
         let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().map_or(false, |x| x.eq_ignore_ascii_case("fcs"))).collect()).unwrap_or_default();
         files.sort();

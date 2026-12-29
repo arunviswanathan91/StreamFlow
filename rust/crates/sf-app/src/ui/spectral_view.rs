@@ -362,6 +362,7 @@ impl App {
                 // ---- spectra
                 let (w, h) = (ui.available_width().min(760.0), 230.0);
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), Sense::hover());
+                super::picture::here(ui, "spectra", "Signatures over the detectors", rect);
                 let p = ui.painter_at(rect);
                 p.rect_filled(rect, 8.0, theme::panel_2());
                 let plot = Rect::from_min_max(Pos2::new(rect.left() + 36.0, rect.top() + 12.0), Pos2::new(rect.right() - 14.0, rect.bottom() - 40.0));

@@ -611,11 +611,12 @@ impl App {
             let path = std::path::PathBuf::from(p);
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             let bytes = match ext.as_str() {
-                "svg" => crate::figure::to_svg(&fig).into_bytes(),
-                "pdf" => crate::figure::to_pdf(&[fig], "StreamFLOW summary graph"),
                 "pzfx" => sp::to_pzfx(&spec).into_bytes(),
                 "csv" => numbers.replace('\t', ",").into_bytes(),
-                _ => crate::raster::to_png(&crate::raster::rasterize(&fig, 300.0, false)?, 300.0)?,
+                _ => {
+                    let set = super::plot_export::Settings { format: super::plot_export::Format::of_path(&path).unwrap_or(super::plot_export::Format::Png), dpi: 300.0, transparent: false, ..Default::default() };
+                    super::plot_export::picture_bytes(&fig, None, &set, "StreamFLOW summary graph")?
+                }
             };
             std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             out.push_str(&format!("Saved {}.\n", path.display()));

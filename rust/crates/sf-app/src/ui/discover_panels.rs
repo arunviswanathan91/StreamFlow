@@ -310,6 +310,7 @@ impl App {
 fn pac_plot(ui: &mut egui::Ui, pac: &[(usize, f64)], chosen: usize) {
     let w = ui.available_width().max(160.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 130.0), Sense::hover());
+    super::picture::here(ui, "pac", "Ambiguous pairs (PAC) by k", rect);
     let p = ui.painter_at(rect);
     let plot = egui::Rect::from_min_max(Pos2::new(rect.left() + 30.0, rect.top() + 6.0), Pos2::new(rect.right() - 8.0, rect.bottom() - 30.0));
     let (k0, k1) = (pac.first().map_or(2, |x| x.0) as f32, pac.last().map_or(20, |x| x.0) as f32);

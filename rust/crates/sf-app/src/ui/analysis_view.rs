@@ -1138,7 +1138,7 @@ fn draw_quadrants(ui: &mut egui::Ui, rect: Rect, q: &Quadrants) {
         None => {
             let g = bin(q.pts.iter().map(|p| (tf(p.0), tf(p.1))), Range { x0: f.x0, x1: f.x1, y0: f.y0, y1: f.y1 }, grid.0, grid.1);
             let pixels = render_kind(&g, PlotKind::Pseudocolor, &PlotStyle::default()).into_iter().map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect();
-            let t = ui.ctx().load_texture("apoptosis", egui::ColorImage { size: [grid.0, grid.1], pixels }, egui::TextureOptions::NEAREST);
+            let t = super::picture::texture(ui.ctx(), "apoptosis", egui::ColorImage { size: [grid.0, grid.1], pixels }, egui::TextureOptions::NEAREST);
             ui.data_mut(|d| d.insert_temp(slot, (key, t.clone())));
             t
         }

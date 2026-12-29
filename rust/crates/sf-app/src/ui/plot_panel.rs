@@ -4,7 +4,8 @@
 //! open while other screens are used.
 
 use super::icons::{self, Icon};
-use super::{theme, App, CaptureDest, CaptureRequest, PLOT_CAPTURE};
+use super::picture::{self, Ask, What};
+use super::{theme, App};
 use crate::axis::{self, Tick};
 use crate::density::{hist_path, HistCurve, HistStyle, HistY, PlotStyle};
 use eframe::egui::{self, Align, Align2, Color32, CursorIcon, FontId, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2, ViewportId};
@@ -89,18 +90,14 @@ pub(super) fn grips(ui: &mut egui::Ui, key: &str, rect: Rect) {
     }
 }
 
-/// Copy and Save for the plot at `rect`.
-fn picture_buttons(ui: &mut egui::Ui, rect: Rect) {
-    let mut asked = None;
-    if icons::button(ui, Icon::Save, 22.0, false, "Save this plot as a PNG, as shown on screen").clicked() {
-        asked = rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name("plot.png").save_file().map(CaptureDest::File);
+/// Copy and Save for the plot `key`, and the format its copies have.
+fn picture_buttons(ui: &mut egui::Ui, key: &str) {
+    if icons::button(ui, Icon::Save, 22.0, false, "Export this plot: PNG, TIFF, WebP, PDF or SVG at any size and resolution").clicked() {
+        picture::ask(ui.ctx(), Ask::Export(key.to_string()));
     }
-    if icons::button(ui, Icon::Copy, 22.0, false, "Copy this plot to the clipboard, as shown on screen").clicked() {
-        asked = Some(CaptureDest::Clipboard);
-    }
-    if let Some(dest) = asked {
-        let req: CaptureRequest = Arc::new(Mutex::new(Some((rect, dest))));
-        ui.data_mut(|d| d.insert_temp(egui::Id::new(PLOT_CAPTURE), req));
+    picture::format_menu(ui);
+    if icons::button(ui, Icon::Copy, 22.0, false, "Copy this plot (or click it and press Ctrl+C)").clicked() {
+        picture::ask(ui.ctx(), Ask::Copy(key.to_string()));
     }
 }
 
@@ -131,7 +128,7 @@ pub(super) fn show(ui: &mut egui::Ui, key: &str, title: &str, size: [f32; 2], dr
         let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(head).layout(Layout::right_to_left(Align::Center)));
         ui.spacing_mut().item_spacing.x = 2.0;
         out = icons::button(ui, Icon::Detach, 22.0, false, "Open this plot in a window of its own").clicked();
-        picture_buttons(ui, rect);
+        picture_buttons(ui, key);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(title).size(11.5).color(theme::muted())).truncate()).on_hover_text(title));
     }
     #[cfg(test)]
@@ -141,7 +138,9 @@ pub(super) fn show(ui: &mut egui::Ui, key: &str, title: &str, size: [f32; 2], dr
         d.insert_temp(egui::Id::new(("last rect", key)), rect);
         d.insert_temp(egui::Id::new("drawing"), key.to_string());
     });
+    let from = picture::start(ui);
     draw(ui, rect);
+    picture::mark(ui, key, title, rect, from, What::Shown, true);
     grips(ui, key, rect);
     #[cfg(test)]
     ui.data_mut(|d| d.insert_temp(egui::Id::new(("next at", key)), ui.cursor().top()));
@@ -188,9 +187,11 @@ impl App {
             let body = |ui: &mut egui::Ui| {
                 let all = ui.available_rect_before_wrap();
                 let rect = Rect::from_min_max(Pos2::new(all.left(), all.top() + 26.0), all.max);
-                picture_buttons(&mut ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(all.min, Vec2::new(all.width(), 24.0))).layout(Layout::right_to_left(Align::Center))), rect);
+                picture_buttons(&mut ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(all.min, Vec2::new(all.width(), 24.0))).layout(Layout::right_to_left(Align::Center))), &key);
                 ui.allocate_rect(rect, Sense::hover());
+                let from = picture::start(ui);
                 (o.draw)(ui, rect);
+                picture::mark(ui, key.as_str(), o.title.as_str(), rect, from, What::Shown, true);
             };
             if ctx.embed_viewports() {
                 let mut open = true;
@@ -205,7 +206,7 @@ impl App {
             let shut = ctx.show_viewport_immediate(v, super::windows::builder(&o.title, o.size + Vec2::new(16.0, 42.0), [LEAST.x, LEAST.y]), |ctx, _| {
                 egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(8.0))).show(ctx, body);
                 let was = std::mem::replace(&mut self.own.here, v);
-                self.plot_request(ctx);
+                self.picture_frame(ctx);
                 self.own_picture(ctx, v);
                 self.own.here = was;
                 ctx.input(|i| i.viewport().close_requested())

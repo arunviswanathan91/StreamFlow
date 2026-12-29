@@ -334,6 +334,7 @@ impl App {
         let can_share = trying.is_none() && self.pb_could_share(&who);
         let h = 14.0 + 30.0 * n as f32;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
+        super::picture::here(ui, "panel result", "Panel", rect);
         let sel = self.pb.sel.is_some_and(|s| who.contains(&s) || kept == Some(s)) || (room_for.is_some() && self.pb.full.sel_room == Some(det));
         let rec = who.iter().map(|&i| self.pb_received(i)).fold(0.0, f64::max);
         let step = if self.pb.show_spread && trying.is_none() { spread_step(rec) } else { 0 };

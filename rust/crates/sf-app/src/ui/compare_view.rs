@@ -389,21 +389,15 @@ impl App {
                             ui.selectable_value(&mut graph, i, g.0);
                         }
                     });
-                    save = ui.button("Save graph…").on_hover_text("A summary graph of these values with the test on it: PNG (300 dpi), SVG or PDF").clicked();
+                    save = ui.button("Save graph…").on_hover_text("A summary graph of these values with the test on it: PNG, TIFF, WebP (300 dpi), SVG or PDF").clicked();
                 });
                 app.cmp.graph = graph;
                 if save {
                     let (_, kind, error) = GRAPHS[graph];
                     let spec = crate::summary_plot::Spec { title, y_label: Metric::COMMON[app.cmp.metric.min(Metric::COMMON.len() - 1)].label(), kind, error, groups, parts: vec![], note: Some(note) };
-                    if let Some(p) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).add_filter("SVG", &["svg"]).add_filter("PDF", &["pdf"]).set_file_name("summary.png").save_file() {
+                    if let Some(p) = super::plot_export::picture_filters(rfd::FileDialog::new(), super::plot_export::Format::Png).set_file_name("summary.png").save_file() {
                         let fig = crate::summary_plot::figure(&spec);
-                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
-                        let bytes = match ext.as_str() {
-                            "svg" => Ok(crate::figure::to_svg(&fig).into_bytes()),
-                            "pdf" => Ok(crate::figure::to_pdf(&[fig], "StreamFLOW summary graph")),
-                            _ => crate::raster::rasterize(&fig, 300.0, false).and_then(|r| crate::raster::to_png(&r, 300.0)),
-                        };
-                        app.status = match bytes.and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())) {
+                        app.status = match super::plot_export::save_figure(&fig, &p, 300.0, "StreamFLOW summary graph") {
                             Ok(()) => format!("Saved the graph to {}", p.display()),
                             Err(e) => format!("Could not save the graph: {e}"),
                         };

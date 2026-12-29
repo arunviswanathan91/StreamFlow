@@ -436,7 +436,7 @@ impl App {
                         ui.close_menu();
                         let si = w.as_ref().map_or(self.ws.tree_sample, |w| w.sample).min(self.session.samples().len().saturating_sub(1));
                         let stem = self.session.sample(si).name.trim_end_matches(".fcs").to_string();
-                        if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).add_filter("SVG", &["svg"]).add_filter("PNG", &["png"]).set_file_name(format!("{stem} gating strategy.pdf")).save_file() {
+                        if let Some(p) = super::plot_export::picture_filters(rfd::FileDialog::new(), super::plot_export::Format::Pdf).set_file_name(format!("{stem} gating strategy.pdf")).save_file() {
                             self.status = self.save_strategy(si, &p).unwrap_or_else(|e| format!("Could not make the figure: {e}"));
                         }
                     }

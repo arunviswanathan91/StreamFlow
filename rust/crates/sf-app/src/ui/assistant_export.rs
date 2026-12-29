@@ -51,13 +51,8 @@ impl App {
     /// is open, is put back exactly as it was.
     fn x_plot(&mut self, input: &Json) -> R<ToolOutput> {
         let si = self.sample_arg(input)?;
-        let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.png, .svg or .pdf)")?);
-        let format = match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
-            "png" => Format::Png,
-            "svg" => Format::Svg,
-            "pdf" => Format::Pdf,
-            e => return Err(format!("the file must end in .png, .svg or .pdf, not '.{e}'")),
-        };
+        let path = std::path::PathBuf::from(text(input, "path").ok_or("'path' is required (.png, .tiff, .webp, .svg or .pdf)")?);
+        let format = Format::of_path(&path).ok_or("the file must end in .png, .tiff, .webp, .svg or .pdf")?;
         let pop = pop_path(input);
         let refs: Vec<&str> = pop.iter().map(String::as_str).collect();
         let node = if refs.is_empty() { sf_gating::GateTree::ROOT } else { self.session.tree(si).find(&refs).ok_or(format!("sample {si} has no population {pop:?}"))? };
@@ -88,9 +83,9 @@ impl App {
                 *field = b;
             }
         }
-        // a PNG is at most MAX_AGENT_PIXELS: a larger request gets a lower resolution, and is told so
+        // a picture is at most MAX_AGENT_PIXELS: a larger request gets a lower resolution, and is told so
         let mut lowered = None;
-        if format == Format::Png {
+        if format.pixels() {
             let fit = max_dpi(set.width_pt, set.height_pt);
             if set.dpi > fit {
                 lowered = Some(set.dpi);
@@ -135,14 +130,10 @@ impl App {
             text_scale: set.text,
         });
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("plot").to_string();
-        let bytes = match format {
-            Format::Pdf => crate::figure::to_pdf(&[fig], &stem),
-            Format::Svg => crate::figure::to_svg(&fig).into_bytes(),
-            Format::Png => crate::raster::to_png(&crate::raster::rasterize(&fig, set.dpi, set.transparent)?, set.dpi)?,
-        };
+        let bytes = super::plot_export::picture_bytes(&fig, None, &set, &stem)?;
         std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut t = format!("Saved {} ({} of sample {si} {}, {}{}).", path.display(), match format {
-            Format::Png => format!("{} x {} px at {:.0} dpi", set.pixels().0, set.pixels().1, set.dpi),
+            f if f.pixels() => format!("{} x {} px at {:.0} dpi", set.pixels().0, set.pixels().1, set.dpi),
             _ => format!("{:.1} x {:.1} in", set.width_pt / 72.0, set.height_pt / 72.0),
         }, if pop.is_empty() { "All Events".to_string() } else { pop.join(" / ") }, self.session.channel_label(&x), y.as_ref().map(|c| format!(" x {}", self.session.channel_label(c))).unwrap_or_else(|| " histogram".into()));
         if let Some(asked) = lowered {

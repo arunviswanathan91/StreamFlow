@@ -300,6 +300,7 @@ impl App {
         let total_w = body_w + scale_w;
         let origin = Pos2::new(avail.left() + ((avail.width() - total_w) / 2.0).max(0.0), avail.top());
         let body = Rect::from_min_size(origin, Vec2::new(body_w, gut_t + ph + 2.0 * pad));
+        super::picture::here(ui, "plate", "Plate", Rect::from_min_size(origin, Vec2::new(total_w, body.height())));
         let (alloc, _) = ui.allocate_exact_size(Vec2::new(avail.width(), body.height()), Sense::hover());
         let painter = ui.painter_at(alloc.expand(2.0));
         let dark = theme::is_dark();

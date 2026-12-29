@@ -501,10 +501,10 @@ pub(super) const FULL: &[Full] = &[
         rows: || {
             with(
                 vec![
-                    m("method", "Method", "", Pick(&[("flowsom", "FlowSOM"), ("phenograph", "PhenoGraph"), ("leiden", "Leiden"), ("kmeans", "k-means"), ("emeans", "e-means"), ("flowmeans", "flowMeans"), ("bayesian", "Bayesian mixture"), ("flowgrid", "FlowGrid"), ("hdbscan", "HDBSCAN"), ("xshift", "X-shift"), ("flowpeaks", "flowPeaks"), ("immunoclust", "immunoClust"), ("tmix", "t mixture")])),
+                    m("method", "Method", "", Pick(&[("flowsom", "FlowSOM"), ("phenograph", "PhenoGraph"), ("leiden", "Leiden"), ("kmeans", "k-means"), ("emeans", "e-means"), ("flowmeans", "flowMeans"), ("bayesian", "Bayesian mixture"), ("flowgrid", "FlowGrid"), ("hdbscan", "HDBSCAN"), ("xshift", "X-shift"), ("flowpeaks", "flowPeaks"), ("immunoclust", "immunoClust"), ("tmix", "t mixture"), ("samspectral", "SamSPECTRAL")])),
                     m("k", "Clusters", "For the methods that need a number. \"auto\" lets FlowSOM choose it from the cells.", OrAuto("8")),
                 ],
-                MAP_CELLS.into_iter().chain([COF, m("scale", "Weight of a marker", "", Pick(&[("none", "By its spread, as on the map"), ("zscore", "The same for every marker"), ("minmax", "Each from 0 to 1")])), SEED]),
+                MAP_CELLS.into_iter().chain([COF, m("scale", "Weight of a marker", "", Pick(&[("none", "By its spread, as on the map"), ("zscore", "The same for every marker"), ("minmax", "Each from 0 to 1")])), m("sigma", "SamSPECTRAL's sigma", "Lower reaches further: with many markers, lower it until few cells are left without a cluster", Num(0.1, 100000.0, 1, None)), SEED]),
             )
         },
     },
@@ -618,7 +618,7 @@ pub(super) const FULL: &[Full] = &[
         lead: 1,
         need: &["path"],
         then: &[],
-        rows: || vec![m("path", "Save it to", "", Save("map.csv", &["csv", "png", "svg", "pdf"]))],
+        rows: || vec![m("path", "Save it to", "", Save("map.csv", &["csv", "png", "tiff", "webp", "svg", "pdf"])), m("picture", "A picture shows", "Not for a table", Pick(&[("map", "The map"), ("cluster_figure", "The clusters as one figure")]))],
     },
     // ---- quality
     Full {
@@ -661,7 +661,7 @@ pub(super) const FULL: &[Full] = &[
             vec![
                 S,
                 m("method", "How", "", Pick(&[("streamflow", "StreamFLOW QC"), ("peacoqc", "PeacoQC"), ("flowai", "flowAI"), ("flowcut", "flowCut"), ("flowclean", "flowClean")])),
-                m("path", "Save it to", "", Save("cleaning report.pdf", &["pdf", "svg", "png"])),
+                m("path", "Save it to", "", Save("cleaning report.pdf", &["pdf", "svg", "png", "tiff", "webp"])),
                 m("rules", "Rules", "flowAI, flowCut and flowClean", Pick(&[("streamflow", "With StreamFLOW's corrections"), ("paper", "As published")])),
                 m("x_channel", "Plot across", "", One(Channels, "chosen for you")),
                 m("y_channel", "Plot up", "", One(Channels, "chosen for you")),
@@ -799,6 +799,17 @@ pub(super) const FULL: &[Full] = &[
         },
     },
     Full {
+        tool: "measure_spread",
+        title: "Which dyes widen which colours?",
+        why: "Measured on your own single stains, then worked out for the cells you name.",
+        verb: "Measure",
+        on: &[Module::Spectral],
+        lead: 4,
+        need: &[],
+        then: &[],
+        rows: || vec![m("controls", "Single stains", "Otherwise found by the names of the files", Stains("dye")), UNSTAINED, m("sample", "For the sample", "Stained, with its raw detectors", ThisSample), m("cells", "Its cells", "", ThisPop), m("population", "Read the controls on", "A gate every control has, such as the cells on scatter", ThisPop), m("signature", "Spectra from", "", Pick(UNMIX_FROM))],
+    },
+    Full {
         tool: "compare_unmixing",
         title: "Which way of unmixing fits best?",
         why: "Tries them on the controls and measures what is left over.",
@@ -924,6 +935,27 @@ pub(super) const FULL: &[Full] = &[
                 m("dna_width", "Width of the G0/G1 and G2/M gates", "Spreads of the peak on each side", Num(1.0, 5.0, 1, Some(2.5))),
                 m("g1_position", "G0/G1 peak at", "On the DNA axis", Opt("found")),
                 m("make_gates", "Make the gates", "Otherwise only the percentages", Flag(true)),
+            ]
+        },
+    },
+    Full {
+        tool: "gate_densest",
+        title: "The densest part of a smear",
+        why: "For bacteria, yeast and beads, whose scatter has no islands: the smallest region that holds the share you ask for.",
+        verb: "Gate it",
+        on: &[Module::Workstation],
+        lead: 4,
+        need: &["name", "x_channel", "y_channel"],
+        then: &[],
+        rows: || {
+            vec![
+                m("name", "Name", "", Text("Cells")),
+                m("x_channel", "Across", "", One(Channels, "Choose")),
+                m("y_channel", "Up", "", One(Channels, "Choose")),
+                m("keep_percent", "Keep", "Percent of the events", Num(1.0, 99.0, 0, Some(65.0))),
+                m("smoothing", "Smoothing", "Larger draws a rounder outline", Num(1.0, 60.0, 0, Some(10.0))),
+                m("parent", "Inside", "", ThisPop),
+                S,
             ]
         },
     },

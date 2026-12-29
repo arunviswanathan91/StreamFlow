@@ -431,6 +431,7 @@ impl App {
         if hi > lo {
             if let Some(labels) = self.disc.cmp.curves.as_ref().filter(|v| v.len() == k) {
                 let (resp, painter) = ui.allocate_painter(egui::vec2(ui.available_width().min(600.0), 190.0), Sense::hover());
+                super::picture::here(ui, "cross entropy", "Cross entropy per cell", resp.rect);
                 let r = resp.rect.shrink2(egui::vec2(34.0, 16.0));
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, theme::muted()));
                 let to = |x: f64, f: f64| Pos2::new(r.left() + ((x - lo) / (hi - lo)) as f32 * r.width(), r.bottom() - f as f32 * r.height());
@@ -452,6 +453,7 @@ impl App {
             theme::caption(ui, "Partitions joined by similarity (complete linkage on D): the lower two branches meet, the more alike they are.");
             let order = leaf_order(&c.cells.dendrogram, k);
             let (resp, painter) = ui.allocate_painter(egui::vec2(ui.available_width().min(600.0), 150.0), Sense::hover());
+            super::picture::here(ui, "partitions tree", "Partitions by similarity", resp.rect);
             let r = resp.rect.shrink2(egui::vec2(30.0, 24.0));
             let top = c.cells.dendrogram.iter().map(|m| m.height).fold(0.0f64, f64::max).max(1e-9);
             let leaf_x = |leaf: usize| r.left() + (order.iter().position(|l| *l == leaf).unwrap_or(0) as f32 + 0.5) / k as f32 * r.width();

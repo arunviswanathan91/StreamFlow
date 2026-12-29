@@ -567,11 +567,8 @@ impl App {
             "paper" => true,
             r => return Err(format!("rules '{r}': use 'streamflow' (default) or 'paper'")),
         };
-        let path = std::path::PathBuf::from(input.get("path").and_then(Json::as_str).ok_or("'path' is required (.png, .svg or .pdf)")?);
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if !matches!(ext.as_str(), "png" | "svg" | "pdf") {
-            return Err(format!("the file must end in .png, .svg or .pdf, not '.{ext}'"));
-        }
+        let path = std::path::PathBuf::from(input.get("path").and_then(Json::as_str).ok_or("'path' is required (.png, .tiff, .webp, .svg or .pdf)")?);
+        let format = super::plot_export::Format::of_path(&path).ok_or("the file must end in .png, .tiff, .webp, .svg or .pdf")?;
         let x = input.get("x_channel").and_then(Json::as_str);
         let y = input.get("y_channel").and_then(Json::as_str);
         let axes = match (x, y) {
@@ -585,11 +582,7 @@ impl App {
         let ba = crate::qc_compare::before_after(s, &keep, axes, &title, 16)?;
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("qc").to_string();
         let dpi = 150.0;
-        let bytes = match ext.as_str() {
-            "pdf" => crate::figure::to_pdf(std::slice::from_ref(&ba.figure), &stem),
-            "svg" => crate::figure::to_svg(&ba.figure).into_bytes(),
-            _ => crate::raster::to_png(&crate::raster::rasterize(&ba.figure, dpi, false)?, dpi)?,
-        };
+        let bytes = super::plot_export::picture_bytes(&ba.figure, None, &super::plot_export::Settings { format, dpi, transparent: false, ..Default::default() }, &stem)?;
         std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         let n = ba.kept + ba.removed;
         let mut t = format!(
@@ -607,7 +600,7 @@ impl App {
             t.push_str("\nMedian of each fluorescence channel, before -> after (shift in SDs of the run):\n");
             t.push_str(&lines.join("\n"));
         }
-        let png = if ext == "png" && bytes.len() <= super::assistant_export::MAX_PREVIEW_PNG { Some(bytes) } else { None };
+        let png = if format == super::plot_export::Format::Png && bytes.len() <= super::assistant_export::MAX_PREVIEW_PNG { Some(bytes) } else { None };
         Ok(ToolOutput { text: t, png, is_error: false, data: None })
     }
 

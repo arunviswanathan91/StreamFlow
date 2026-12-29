@@ -31,6 +31,7 @@ pub(super) fn levey_jennings(ui: &mut egui::Ui, rep: &LjReport, names: &[String]
     }
     let (row, gap) = (66.0, 10.0);
     let (area, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), rows.len() as f32 * (row + gap) + 18.0), Sense::click());
+    super::picture::here(ui, "qc chart 1", "QC", area);
     let plot = Rect::from_min_max(Pos2::new(area.left() + LEFT, area.top()), Pos2::new(area.right() - 8.0, area.bottom() - 18.0));
     let col = (plot.width() / n as f32).min(120.0);
     let x = |i: usize| plot.left() + (i as f32 + 0.5) * col;
@@ -105,6 +106,7 @@ pub(super) fn levey_jennings(ui: &mut egui::Ui, rep: &LjReport, names: &[String]
 /// A bead's channel with a mark at each peak found: whether the peaks found are the peaks one sees.
 pub(super) fn bead_peaks(ui: &mut egui::Ui, label: &str, shape: &[Rc<Shape>], scale: &ScaleSpec, peaks: &[sf_core::beadqc::BeadPeak]) {
     let (area, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
+    super::picture::here(ui, "qc chart 2", "QC", area);
     let plot = Rect::from_min_max(Pos2::new(area.left() + LEFT, area.top() + 6.0), Pos2::new(area.right() - 8.0, area.bottom() - 6.0));
     let font = FontId::proportional(12.0);
     ui.painter().text(Pos2::new(area.left(), plot.center().y), Align2::LEFT_CENTER, theme::elide_middle(ui, label, &font, LEFT - 8.0), font.clone(), theme::text());
@@ -140,6 +142,7 @@ pub(super) fn limits_line(ui: &mut egui::Ui, rep: &LimitsReport) {
         return;
     }
     let (area, r) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(820.0), 84.0), Sense::hover());
+    super::picture::here(ui, "qc chart 3", "QC", area);
     let (left, right, y) = (area.left() + 8.0, area.right() - 8.0, area.top() + 46.0);
     let x = |v: f64| left + (v / top) as f32 * (right - left);
     let p = ui.painter();

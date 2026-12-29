@@ -236,7 +236,7 @@ const FULL_EIG_MAX: usize = 400;
 
 /// Leading eigenvalues of a dense symmetric `m x m` matrix, descending: all of them when `m <= FULL_EIG_MAX`, else the
 /// `count` largest.
-fn top_eigen(a: &[f64], m: usize, count: usize, seed: u64) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+pub(crate) fn top_eigen(a: &[f64], m: usize, count: usize, seed: u64) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
     if m <= FULL_EIG_MAX {
         let (vals, vecs) = linalg::sym_eig(a, m).map_err(|e| e.to_string())?;
         let c = count.min(m);

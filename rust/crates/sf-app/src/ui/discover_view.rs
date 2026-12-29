@@ -80,6 +80,8 @@ pub struct State {
     pub k: usize,
     /// FlowSOM: choose the number of metaclusters by consensus (lowest PAC) instead of `k`.
     pub k_auto: bool,
+    /// SamSPECTRAL's scale; `None`: 200.
+    pub sigma: Option<f64>,
     /// Give every marker the same weight (z-score) before clustering. Off = cluster on the transformed values,
     /// the same distances the map is drawn from.
     pub zscore: bool,
@@ -149,6 +151,8 @@ pub struct State {
     pub stability: Option<super::discover_panels::StabilityReport>,
     /// MEM labels of the current clustering (its key, one label per cluster), as describe_clusters prints them.
     pub mem: Option<(u64, Option<Vec<String>>)>,
+    /// The clusters as one picture.
+    pub(crate) figure: super::cluster_figure_view::State,
     /// The colouring to go back to when "Shade unreliable regions" is turned off.
     pub shade_prev: Option<ColorBy>,
     /// add_to_map's answer for the last sample added from the Quality tab.
@@ -177,6 +181,7 @@ impl Default for State {
             cluster_method: ClusterMethod::FlowSom,
             k: 8,
             k_auto: false,
+            sigma: None,
             zscore: false,
             minmax: false,
             name_method: NameMethod::ZScore,
@@ -222,6 +227,7 @@ impl Default for State {
             stability_tab: false,
             stability: None,
             mem: None,
+            figure: Default::default(),
             shade_prev: None,
             added: None,
         }
@@ -405,7 +411,7 @@ impl App {
         theme::section(ui, "Go back to");
         let mut pick = None;
         for (i, e) in self.disc.shelf.iter().enumerate().rev() {
-            let r = ui.add_enabled(!self.disc.is_busy(), egui::Link::new(RichText::new(&e.title).size(12.0)));
+            let r = ui.add_enabled(!self.disc.is_busy() && !self.disc.remodel, egui::Link::new(RichText::new(&e.title).size(12.0)));
             if r.on_hover_text(format!("{} markers, {} samples, seed {}. What is shown now stays in this list.", e.input.d(), e.input.request.samples.len(), e.input.request.seed)).clicked() {
                 pick = Some(i);
             }
@@ -614,7 +620,7 @@ impl App {
         }
         let input = self.disc.input.clone().unwrap();
         let auto = self.disc.k_auto && self.disc.cluster_method == ClusterMethod::FlowSom;
-        let req = ClusterRequest { method: self.disc.cluster_method, k: if auto { 0 } else { self.disc.k }, scale: if self.disc.zscore { Scale::ZScore } else if self.disc.minmax { Scale::MinMax } else { Scale::None }, seed: self.disc.seed };
+        let req = ClusterRequest { method: self.disc.cluster_method, k: if auto { 0 } else { self.disc.k }, scale: if self.disc.zscore { Scale::ZScore } else if self.disc.minmax { Scale::MinMax } else { Scale::None }, seed: self.disc.seed, sigma: self.disc.sigma };
         let label = req.method.label().to_string();
         self.disc.cluster_job = Some(jobs::spawn(label, move || embed::cluster(&input, &req)));
         self.status = "Clustering…".into();
@@ -1401,13 +1407,7 @@ impl App {
             return self.save_split_map(path);
         }
         let fig = self.single_map_figure(640).ok_or("make a map first")?;
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        let bytes = match ext.as_str() {
-            "svg" => crate::figure::to_svg(&fig).into_bytes(),
-            "png" => crate::raster::to_png(&crate::raster::rasterize(&fig, 300.0, false)?, 300.0)?,
-            _ => crate::figure::to_pdf(&[fig], "StreamFLOW map"),
-        };
-        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        super::plot_export::save_figure(&fig, path, 300.0, "StreamFLOW map")?;
         Ok(format!("Saved {}", path.display()))
     }
 
@@ -1441,13 +1441,7 @@ impl App {
     /// Save the split map as PDF, SVG or PNG (by the extension chosen).
     pub fn save_split_map(&self, path: &std::path::Path) -> Result<String, String> {
         let fig = self.split_map_figure(480).ok_or("there is nothing to split yet")?;
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        let bytes = match ext.as_str() {
-            "svg" => crate::figure::to_svg(&fig).into_bytes(),
-            "png" => crate::raster::to_png(&crate::raster::rasterize(&fig, 300.0, false)?, 300.0)?,
-            _ => crate::figure::to_pdf(&[fig], "StreamFLOW split map"),
-        };
-        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        super::plot_export::save_figure(&fig, path, 300.0, "StreamFLOW split map")?;
         Ok(format!("Saved {}", path.display()))
     }
 
@@ -1486,15 +1480,10 @@ impl App {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            let export = ui.button("Export…").on_hover_text("Save this comparison as PDF, SVG or PNG").clicked();
+            let export = ui.button("Export…").on_hover_text("This comparison as PNG, TIFF, WebP, SVG or PDF at any size and resolution").clicked();
             theme::caption(ui, format!("{} events in every panel, thinned evenly to the smallest, on shared axes: a denser region in one panel is a real difference, not a bigger file. Gating is done on the single map.", panels[0].events.len()));
             if export {
-                if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).add_filter("SVG", &["svg"]).add_filter("PNG", &["png"]).set_file_name("split_map.pdf").save_file() {
-                    self.status = match self.save_split_map(&p) {
-                        Ok(m) => m,
-                        Err(e) => format!("Could not save: {e}"),
-                    };
-                }
+                super::picture::ask(ui.ctx(), super::picture::Ask::Export("split map".into()));
             }
         });
         const PX: usize = 320;
@@ -1543,13 +1532,13 @@ impl App {
                 .enumerate()
                 .map(|(k, p)| {
                     let rgb = panel_rgb(&emb.xy, &p.events, cols.as_deref(), range, PX, PX);
-                    ctx.load_texture(format!("split_map_{k}"), egui::ColorImage::from_rgb([PX, PX], &rgb), TextureOptions::NEAREST)
+                    super::picture::texture(ctx, format!("split_map_{k}"), egui::ColorImage::from_rgb([PX, PX], &rgb), TextureOptions::NEAREST)
                 })
                 .collect();
             if let Some((a, b)) = pair {
                 let rgb = crate::map_split::difference_rgb(&emb.xy, &panels[a].events, &panels[b].events, range, PX, PX);
                 // NEAREST like the other panels: linear filtering smeared the difference when the panel is drawn larger
-                self.disc.split_tex.push(ctx.load_texture("split_map_diff", egui::ColorImage::from_rgb([PX, PX], &rgb), TextureOptions::NEAREST));
+                self.disc.split_tex.push(super::picture::texture(ctx, "split_map_diff", egui::ColorImage::from_rgb([PX, PX], &rgb), TextureOptions::NEAREST));
             }
             self.disc.split_key = key;
         }
@@ -1559,6 +1548,7 @@ impl App {
         let n = panels.len();
         let per_row = ((n as f32).sqrt().ceil() as usize).max(1);
         let side = ((ui.available_width() - 12.0 * (per_row as f32 + 1.0)) / per_row as f32).clamp(140.0, 460.0);
+        super::picture::here_as(ui, "split map", "Split map", ui.available_rect_before_wrap(), super::picture::What::Split);
         super::theme::panel_scroll(ui, |ui| {
             for row in 0..n.div_ceil(per_row) {
                 ui.horizontal(|ui| {
@@ -1567,6 +1557,7 @@ impl App {
                             let p = &panels[k];
                             ui.label(RichText::new(if p.events.is_empty() { p.title.clone() } else { format!("{}  ·  {} of {} events", p.title, p.events.len(), p.available) }).size(12.0).strong());
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
+                            super::picture::here(ui, "split panel", p.title.clone(), rect);
                             ui.painter().image(self.disc.split_tex[k].id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                             ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0_f32, Color32::from_gray(150)));
                         });
@@ -1902,13 +1893,8 @@ impl App {
             if self.module == super::Module::Clustering && self.disc.emb.is_some() {
                 self.colour_combo(ui, 130.0);
             }
-            if self.disc.emb.is_some() && self.disc.split == crate::map_split::SplitBy::Off && ui.button("Export…").on_hover_text("Save the map with its colours (and a legend) as PDF, SVG or PNG").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).add_filter("SVG", &["svg"]).add_filter("PNG", &["png"]).set_file_name("map.pdf").save_file() {
-                    self.status = match self.save_map(&p) {
-                        Ok(m) => m,
-                        Err(e) => format!("Could not save: {e}"),
-                    };
-                }
+            if self.disc.emb.is_some() && self.disc.split == crate::map_split::SplitBy::Off && ui.button("Export…").on_hover_text("The map with its colours and a legend: PNG, TIFF, WebP, SVG or PDF at any size and resolution").clicked() {
+                super::picture::ask(ui.ctx(), super::picture::Ask::Export("map".into()));
             }
             if self.disc.emb.is_some() && ui.button("Gate this map in the Workstation ▸").on_hover_text("Adds the map to every pooled sample as the channels Map-1 / Map-2 and opens it as an ordinary plot: all gate tools, move and resize, rename, undo, groups, compare and export work on it.").clicked() {
                 self.disc_open_map();
@@ -1944,6 +1930,7 @@ impl App {
         painter.rect_filled(plot, 0.0, Color32::WHITE);
         let mut map = Mapper { rect: plot, range };
         self.disc.plot_rect = Some(plot);
+        super::picture::here_as(ui, "map", "Map", plot, super::picture::What::Map);
         // texture
         let (gw, gh) = (((plot.width() / 1.5) as usize / 16 * 16).clamp(160, 640), ((plot.height() / 1.5) as usize / 16 * 16).clamp(160, 640));
         let pop_key = if self.disc.color == ColorBy::Population { self.disc_prepare_population_labels() } else { 0 };
@@ -1978,7 +1965,7 @@ impl App {
                     }
                 }
             }
-            self.disc.tex = Some(ctx.load_texture("embedding", egui::ColorImage { size: [gw, gh], pixels }, TextureOptions::NEAREST));
+            self.disc.tex = Some(super::picture::texture(ctx, "embedding", egui::ColorImage { size: [gw, gh], pixels }, TextureOptions::NEAREST));
             self.disc.tex_key = key;
         }
         if let Some(t) = &self.disc.tex {
@@ -2148,6 +2135,14 @@ impl App {
         if self.disc.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        // the figure takes the whole width
+        if self.disc.figure.on && self.disc.clus.is_some() {
+            egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::bg()).inner_margin(egui::Margin::same(10.0))).show_inside(ui, |ui| {
+                self.setup_and_switch(ui);
+                self.cluster_figure_screen(ui);
+            });
+            return;
+        }
         self.dock(ui, super::docks::Side::Left, 290.0, |app, ui| {
             egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
             super::theme::panel_scroll(ui, |ui| app.disc_config(ui, false));
@@ -2167,7 +2162,7 @@ impl App {
                 }
                 return;
             }
-            ui.horizontal_wrapped(|ui| self.setup_line(ui));
+            self.setup_and_switch(ui);
             if self.disc.emb.is_some() {
                 let h = ui.available_height();
                 egui::TopBottomPanel::bottom("cluster_list_panel").resizable(true).default_height((h * 0.42).max(150.0)).height_range(90.0..=(h - 160.0).max(120.0)).frame(egui::Frame::none().inner_margin(egui::Margin { left: 0.0, right: 0.0, top: 8.0, bottom: 0.0 })).show_inside(ui, |ui| self.cluster_list(ui));
@@ -2177,6 +2172,16 @@ impl App {
                 self.look_panel(ui);
                 self.cluster_list(ui);
             }
+        });
+    }
+
+    /// What the clusters were made from, and whether they show as a list or as a figure.
+    fn setup_and_switch(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let room = if self.disc.figure.on { 330.0 } else { 130.0 };
+            let w = (ui.available_width() - room).max(120.0);
+            ui.allocate_ui_with_layout(egui::vec2(w, 22.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| self.setup_line(ui));
+            self.figure_switch(ui);
         });
     }
 

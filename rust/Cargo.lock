@@ -6714,8 +6714,10 @@ version = "0.11.1"
 dependencies = [
  "ab_glyph",
  "arboard",
+ "clipboard-win",
  "eframe",
  "getrandom 0.4.4",
+ "image-webp",
  "miniz_oxide 0.9.1",
  "png",
  "rfd",

@@ -407,6 +407,7 @@ impl App {
         Self::qc_panel(ui, "Spectra of this panel's dyes", "find_dyes", |ui| {
             let w = ui.available_width().clamp(320.0, 900.0);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 190.0), egui::Sense::hover());
+            super::picture::here(ui, "panel spectra", "Dyes over the detectors", rect);
             let p = ui.painter_at(rect);
             let plot = rect.shrink2(egui::vec2(8.0, 14.0));
             let (lo, hi) = (350.0_f64, 850.0_f64);

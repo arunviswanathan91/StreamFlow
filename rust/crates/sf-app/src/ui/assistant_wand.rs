@@ -50,6 +50,7 @@ impl App {
     pub(super) fn run_wand_tool(&mut self, name: &str, input: &Json) -> Option<ToolOutput> {
         let r = match name {
             "auto_gate" => self.wand_run(input),
+            "gate_densest" => self.densest_run(input),
             _ => return None,
         };
         Some(r.map(ToolOutput::ok).unwrap_or_else(ToolOutput::err))
@@ -119,6 +120,46 @@ impl App {
         let (c, pct) = self.pct_of_parent(si, node);
         self.status = format!("AI agent drew '{name}' automatically under {} on sample {si}. Ctrl+Z to undo.", path_text(&parent_path));
         Ok(format!("Created \"{name}\" on sample {si} under {}: {} events, {pct:.2}% of parent.{}\n{how}\nLook at it with view_plot; adjust with edit_gate, or undo.", path_text(&parent_path), fmt_count(c), self.outline_note(si, node)))
+    }
+}
+
+impl App {
+    /// `gate_densest`: the smallest region that holds a share of the events (`sf_core::wand::densest`, after FlowCal).
+    fn densest_run(&mut self, input: &Json) -> R<String> {
+        let si = self.sample_arg(input)?;
+        let parent_path = path_arg(input, "parent")?;
+        let parent = self.node_at(si, &parent_path)?;
+        let name = text(input, "name").ok_or("'name' is required")?.to_string();
+        let tree = self.session.tree(si);
+        if tree.children(parent).is_ok_and(|c| c.iter().any(|&k| tree.name(k).ok() == Some(name.as_str()))) {
+            return Err(format!("\"{name}\" already exists under {}; choose another name", path_text(&parent_path)));
+        }
+        let x = self.channel_arg(si, text(input, "x_channel").ok_or("'x_channel' is required")?)?;
+        let y = self.channel_arg(si, text(input, "y_channel").ok_or("'y_channel' is required")?)?;
+        let keep = input.get("keep_percent").and_then(Json::as_f64).unwrap_or(65.0);
+        if !(1.0..=99.0).contains(&keep) {
+            return Err("keep_percent is 1 to 99".into());
+        }
+        let sigma = input.get("smoothing").and_then(Json::as_f64).unwrap_or(10.0);
+        if !(1.0..=60.0).contains(&sigma) {
+            return Err("smoothing is 1 to 60".into());
+        }
+        let (xs, ys) = (self.scale_of(si, &x), self.scale_of(si, &y));
+        let pts = self.session.population_points(si, parent, &x, &y, &xs, &ys)?;
+        let (vx, vy): (Vec<f64>, Vec<f64>) = pts.into_iter().filter(|p| p.0.is_finite() && p.1.is_finite()).unzip();
+        let ((x0, x1), (y0, y1)) = (span(&vx)?, span(&vy)?);
+        let d = sf_core::wand::densest(&vx, &vy, [x0, x1, y0, y1], keep / 100.0, 1024, sigma)?;
+        let gate = Gate::polygon(&x, &y, &d.polygon).map_err(|e| e.to_string())?.with_scales(xs, ys);
+        // on this sample only, whatever the app's draw target says (as create_gate)
+        let saved = std::mem::replace(&mut self.session.draw_target, crate::session::DrawTarget::ThisSample);
+        let made = self.session.paste_gate(si, parent, gate, &name);
+        self.session.draw_target = saved;
+        let node = made?;
+        let (c, pct) = self.pct_of_parent(si, node);
+        self.status = format!("Drew '{name}' around the densest {keep}% under {} on sample {si}. Ctrl+Z to undo.", path_text(&parent_path));
+        let rest: usize = d.pieces[1..].iter().sum();
+        let pieces = if rest > 0 { format!(" The dense region has {} pieces; the outline follows the one with the most events, the others hold {} events.", d.pieces.len(), fmt_count(rest)) } else { String::new() };
+        Ok(format!("Created \"{name}\" on sample {si} under {}: {} events, {pct:.2}% of parent.{}\nThe densest {keep}% on [{x}, {y}] (density2d of FlowCal, Castillo-Hair et al. 2016), outlined as a {}-vertex polygon.{pieces}\nLook at it with view_plot; adjust with edit_gate, or undo.", path_text(&parent_path), fmt_count(c), self.outline_note(si, node), d.polygon.len()))
     }
 }
 

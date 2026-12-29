@@ -2451,6 +2451,7 @@ impl App {
         let cs = ((ui.available_width() - lab_w) / n as f32).clamp(8.0, 24.0);
         let head_h = 50.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(lab_w + cs * n as f32, head_h + cs * n as f32), egui::Sense::hover());
+        super::picture::here(ui, "similarity", "Similarity of the dyes", rect);
         let p = ui.painter_at(rect);
         let font = egui::FontId::proportional(10.5);
         let o = rect.min + Vec2::new(lab_w, head_h);
@@ -2498,6 +2499,7 @@ impl App {
             let (lw, row_h) = (78.0_f32, 112.0_f32);
             let h = cyt.lasers.len() as f32 * row_h + 18.0;
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
+            super::picture::here(ui, "builder spectra", "Dyes over the detectors", rect);
             let p = ui.painter_at(rect);
             let sx = |nm: f64| rect.left() + lw + ((nm - x0) / (x1 - x0)) as f32 * (w - lw - 8.0);
             let small = egui::FontId::proportional(10.0);
@@ -2636,6 +2638,7 @@ impl App {
             let (x0, x1) = (350.0_f64, 820.0_f64);
             let w = ui.available_width();
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 300.0), egui::Sense::hover());
+            super::picture::here(ui, "builder chart", "Panel", rect);
             let p = ui.painter_at(rect);
             let plot = Rect::from_min_max(rect.min + Vec2::new(34.0, 12.0), rect.max - Vec2::new(8.0, 22.0));
             let sx = |nm: f64| plot.left() + ((nm - x0) / (x1 - x0)) as f32 * plot.width();

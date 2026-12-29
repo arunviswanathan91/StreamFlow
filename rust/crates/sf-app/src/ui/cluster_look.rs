@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use sf_core::stats;
@@ -31,11 +32,13 @@ struct Whole {
     key: u64,
     /// For each pooled sample: the events of the population the map was made of, and those in each cluster.
     got: Vec<Option<(usize, Vec<usize>)>>,
+    /// The same events one by one, for the approval.
+    placed: Vec<Option<Arc<embed::PlacedEvents>>>,
     /// The size that population had: another gate means other counts.
     of: Vec<usize>,
     /// The session's version of each sample when that was last compared.
     seen: Vec<u64>,
-    job: Option<(usize, Job<(usize, Vec<usize>)>)>,
+    job: Option<(usize, Job<(Vec<usize>, embed::PlacedEvents)>)>,
     failed: Option<String>,
 }
 
@@ -69,6 +72,8 @@ pub struct Look {
     /// Put the cursor in the name field.
     to_name: bool,
     whole: Option<Whole>,
+    /// Clusters whose approval was asked for before the whole files were placed: done as soon as they are.
+    waiting: Option<(u64, Vec<usize>)>,
     stab: Option<(u64, Job<embed::Stability>)>,
     stab_failed: Option<u64>,
     outlines: HashMap<Vec<usize>, Rc<Vec<Line>>>,
@@ -92,6 +97,16 @@ impl Look {
     }
 
     /// Another clustering: nothing said about the last one holds.
+    /// Forget which cluster each event of the files is in, and any approval waiting for it.
+    #[cfg(test)]
+    pub(super) fn forget_whole(&mut self) {
+        (self.whole, self.waiting) = (None, None);
+    }
+
+    pub(super) fn stop_waiting(&mut self) {
+        self.waiting = None;
+    }
+
     pub(super) fn reset(&mut self, k: usize) {
         *self = Look { sel: vec![false; k], placed: vec![None; k], map_only: self.map_only, ..Default::default() };
     }
@@ -425,6 +440,60 @@ impl App {
         self.disc_rename();
     }
 
+    /// The Approve button: at once when every file's events have their cluster, otherwise as soon as they do. The
+    /// window stays free meanwhile.
+    pub(super) fn approve_soon(&mut self, which: Vec<usize>) {
+        if self.disc_scope() == Scope::Embedded || self.whole_ready() {
+            self.approve_and_keep(&which);
+        } else if let Some(c) = &self.disc.clus {
+            self.disc.look.waiting = Some((clus_key(c), which));
+        }
+    }
+
+    fn approve_and_keep(&mut self, which: &[usize]) {
+        if self.approve_now(which, self.disc_scope()) {
+            which.iter().for_each(|&c| if let Some(p) = self.disc.picked.get_mut(c) { *p = true });
+            if let Some(s) = which.first().and_then(|&c| self.disc_placed(c)).and_then(|p| p.nodes.first().map(|n| n.0)) {
+                self.keep_trees(s);
+            }
+        }
+    }
+
+    /// Every event of every file on the map has its cluster (or it is known that this cannot be done).
+    pub(super) fn whole_ready(&self) -> bool {
+        let Some(c) = &self.disc.clus else { return false };
+        !self.disc.remodel && (c.model.is_none() || self.disc.look.whole.as_ref().is_some_and(|w| w.key == clus_key(c) && w.job.is_none() && (w.failed.is_some() || w.got.iter().all(Option::is_some))))
+    }
+
+    /// An approval is waiting for the whole files.
+    pub(super) fn approval_waits(&self) -> bool {
+        self.disc.look.waiting.is_some()
+    }
+
+    /// What a waiting approval waits for.
+    fn waits_for(&self) -> String {
+        if self.disc.remodel {
+            return "Working out the saved clusters again".into();
+        }
+        let (n, m) = self.disc.look.whole.as_ref().map_or((0, 0), |w| (w.got.iter().filter(|g| g.is_some()).count(), w.got.len()));
+        if m == 0 { "Placing every cell".into() } else { format!("Placing every cell: file {} of {m}", (n + 1).min(m)) }
+    }
+
+    fn approve_waiting(&mut self) {
+        let Some((key, _)) = &self.disc.look.waiting else { return };
+        if self.disc.clus.as_ref().map(clus_key) != Some(*key) || self.disc.is_busy() || self.disc.look.map_only {
+            // other clusters by now: that approval means nothing any more
+            self.disc.look.waiting = None;
+        } else if self.whole_ready() {
+            let (_, which) = self.disc.look.waiting.take().unwrap();
+            if self.disc.clus.as_ref().is_some_and(|c| c.model.is_none()) && !self.disc.look.map_only {
+                self.status = "Not approved: these clusters cannot place other events. Press Approve again to use the map's events only.".into();
+            } else {
+                self.approve_and_keep(&which);
+            }
+        }
+    }
+
     /// Approve `which` (clusters already in the tree under one of their names stay in that population).
     pub(super) fn approve_now(&mut self, which: &[usize], scope: Scope) -> bool {
         if scope == Scope::FullFile {
@@ -433,7 +502,11 @@ impl App {
         let (Some(input), Some(res)) = (self.disc.input.clone(), self.disc.clus.clone()) else { return false };
         let names: Vec<String> = which.iter().map(|&c| self.cluster_name(c)).collect();
         let on: Vec<bool> = (0..res.n_clusters).map(|c| which.contains(&c) || (self.disc_placed(c).is_some() && names.contains(&self.cluster_name(c)))).collect();
-        match embed::approve_clusters(&mut self.session, &input, &res, &self.disc.names, &on, scope) {
+        let placed: Vec<(usize, Arc<embed::PlacedEvents>)> = match &self.disc.look.whole {
+            Some(w) if w.key == clus_key(&res) => input.request.samples.iter().zip(&w.placed).filter_map(|(&s, p)| Some((s, p.clone()?))).collect(),
+            _ => vec![],
+        };
+        match embed::approve_placed(&mut self.session, &input, &res, &self.disc.names, &on, scope, &placed) {
             Err(e) => {
                 self.status = format!("Not approved: {e}");
                 false
@@ -492,7 +565,8 @@ impl App {
             self.disc.look.stab = Some((key, jobs::spawn("Stability", move || embed::cluster_stability(&i, &c, 10, 0.9, 20_000))));
         }
         self.whole_counts(key);
-        if self.disc.look.stab.is_some() || self.disc.look.whole.as_ref().is_some_and(|w| w.job.is_some()) {
+        self.approve_waiting();
+        if self.approval_waits() || self.disc.look.stab.is_some() || self.disc.look.whole.as_ref().is_some_and(|w| w.job.is_some()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -510,13 +584,16 @@ impl App {
         }
         let l = &mut self.disc.look;
         if l.whole.as_ref().map_or(true, |w| w.key != key || w.got.len() != m) {
-            l.whole = Some(Whole { key, got: vec![None; m], of: vec![usize::MAX; m], seen: vec![u64::MAX; m], job: None, failed: None });
+            l.whole = Some(Whole { key, got: vec![None; m], placed: vec![None; m], of: vec![usize::MAX; m], seen: vec![u64::MAX; m], job: None, failed: None });
         }
         let w = l.whole.as_mut().unwrap();
         if let Some((i, r)) = w.job.as_mut().and_then(|(i, j)| j.poll().map(|r| (*i, r))) {
             w.job = None;
             match r {
-                Ok(v) => w.got[i] = Some(v),
+                Ok((counts, p)) => {
+                    w.got[i] = Some((p.rows.len(), counts));
+                    w.placed[i] = Some(Arc::new(p));
+                }
                 Err(e) => w.failed = Some(e),
             }
         }
@@ -532,7 +609,7 @@ impl App {
                 };
                 if w.of[i] != now {
                     w.of[i] = now;
-                    w.got[i] = None;
+                    (w.got[i], w.placed[i]) = (None, None);
                 }
             }
         }
@@ -540,32 +617,24 @@ impl App {
             return;
         }
         let Some(i) = w.got.iter().position(Option::is_none) else { return };
-        let (s, k, tf) = (samples[i], self.disc.clus.as_ref().map_or(0, |c| c.n_clusters), input.request.transform);
+        let (s, k) = (samples[i], self.disc.clus.as_ref().map_or(0, |c| c.n_clusters));
         if w.of[i] == 0 {
             w.got[i] = Some((0, vec![0; k]));
             return;
         }
-        let member = match embed::pooled_parent(&mut self.session, s, &input.request.restrict) {
-            Ok(p) => p.1,
+        let events = match embed::to_place(&mut self.session, s, &input.request) {
+            Ok(e) => e,
             Err(e) => {
                 w.failed = Some(e);
                 return;
             }
         };
-        let smp = self.session.sample(s);
-        let Some(cols) = input.request.features.iter().map(|f| smp.channel_index(f)).collect::<Option<Vec<usize>>>() else {
-            w.failed = Some(format!("{} lacks a marker of the map", smp.name));
-            return;
-        };
-        let nch = smp.channels.len();
-        let rows: Vec<usize> = (0..smp.n_events).filter(|&r| member.as_ref().map_or(true, |m| m[r])).collect();
-        let raw: Vec<f32> = rows.iter().flat_map(|&r| cols.iter().map(move |&c| r * nch + c)).map(|at| smp.events[at]).collect();
-        let (model, n) = (model.clone(), rows.len());
+        let model = model.clone();
         w.job = Some((i, jobs::spawn("Counting whole files", move || {
-            let x: Vec<f64> = raw.iter().map(|&v| tf.apply(v as f64)).collect();
             let mut c = vec![0usize; k];
-            model.predict(&x, n)?.into_iter().flatten().filter(|l| *l < k).for_each(|l| c[l] += 1);
-            Ok((n, c))
+            let p = events.place(&model)?;
+            p.labels.iter().flatten().filter(|l| **l < k).for_each(|l| c[*l] += 1);
+            Ok((c, p))
         })));
     }
 
@@ -614,13 +683,14 @@ impl App {
             next as i32 - back as i32
         });
         if step != 0 {
+            let order = self.cluster_order(k);
             let to = match (on.first(), step > 0) {
                 (None, true) => 0,
                 (None, false) => k - 1,
-                (Some(&c), true) => (c + 1) % k,
-                (Some(&c), false) => (c + k - 1) % k,
+                (Some(c), true) => (order.iter().position(|o| o == c).unwrap_or(0) + 1) % k,
+                (Some(c), false) => (order.iter().position(|o| o == c).unwrap_or(0) + k - 1) % k,
             };
-            self.disc_look_at(Some(to), false);
+            self.disc_look_at(order.get(to).copied(), false);
         }
         if on.is_empty() {
             return;
@@ -729,6 +799,25 @@ impl App {
         if !on.is_empty() {
             ring(self, on, 1.7);
         }
+    }
+
+    /// The map with its legend and the lines round the clusters looked at, as on the screen.
+    pub(super) fn map_figure_as_seen(&mut self) -> Option<crate::figure::Figure> {
+        use crate::figure::Item;
+        let mut fig = self.single_map_figure(640)?;
+        let (range, on) = (self.disc.range?, self.disc.look.on());
+        if !on.is_empty() {
+            // where the first panel of a split figure lies
+            let (x, y, side) = fig.items.iter().find_map(|i| if let Item::Image { x, y, w, .. } = i { Some((*x, *y, *w)) } else { None })?;
+            let at = |p: (f64, f64)| (x + ((p.0 - range.x0) / (range.x1 - range.x0)) as f32 * side, y + (1.0 - (p.1 - range.y0) / (range.y1 - range.y0)) as f32 * side);
+            let lines = self.outline_of(on);
+            let items = [([255, 255, 255, 230], 2.0), ([0x1c, 0x1f, 0x23, 255], 0.9)]
+                .into_iter()
+                .flat_map(|(c, w)| lines.iter().map(move |[a, b]| Item::Line { a: at(*a), b: at(*b), stroke: crate::figure::Stroke::new(c, w) }))
+                .collect();
+            fig.push(Item::Clip { x, y, w: side, h: side, items });
+        }
+        Some(fig)
     }
 
     // ---- beside the map ----------------------------------------------------------------------------------------
@@ -868,7 +957,8 @@ impl App {
         let end = super::glance::axis_end(shares.iter().filter_map(|s| s.1.as_ref().map(pct)).fold(0.0, f64::max));
         let of = self.pooled_of();
         let failed = self.disc.look.whole.as_ref().and_then(|w| w.failed.clone());
-        ui.scope(|ui| {
+        let from = super::picture::start(ui);
+        let shown = ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let w = ui.available_width();
             let font = egui::FontId::proportional(11.0);
@@ -893,11 +983,13 @@ impl App {
                 });
             }
         });
+        super::picture::shown(ui, "cluster share", format!("{} in every sample", self.cluster_name(ks[0])), shown.response.rect, from);
         theme::caption(ui, format!("% of {of}, {}", if scope == Scope::FullFile { "every event of the file" } else { "map events only" }));
         // ---- its markers against everything
         ui.add_space(6.0);
         let ink = PALETTE[ks[0] % PALETTE.len()];
-        ui.scope(|ui| {
+        let from = super::picture::start(ui);
+        let shown = ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             for (j, f) in feats.iter().enumerate() {
                 let (every, mine) = (self.curve(j, vec![]), self.curve(j, ks.clone()));
@@ -914,6 +1006,7 @@ impl App {
                 resp.on_hover_text(format!("{f}. Coloured: this cluster. Grey: every event on the map. Each to its own peak."));
             }
         });
+        super::picture::shown(ui, "cluster markers", format!("Markers of {}", self.cluster_name(ks[0])), shown.response.rect, from);
     }
 
     /// Whole files unless the user chose otherwise, or the clusters cannot place other events.
@@ -969,7 +1062,7 @@ impl App {
                 });
             }
         });
-        let (can, how) = self.disc.clus.as_ref().map(|c| (c.model.is_some(), c.model.as_ref().map(|m| m.how()).unwrap_or_default())).unwrap_or_default();
+        let (can, how) = self.disc.clus.as_ref().map(|c| (c.model.is_some() || self.disc.remodel, c.model.as_ref().map(|m| m.how()).unwrap_or_default())).unwrap_or_default();
         if can {
             ui.horizontal(|ui| {
                 ui.radio_value(&mut self.disc.look.map_only, false, "Whole files").on_hover_text(format!("Every event of each file is placed: {how}"));
@@ -978,17 +1071,22 @@ impl App {
         } else {
             theme::caption(ui, "These clusters cannot place other events, so only the map's events are used.");
         }
+        if self.approval_waits() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(RichText::new(self.waits_for()).size(12.0));
+                if ui.small_button("Stop").on_hover_text("Nothing is added to the gating tree").clicked() {
+                    self.disc.look.stop_waiting();
+                }
+            });
+            theme::caption(ui, "The populations are added when this is done. You can go on working.");
+            return;
+        }
         let label = if groups.len() == 1 { format!("Approve {}", groups[0].0) } else { format!("Approve {} populations", groups.len()) };
         let font = egui::TextStyle::Button.resolve(ui.style());
         let label = theme::elide_middle(ui, &label, &font, ui.available_width() - 20.0);
         if ui.add_enabled(!self.disc.is_busy(), egui::Button::new(RichText::new(label).strong()).fill(theme::accent_dim()).min_size(Vec2::new(ui.available_width(), 28.0))).on_hover_text("Adds them to the gating tree of every sample on the map. One Undo takes them back.").clicked() {
-            let scope = self.disc_scope();
-            if self.approve_now(&todo, scope) {
-                todo.iter().for_each(|&c| if let Some(p) = self.disc.picked.get_mut(c) { *p = true });
-                if let Some(s) = todo.first().and_then(|&c| self.disc_placed(c)).and_then(|p| p.nodes.first().map(|n| n.0)) {
-                    self.keep_trees(s);
-                }
-            }
+            self.approve_soon(todo);
         }
     }
 
@@ -1029,7 +1127,6 @@ impl App {
             let col: Vec<f64> = (0..k).map(|c| res.medians[c * d + j]).collect();
             (stats::mean(&col), stats::sd(&col))
         }).collect();
-        let mut asked: Option<super::CaptureDest> = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Clusters").strong());
             let sep = res.separation;
@@ -1043,13 +1140,12 @@ impl App {
                     ui.ctx().copy_text(t);
                     self.status = "Cluster table copied.".into();
                 }
-                if ui.small_button("Save PNG…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name("cluster_heat_map.png").save_file() {
-                        asked = Some(super::CaptureDest::File(p));
-                    }
+                if ui.small_button("Export…").on_hover_text("The list as a picture: PNG, TIFF, WebP, SVG or PDF at any size and resolution").clicked() {
+                    super::picture::ask(ui.ctx(), super::picture::Ask::Export("cluster list".into()));
                 }
+                super::picture::format_menu(ui);
                 if ui.small_button("Copy image").clicked() {
-                    asked = Some(super::CaptureDest::Clipboard);
+                    super::picture::ask(ui.ctx(), super::picture::Ask::Copy("cluster list".into()));
                 }
                 if ui.small_button("None").on_hover_text("Untick every cluster").clicked() {
                     self.disc_tick(&(0..k).collect::<Vec<_>>(), false);
@@ -1060,6 +1156,7 @@ impl App {
             });
         });
         let mut look = None;
+        let from = super::picture::start(ui);
         let grid = egui::ScrollArea::both().id_salt("cluster_list").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("cluster_grid").spacing([8.0, 3.0]).show(ui, |ui| {
                 let head = |ui: &mut egui::Ui, t: &str, tip: &str| ui.label(RichText::new(t).size(11.0).color(theme::muted())).on_hover_text(tip);
@@ -1127,10 +1224,7 @@ impl App {
         if let Some(c) = look {
             self.disc_look_at(Some(c), ui.input(|i| i.modifiers.command || i.modifiers.shift));
         }
-        if let Some(dest) = asked {
-            // the part of the list that is on screen
-            let rect = grid.inner.intersect(grid.inner_rect);
-            ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(super::PLOT_CAPTURE), std::sync::Arc::new(std::sync::Mutex::new(Some((rect.expand(4.0), dest))))));
-        }
+        // the part of the list that is on screen
+        super::picture::mark(ui, "cluster list", "Clusters", grid.inner.intersect(grid.inner_rect), from, super::picture::What::Shown, true);
     }
 }

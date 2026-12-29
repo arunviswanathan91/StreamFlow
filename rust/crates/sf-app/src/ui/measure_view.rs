@@ -345,6 +345,7 @@ fn ruler(ui: &mut egui::Ui, r: &BrightReport, pick: &mut Option<usize>) {
     let top = if r.same { 28.0 } else { 6.0 };
     let w = ui.available_width().clamp(420.0, 1080.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, top + r.rows.len() as f32 * RH + 40.0), Sense::hover());
+    super::picture::here(ui, "stain ruler", "Stain index of every tube", rect);
     let (x0, x1, bot) = (rect.left() + l, rect.right() - rt, rect.top() + top + r.rows.len() as f32 * RH + 4.0);
     let (a0, a1) = (RULER.0.asinh(), RULER.1.asinh());
     // cut the ruler where the brightest tube's cells end
@@ -401,6 +402,7 @@ fn walk_plot(ui: &mut egui::Ui, r: &VoltReport) {
     const RH: f32 = 36.0;
     let w = ui.available_width().clamp(420.0, 1080.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 20.0 + r.steps.len() as f32 * RH + 40.0), Sense::hover());
+    super::picture::here(ui, "voltage walk", "Dim cells at each voltage", rect);
     let (x0, x1, top) = (rect.left() + 72.0, rect.right() - 170.0, rect.top() + 20.0);
     let bot = top + r.steps.len() as f32 * RH;
     let x = |v: f64| x0 + (x1 - x0) * (((v / r.unit).asinh() - r.axis.0) / (r.axis.1 - r.axis.0)) as f32;
@@ -496,6 +498,7 @@ pub(super) fn spread_widths(ui: &mut egui::Ui, salt: &str, names: &[String], m: 
     const RH: f32 = 38.0;
     let w = ui.available_width().clamp(420.0, 1080.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, hot.len() as f32 * RH + 4.0), Sense::hover());
+    super::picture::here(ui, "spread by dye", "Spread by dye", rect);
     let left = rect.left() + (0.2 * w).clamp(110.0, 170.0);
     let widest = h.sif[hot[0]].min(12.0);
     // 3 SD of the widest outline fill the field; a dye alone never shrinks below 3 px of SD
